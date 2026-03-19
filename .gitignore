@@ -1,0 +1,26 @@
+HELP.md
+
+### VS Code ###
+.vscode/
+
+### Mac ###
+.DS_Store
+
+### Logs ###
+*.log
+logs/
+
+### Environment ###
+.env
+*.env.local
+
+node_modules/
+dist/
+
+.agent/
+.agents/
+.claude/
+.cursor/
+.opencode/
+.superpowers/
+.worktrees/
