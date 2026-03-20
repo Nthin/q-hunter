@@ -24,3 +24,7 @@ dist/
 .opencode/
 .superpowers/
 .worktrees/
+
+.venv/
+*.egg-info/
+data/

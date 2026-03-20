@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Quan Omission Seeker MVP</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="hero">
+        <div>
+          <p class="eyebrow">A 股程序化交易足迹识别 · MVP</p>
+          <h1>可行性验证面板</h1>
+          <p class="hero-copy">
+            用最小闭环验证“事件生成 → 风险信号 → 页面联动”是否能跑通。
+          </p>
+        </div>
+        <div class="hero-actions">
+          <button id="bootstrap-button" class="primary-button">初始化演示数据</button>
+          <div class="status-panel">
+            <span class="status-dot" id="health-dot"></span>
+            <span id="health-text">检查服务状态中…</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="summary-grid">
+        <article class="summary-card">
+          <span class="summary-label">总事件数</span>
+          <strong id="total-events">0</strong>
+        </article>
+        <article class="summary-card">
+          <span class="summary-label">高风险事件</span>
+          <strong id="high-severity-events">0</strong>
+        </article>
+        <article class="summary-card">
+          <span class="summary-label">覆盖股票数</span>
+          <strong id="covered-symbols">0</strong>
+        </article>
+        <article class="summary-card accent-card">
+          <span class="summary-label">策略提示</span>
+          <strong id="strategy-hint-title">等待数据</strong>
+          <p id="strategy-hint-body">先初始化演示数据，再观察策略提示是否符合预期。</p>
+        </article>
+      </section>
+
+      <section class="content-grid">
+        <div class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>事件列表</h2>
+              <p>筛选并点击任意事件，查看解释特征与策略信号。</p>
+            </div>
+            <button id="refresh-button" class="ghost-button">刷新</button>
+          </div>
+
+          <form id="filter-form" class="filters">
+            <label>
+              <span>股票代码</span>
+              <input id="symbol-input" name="symbol" placeholder="如 600000.SH" />
+            </label>
+            <label>
+              <span>事件类型</span>
+              <select id="event-type-select" name="event_type">
+                <option value="">全部</option>
+                <option value="book_flicker">book_flicker</option>
+                <option value="imbalance_spike">imbalance_spike</option>
+                <option value="trade_intensity_spike">trade_intensity_spike</option>
+              </select>
+            </label>
+            <label>
+              <span>最低严重度</span>
+              <input id="severity-input" name="severity_min" type="number" min="0" max="1" step="0.05" placeholder="0.60" />
+            </label>
+            <button type="submit" class="primary-button">应用筛选</button>
+          </form>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>事件类型</th>
+                  <th>股票</th>
+                  <th>行业</th>
+                  <th>开始时间</th>
+                  <th>严重度</th>
+                </tr>
+              </thead>
+              <tbody id="events-table-body">
+                <tr>
+                  <td colspan="6" class="empty-row">正在加载事件数据…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside class="panel detail-panel">
+          <div class="panel-header">
+            <div>
+              <h2>事件详情 / 策略信号</h2>
+              <p>用最小结果集验证解释性与策略提示是否连贯。</p>
+            </div>
+          </div>
+
+          <div id="detail-empty" class="detail-empty">
+            请选择左侧任意事件。
+          </div>
+
+          <div id="detail-content" class="detail-content hidden">
+            <div class="detail-top">
+              <div>
+                <p class="eyebrow" id="detail-event-type">-</p>
+                <h3 id="detail-symbol">-</h3>
+              </div>
+              <span id="detail-policy" class="policy-pill">-</span>
+            </div>
+
+            <div class="metric-row">
+              <div class="metric-box">
+                <span>baseline</span>
+                <strong id="detail-baseline-score">-</strong>
+                <small id="detail-baseline-status">-</small>
+              </div>
+              <div class="metric-box">
+                <span>LOB</span>
+                <strong id="detail-lob-score">-</strong>
+                <small id="detail-lob-status">-</small>
+              </div>
+              <div class="metric-box">
+                <span>风险</span>
+                <strong id="detail-risk-score">-</strong>
+                <small id="detail-weak-label">-</small>
+              </div>
+            </div>
+
+            <div class="detail-section">
+              <h4>策略解释</h4>
+              <p id="detail-reasoning">-</p>
+            </div>
+
+            <div class="detail-section">
+              <h4>Top Features</h4>
+              <ul id="detail-top-features" class="feature-list"></ul>
+            </div>
+          </div>
+        </aside>
+      </section>
+    </div>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
