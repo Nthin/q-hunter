@@ -14,10 +14,10 @@ const state = {
   lastRefreshAt: null,
 };
 
-const LOCAL_BRIDGE_DEMO_URL = "http://127.0.0.1:8000/bridge-demo";
+const LOCAL_BRIDGE_DEMO_URL = "http://47.103.113.160:44000";
 const DEFAULT_PROVIDER_LABEL = "gmtrade_simulator（默认）";
 const DEFAULT_FALLBACK_NOTE =
-  "默认提供方为 gmtrade_simulator；当前数据链路通过本地 HTTP bridge demo fallback 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。";
+  "默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。";
 
 const elements = {
   pageTabs: Array.from(document.querySelectorAll("[data-page-target]")),
@@ -392,8 +392,8 @@ function formatSimulatorProviderLabel(provider) {
 
 function buildActiveRouteLabel(config) {
   const baseUrl = String(config?.base_url || "").toLowerCase();
-  if (baseUrl.includes("bridge-demo") || baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-    return "local HTTP bridge（当前活跃）";
+  if (baseUrl.includes("47.103.113.160") || baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
+    return "远程 gmtrade bridge（当前活跃）";
   }
   return "gmtrade_simulator 原生链路";
 }
@@ -663,7 +663,7 @@ function renderSimulatorUnavailable(message) {
   elements.settingsConnectionStatus.textContent = "接口异常";
   elements.settingsConnectionDetail.textContent = fallbackMessage;
   elements.settingsProviderLabel.textContent = DEFAULT_PROVIDER_LABEL;
-  elements.settingsActiveRoute.textContent = "local HTTP bridge（当前活跃）";
+  elements.settingsActiveRoute.textContent = "远程 gmtrade bridge（当前活跃）";
   elements.settingsAccountIdText.textContent = "-";
   elements.settingsLastChecked.textContent = "未检测";
   elements.settingsConnectionError.textContent = fallbackMessage;

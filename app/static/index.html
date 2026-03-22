@@ -111,7 +111,7 @@
                 </div>
               </div>
               <small id="workbench-simulator-kpi-meta"
-                >默认提供方为 gmtrade_simulator，当前通过本地 HTTP bridge fallback 运行。</small
+                >默认提供方为 gmtrade_simulator，当前通过远程 gmtrade bridge 运行。</small
               >
             </article>
           </section>
@@ -391,7 +391,7 @@
                   <span class="section-tag">Bridge / Order</span>
                 </div>
                 <p id="workbench-simulator-route-line" class="route-copy">
-                  gmtrade_simulator（默认） | local HTTP bridge（当前活跃）
+                  gmtrade_simulator（默认） | 远程 gmtrade bridge（当前活跃）
                 </p>
                 <div class="metric-grid metric-grid--single">
                   <div class="metric-box">
@@ -411,7 +411,7 @@
                   </div>
                 </div>
                 <p id="simulator-status-message" class="detail-copy">
-                  默认提供方为 gmtrade_simulator；当前数据链路通过本地 HTTP bridge demo fallback 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                  默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
                 </p>
                 <div class="button-row button-row--stacked">
                   <button id="simulator-submit-button" type="button" class="primary-button">
@@ -464,7 +464,7 @@
                     <h2>设置与接入</h2>
                   </div>
                   <p class="section-copy">
-                    当前页面同时展示最近检测结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；默认提供方为 gmtrade_simulator，当前通过 local HTTP bridge demo fallback 运行。
+                    当前页面同时展示最近检测结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；默认提供方为 gmtrade_simulator，当前通过远程 gmtrade bridge 运行。
                   </p>
                 </div>
 
@@ -483,7 +483,7 @@
                       <span>服务提供方</span>
                       <select id="simulator-provider" name="provider">
                         <option value="gmtrade_simulator">gmtrade_simulator（默认）</option>
-                        <option value="http_simulator">local HTTP bridge（当前活跃）</option>
+                        <option value="http_simulator">远程 gmtrade bridge（当前活跃）</option>
                       </select>
                     </label>
 
@@ -492,8 +492,8 @@
                       <input
                         id="simulator-base-url"
                         name="base_url"
-                        placeholder="http://127.0.0.1:8000/bridge-demo"
-                        value="http://127.0.0.1:8000/bridge-demo"
+                        placeholder="http://47.103.113.160:44000"
+                        value="http://47.103.113.160:44000"
                       />
                     </label>
 
@@ -553,7 +553,7 @@
                   </dl>
 
                   <p id="settings-fallback-note" class="detail-copy">
-                    默认提供方为 gmtrade_simulator；当前数据链路通过本地 HTTP bridge demo fallback 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                    默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
                   </p>
                 </section>
 
