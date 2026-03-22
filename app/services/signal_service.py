@@ -13,7 +13,11 @@ class SignalService:
             event = session.get(EventInstance, event_id)
             if event is None:
                 return None
-            return _build_signal_response(event)
+            return build_signal_from_event_instance(event)
+
+
+def build_signal_from_event_instance(event: EventInstance) -> EventSignalResponse:
+    return _build_signal_response(event)
 
 
 def _build_signal_response(event: EventInstance) -> EventSignalResponse:

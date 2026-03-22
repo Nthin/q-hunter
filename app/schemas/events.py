@@ -26,7 +26,32 @@ class EventListItem(BaseModel):
 
 
 class EventDetail(EventListItem):
-    pass
+    operation_profile: str | None = None
+    strategy_family: str | None = None
+    strategy_template: str | None = None
+    strategy_name: str | None = None
+    strategy_action: str | None = None
+    policy_hint: str | None = None
+    target_position_pct: float | None = None
+    entry_delay_minutes: int | None = None
+    planned_holding_minutes: int | None = None
+    expected_edge_bps: float | None = None
+    strategy_confidence: float | None = None
+    strategy_rationale: str | None = None
+    paper_trade_status: str | None = None
+    paper_trade_net_pnl: float | None = None
+    paper_trade_return_bps: float | None = None
+    paper_trade_drawdown_bps: float | None = None
+    replay_phase_count: int | None = None
+    replay_path_preview: list[str] = Field(default_factory=list)
+    account_action: str | None = None
+    account_asof_ts: str | None = None
+    account_timeline_seq: int | None = None
+    executed_quantity: int | None = None
+    cash_after: float | None = None
+    total_equity_after: float | None = None
+    position_qty_after: int | None = None
+    open_position_count_after: int | None = None
 
 
 class EventListResponse(BaseModel):

@@ -5,8 +5,13 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, or_, select
 
-from app.db.base import SessionLocal
-from app.db.models import EventInstance
+from app.db.base import SessionLocal, ensure_runtime_schema
+from app.db.models import (
+    EventInstance,
+    PaperPortfolioSnapshot,
+    PaperTrade,
+    PaperTradeReplayPoint,
+)
 from app.schemas.events import (
     EventDetail,
     EventListItem,
@@ -14,14 +19,16 @@ from app.schemas.events import (
     EventQueryParams,
     TopFeature,
 )
+from app.services.paper_trading_service import (
+    build_strategy_plan_from_trade,
+)
 
 _API_DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 _UTC_TZ = timezone.utc
-
-
 class EventService:
     def list_events(self, params: EventQueryParams) -> EventListResponse:
+        ensure_runtime_schema()
         start_dt = _parse_query_datetime(params.start_ts, "start_ts")
         end_dt = _parse_query_datetime(params.end_ts, "end_ts")
 
@@ -43,11 +50,29 @@ class EventService:
         )
 
     def get_event_detail(self, event_id: int) -> EventDetail | None:
+        ensure_runtime_schema()
         with SessionLocal() as session:
             event = session.get(EventInstance, event_id)
             if event is None:
                 return None
-            return _to_event_detail(event)
+            trade = session.execute(
+                select(PaperTrade).where(PaperTrade.event_id == event_id)
+            ).scalar_one_or_none()
+            replay_points = (
+                session.execute(
+                    select(PaperTradeReplayPoint)
+                    .where(PaperTradeReplayPoint.event_id == event_id)
+                    .order_by(PaperTradeReplayPoint.seq_no.asc())
+                )
+                .scalars()
+                .all()
+            )
+            portfolio_snapshot = session.execute(
+                select(PaperPortfolioSnapshot).where(
+                    PaperPortfolioSnapshot.event_id == event_id
+                )
+            ).scalar_one_or_none()
+            return _to_event_detail(event, trade, replay_points, portfolio_snapshot)
 
 
 def _parse_query_datetime(raw_value: str | None, field_name: str) -> datetime | None:
@@ -185,5 +210,43 @@ def _to_event_list_item(event: EventInstance) -> EventListItem:
     )
 
 
-def _to_event_detail(event: EventInstance) -> EventDetail:
-    return EventDetail(**_to_event_list_item(event).model_dump())
+def _to_event_detail(
+    event: EventInstance,
+    trade: PaperTrade | None,
+    replay_points: list[PaperTradeReplayPoint],
+    portfolio_snapshot: PaperPortfolioSnapshot | None,
+) -> EventDetail:
+    plan = build_strategy_plan_from_trade(trade)
+    return EventDetail(
+        **_to_event_list_item(event).model_dump(),
+        operation_profile=plan.operation_profile if plan else None,
+        strategy_family=plan.strategy_family if plan else None,
+        strategy_template=plan.strategy_template if plan else None,
+        strategy_name=plan.strategy_name if plan else None,
+        strategy_action=plan.action if plan else None,
+        policy_hint=plan.policy_hint if plan else None,
+        target_position_pct=plan.target_position_pct if plan else None,
+        entry_delay_minutes=plan.entry_delay_minutes if plan else None,
+        planned_holding_minutes=plan.planned_holding_minutes if plan else None,
+        expected_edge_bps=plan.expected_edge_bps if plan else None,
+        strategy_confidence=plan.confidence if plan else None,
+        strategy_rationale=plan.rationale if plan else None,
+        paper_trade_status=trade.trade_status if trade else None,
+        paper_trade_net_pnl=trade.net_pnl if trade else None,
+        paper_trade_return_bps=trade.net_return_bps if trade else None,
+        paper_trade_drawdown_bps=trade.max_drawdown_bps if trade else None,
+        replay_phase_count=len(replay_points),
+        replay_path_preview=[point.phase for point in replay_points],
+        account_action=portfolio_snapshot.account_action if portfolio_snapshot else None,
+        account_asof_ts=_format_api_datetime_optional(portfolio_snapshot.asof_ts)
+        if portfolio_snapshot
+        else None,
+        account_timeline_seq=portfolio_snapshot.timeline_seq if portfolio_snapshot else None,
+        executed_quantity=portfolio_snapshot.executed_quantity if portfolio_snapshot else None,
+        cash_after=portfolio_snapshot.cash_after if portfolio_snapshot else None,
+        total_equity_after=portfolio_snapshot.total_equity_after if portfolio_snapshot else None,
+        position_qty_after=portfolio_snapshot.position_qty_after if portfolio_snapshot else None,
+        open_position_count_after=portfolio_snapshot.open_position_count_after
+        if portfolio_snapshot
+        else None,
+    )

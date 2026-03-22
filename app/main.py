@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.router import api_router
 from app.db.base import Base, engine
 from app.db.models import EventInstance
+from app.simulator_bridge_demo import router as simulator_bridge_demo_router
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -21,6 +22,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Quan Omission Seeker", lifespan=lifespan)
 app.include_router(api_router)
+app.include_router(simulator_bridge_demo_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

@@ -1,0 +1,84 @@
+from pydantic import BaseModel, Field
+
+
+class SimulatorConfigRequest(BaseModel):
+    provider: str = "gmtrade_simulator"
+    base_url: str
+    account_id: str
+    api_token: str | None = None
+    enabled: bool = True
+
+
+class SimulatorConfigResponse(BaseModel):
+    provider: str
+    base_url: str
+    account_id: str
+    enabled: bool
+    api_token_masked: str | None = None
+    connection_status: str | None = None
+    connection_error: str | None = None
+    last_checked_at: str | None = None
+
+
+class SimulatorAccountSnapshotResponse(BaseModel):
+    provider: str
+    account_id: str
+    synced_at: str
+    cash: float
+    available_cash: float
+    market_value: float
+    total_equity: float
+    position_count: int
+    positions: list[dict] = Field(default_factory=list)
+    note: str | None = None
+
+
+class SimulatorOrderSnapshotResponse(BaseModel):
+    event_id: int
+    symbol: str
+    strategy_template: str | None = None
+    operation_profile: str | None = None
+    order_side: str
+    order_type: str
+    requested_quantity: int
+    limit_price: float | None = None
+    order_status: str
+    provider_order_id: str | None = None
+    filled_quantity: int = 0
+    avg_fill_price: float | None = None
+    submitted_at: str
+    updated_at: str | None = None
+    note: str | None = None
+
+
+class SimulatorConnectionLogResponse(BaseModel):
+    provider: str
+    account_id: str | None = None
+    action: str
+    status: str
+    message: str
+    created_at: str
+
+
+class SimulatorStateResponse(BaseModel):
+    config: SimulatorConfigResponse | None = None
+    account: SimulatorAccountSnapshotResponse | None = None
+
+
+class SimulatorActionResponse(BaseModel):
+    message: str
+    state: SimulatorStateResponse
+    order: SimulatorOrderSnapshotResponse | None = None
+
+
+class SimulatorEventOrderResponse(BaseModel):
+    event_id: int
+    order: SimulatorOrderSnapshotResponse | None = None
+
+
+class SimulatorConnectionLogListResponse(BaseModel):
+    items: list[SimulatorConnectionLogResponse] = Field(default_factory=list)
+
+
+class SimulatorOrderHistoryResponse(BaseModel):
+    items: list[SimulatorOrderSnapshotResponse] = Field(default_factory=list)

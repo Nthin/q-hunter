@@ -3,152 +3,694 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Quan Omission Seeker MVP</title>
+    <title>量化事件研究工作台</title>
     <link rel="icon" href="data:," />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
     <div class="page-shell">
-      <header class="hero">
-        <div>
-          <p class="eyebrow">A 股程序化交易足迹识别 · MVP</p>
-          <h1>可行性验证面板</h1>
-          <p class="hero-copy">
-            用最小闭环验证“事件生成 → 风险信号 → 页面联动”是否能跑通。
+      <header class="topbar">
+        <div class="brand-block">
+          <p class="brand-kicker">A 股程序化交易足迹识别平台</p>
+          <h1>量化事件研究工作台</h1>
+          <p class="brand-copy">
+            围绕事件识别、策略匹配、模拟执行与外部模拟盘接入，组织研究员的正式工作流。
           </p>
         </div>
-        <div class="hero-actions">
-          <button id="bootstrap-button" class="primary-button">初始化演示数据</button>
+
+        <nav class="topbar-nav" aria-label="主导航">
+          <button type="button" class="nav-tab is-active" data-page-target="workbench">
+            主工作台
+          </button>
+          <button type="button" class="nav-tab" data-page-target="settings">
+            设置与接入
+          </button>
+        </nav>
+
+        <div class="topbar-status">
           <div class="status-panel">
             <span class="status-dot" id="health-dot"></span>
-            <span id="health-text">检查服务状态中…</span>
+            <span id="health-text">系统状态：检查中｜最近刷新：-</span>
           </div>
         </div>
       </header>
 
-      <section class="summary-grid">
-        <article class="summary-card">
-          <span class="summary-label">总事件数</span>
-          <strong id="total-events">0</strong>
-        </article>
-        <article class="summary-card">
-          <span class="summary-label">高风险事件</span>
-          <strong id="high-severity-events">0</strong>
-        </article>
-        <article class="summary-card">
-          <span class="summary-label">覆盖股票数</span>
-          <strong id="covered-symbols">0</strong>
-        </article>
-        <article class="summary-card accent-card">
-          <span class="summary-label">策略提示</span>
-          <strong id="strategy-hint-title">等待数据</strong>
-          <p id="strategy-hint-body">先初始化演示数据，再观察策略提示是否符合预期。</p>
-        </article>
-      </section>
-
-      <section class="content-grid">
-        <div class="panel">
-          <div class="panel-header">
-            <div>
-              <h2>事件列表</h2>
-              <p>筛选并点击任意事件，查看解释特征与策略信号。</p>
-            </div>
-            <button id="refresh-button" class="ghost-button">刷新</button>
-          </div>
-
-          <form id="filter-form" class="filters">
-            <label>
-              <span>股票代码</span>
-              <input id="symbol-input" name="symbol" placeholder="如 600000.SH" />
-            </label>
-            <label>
-              <span>事件类型</span>
-              <select id="event-type-select" name="event_type">
-                <option value="">全部</option>
-                <option value="book_flicker">book_flicker</option>
-                <option value="imbalance_spike">imbalance_spike</option>
-                <option value="trade_intensity_spike">trade_intensity_spike</option>
-              </select>
-            </label>
-            <label>
-              <span>最低严重度</span>
-              <input id="severity-input" name="severity_min" type="number" min="0" max="1" step="0.05" placeholder="0.60" />
-            </label>
-            <button type="submit" class="primary-button">应用筛选</button>
-          </form>
-
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>ID</th>
-                  <th>事件类型</th>
-                  <th>股票</th>
-                  <th>行业</th>
-                  <th>开始时间</th>
-                  <th>严重度</th>
-                </tr>
-              </thead>
-              <tbody id="events-table-body">
-                <tr>
-                  <td colspan="6" class="empty-row">正在加载事件数据…</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <aside class="panel detail-panel">
-          <div class="panel-header">
-            <div>
-              <h2>事件详情 / 策略信号</h2>
-              <p>用最小结果集验证解释性与策略提示是否连贯。</p>
-            </div>
-          </div>
-
-          <div id="detail-empty" class="detail-empty">
-            请选择左侧任意事件。
-          </div>
-
-          <div id="detail-content" class="detail-content hidden">
-            <div class="detail-top">
-              <div>
-                <p class="eyebrow" id="detail-event-type">-</p>
-                <h3 id="detail-symbol">-</h3>
+      <main class="page-stack">
+        <section id="page-workbench" class="page-view page-view--active">
+          <section class="kpi-strip">
+            <article class="kpi-card kpi-card--accent">
+              <span class="kpi-label">主导画像</span>
+              <strong id="strategy-hint-title">等待数据</strong>
+              <p id="strategy-hint-body" class="kpi-copy">等待总览数据返回。</p>
+              <div class="kpi-template-block">
+                <span>模板</span>
+                <strong id="dominant-strategy-template">等待数据</strong>
               </div>
-              <span id="detail-policy" class="policy-pill">-</span>
-            </div>
+              <small id="dominant-template-meta">当前主导画像内暂无模板匹配结果</small>
+            </article>
 
-            <div class="metric-row">
-              <div class="metric-box">
-                <span>baseline</span>
-                <strong id="detail-baseline-score">-</strong>
-                <small id="detail-baseline-status">-</small>
+            <article class="kpi-card">
+              <span class="kpi-label">事件概览</span>
+              <div class="kpi-dual">
+                <div>
+                  <strong id="total-events">0</strong>
+                  <small>今日监控事件</small>
+                </div>
+                <div>
+                  <strong id="high-severity-events">0</strong>
+                  <small>高严重度预警</small>
+                </div>
               </div>
-              <div class="metric-box">
-                <span>LOB</span>
-                <strong id="detail-lob-score">-</strong>
-                <small id="detail-lob-status">-</small>
-              </div>
-              <div class="metric-box">
-                <span>风险</span>
-                <strong id="detail-risk-score">-</strong>
-                <small id="detail-weak-label">-</small>
-              </div>
-            </div>
+            </article>
 
-            <div class="detail-section">
-              <h4>策略解释</h4>
-              <p id="detail-reasoning">-</p>
-            </div>
+            <article class="kpi-card">
+              <span class="kpi-label">覆盖范围</span>
+              <div class="kpi-dual">
+                <div>
+                  <strong id="covered-symbols">0</strong>
+                  <small>覆盖股票</small>
+                </div>
+                <div>
+                  <strong id="avg-holding-minutes">0.0</strong>
+                  <small>平均持有分钟</small>
+                </div>
+              </div>
+            </article>
 
-            <div class="detail-section">
-              <h4>Top Features</h4>
-              <ul id="detail-top-features" class="feature-list"></ul>
-            </div>
+            <article class="kpi-card kpi-card--stacked-metrics">
+              <span class="kpi-label">资金池</span>
+              <div class="kpi-dual">
+                <div>
+                  <strong id="ending-total-equity">-</strong>
+                  <small>时点权益</small>
+                </div>
+                <div>
+                  <strong id="portfolio-return-rate">-</strong>
+                  <small>总收益率</small>
+                </div>
+              </div>
+              <small id="ending-snapshot-asof">末次快照时间待生成</small>
+            </article>
+
+            <article class="kpi-card kpi-card--stacked-metrics">
+              <span class="kpi-label">模拟盘状态</span>
+              <div class="kpi-dual">
+                <div>
+                  <strong id="workbench-simulator-kpi-status">未配置</strong>
+                  <small>执行状态</small>
+                </div>
+                <div>
+                  <strong id="workbench-simulator-kpi-equity">-</strong>
+                  <small>账户权益</small>
+                </div>
+              </div>
+              <small id="workbench-simulator-kpi-meta"
+                >默认提供方为 gmtrade_simulator，当前通过本地 HTTP bridge fallback 运行。</small
+              >
+            </article>
+          </section>
+
+          <section class="workbench-grid">
+            <aside class="panel panel--left events-panel">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker">事件池</p>
+                  <h2>事件筛选与待研判列表</h2>
+                  <p class="section-copy">
+                    先筛选待跟踪事件，再联动中间和右侧模块完成识别、策略与模拟盘摘要判断。
+                  </p>
+                </div>
+                <button id="refresh-button" class="secondary-button" type="button">更新池</button>
+              </div>
+
+              <div class="subpanel">
+                <div class="subhead">
+                  <span>事件筛选</span>
+                  <small>仅影响当前事件池视图</small>
+                </div>
+                <form id="filter-form" class="filters">
+                  <label class="field">
+                    <span>事件类型</span>
+                    <select id="event-type-select" name="event_type">
+                      <option value="">全部类型</option>
+                      <option value="book_flicker">盘口闪断</option>
+                      <option value="imbalance_spike">委托失衡放大</option>
+                      <option value="trade_intensity_spike">成交强度异动</option>
+                    </select>
+                  </label>
+
+                  <label class="field">
+                    <span>代码 / 名称</span>
+                    <input id="symbol-input" name="symbol" placeholder="如 600000.SH" />
+                  </label>
+
+                  <label class="field">
+                    <span>严重程度</span>
+                    <select id="severity-input" name="severity_min">
+                      <option value="">全部</option>
+                      <option value="0.8">高</option>
+                      <option value="0.6">中</option>
+                      <option value="0.3">低</option>
+                    </select>
+                  </label>
+
+                  <button type="submit" class="primary-button">应用筛选</button>
+                </form>
+              </div>
+
+              <div class="subpanel table-card">
+                <div class="subhead">
+                  <span>事件池</span>
+                  <small>点击任意事件进入联动视图</small>
+                </div>
+                <div class="table-wrap">
+                  <table class="events-table">
+                    <thead>
+                      <tr>
+                        <th>事件类型</th>
+                        <th>股票代码 / 名称</th>
+                        <th>开始时间</th>
+                        <th>严重度</th>
+                      </tr>
+                    </thead>
+                    <tbody id="events-table-body">
+                      <tr>
+                        <td colspan="4" class="empty-row">正在加载事件数据…</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </aside>
+
+            <section class="panel panel--center detail-panel">
+              <div class="panel-header">
+                <div>
+                  <p class="section-kicker">主工作台</p>
+                  <h2>事件识别与模拟结果闭环</h2>
+                  <p class="section-copy">
+                    围绕当前事件，按“识别 → 策略评估 → 事件模拟 → 资金池结算”组织主分析区。
+                  </p>
+                </div>
+              </div>
+
+              <div id="detail-empty" class="empty-state">请选择左侧事件，进入正式工作台联动视图。</div>
+
+              <div id="detail-content" class="detail-content hidden">
+                <section class="hero-card">
+                  <div class="hero-card-main">
+                    <p class="section-kicker">当前事件</p>
+                    <h3 id="detail-event-type">-</h3>
+                    <p id="detail-symbol" class="hero-card-title">-</p>
+                    <p id="detail-reasoning" class="hero-card-copy">-</p>
+                  </div>
+                  <div class="hero-card-meta">
+                    <div class="meta-chip">
+                      <span>触发时间</span>
+                      <strong id="detail-start-time">-</strong>
+                    </div>
+                    <div class="meta-chip">
+                      <span>所属行业</span>
+                      <strong id="detail-sector">-</strong>
+                    </div>
+                    <div class="meta-chip">
+                      <span>策略状态</span>
+                      <span id="detail-policy" class="policy-pill">-</span>
+                    </div>
+                    <div class="meta-chip">
+                      <span>严重度</span>
+                      <strong id="detail-severity-label">-</strong>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="detail-section">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">01 事件识别</p>
+                      <h4>事件识别</h4>
+                    </div>
+                    <span class="section-tag">Risk / LOB / Baseline</span>
+                  </div>
+                  <div class="metric-grid metric-grid--three">
+                    <div class="metric-box">
+                      <span>Baseline</span>
+                      <strong id="detail-baseline-score">-</strong>
+                      <small id="detail-baseline-status">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>LOB</span>
+                      <strong id="detail-lob-score">-</strong>
+                      <small id="detail-lob-status">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>风险评分</span>
+                      <strong id="detail-risk-score">-</strong>
+                      <small>当前风险打分</small>
+                    </div>
+                  </div>
+                  <div class="note-strip">
+                    <div>
+                      <span>弱标签监控</span>
+                      <strong id="detail-weak-label">-</strong>
+                    </div>
+                    <div>
+                      <span>数据质量</span>
+                      <strong id="detail-data-quality">-</strong>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="detail-section">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">03 事件模拟</p>
+                      <h4>事件级模拟结果</h4>
+                    </div>
+                    <span class="section-tag">Paper Trade / Replay</span>
+                  </div>
+                  <div class="metric-grid metric-grid--three">
+                    <div class="metric-box">
+                      <span>状态</span>
+                      <strong id="detail-trade-status">-</strong>
+                      <small id="detail-trade-window">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>净收益</span>
+                      <strong id="detail-net-pnl">-</strong>
+                      <small id="detail-return-bps">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>最大回撤</span>
+                      <strong id="detail-drawdown-bps">-</strong>
+                      <small id="detail-trade-note">-</small>
+                    </div>
+                  </div>
+                  <p id="detail-replay-summary" class="detail-copy">-</p>
+                  <ul id="detail-replay-path" class="timeline-list"></ul>
+                </section>
+
+                <section class="detail-section">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">04 资金池结算</p>
+                      <h4>资金池结果</h4>
+                    </div>
+                    <span class="section-tag">Portfolio Snapshot</span>
+                  </div>
+                  <div class="metric-grid metric-grid--three">
+                    <div class="metric-box">
+                      <span>时间线动作</span>
+                      <strong id="detail-account-action">-</strong>
+                      <small id="detail-executed-quantity">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>当前标的仓位</span>
+                      <strong id="detail-position-qty">-</strong>
+                      <small id="detail-open-positions">-</small>
+                    </div>
+                    <div class="metric-box">
+                      <span>时点权益</span>
+                      <strong id="detail-total-equity">-</strong>
+                      <small id="detail-cash-after">-</small>
+                    </div>
+                  </div>
+                  <p id="detail-account-asof" class="detail-copy compact">-</p>
+                  <p id="detail-account-note" class="detail-copy compact">-</p>
+                </section>
+
+                <section class="detail-section">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">05 模型解释</p>
+                      <h4>Top Features</h4>
+                    </div>
+                    <span class="section-tag">Explainability</span>
+                  </div>
+                  <ul id="detail-top-features" class="feature-list"></ul>
+                </section>
+              </div>
+            </section>
+
+            <aside class="sidebar-column">
+              <section class="panel side-card">
+                <div class="detail-section-header">
+                  <div>
+                    <p class="section-kicker">02 策略评估</p>
+                    <h4>策略评估</h4>
+                  </div>
+                  <span class="section-tag">Template / Action</span>
+                </div>
+                <div class="meta-grid">
+                  <div class="meta-item">
+                    <span>当前画像</span>
+                    <strong id="detail-operation-profile">-</strong>
+                  </div>
+                  <div class="meta-item">
+                    <span>策略家族</span>
+                    <strong id="detail-strategy-family">-</strong>
+                  </div>
+                  <div class="meta-item meta-item--wide">
+                    <span>策略模板</span>
+                    <strong id="detail-strategy-template">-</strong>
+                    <small id="detail-policy-context">-</small>
+                  </div>
+                </div>
+                <div class="metric-grid metric-grid--three compact-grid">
+                  <div class="metric-box">
+                    <span>动作</span>
+                    <strong id="detail-strategy-action">-</strong>
+                    <small id="detail-strategy-name">-</small>
+                  </div>
+                  <div class="metric-box">
+                    <span>目标仓位</span>
+                    <strong id="detail-target-position">-</strong>
+                    <small id="detail-strategy-window">-</small>
+                  </div>
+                  <div class="metric-box">
+                    <span>预期边际</span>
+                    <strong id="detail-expected-edge">-</strong>
+                    <small id="detail-strategy-confidence">-</small>
+                  </div>
+                </div>
+                <p id="detail-strategy-rationale" class="detail-copy">-</p>
+              </section>
+
+              <section class="panel side-card">
+                <div class="detail-section-header">
+                  <div>
+                    <p class="section-kicker">执行摘要</p>
+                    <h4>外部模拟盘状态</h4>
+                  </div>
+                  <span class="section-tag">Bridge / Order</span>
+                </div>
+                <p id="workbench-simulator-route-line" class="route-copy">
+                  gmtrade_simulator（默认） | local HTTP bridge（当前活跃）
+                </p>
+                <div class="metric-grid metric-grid--single">
+                  <div class="metric-box">
+                    <span>连接状态</span>
+                    <strong id="simulator-connection-status">未配置</strong>
+                    <small id="simulator-connection-detail">请先保存模拟盘配置。</small>
+                  </div>
+                  <div class="metric-box">
+                    <span>账户权益</span>
+                    <strong id="simulator-total-equity">-</strong>
+                    <small id="simulator-available-cash">可用资金 -</small>
+                  </div>
+                  <div class="metric-box">
+                    <span>最新委托</span>
+                    <strong id="simulator-order-status">未提交</strong>
+                    <small id="simulator-order-detail">选中事件后可直接提交到外部模拟盘。</small>
+                  </div>
+                </div>
+                <p id="simulator-status-message" class="detail-copy">
+                  默认提供方为 gmtrade_simulator；当前数据链路通过本地 HTTP bridge demo fallback 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                </p>
+                <div class="button-row button-row--stacked">
+                  <button id="simulator-submit-button" type="button" class="primary-button">
+                    提交模拟执行
+                  </button>
+                  <button id="simulator-open-settings" type="button" class="secondary-button">
+                    查看详细配置
+                  </button>
+                </div>
+              </section>
+            </aside>
+          </section>
+        </section>
+
+        <section id="page-settings" class="page-view hidden">
+          <div class="settings-layout">
+            <aside class="panel settings-sidebar">
+              <div class="panel-header panel-header--compact">
+                <div>
+                  <p class="section-kicker">设置导航</p>
+                  <h2>设置与接入</h2>
+                </div>
+              </div>
+
+              <div class="settings-group">
+                <span class="settings-group-title">仿真交易</span>
+                <button type="button" class="settings-link is-active">连接配置</button>
+                <button type="button" class="settings-link">连接日志</button>
+                <button type="button" class="settings-link">账户快照</button>
+                <button type="button" class="settings-link">委托历史</button>
+              </div>
+
+              <div class="settings-group">
+                <span class="settings-group-title">系统设置</span>
+                <button type="button" class="settings-link">数据源</button>
+                <button type="button" class="settings-link">回测参数</button>
+                <button type="button" class="settings-link">通知配置</button>
+              </div>
+
+              <div class="settings-group settings-group--muted">
+                <span class="settings-group-title">角色权限</span>
+                <button type="button" class="settings-link">即将推出</button>
+              </div>
+            </aside>
+
+            <section class="settings-main">
+                <div class="page-header">
+                  <div>
+                    <p class="section-kicker">仿真交易配置</p>
+                    <h2>设置与接入</h2>
+                  </div>
+                  <p class="section-copy">
+                    当前页面同时展示最近检测结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；默认提供方为 gmtrade_simulator，当前通过 local HTTP bridge demo fallback 运行。
+                  </p>
+                </div>
+
+              <div class="settings-grid">
+                <section class="panel settings-card settings-card--wide">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">仿真交易</p>
+                      <h4>连接配置</h4>
+                    </div>
+                    <span class="section-tag">Provider / Access</span>
+                  </div>
+
+                  <form id="simulator-config-form" class="settings-form">
+                    <label class="field">
+                      <span>服务提供方</span>
+                      <select id="simulator-provider" name="provider">
+                        <option value="gmtrade_simulator">gmtrade_simulator（默认）</option>
+                        <option value="http_simulator">local HTTP bridge（当前活跃）</option>
+                      </select>
+                    </label>
+
+                    <label class="field">
+                      <span>服务器地址</span>
+                      <input
+                        id="simulator-base-url"
+                        name="base_url"
+                        placeholder="http://127.0.0.1:8000/bridge-demo"
+                        value="http://127.0.0.1:8000/bridge-demo"
+                      />
+                    </label>
+
+                    <label class="field">
+                      <span>账号 ID</span>
+                      <input id="simulator-account-id" name="account_id" placeholder="paper-demo" />
+                    </label>
+
+                    <label class="field">
+                      <span>API 令牌</span>
+                      <input id="simulator-api-token" name="api_token" type="password" placeholder="可选" />
+                    </label>
+                  </form>
+
+                  <div class="button-row">
+                    <button id="simulator-save-button" type="button" class="primary-button">保存</button>
+                    <button id="simulator-test-button" type="button" class="secondary-button">测试</button>
+                    <button id="simulator-sync-button" type="button" class="secondary-button">同步</button>
+                  </div>
+                </section>
+
+                <section class="panel settings-card">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">当前状态</p>
+                      <h4>最近检测结果</h4>
+                    </div>
+                    <span class="section-tag">Status</span>
+                  </div>
+
+                  <div class="status-summary">
+                    <strong id="settings-connection-status">未配置</strong>
+                    <p id="settings-connection-detail" class="detail-copy">请先保存模拟盘配置。</p>
+                  </div>
+
+                  <dl class="info-list">
+                    <div>
+                      <dt>默认提供方</dt>
+                      <dd id="settings-provider-label">-</dd>
+                    </div>
+                    <div>
+                      <dt>当前链路</dt>
+                      <dd id="settings-active-route">-</dd>
+                    </div>
+                    <div>
+                      <dt>账户</dt>
+                      <dd id="settings-account-id-text">-</dd>
+                    </div>
+                    <div>
+                      <dt>最近检测</dt>
+                      <dd id="settings-last-checked">-</dd>
+                    </div>
+                    <div>
+                      <dt>最近错误</dt>
+                      <dd id="settings-connection-error">无</dd>
+                    </div>
+                  </dl>
+
+                  <p id="settings-fallback-note" class="detail-copy">
+                    默认提供方为 gmtrade_simulator；当前数据链路通过本地 HTTP bridge demo fallback 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                  </p>
+                </section>
+
+                <section class="panel settings-card">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">连接日志</p>
+                      <h4>最近连接记录</h4>
+                    </div>
+                    <span class="section-tag">Connection History</span>
+                  </div>
+
+                  <div class="settings-history-table-wrap">
+                    <table class="settings-history-table">
+                      <thead>
+                        <tr>
+                          <th>时间</th>
+                          <th>动作</th>
+                          <th>状态</th>
+                          <th>摘要</th>
+                        </tr>
+                      </thead>
+                      <tbody id="settings-connection-logs-body">
+                        <tr>
+                          <td colspan="4" class="empty-row">暂无连接日志。</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section class="panel settings-card">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">账户快照</p>
+                      <h4>外部账户摘要</h4>
+                    </div>
+                    <span class="section-tag">Account</span>
+                  </div>
+
+                  <div class="metric-grid metric-grid--two compact-grid">
+                    <div class="metric-box">
+                      <span>权益总额</span>
+                      <strong id="settings-total-equity">-</strong>
+                    </div>
+                    <div class="metric-box">
+                      <span>可用资金</span>
+                      <strong id="settings-available-cash">-</strong>
+                    </div>
+                    <div class="metric-box">
+                      <span>持仓市值</span>
+                      <strong id="settings-market-value">-</strong>
+                    </div>
+                    <div class="metric-box">
+                      <span>活跃持仓</span>
+                      <strong id="settings-position-count">-</strong>
+                    </div>
+                  </div>
+
+                  <p id="settings-last-sync" class="detail-copy">最近同步：-</p>
+                  <p id="settings-account-note" class="detail-copy compact">暂无账户附注。</p>
+                </section>
+
+                <section class="panel settings-card">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">最新委托</p>
+                      <h4>当前选中事件的最新外部委托</h4>
+                    </div>
+                    <span class="section-tag">Order</span>
+                  </div>
+
+                  <div class="metric-grid metric-grid--single compact-grid">
+                    <div class="metric-box">
+                      <span>委托状态</span>
+                      <strong id="settings-order-status">未提交</strong>
+                      <small id="settings-order-detail">选择事件后可查看该事件最新委托。</small>
+                    </div>
+                  </div>
+                  <p id="settings-order-fill" class="detail-copy">成交明细：-</p>
+                  <p id="settings-order-submitted" class="detail-copy">提交时间：-</p>
+                  <p id="settings-order-note" class="detail-copy compact">当前未选择事件，暂无最新委托摘要。</p>
+                </section>
+
+                <section class="panel settings-card settings-card--wide">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">委托历史</p>
+                      <h4>近期外部委托列表</h4>
+                    </div>
+                    <span class="section-tag">Order History</span>
+                  </div>
+
+                  <div class="settings-history-table-wrap">
+                    <table class="settings-history-table settings-history-table--orders">
+                      <thead>
+                        <tr>
+                          <th>提交时间</th>
+                          <th>事件</th>
+                          <th>标的</th>
+                          <th>方向</th>
+                          <th>数量</th>
+                          <th>状态</th>
+                          <th>外部单号</th>
+                        </tr>
+                      </thead>
+                      <tbody id="settings-order-history-body">
+                        <tr>
+                          <td colspan="7" class="empty-row">暂无委托历史。</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section class="panel settings-card settings-card--wide">
+                  <div class="detail-section-header">
+                    <div>
+                      <p class="section-kicker">系统操作</p>
+                      <h4>演示数据与历史策略快照</h4>
+                    </div>
+                    <span class="section-tag">Bootstrap</span>
+                  </div>
+
+                  <div class="button-row">
+                    <button id="bootstrap-button" type="button" class="primary-button">初始化演示数据</button>
+                    <button id="backfill-button" type="button" class="secondary-button">回填历史策略元数据</button>
+                  </div>
+                  <p id="action-status" class="detail-copy">
+                    历史策略快照缺失时，可先回填元数据；若演示数据失效，再重新初始化。
+                  </p>
+                </section>
+              </div>
+            </section>
           </div>
-        </aside>
-      </section>
+        </section>
+      </main>
     </div>
 
     <script src="/static/app.js" defer></script>

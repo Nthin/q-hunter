@@ -6,9 +6,18 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import delete, select
 
-from app.db.base import Base, SessionLocal, engine
-from app.db.models import EventInstance, EventType
-from app.schemas.mvp import BootstrapResponse
+from app.db.base import Base, SessionLocal, engine, ensure_runtime_schema
+from app.db.models import (
+    BrokerSimulatorAccountSnapshot,
+    BrokerSimulatorOrder,
+    EventInstance,
+    EventType,
+    PaperPortfolioSnapshot,
+    PaperTrade,
+    PaperTradeReplayPoint,
+)
+from app.schemas.mvp import BootstrapResponse, StrategyMetadataBackfillResponse
+from app.services.paper_trading_service import PaperTradingService
 from app.services.feature_pipeline import (
     EVENT_TYPE_LABELS,
     EventCandidate,
@@ -42,24 +51,42 @@ class _WindowBlueprint:
 class MvpBootstrapService:
     def bootstrap(self) -> BootstrapResponse:
         Base.metadata.create_all(bind=engine)
+        ensure_runtime_schema()
         windows = _build_demo_windows()
         candidates = generate_event_candidates(windows)
         _mark_weak_label_hits(candidates)
+        paper_trading_service = PaperTradingService()
 
         with SessionLocal() as session:
             _upsert_event_types(session)
+            session.execute(delete(BrokerSimulatorOrder))
+            session.execute(delete(BrokerSimulatorAccountSnapshot))
+            session.execute(delete(PaperTradeReplayPoint))
+            session.execute(delete(PaperPortfolioSnapshot))
+            session.execute(delete(PaperTrade))
             session.execute(delete(EventInstance))
             inserted_events = _insert_event_instances(
                 session=session, candidates=candidates
             )
+            simulated_trades = paper_trading_service.rebuild_from_events(session)
             session.commit()
 
         return BootstrapResponse(
             windows=len(windows),
             generated_candidates=len(candidates),
             inserted_events=inserted_events,
+            simulated_trades=simulated_trades,
             symbols=len({window.symbol for window in windows}),
-            message="MVP 演示数据已初始化，可直接在页面验证事件检索与策略提示。",
+            message="MVP 演示数据已初始化，可直接验证识别、策略制定与纸面交易效果。",
+        )
+
+    def backfill_strategy_metadata(self) -> StrategyMetadataBackfillResponse:
+        Base.metadata.create_all(bind=engine)
+        ensure_runtime_schema()
+        updated_trades = PaperTradingService().backfill_strategy_metadata()
+        return StrategyMetadataBackfillResponse(
+            updated_trades=updated_trades,
+            message="历史策略元数据回填已完成，可重新查看 summary/detail/decision。",
         )
 
 
