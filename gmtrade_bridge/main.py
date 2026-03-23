@@ -1,13 +1,127 @@
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
 from datetime import datetime, timezone
+from enum import Enum
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Header
 from pydantic import BaseModel
 
 app = FastAPI(title="gmtrade HTTP bridge", version="0.1.0")
+
+_ACCOUNT_SYNC_WAIT_SECONDS = 10
+_ACCOUNT_SYNC_POLL_INTERVAL_SECONDS = 1
+_SESSION_IDLE_TTL_SECONDS = 300
+
+
+_SESSION_LOCK = threading.Lock()
+_GMTRADE_CALL_LOCK = threading.RLock()
+_SESSION_CACHE: dict[str, dict[str, Any]] = {}
+_QUOTE_CACHE_LOCK = threading.Lock()
+_QUOTE_CACHE: dict[str, dict[str, Any]] = {}
+_BRIDGE_CONFIG_PATH = os.getenv(
+    "GM_BRIDGE_CONFIG_PATH",
+    os.path.join(os.path.dirname(__file__), "bridge_config.json"),
+)
+_TERMINAL_HEALTHCHECK_SYMBOL = os.getenv(
+    "GM_TERMINAL_HEALTHCHECK_SYMBOL", "SHSE.600000"
+)
+
+
+class BridgeRuntimeConfig(BaseModel):
+    terminal_enabled: bool = False
+    serv_addr: str | None = None
+    strategy_id: str | None = None
+    terminal_mode: str = "remote"
+    quote_cache_ttl_seconds: float = 3.0
+    quote_timeout_seconds: float = 5.0
+    allow_submit_without_quote_validation: bool = True
+    default_sec_type1: int = 1010
+
+
+def _utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _build_session_key(endpoint: str, account_id: str, token: str) -> str:
+    return f"{endpoint}::{account_id}::{token}"
+
+
+def _normalized_endpoint() -> str:
+    endpoint = os.getenv("GMTRADE_ENDPOINT", "api.myquant.cn:9000")
+    if endpoint.startswith("http://"):
+        return endpoint[len("http://") :]
+    if endpoint.startswith("https://"):
+        return endpoint[len("https://") :]
+    return endpoint
+
+
+def _peek_cached_session(
+    session_key: str, now: float, *, touch: bool
+) -> dict[str, Any] | None:
+    with _SESSION_LOCK:
+        cached = _SESSION_CACHE.get(session_key)
+        if not cached:
+            return None
+        last_used_at = float(cached.get("last_used_at", cached.get("created_at", 0.0)))
+        if now - last_used_at > _SESSION_IDLE_TTL_SECONDS:
+            _SESSION_CACHE.pop(session_key, None)
+            return None
+        if touch:
+            cached["last_used_at"] = now
+        return cached
+
+
+def _get_cached_session(session_key: str, now: float) -> dict[str, Any] | None:
+    cached = _peek_cached_session(session_key, now, touch=True)
+    if not cached:
+        return None
+    if str(cached.get("state") or "ready") != "ready":
+        return None
+    return cached
+
+
+def _store_session(session_key: str, api: dict[str, Any], now: float) -> dict[str, Any]:
+    session_payload = {
+        "session_key": session_key,
+        "api": api,
+        "state": "ready",
+        "last_error": None,
+        "last_synced_at": None,
+        "last_snapshot": None,
+        "created_at": now,
+        "last_used_at": now,
+    }
+    with _SESSION_LOCK:
+        _SESSION_CACHE.clear()
+        _SESSION_CACHE[session_key] = session_payload
+    return session_payload
+
+
+def _mark_session_error(session_key: str, detail: str) -> None:
+    with _SESSION_LOCK:
+        cached = _SESSION_CACHE.get(session_key)
+        if not cached:
+            return
+        cached["state"] = "error"
+        cached["last_error"] = detail
+        cached["last_used_at"] = time.time()
+
+
+def _update_session_snapshot(session_key: str, snapshot: dict[str, Any]) -> None:
+    with _SESSION_LOCK:
+        cached = _SESSION_CACHE.get(session_key)
+        if not cached:
+            return
+        cached["state"] = "ready"
+        cached["last_error"] = None
+        cached["last_snapshot"] = snapshot
+        cached["last_synced_at"] = _utcnow_iso()
+        cached["last_used_at"] = time.time()
 
 
 class OrderRequest(BaseModel):
@@ -29,16 +143,57 @@ class OrderRequest(BaseModel):
 def _import_gmtrade():
     """Try multiple import paths for gmtrade SDK compatibility."""
     from importlib import import_module
-    for module_path in ("gm.api", "gmtrade.api", "gmtrade"):
+
+    for module_path in ("gmtrade.api", "gmtrade"):
         try:
             return import_module(module_path)
         except ImportError:
             continue
-    raise ImportError("No gmtrade/gm module found")
+    raise ImportError("No gmtrade module found")
 
 
-def _get_gmtrade_api(token: str, account_id: str) -> dict[str, Any]:
-    """Return a dict of gmtrade API functions, mimicking GmTradeSimulatorAdapter._login."""
+def _import_gmquote():
+    """Try multiple import paths for gm quote SDK compatibility."""
+    from importlib import import_module
+
+    for module_path in ("gm.api", "gm"):
+        try:
+            return import_module(module_path)
+        except ImportError:
+            continue
+    raise ImportError("No gm quote module found")
+
+
+def _load_bridge_runtime_config() -> tuple[BridgeRuntimeConfig, str | None]:
+    raw_payload: dict[str, Any] = {}
+    if os.path.exists(_BRIDGE_CONFIG_PATH):
+        try:
+            with open(_BRIDGE_CONFIG_PATH, "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+        except Exception as exc:
+            return (
+                BridgeRuntimeConfig(),
+                f"bridge config load failed from {_BRIDGE_CONFIG_PATH}: {exc}",
+            )
+        if not isinstance(loaded, dict):
+            return (
+                BridgeRuntimeConfig(),
+                f"bridge config at {_BRIDGE_CONFIG_PATH} must be a JSON object",
+            )
+        raw_payload = loaded
+    try:
+        return BridgeRuntimeConfig(**raw_payload), None
+    except Exception as exc:
+        return (
+            BridgeRuntimeConfig(),
+            f"bridge config validation failed for {_BRIDGE_CONFIG_PATH}: {exc}",
+        )
+
+
+def _get_gmtrade_api(
+    token: str, account_id: str, *, force_refresh: bool = False
+) -> dict[str, Any]:
+    """Return a cached gmtrade session payload, reusing warm sessions when possible."""
     try:
         gm_api = _import_gmtrade()
     except ImportError as exc:
@@ -47,49 +202,68 @@ def _get_gmtrade_api(token: str, account_id: str) -> dict[str, Any]:
             detail="gmtrade SDK not installed in bridge environment",
         ) from exc
 
-    endpoint = os.getenv("GMTRADE_ENDPOINT", "api.myquant.cn:9000")
-    # Normalize endpoint: strip http(s):// prefix to match GmTradeSimulatorAdapter behavior
-    if endpoint.startswith("http://"):
-        endpoint = endpoint[len("http://"):]
-    elif endpoint.startswith("https://"):
-        endpoint = endpoint[len("https://"):]
+    endpoint = _normalized_endpoint()
 
-    try:
-        gm_api.set_token(token)
-    except Exception as exc:
+    session_key = _build_session_key(endpoint, account_id, token)
+    now = time.time()
+    if not force_refresh:
+        cached = _get_cached_session(session_key, now)
+        if cached is not None:
+            return cached
+
+    with _GMTRADE_CALL_LOCK:
+        try:
+            gm_api.set_token(token)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=f"gmtrade set_token failed: {exc}",
+            ) from exc
+
+        try:
+            gm_api.set_endpoint(endpoint)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"gmtrade set_endpoint failed: {exc}",
+            ) from exc
+
+        try:
+            account = gm_api.account(account_id=account_id, account_alias="")
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"gmtrade account lookup failed for {account_id}: {exc}",
+            ) from exc
+
+        try:
+            gm_api.login(account)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=401,
+                detail=f"gmtrade login failed for {account_id}: {exc}",
+            ) from exc
+
+    get_positions = getattr(gm_api, "get_positions", None)
+    if get_positions is None:
+        get_positions = getattr(gm_api, "get_position", None)
+    if get_positions is None:
         raise HTTPException(
-            status_code=401,
-            detail=f"gmtrade set_token failed: {exc}",
-        ) from exc
+            status_code=500,
+            detail="gmtrade SDK missing get_positions/get_position API",
+        )
 
-    try:
-        gm_api.set_endpoint(endpoint)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"gmtrade set_endpoint failed: {exc}",
-        ) from exc
-
-    try:
-        account = gm_api.account(account_id=account_id, account_alias="")
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"gmtrade account lookup failed for {account_id}: {exc}",
-        ) from exc
-
-    try:
-        gm_api.login(account)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=401,
-            detail=f"gmtrade login failed for {account_id}: {exc}",
-        ) from exc
-
-    return {
+    api = {
+        "account": account,
         "get_cash": gm_api.get_cash,
-        "get_position": gm_api.get_position,
+        "get_positions": get_positions,
         "order_volume": gm_api.order_volume,
+        "get_orders": getattr(gm_api, "get_orders", None),
+        "get_unfinished_orders": getattr(gm_api, "get_unfinished_orders", None),
+        "get_execution_reports": getattr(gm_api, "get_execution_reports", None),
+        "current": getattr(gm_api, "current", None),
+        "current_price": getattr(gm_api, "current_price", None),
+        "get_symbols": getattr(gm_api, "get_symbols", None),
         "OrderSide_Buy": gm_api.OrderSide_Buy,
         "OrderSide_Sell": gm_api.OrderSide_Sell,
         "OrderType_Limit": gm_api.OrderType_Limit,
@@ -97,19 +271,48 @@ def _get_gmtrade_api(token: str, account_id: str) -> dict[str, Any]:
         "PositionEffect_Open": gm_api.PositionEffect_Open,
         "PositionEffect_Close": gm_api.PositionEffect_Close,
     }
+    return _store_session(session_key, api, now)
+
+
+def _to_json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _to_json_safe(value.value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(key): _to_json_safe(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_to_json_safe(item) for item in value]
+    if hasattr(value, "ListFields") and hasattr(value, "DESCRIPTOR"):
+        fields = {}
+        for descriptor, field_value in value.ListFields():
+            fields[str(descriptor.name)] = _to_json_safe(field_value)
+        return fields
+    if hasattr(value, "__dict__"):
+        return {
+            str(key): _to_json_safe(val)
+            for key, val in vars(value).items()
+            if not key.startswith("_") and not callable(val)
+        }
+    return str(value)
 
 
 def _as_plain_object(value: Any) -> dict:
     if value is None:
         return {}
     if isinstance(value, dict):
-        return value
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
+    if hasattr(value, "ListFields") and hasattr(value, "DESCRIPTOR"):
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
     if hasattr(value, "__dict__"):
-        return {
-            key: val
-            for key, val in vars(value).items()
-            if not key.startswith("_") and not callable(val)
-        }
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
     return {}
 
 
@@ -120,6 +323,22 @@ def _coerce_float(value: Any, fallback: float | None = 0.0) -> float:
     return float(candidate)
 
 
+def _coerce_optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _normalize_gm_symbol(value: str) -> str:
     if value.endswith(".SH"):
         return f"SHSE.{value[:-3]}"
@@ -128,33 +347,602 @@ def _normalize_gm_symbol(value: str) -> str:
     return value
 
 
+def _normalize_order_price_precision(symbol: str, price: float) -> float:
+    if symbol.startswith(("SHSE.", "SZSE.")) or symbol.endswith((".SH", ".SZ")):
+        return round(price, 2)
+    return round(price, 4)
+
+
+def _get_quote_cache(symbol: str, ttl_seconds: float) -> dict[str, Any] | None:
+    now = time.time()
+    with _QUOTE_CACHE_LOCK:
+        cached = _QUOTE_CACHE.get(symbol)
+        if not cached:
+            return None
+        cached_at = float(cached.get("cached_at") or 0.0)
+        if ttl_seconds > 0 and now - cached_at > ttl_seconds:
+            _QUOTE_CACHE.pop(symbol, None)
+            return None
+        return dict(cached)
+
+
+def _set_quote_cache(symbol: str, payload: dict[str, Any]) -> None:
+    with _QUOTE_CACHE_LOCK:
+        _QUOTE_CACHE[symbol] = {**payload, "cached_at": time.time()}
+
+
+def _build_terminal_config_summary(config: BridgeRuntimeConfig) -> dict[str, Any]:
+    return {
+        "terminal_enabled": config.terminal_enabled,
+        "serv_addr": config.serv_addr,
+        "strategy_id": config.strategy_id,
+        "terminal_mode": config.terminal_mode,
+        "quote_cache_ttl_seconds": config.quote_cache_ttl_seconds,
+        "quote_timeout_seconds": config.quote_timeout_seconds,
+        "allow_submit_without_quote_validation": config.allow_submit_without_quote_validation,
+        "default_sec_type1": config.default_sec_type1,
+        "config_path": _BRIDGE_CONFIG_PATH,
+    }
+
+
+def _build_quote_unavailable_result(
+    *,
+    config: BridgeRuntimeConfig,
+    status: str,
+    warning: str,
+    source: str,
+) -> dict[str, Any]:
+    return {
+        "quote_validation_status": status,
+        "quote_warning": warning,
+        "quote_source": source,
+        "quote_context": {
+            "last_price": None,
+            "best_bid_price": None,
+            "best_ask_price": None,
+            "upper_limit_price": None,
+            "lower_limit_price": None,
+            "quote_ts": None,
+            "terminal_enabled": config.terminal_enabled,
+            "serv_addr": config.serv_addr,
+            "strategy_id": config.strategy_id,
+        },
+        "limit_price": None,
+        "requested_limit_price": None,
+        "price_adjusted": False,
+        "adjust_reason": None,
+        "adjust_reference": None,
+    }
+
+
+def _extract_first_payload_row(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, list):
+        if not payload:
+            return {}
+        first = payload[0]
+        if isinstance(first, (int, float)):
+            return {"price": float(first)}
+        return _as_plain_object(first)
+    if isinstance(payload, (int, float)):
+        return {"price": float(payload)}
+    return _as_plain_object(payload)
+
+
+def _extract_payload_rows(payload: Any) -> list[dict[str, Any]]:
+    if payload is None:
+        return []
+    if isinstance(payload, list):
+        rows = payload
+    else:
+        rows = [payload]
+    normalized_rows = []
+    for row in rows:
+        normalized = _as_plain_object(row)
+        if normalized:
+            normalized_rows.append(normalized)
+    return normalized_rows
+
+
+def _call_optional_api_rows(
+    api_fn,
+    call_specs: list[tuple[tuple[Any, ...], dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    if not callable(api_fn):
+        return []
+    for args, kwargs in call_specs:
+        try:
+            return _extract_payload_rows(api_fn(*args, **kwargs))
+        except TypeError:
+            continue
+        except Exception:
+            return []
+    return []
+
+
+def _call_optional_api(
+    api_fn, call_specs: list[tuple[tuple[Any, ...], dict[str, Any]]]
+) -> dict[str, Any]:
+    if not callable(api_fn):
+        return {}
+    for args, kwargs in call_specs:
+        try:
+            return _extract_first_payload_row(api_fn(*args, **kwargs))
+        except TypeError:
+            continue
+        except Exception:
+            return {}
+    return {}
+
+
+def _call_quote_api(
+    api_fn,
+    call_specs: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    *,
+    api_name: str,
+) -> dict[str, Any]:
+    if not callable(api_fn):
+        raise RuntimeError(f"{api_name} unavailable")
+    last_type_error: Exception | None = None
+    for args, kwargs in call_specs:
+        try:
+            return _extract_first_payload_row(api_fn(*args, **kwargs))
+        except TypeError as exc:
+            last_type_error = exc
+            continue
+        except Exception as exc:
+            raise RuntimeError(f"{api_name} failed: {exc}") from exc
+    if last_type_error is not None:
+        raise RuntimeError(f"{api_name} signature unsupported: {last_type_error}")
+    raise RuntimeError(f"{api_name} unavailable")
+
+
+def _extract_level1_quote(
+    snapshot: dict[str, Any],
+) -> tuple[float | None, float | None]:
+    quotes = snapshot.get("quotes")
+    if isinstance(quotes, list) and quotes:
+        level1 = _as_plain_object(quotes[0])
+        return (
+            _coerce_optional_float(level1.get("bid_p")),
+            _coerce_optional_float(level1.get("ask_p")),
+        )
+    return (
+        _coerce_optional_float(snapshot.get("bid_p")),
+        _coerce_optional_float(snapshot.get("ask_p")),
+    )
+
+
+def _load_quote_snapshot(api: dict[str, Any], symbol: str) -> dict[str, Any]:
+    snapshot = _call_quote_api(
+        api.get("current"),
+        [
+            ((symbol,), {"include_call_auction": True}),
+            (([symbol],), {"include_call_auction": True}),
+            ((), {"symbols": symbol, "include_call_auction": True}),
+            ((), {"symbols": [symbol], "include_call_auction": True}),
+        ],
+        api_name="gm.current",
+    )
+    if snapshot:
+        return snapshot
+    return _call_quote_api(
+        api.get("current_price"),
+        [
+            ((symbol,), {}),
+            (([symbol],), {}),
+            ((), {"symbols": symbol}),
+            ((), {"symbols": [symbol]}),
+        ],
+        api_name="gm.current_price",
+    )
+
+
+def _load_symbol_limits(api: dict[str, Any], symbol: str) -> dict[str, Any]:
+    return _call_quote_api(
+        api.get("get_symbols"),
+        [
+            ((), {"sec_type1": 1010, "symbols": symbol}),
+            ((), {"sec_type1": 1010, "symbols": [symbol]}),
+            ((1010, symbol), {}),
+            ((1010, [symbol]), {}),
+        ],
+        api_name="gm.get_symbols",
+    )
+
+
+def _build_quote_client(token: str, config: BridgeRuntimeConfig) -> dict[str, Any]:
+    if not config.terminal_enabled:
+        raise RuntimeError("terminal quote validation is disabled")
+    if not config.serv_addr:
+        raise RuntimeError("terminal_enabled=true but serv_addr is missing")
+    try:
+        gm_quote = _import_gmquote()
+    except ImportError as exc:
+        raise RuntimeError(f"gm quote SDK unavailable: {exc}") from exc
+    try:
+        gm_quote.set_token(token)
+    except Exception as exc:
+        raise RuntimeError(f"gm set_token failed: {exc}") from exc
+
+    set_serv_addr = getattr(gm_quote, "set_serv_addr", None)
+    if not callable(set_serv_addr):
+        raise RuntimeError("gm quote SDK missing set_serv_addr")
+    try:
+        set_serv_addr(config.serv_addr)
+    except Exception as exc:
+        raise RuntimeError(f"gm set_serv_addr failed: {exc}") from exc
+
+    return {
+        "current": getattr(gm_quote, "current", None),
+        "current_price": getattr(gm_quote, "current_price", None),
+        "get_symbols": getattr(gm_quote, "get_symbols", None),
+    }
+
+
+def _fetch_quote_context(
+    token: str, symbol: str, config: BridgeRuntimeConfig
+) -> dict[str, Any]:
+    cached = _get_quote_cache(symbol, config.quote_cache_ttl_seconds)
+    if cached is not None:
+        return cached
+
+    with _GMTRADE_CALL_LOCK:
+        quote_api = _build_quote_client(token, config)
+        snapshot = _load_quote_snapshot(quote_api, symbol)
+        bid_price, ask_price = _extract_level1_quote(snapshot)
+        last_price = _coerce_optional_float(snapshot.get("price"))
+        upper_limit = _coerce_optional_float(snapshot.get("upper_limit"))
+        lower_limit = _coerce_optional_float(snapshot.get("lower_limit"))
+
+        if upper_limit is None or lower_limit is None:
+            symbol_info = _call_quote_api(
+                quote_api.get("get_symbols"),
+                [
+                    ((), {"sec_type1": config.default_sec_type1, "symbols": symbol}),
+                    ((), {"sec_type1": config.default_sec_type1, "symbols": [symbol]}),
+                    ((config.default_sec_type1, symbol), {}),
+                    ((config.default_sec_type1, [symbol]), {}),
+                ],
+                api_name="gm.get_symbols",
+            )
+            if upper_limit is None:
+                upper_limit = _coerce_optional_float(symbol_info.get("upper_limit"))
+            if lower_limit is None:
+                lower_limit = _coerce_optional_float(symbol_info.get("lower_limit"))
+
+    if (
+        last_price is None
+        and bid_price is None
+        and ask_price is None
+        and upper_limit is None
+        and lower_limit is None
+    ):
+        raise RuntimeError(f"gm quote returned empty payload for {symbol}")
+
+    quote_context = {
+        "last_price": last_price,
+        "best_bid_price": bid_price,
+        "best_ask_price": ask_price,
+        "upper_limit_price": upper_limit,
+        "lower_limit_price": lower_limit,
+        "quote_ts": _utcnow_iso(),
+        "terminal_enabled": config.terminal_enabled,
+        "serv_addr": config.serv_addr,
+        "strategy_id": config.strategy_id,
+    }
+    _set_quote_cache(symbol, quote_context)
+    return quote_context
+
+
+def _resolve_submit_price(
+    *,
+    token: str,
+    config: BridgeRuntimeConfig,
+    symbol: str,
+    order_side: str,
+    requested_price: float | None,
+) -> dict[str, Any]:
+    warning_message = None
+    if config.terminal_enabled:
+        quote_validation_status = "skipped"
+        quote_source = "gm.api"
+        quote_context = _build_quote_unavailable_result(
+            config=config,
+            status="skipped",
+            warning="行情校验未启用，按原始交易链路继续下单。",
+            source="disabled",
+        )["quote_context"]
+        try:
+            quote_context = _fetch_quote_context(token, symbol, config)
+            quote_validation_status = "validated"
+            quote_source = "gm.api"
+        except Exception as exc:
+            warning_message = str(exc)
+            quote_validation_status = (
+                "warning_only"
+                if config.allow_submit_without_quote_validation
+                else "failed"
+            )
+            quote_source = "gm.api_unavailable"
+            quote_context = _build_quote_unavailable_result(
+                config=config,
+                status=quote_validation_status,
+                warning=warning_message,
+                source=quote_source,
+            )["quote_context"]
+            if not config.allow_submit_without_quote_validation:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"gm quote validation failed: {warning_message}",
+                )
+    else:
+        warning_message = "terminal quote validation is disabled"
+        quote_validation_status = (
+            "warning_only" if config.allow_submit_without_quote_validation else "failed"
+        )
+        quote_source = "gm.api_unavailable"
+        quote_context = _build_quote_unavailable_result(
+            config=config,
+            status=quote_validation_status,
+            warning=warning_message,
+            source=quote_source,
+        )["quote_context"]
+        if not config.allow_submit_without_quote_validation:
+            raise HTTPException(
+                status_code=502,
+                detail=f"gm quote validation failed: {warning_message}",
+            )
+
+    bid_price = _coerce_optional_float(quote_context.get("best_bid_price"))
+    ask_price = _coerce_optional_float(quote_context.get("best_ask_price"))
+    last_price = _coerce_optional_float(quote_context.get("last_price"))
+    upper_limit = _coerce_optional_float(quote_context.get("upper_limit_price"))
+    lower_limit = _coerce_optional_float(quote_context.get("lower_limit_price"))
+
+    side = order_side.upper()
+    preferred_price = ask_price if side == "BUY" else bid_price
+    preferred_source = "best_ask" if side == "BUY" else "best_bid"
+    if preferred_price is None or preferred_price <= 0:
+        preferred_price = last_price
+        preferred_source = "last_price"
+
+    adjusted = False
+    adjust_reason = None
+    final_price = requested_price
+
+    if final_price is None or final_price <= 0:
+        final_price = preferred_price
+        adjusted = True
+        adjust_reason = "missing_or_non_positive_limit_price"
+
+    if (
+        final_price is not None
+        and lower_limit is not None
+        and lower_limit > 0
+        and final_price < lower_limit
+    ):
+        final_price = (
+            preferred_price
+            if preferred_price is not None and preferred_price >= lower_limit
+            else lower_limit
+        )
+        adjusted = True
+        adjust_reason = "below_lower_limit"
+
+    if (
+        final_price is not None
+        and upper_limit is not None
+        and upper_limit > 0
+        and final_price > upper_limit
+    ):
+        final_price = (
+            preferred_price
+            if preferred_price is not None and preferred_price <= upper_limit
+            else upper_limit
+        )
+        adjusted = True
+        adjust_reason = "above_upper_limit"
+
+    if final_price is None or final_price <= 0:
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"无法为 {symbol} 生成合法委托价；requested_price={requested_price}, "
+                f"best_bid={bid_price}, best_ask={ask_price}, last_price={last_price}, "
+                f"lower_limit={lower_limit}, upper_limit={upper_limit}"
+            ),
+        )
+
+    normalized_price = _normalize_order_price_precision(symbol, final_price)
+    if requested_price is not None and normalized_price != requested_price:
+        adjusted = True
+        if adjust_reason is None:
+            adjust_reason = "normalized_to_exchange_tick"
+
+    return {
+        "quote_validation_status": quote_validation_status,
+        "quote_warning": warning_message,
+        "quote_source": quote_source,
+        "quote_context": quote_context,
+        "limit_price": normalized_price,
+        "requested_limit_price": requested_price,
+        "last_price": last_price,
+        "best_bid_price": bid_price,
+        "best_ask_price": ask_price,
+        "upper_limit_price": upper_limit,
+        "lower_limit_price": lower_limit,
+        "price_adjusted": adjusted,
+        "adjust_reason": adjust_reason,
+        "adjust_reference": preferred_source,
+    }
+
+
+def _extract_provider_order_id(payload: dict[str, Any]) -> str | None:
+    for key in (
+        "cl_ord_id",
+        "order_id",
+        "ord_no",
+        "client_order_id",
+        "provider_order_id",
+    ):
+        value = payload.get(key)
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+def _load_order_rows(api: dict[str, Any], account_id: str) -> list[dict[str, Any]]:
+    rows = _call_optional_api_rows(
+        api.get("get_orders"),
+        [
+            ((), {"account_id": account_id}),
+            ((account_id,), {}),
+            ((), {"account": api.get("account")}),
+            ((api.get("account"),), {}),
+            ((), {}),
+        ],
+    )
+    if rows:
+        return rows
+    return _call_optional_api_rows(
+        api.get("get_unfinished_orders"),
+        [
+            ((), {"account_id": account_id}),
+            ((account_id,), {}),
+            ((), {"account": api.get("account")}),
+            ((api.get("account"),), {}),
+            ((), {}),
+        ],
+    )
+
+
+def _load_execution_report_rows(
+    api: dict[str, Any], account_id: str
+) -> list[dict[str, Any]]:
+    return _call_optional_api_rows(
+        api.get("get_execution_reports"),
+        [
+            ((), {"account_id": account_id}),
+            ((account_id,), {}),
+            ((), {"account": api.get("account")}),
+            ((api.get("account"),), {}),
+            ((), {}),
+        ],
+    )
+
+
+def _build_order_query_note(
+    order: dict[str, Any], execution_reports: list[dict[str, Any]]
+) -> str | None:
+    reject_detail = str(order.get("ord_rej_reason_detail") or "").strip()
+    if reject_detail:
+        return reject_detail
+    if execution_reports:
+        latest_report = execution_reports[-1]
+        exec_type = str(latest_report.get("exec_type") or "").strip()
+        volume = latest_report.get("volume")
+        price = _coerce_optional_float(latest_report.get("price"))
+        if exec_type and volume is not None and price is not None:
+            return f"已收到执行回报：exec_type={exec_type}，volume={volume}，price={price}。"
+        if exec_type:
+            return f"已收到执行回报：exec_type={exec_type}。"
+    return None
+
+
+def _build_order_query_item(
+    order: dict[str, Any], execution_reports: list[dict[str, Any]]
+) -> dict[str, Any]:
+    provider_order_id = _extract_provider_order_id(order)
+    filled_quantity = order.get("filled_volume") or order.get("filled_quantity") or 0
+    if not filled_quantity and execution_reports:
+        filled_quantity = sum(
+            int(item.get("volume") or 0) for item in execution_reports
+        )
+    avg_fill_price = order.get("filled_vwap") or order.get("avg_fill_price")
+    if avg_fill_price is None and execution_reports:
+        avg_fill_price = execution_reports[-1].get("price")
+    return {
+        "provider_order_id": provider_order_id,
+        "symbol": order.get("symbol"),
+        "order_side": order.get("side") or order.get("order_side"),
+        "order_type": order.get("order_type") or order.get("ord_type"),
+        "requested_quantity": order.get("volume")
+        or order.get("requested_quantity")
+        or 0,
+        "limit_price": order.get("price") or order.get("limit_price"),
+        "order_status": order.get("status") or order.get("order_status") or "submitted",
+        "filled_quantity": filled_quantity,
+        "avg_fill_price": avg_fill_price,
+        "ord_rej_reason": order.get("ord_rej_reason"),
+        "ord_rej_reason_detail": order.get("ord_rej_reason_detail"),
+        "execution_reports": execution_reports,
+        "note": _build_order_query_note(order, execution_reports),
+        "raw_order": order,
+    }
+
+
 def _extract_token(authorization: str | None) -> str:
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     parts = authorization.split()
     if len(parts) != 2 or parts[0].lower() != "bearer":
-        raise HTTPException(status_code=401, detail="Invalid Authorization header format")
+        raise HTTPException(
+            status_code=401, detail="Invalid Authorization header format"
+        )
     return parts[1]
 
 
-def _fetch_account_snapshot(api: dict[str, Any], account_id: str) -> dict[str, Any]:
-    try:
-        cash = _as_plain_object(api["get_cash"](account_id=account_id))
-    except Exception as exc:
+def _fetch_account_snapshot(
+    session_payload: dict[str, Any], account_id: str
+) -> dict[str, Any]:
+    api = session_payload["api"]
+    session_key = str(session_payload.get("session_key") or "")
+    last_cash = None
+    last_positions = []
+
+    for attempt in range(_ACCOUNT_SYNC_WAIT_SECONDS + 1):
+        with _GMTRADE_CALL_LOCK:
+            try:
+                last_cash = api["get_cash"](api["account"])
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"gmtrade get_cash failed for {account_id}: {exc}",
+                ) from exc
+            try:
+                last_positions = api["get_positions"](api["account"]) or []
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"gmtrade get_positions failed for {account_id}: {exc}",
+                ) from exc
+
+        if last_cash is not None:
+            break
+        if attempt < _ACCOUNT_SYNC_WAIT_SECONDS:
+            time.sleep(_ACCOUNT_SYNC_POLL_INTERVAL_SECONDS)
+
+    if last_cash is None:
+        if session_key:
+            _mark_session_error(
+                session_key,
+                (
+                    f"gmtrade account {account_id} cash data not ready after "
+                    f"{_ACCOUNT_SYNC_WAIT_SECONDS}s; account may not be fully connected or synchronized"
+                ),
+            )
         raise HTTPException(
             status_code=502,
-            detail=f"gmtrade get_cash failed for {account_id}: {exc}",
-        ) from exc
-    try:
-        positions = [
-            _as_plain_object(item)
-            for item in (api["get_position"](account_id=account_id) or [])
-        ]
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"gmtrade get_position failed for {account_id}: {exc}",
-        ) from exc
+            detail=(
+                f"gmtrade account {account_id} cash data not ready after "
+                f"{_ACCOUNT_SYNC_WAIT_SECONDS}s; account may not be fully connected or synchronized"
+            ),
+        )
+
+    cash = _as_plain_object(last_cash)
+    positions = [_as_plain_object(item) for item in last_positions]
 
     market_value = _coerce_float(
         cash.get("market_value"),
@@ -169,7 +957,7 @@ def _fetch_account_snapshot(api: dict[str, Any], account_id: str) -> dict[str, A
         cash.get("available_cash", cash.get("cash", 0.0)),
     )
     account_cash = _coerce_float(cash.get("cash"), available_cash)
-    return {
+    snapshot = {
         "account_id": account_id,
         "cash": account_cash,
         "available_cash": available_cash,
@@ -178,6 +966,47 @@ def _fetch_account_snapshot(api: dict[str, Any], account_id: str) -> dict[str, A
         "position_count": len(positions),
         "positions": positions,
     }
+    if session_key:
+        _update_session_snapshot(session_key, snapshot)
+    return snapshot
+
+
+def _fetch_account_snapshot_with_relogin(token: str, account_id: str) -> dict[str, Any]:
+    last_exc: HTTPException | None = None
+    for attempt in range(2):
+        session_payload = _get_gmtrade_api(
+            token,
+            account_id,
+            force_refresh=attempt > 0,
+        )
+        try:
+            return _fetch_account_snapshot(session_payload, account_id)
+        except HTTPException as exc:
+            last_exc = exc
+            if exc.status_code not in (401, 502) or attempt > 0:
+                raise
+            session_key = str(session_payload.get("session_key") or "")
+            if session_key:
+                _mark_session_error(session_key, str(exc.detail))
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise HTTPException(
+        status_code=502, detail=f"gmtrade account sync failed for {account_id}"
+    )
+
+
+def _ensure_json_serializable(
+    payload: dict[str, Any], *, context: str
+) -> dict[str, Any]:
+    try:
+        json.dumps(payload)
+    except TypeError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"{context} returned non-JSON-serializable payload: {exc}",
+        ) from exc
+    return payload
 
 
 @app.get("/health")
@@ -189,10 +1018,125 @@ def health():
             status_code=500,
             detail=f"gmtrade SDK unavailable: {exc}",
         ) from exc
+    config, config_error = _load_bridge_runtime_config()
     return {
         "status": "ok",
         "provider": "gmtrade_bridge",
         "message": "gmtrade HTTP bridge ready",
+        "terminal": {
+            **_build_terminal_config_summary(config),
+            "config_error": config_error,
+        },
+    }
+
+
+@app.get("/terminal/health")
+def terminal_health(authorization: str | None = Header(None)):
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        return {
+            "status": "degraded",
+            "message": config_error,
+            "terminal": _build_terminal_config_summary(config),
+        }
+    if not config.terminal_enabled:
+        return {
+            "status": "disabled",
+            "message": "终端行情校验未启用。",
+            "terminal": _build_terminal_config_summary(config),
+        }
+    try:
+        quote_context = _fetch_quote_context(
+            token, _TERMINAL_HEALTHCHECK_SYMBOL, config
+        )
+    except Exception as exc:
+        return {
+            "status": "degraded",
+            "message": str(exc),
+            "terminal": _build_terminal_config_summary(config),
+        }
+    return {
+        "status": "ok",
+        "message": "终端行情服务可用。",
+        "terminal": _build_terminal_config_summary(config),
+        "quote_context": quote_context,
+    }
+
+
+@app.get("/quotes/snapshot")
+def quotes_snapshot(
+    symbol: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    normalized_symbol = _normalize_gm_symbol(symbol)
+    if config_error:
+        return _ensure_json_serializable(
+            {
+                "symbol": normalized_symbol,
+                "quote_validation_status": "failed",
+                "quote_warning": config_error,
+                "quote_source": "config_error",
+                "quote_context": _build_quote_unavailable_result(
+                    config=config,
+                    status="failed",
+                    warning=config_error,
+                    source="config_error",
+                )["quote_context"],
+            },
+            context="/quotes/snapshot",
+        )
+    try:
+        quote_context = _fetch_quote_context(token, normalized_symbol, config)
+        status = "validated"
+        warning = None
+        source = "gm.api"
+    except Exception as exc:
+        status = (
+            "warning_only" if config.allow_submit_without_quote_validation else "failed"
+        )
+        warning = str(exc)
+        source = "gm.api_unavailable"
+        quote_context = _build_quote_unavailable_result(
+            config=config,
+            status=status,
+            warning=warning,
+            source=source,
+        )["quote_context"]
+    return _ensure_json_serializable(
+        {
+            "symbol": normalized_symbol,
+            "quote_validation_status": status,
+            "quote_warning": warning,
+            "quote_source": source,
+            "quote_context": quote_context,
+        },
+        context="/quotes/snapshot",
+    )
+
+
+@app.get("/session")
+def session_status(
+    account_id: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    endpoint = _normalized_endpoint()
+    session_key = _build_session_key(endpoint, account_id, token)
+    now = time.time()
+    cached = _peek_cached_session(session_key, now, touch=True)
+    if cached is None:
+        raise HTTPException(
+            status_code=404, detail=f"No active gmtrade session for {account_id}"
+        )
+    return {
+        "account_id": account_id,
+        "state": cached.get("state") or "unknown",
+        "last_error": cached.get("last_error"),
+        "last_synced_at": cached.get("last_synced_at"),
+        "has_snapshot": bool(cached.get("last_snapshot")),
     }
 
 
@@ -202,12 +1146,14 @@ def account(
     authorization: str | None = Header(None),
 ):
     token = _extract_token(authorization)
-    api = _get_gmtrade_api(token, account_id)
-    snapshot = _fetch_account_snapshot(api, account_id)
-    return {
-        **snapshot,
-        "note": "来自 gmtrade HTTP bridge 账户同步。",
-    }
+    snapshot = _fetch_account_snapshot_with_relogin(token, account_id)
+    return _ensure_json_serializable(
+        {
+            **snapshot,
+            "note": "来自 gmtrade HTTP bridge 账户同步。",
+        },
+        context="/account",
+    )
 
 
 @app.post("/orders")
@@ -224,27 +1170,49 @@ def submit_order(
     if not account_id:
         raise HTTPException(status_code=400, detail="account_id 不能为空")
 
-    api = _get_gmtrade_api(token, account_id)
-    try:
-        orders = api["order_volume"](
-            symbol=_normalize_gm_symbol(payload.symbol),
-            volume=payload.requested_quantity,
-            side=api["OrderSide_Buy"] if payload.order_side.upper() == "BUY" else api["OrderSide_Sell"],
-            order_type=api["OrderType_Limit"] if payload.order_type.upper() == "LIMIT" else api["OrderType_Market"],
-            position_effect=api["PositionEffect_Open"] if payload.order_side.upper() == "BUY" else api["PositionEffect_Close"],
-            price=float(payload.limit_price or 0),
-            account=account_id,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"gmtrade order_volume failed: {exc}",
-        ) from exc
-    order = _as_plain_object(orders[0] if isinstance(orders, list) and orders else orders)
+    config, config_error = _load_bridge_runtime_config()
+    session_payload = _get_gmtrade_api(token, account_id)
+    api = session_payload["api"]
+    session_key = str(session_payload.get("session_key") or "")
+    normalized_symbol = _normalize_gm_symbol(payload.symbol)
+    price_context = _resolve_submit_price(
+        token=token,
+        config=config,
+        symbol=normalized_symbol,
+        order_side=payload.order_side,
+        requested_price=_coerce_optional_float(payload.limit_price),
+    )
+    with _GMTRADE_CALL_LOCK:
+        try:
+            orders = api["order_volume"](
+                symbol=normalized_symbol,
+                volume=payload.requested_quantity,
+                side=api["OrderSide_Buy"]
+                if payload.order_side.upper() == "BUY"
+                else api["OrderSide_Sell"],
+                order_type=api["OrderType_Limit"]
+                if payload.order_type.upper() == "LIMIT"
+                else api["OrderType_Market"],
+                position_effect=api["PositionEffect_Open"]
+                if payload.order_side.upper() == "BUY"
+                else api["PositionEffect_Close"],
+                price=price_context["limit_price"],
+                account=api["account"],
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if session_key:
+                _mark_session_error(session_key, f"gmtrade order_volume failed: {exc}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"gmtrade order_volume failed: {exc}",
+            ) from exc
+    order = _as_plain_object(
+        orders[0] if isinstance(orders, list) and orders else orders
+    )
 
-    snapshot = _fetch_account_snapshot(api, account_id)
+    snapshot = _fetch_account_snapshot(session_payload, account_id)
 
     provider_order_id = (
         order.get("cl_ord_id") or order.get("order_id") or order.get("ord_no")
@@ -254,16 +1222,44 @@ def submit_order(
     if not provider_order_id:
         provider_order_id = f"bridge-{payload.event_id or 0}-{int(datetime.now(timezone.utc).timestamp())}"
 
+    message = "gmtrade bridge 委托已受理。"
+    if config_error:
+        message = f"gmtrade bridge 委托已受理，但桥接配置异常：{config_error}"
+    elif price_context["quote_validation_status"] != "validated":
+        message = "gmtrade bridge 委托已受理，但本次未完成合法价校验，已按 warning-only 策略继续下单。"
+    elif price_context["price_adjusted"] and price_context["adjust_reason"] in {
+        "below_lower_limit",
+        "above_upper_limit",
+    }:
+        message = "gmtrade bridge 委托已受理，委托价已自动收口到合法范围。"
+    elif price_context["price_adjusted"]:
+        message = "gmtrade bridge 委托已受理，委托价已做交易所精度规范化。"
+
     return {
         "provider_order_id": provider_order_id,
         "order_side": payload.order_side,
         "order_type": payload.order_type,
         "requested_quantity": order.get("volume") or payload.requested_quantity,
-        "limit_price": order.get("price") or payload.limit_price,
+        "limit_price": order.get("price") or price_context["limit_price"],
+        "requested_limit_price": price_context["requested_limit_price"],
+        "quote_validation_status": price_context["quote_validation_status"],
+        "quote_warning": price_context["quote_warning"] or config_error,
+        "quote_source": price_context["quote_source"],
+        "quote_context": price_context["quote_context"],
+        "price_adjusted": price_context["price_adjusted"],
+        "adjust_reason": price_context["adjust_reason"],
+        "adjust_reference": price_context["adjust_reference"],
+        "last_price": price_context["last_price"],
+        "best_bid_price": price_context["best_bid_price"],
+        "best_ask_price": price_context["best_ask_price"],
+        "upper_limit_price": price_context["upper_limit_price"],
+        "lower_limit_price": price_context["lower_limit_price"],
         "order_status": order.get("status") or order.get("order_status") or "submitted",
-        "filled_quantity": order.get("filled_volume") or order.get("filled_quantity") or 0,
+        "filled_quantity": order.get("filled_volume")
+        or order.get("filled_quantity")
+        or 0,
         "avg_fill_price": order.get("filled_vwap") or order.get("avg_fill_price"),
-        "message": "gmtrade bridge 委托已受理。",
+        "message": message,
         "account": {
             **snapshot,
             "note": "gmtrade bridge 已返回下单后账户快照。",
@@ -271,6 +1267,60 @@ def submit_order(
     }
 
 
+@app.get("/orders/query")
+def query_orders(
+    account_id: str = Query(..., min_length=1),
+    provider_order_id: str | None = Query(None),
+    symbol: str | None = Query(None),
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    session_payload = _get_gmtrade_api(token, account_id)
+    api = session_payload["api"]
+    order_rows = _load_order_rows(api, account_id)
+    execution_report_rows = _load_execution_report_rows(api, account_id)
+
+    reports_by_order_id: dict[str, list[dict[str, Any]]] = {}
+    for report in execution_report_rows:
+        report_order_id = _extract_provider_order_id(report)
+        if not report_order_id:
+            continue
+        reports_by_order_id.setdefault(report_order_id, []).append(report)
+
+    normalized_symbol = _normalize_gm_symbol(symbol) if symbol else None
+    items = []
+    for order_row in order_rows:
+        current_provider_order_id = _extract_provider_order_id(order_row)
+        current_symbol = str(order_row.get("symbol") or "").strip()
+        if provider_order_id and current_provider_order_id != provider_order_id:
+            continue
+        if normalized_symbol and current_symbol != normalized_symbol:
+            continue
+        items.append(
+            _build_order_query_item(
+                order_row,
+                reports_by_order_id.get(current_provider_order_id or "", []),
+            )
+        )
+
+    if provider_order_id and not items:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No gmtrade order found for provider_order_id={provider_order_id}",
+        )
+
+    return _ensure_json_serializable(
+        {
+            "account_id": account_id,
+            "provider_order_id": provider_order_id,
+            "symbol": symbol,
+            "items": items,
+        },
+        context="/orders/query",
+    )
+
+
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run(app, host="0.0.0.0", port=44000)

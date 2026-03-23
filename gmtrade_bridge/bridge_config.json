@@ -1,0 +1,10 @@
+{
+  "terminal_enabled": false,
+  "serv_addr": null,
+  "strategy_id": null,
+  "terminal_mode": "remote",
+  "quote_cache_ttl_seconds": 3.0,
+  "quote_timeout_seconds": 5.0,
+  "allow_submit_without_quote_validation": true,
+  "default_sec_type1": 1010
+}

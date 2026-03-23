@@ -373,6 +373,22 @@ button {
   gap: 8px;
 }
 
+.field--checkbox {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.field--checkbox input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  margin: 0;
+  flex: 0 0 auto;
+}
+
 .field span {
   font-size: 13px;
   font-weight: 600;

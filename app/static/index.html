@@ -111,7 +111,7 @@
                 </div>
               </div>
               <small id="workbench-simulator-kpi-meta"
-                >默认提供方为 gmtrade_simulator，当前通过远程 gmtrade bridge 运行。</small
+                >默认提供方为 gmtrade_simulator，当前链路以已保存配置与最近同步结果为准。</small
               >
             </article>
           </section>
@@ -388,16 +388,16 @@
                     <p class="section-kicker">执行摘要</p>
                     <h4>外部模拟盘状态</h4>
                   </div>
-                  <span class="section-tag">Bridge / Order</span>
+                    <span class="section-tag">Access / Order</span>
                 </div>
                 <p id="workbench-simulator-route-line" class="route-copy">
-                  gmtrade_simulator（默认） | 远程 gmtrade bridge（当前活跃）
+                  仿真交易接入 | 未开启
                 </p>
                 <div class="metric-grid metric-grid--single">
                   <div class="metric-box">
                     <span>连接状态</span>
-                    <strong id="simulator-connection-status">未配置</strong>
-                    <small id="simulator-connection-detail">请先保存模拟盘配置。</small>
+                    <strong id="simulator-connection-status">未开启</strong>
+                    <small id="simulator-connection-detail">请先开启仿真交易接入并保存配置。</small>
                   </div>
                   <div class="metric-box">
                     <span>账户权益</span>
@@ -407,11 +407,11 @@
                   <div class="metric-box">
                     <span>最新委托</span>
                     <strong id="simulator-order-status">未提交</strong>
-                    <small id="simulator-order-detail">选中事件后可直接提交到外部模拟盘。</small>
+                      <small id="simulator-order-detail">开启接入并选择事件后，才可提交外部委托。</small>
                   </div>
                 </div>
                 <p id="simulator-status-message" class="detail-copy">
-                  默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                  仿真交易接入默认关闭；开启前必须填写服务器地址、账户 ID 与 API Token。
                 </p>
                 <div class="button-row button-row--stacked">
                   <button id="simulator-submit-button" type="button" class="primary-button">
@@ -464,7 +464,7 @@
                     <h2>设置与接入</h2>
                   </div>
                   <p class="section-copy">
-                    当前页面同时展示最近检测结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；默认提供方为 gmtrade_simulator，当前通过远程 gmtrade bridge 运行。
+                    当前页面展示接入开关、最近同步结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；真实接入状态以已保存配置与最近同步结果为准。
                   </p>
                 </div>
 
@@ -475,16 +475,13 @@
                       <p class="section-kicker">仿真交易</p>
                       <h4>连接配置</h4>
                     </div>
-                    <span class="section-tag">Provider / Access</span>
+                    <span class="section-tag">Toggle / Access</span>
                   </div>
 
                   <form id="simulator-config-form" class="settings-form">
-                    <label class="field">
-                      <span>服务提供方</span>
-                      <select id="simulator-provider" name="provider">
-                        <option value="gmtrade_simulator">gmtrade_simulator（默认）</option>
-                        <option value="http_simulator">远程 gmtrade bridge（当前活跃）</option>
-                      </select>
+                    <label class="field field--checkbox">
+                      <span>仿真交易接入</span>
+                      <input id="simulator-enabled" name="enabled" type="checkbox" />
                     </label>
 
                     <label class="field">
@@ -499,18 +496,17 @@
 
                     <label class="field">
                       <span>账号 ID</span>
-                      <input id="simulator-account-id" name="account_id" placeholder="paper-demo" />
+                      <input id="simulator-account-id" name="account_id" placeholder="请输入真实仿真账户 ID" />
                     </label>
 
                     <label class="field">
                       <span>API 令牌</span>
-                      <input id="simulator-api-token" name="api_token" type="password" placeholder="可选" />
+                      <input id="simulator-api-token" name="api_token" type="password" placeholder="请输入 API Token" />
                     </label>
                   </form>
 
                   <div class="button-row">
                     <button id="simulator-save-button" type="button" class="primary-button">保存</button>
-                    <button id="simulator-test-button" type="button" class="secondary-button">测试</button>
                     <button id="simulator-sync-button" type="button" class="secondary-button">同步</button>
                   </div>
                 </section>
@@ -519,19 +515,19 @@
                   <div class="detail-section-header">
                     <div>
                       <p class="section-kicker">当前状态</p>
-                      <h4>最近检测结果</h4>
+                      <h4>最近同步结果</h4>
                     </div>
                     <span class="section-tag">Status</span>
                   </div>
 
                   <div class="status-summary">
-                    <strong id="settings-connection-status">未配置</strong>
-                    <p id="settings-connection-detail" class="detail-copy">请先保存模拟盘配置。</p>
+                    <strong id="settings-connection-status">未开启</strong>
+                    <p id="settings-connection-detail" class="detail-copy">请先开启仿真交易接入并保存配置。</p>
                   </div>
 
                   <dl class="info-list">
                     <div>
-                      <dt>默认提供方</dt>
+                      <dt>接入类型</dt>
                       <dd id="settings-provider-label">-</dd>
                     </div>
                     <div>
@@ -543,8 +539,20 @@
                       <dd id="settings-account-id-text">-</dd>
                     </div>
                     <div>
-                      <dt>最近检测</dt>
+                      <dt>最近同步</dt>
                       <dd id="settings-last-checked">-</dd>
+                    </div>
+                    <div>
+                      <dt>Bridge 会话</dt>
+                      <dd id="settings-bridge-session-state">未建立</dd>
+                    </div>
+                    <div>
+                      <dt>会话快照</dt>
+                      <dd id="settings-bridge-session-snapshot">-</dd>
+                    </div>
+                    <div>
+                      <dt>会话最近同步</dt>
+                      <dd id="settings-bridge-session-last-synced">-</dd>
                     </div>
                     <div>
                       <dt>最近错误</dt>
@@ -553,7 +561,7 @@
                   </dl>
 
                   <p id="settings-fallback-note" class="detail-copy">
-                    默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。
+                     关闭接入后不会发起同步或提交流程；开启前必须完整填写服务器地址、账户 ID 与 API Token。
                   </p>
                 </section>
 

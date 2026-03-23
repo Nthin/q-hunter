@@ -14,10 +14,10 @@ const state = {
   lastRefreshAt: null,
 };
 
-const LOCAL_BRIDGE_DEMO_URL = "http://47.103.113.160:44000";
-const DEFAULT_PROVIDER_LABEL = "gmtrade_simulator（默认）";
+const DEFAULT_SIMULATOR_BASE_URL = "http://47.103.113.160:44000";
+const DEFAULT_PROVIDER_LABEL = "仿真交易接入";
 const DEFAULT_FALLBACK_NOTE =
-  "默认提供方为 gmtrade_simulator；当前数据链路通过远程 gmtrade bridge 运行，作为开发演示模式；正式接入 gmtrade 原生接口后可切换。";
+  "仿真交易接入默认关闭；开启前必须填写服务器地址、账户 ID 与 API Token。";
 
 const elements = {
   pageTabs: Array.from(document.querySelectorAll("[data-page-target]")),
@@ -50,12 +50,11 @@ const elements = {
   actionStatus: document.getElementById("action-status"),
   filterForm: document.getElementById("filter-form"),
   simulatorConfigForm: document.getElementById("simulator-config-form"),
-  simulatorProvider: document.getElementById("simulator-provider"),
+  simulatorEnabled: document.getElementById("simulator-enabled"),
   simulatorBaseUrl: document.getElementById("simulator-base-url"),
   simulatorAccountId: document.getElementById("simulator-account-id"),
   simulatorApiToken: document.getElementById("simulator-api-token"),
   simulatorSaveButton: document.getElementById("simulator-save-button"),
-  simulatorTestButton: document.getElementById("simulator-test-button"),
   simulatorSyncButton: document.getElementById("simulator-sync-button"),
   simulatorSubmitButton: document.getElementById("simulator-submit-button"),
   simulatorConnectionStatus: document.getElementById("simulator-connection-status"),
@@ -71,6 +70,9 @@ const elements = {
   settingsActiveRoute: document.getElementById("settings-active-route"),
   settingsAccountIdText: document.getElementById("settings-account-id-text"),
   settingsLastChecked: document.getElementById("settings-last-checked"),
+  settingsBridgeSessionState: document.getElementById("settings-bridge-session-state"),
+  settingsBridgeSessionSnapshot: document.getElementById("settings-bridge-session-snapshot"),
+  settingsBridgeSessionLastSynced: document.getElementById("settings-bridge-session-last-synced"),
   settingsConnectionError: document.getElementById("settings-connection-error"),
   settingsFallbackNote: document.getElementById("settings-fallback-note"),
   settingsConnectionLogsBody: document.getElementById("settings-connection-logs-body"),
@@ -387,19 +389,34 @@ function formatExecutionStatusLabel(value, fallback = "-") {
 }
 
 function formatSimulatorProviderLabel(provider) {
-  return provider ? DEFAULT_PROVIDER_LABEL : DEFAULT_PROVIDER_LABEL;
+  if (!provider) {
+    return DEFAULT_PROVIDER_LABEL;
+  }
+  if (provider === "gmtrade_simulator") {
+    return "仿真交易接入（gmtrade_simulator）";
+  }
+  return `仿真交易接入（${provider}）`;
 }
 
 function buildActiveRouteLabel(config) {
-  const baseUrl = String(config?.base_url || "").toLowerCase();
-  if (baseUrl.includes("47.103.113.160") || baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
-    return "远程 gmtrade bridge（当前活跃）";
+  if (!config?.enabled) {
+    return "未开启";
   }
-  return "gmtrade_simulator 原生链路";
+  const baseUrl = String(config?.base_url || "").toLowerCase();
+  if (!baseUrl) {
+    return "未配置";
+  }
+  if (baseUrl.includes("47.103.113.160:44000")) {
+    return "远程 gmtrade bridge";
+  }
+  if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
+    return `HTTP bridge：${config?.base_url || "-"}`;
+  }
+  return "gmtrade 原生链路";
 }
 
 function buildRouteLineText(config) {
-  return `gmtrade_simulator（默认） | ${buildActiveRouteLabel(config)}`;
+  return `${DEFAULT_PROVIDER_LABEL} | ${buildActiveRouteLabel(config)}`;
 }
 
 function buildFallbackNarrative() {
@@ -411,7 +428,7 @@ function formatConnectionLogActionLabel(value) {
     case "configure":
       return "保存配置";
     case "test_connection":
-      return "连接测试";
+      return "同步账户";
     case "sync_account":
       return "同步账户";
     case "submit_event":
@@ -436,6 +453,50 @@ function formatConnectionLogStatusLabel(value) {
     return "失败";
   }
   return text;
+}
+
+function formatBridgeSessionStateLabel(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  if (!text) {
+    return "未建立";
+  }
+  if (text === "ready") {
+    return "已就绪";
+  }
+  if (text === "error") {
+    return "异常";
+  }
+  if (text === "refreshing") {
+    return "重连中";
+  }
+  if (text === "initializing" || text === "init") {
+    return "初始化中";
+  }
+  return value;
+}
+
+function formatBridgeSessionSnapshotLabel(value) {
+  if (value === true) {
+    return "已有缓存";
+  }
+  if (value === false) {
+    return "暂无快照";
+  }
+  return "-";
+}
+
+function getBridgeSessionTone(value) {
+  const text = String(value ?? "").trim().toLowerCase();
+  if (!text) {
+    return "muted";
+  }
+  if (text === "ready") {
+    return "positive";
+  }
+  if (text === "error") {
+    return "negative";
+  }
+  return "warning";
 }
 
 function formatOrderSideLabel(value) {
@@ -663,9 +724,9 @@ function renderSimulatorUnavailable(message) {
   elements.settingsConnectionStatus.textContent = "接口异常";
   elements.settingsConnectionDetail.textContent = fallbackMessage;
   elements.settingsProviderLabel.textContent = DEFAULT_PROVIDER_LABEL;
-  elements.settingsActiveRoute.textContent = "远程 gmtrade bridge（当前活跃）";
+  elements.settingsActiveRoute.textContent = "暂不可判定";
   elements.settingsAccountIdText.textContent = "-";
-  elements.settingsLastChecked.textContent = "未检测";
+  elements.settingsLastChecked.textContent = "未同步";
   elements.settingsConnectionError.textContent = fallbackMessage;
   elements.settingsFallbackNote.textContent = buildFallbackNarrative();
   elements.settingsTotalEquity.textContent = "-";
@@ -1199,11 +1260,11 @@ function buildAccountAsofText(value, timelineSeq) {
 }
 
 function formatSimulatorConnectionStatus(config) {
+  if (!config.enabled) {
+    return "未开启";
+  }
   if (!config?.base_url) {
     return "未配置";
-  }
-  if (!config.enabled) {
-    return "已停用";
   }
   if (config.connection_status === "ok") {
     return "已连接";
@@ -1211,20 +1272,29 @@ function formatSimulatorConnectionStatus(config) {
   if (config.connection_status === "error") {
     return "连接异常";
   }
-  return "待检测";
+  return "待同步";
 }
 
 function buildSimulatorConnectionDetail(config) {
+  if (!config?.enabled) {
+    return "请先开启仿真交易接入并保存配置。";
+  }
   if (!config?.base_url) {
-    return "请先保存模拟盘地址与账户。";
+    return "请先填写服务器地址并保存配置。";
   }
   const lastChecked = config.last_checked_at
-    ? `最近检测 ${formatDateTime(config.last_checked_at, { includeYear: false, withSeconds: true })}`
-    : "尚未执行连接测试";
+    ? `最近同步 ${formatDateTime(config.last_checked_at, { includeYear: false, withSeconds: true })}`
+    : "尚未执行账户同步";
+  const sessionState = config?.bridge_session_state
+    ? ` · 会话 ${formatBridgeSessionStateLabel(config.bridge_session_state)}`
+    : "";
   if (config.connection_error) {
-    return `${lastChecked} · ${config.connection_error}`;
+    return `${lastChecked}${sessionState} · ${config.connection_error}`;
   }
-  return `${lastChecked} · 账户 ${config.account_id || "-"}`;
+  if (config.bridge_session_error) {
+    return `${lastChecked}${sessionState} · ${config.bridge_session_error}`;
+  }
+  return `${lastChecked}${sessionState} · 账户 ${config.account_id || "-"}`;
 }
 
 function buildSimulatorAccountDetail(account) {
@@ -1236,7 +1306,7 @@ function buildSimulatorAccountDetail(account) {
 
 function buildSimulatorOrderDetail(order) {
   if (!order) {
-    return "当前未选择事件或尚未提交外部委托。";
+    return "当前未选择事件，或仿真交易接入尚未产生委托。";
   }
   const providerOrderId = order.provider_order_id ? `#${order.provider_order_id}` : "无外部单号";
   const qty = order.requested_quantity == null ? "-" : `${order.requested_quantity} 股`;
@@ -1254,7 +1324,17 @@ function buildSimulatorFillDetail(order) {
 }
 
 function buildSimulatorStatusMessage(config, account, order) {
+  if (!config?.enabled) {
+    return DEFAULT_FALLBACK_NOTE;
+  }
   if (order) {
+    if (order.quote_validation_status === "warning_only") {
+      const warning = order.quote_warning || "当前委托提交时未完成合法价校验。";
+      if (order.note) {
+        return `${order.note}（${warning}）`;
+      }
+      return `当前委托提交时采用 warning-only 放行。${warning}`;
+    }
     return order.note || "当前选中事件的外部模拟盘委托已返回最新状态。";
   }
   if (account) {
@@ -1262,7 +1342,7 @@ function buildSimulatorStatusMessage(config, account, order) {
     return `外部账户最近同步于 ${syncedAt}，可继续提交当前选中事件。`;
   }
   if (config?.connection_status === "ok") {
-    return "连接已验证，可继续同步账户或提交当前事件。";
+    return "接入已保存，可继续同步账户或提交当前事件。";
   }
   return buildFallbackNarrative();
 }
@@ -1273,7 +1353,9 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   const config = simulatorState?.config || null;
   const account = simulatorState?.account || null;
   const connectionStatus = formatSimulatorConnectionStatus(config);
-  const connectionTone = getLifecycleTone(config?.connection_status || config?.enabled);
+  const connectionTone = config?.enabled
+    ? getLifecycleTone(config?.connection_status || "pending")
+    : "muted";
   const routeLine = buildRouteLineText(config);
   const fallbackNarrative = buildFallbackNarrative();
   const providerLabel = formatSimulatorProviderLabel(config?.provider);
@@ -1281,8 +1363,8 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   const orderStatus = order ? formatExecutionStatusLabel(order.order_status, "处理中") : "未提交";
 
   if (!shouldPreserveInputs) {
-    elements.simulatorProvider.value = config?.provider || "gmtrade_simulator";
-    elements.simulatorBaseUrl.value = config?.base_url || LOCAL_BRIDGE_DEMO_URL;
+    elements.simulatorEnabled.checked = Boolean(config?.enabled);
+    elements.simulatorBaseUrl.value = config?.base_url || DEFAULT_SIMULATOR_BASE_URL;
     elements.simulatorAccountId.value = config?.account_id || "";
     elements.simulatorApiToken.value = "";
     state.simulatorBaseUrlTouched = false;
@@ -1309,8 +1391,18 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   elements.settingsAccountIdText.textContent = config?.account_id || account?.account_id || "-";
   elements.settingsLastChecked.textContent = config?.last_checked_at
     ? formatDateTime(config.last_checked_at, { withSeconds: true })
-    : "未检测";
-  elements.settingsConnectionError.textContent = config?.connection_error || "无";
+    : "未同步";
+  elements.settingsBridgeSessionState.textContent = formatBridgeSessionStateLabel(
+    config?.bridge_session_state,
+  );
+  elements.settingsBridgeSessionSnapshot.textContent = formatBridgeSessionSnapshotLabel(
+    config?.bridge_session_has_snapshot,
+  );
+  elements.settingsBridgeSessionLastSynced.textContent = config?.bridge_session_last_synced_at
+    ? formatDateTime(config.bridge_session_last_synced_at, { withSeconds: true })
+    : "-";
+  elements.settingsConnectionError.textContent =
+    config?.connection_error || config?.bridge_session_error || "无";
   elements.settingsFallbackNote.textContent = fallbackNarrative;
 
   elements.settingsTotalEquity.textContent = formatCurrency(account?.total_equity);
@@ -1334,6 +1426,9 @@ function renderSimulatorState(simulatorState, order, options = {}) {
     : state.selectedEventId
       ? "当前展示的是所选事件的最新外部委托。"
       : "当前未选择事件，暂无最新委托摘要。";
+  if (order?.quote_validation_status === "warning_only" && order?.quote_warning) {
+    elements.settingsOrderNote.textContent = `${elements.settingsOrderNote.textContent}（${order.quote_warning}）`;
+  }
 
   setTone(elements.workbenchSimulatorKpiStatus, connectionTone);
   setTone(elements.workbenchSimulatorKpiEquity, getSignedTone(account?.total_equity));
@@ -1341,17 +1436,22 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   setTone(elements.simulatorTotalEquity, getSignedTone(account?.total_equity));
   setTone(elements.simulatorOrderStatus, getLifecycleTone(order?.order_status));
   setTone(elements.settingsConnectionStatus, connectionTone);
+  setTone(
+    elements.settingsBridgeSessionState,
+    getBridgeSessionTone(config?.bridge_session_state),
+  );
   setTone(elements.settingsTotalEquity, getSignedTone(account?.total_equity));
   setTone(elements.settingsAvailableCash, getSignedTone(account?.available_cash));
   setTone(elements.settingsMarketValue, getSignedTone(account?.market_value));
   setTone(elements.settingsOrderStatus, getLifecycleTone(order?.order_status));
+  toggleSimulatorButtons(false);
 }
 
 function toggleSimulatorButtons(disabled) {
   elements.simulatorSaveButton.disabled = disabled;
-  elements.simulatorTestButton.disabled = disabled;
-  elements.simulatorSyncButton.disabled = disabled;
-  elements.simulatorSubmitButton.disabled = disabled;
+  const simulatorEnabled = Boolean(elements.simulatorEnabled?.checked);
+  elements.simulatorSyncButton.disabled = disabled || !simulatorEnabled;
+  elements.simulatorSubmitButton.disabled = disabled || !simulatorEnabled;
 }
 
 async function bootstrap() {
@@ -1400,22 +1500,28 @@ async function backfillStrategyMetadata() {
 }
 
 async function saveSimulatorConfig() {
-  const provider = elements.simulatorProvider.value;
+  const enabled = Boolean(elements.simulatorEnabled.checked);
   const payload = {
-    provider,
+    provider: "gmtrade_simulator",
     base_url: elements.simulatorBaseUrl.value.trim(),
     account_id: elements.simulatorAccountId.value.trim(),
     api_token: elements.simulatorApiToken.value.trim() || null,
-    enabled: true,
+    enabled,
   };
 
-  if (!payload.account_id) {
-    setActionStatus("请先填写账户 ID。", true);
-    return;
-  }
-  if (!payload.base_url) {
-    setActionStatus("请先填写模拟盘地址。", true);
-    return;
+  if (enabled) {
+    if (!payload.base_url) {
+      setActionStatus("开启前请先填写服务器地址。", true);
+      return;
+    }
+    if (!payload.account_id) {
+      setActionStatus("开启前请先填写账户 ID。", true);
+      return;
+    }
+    if (!payload.api_token) {
+      setActionStatus("开启前请先填写 API Token。", true);
+      return;
+    }
   }
 
   toggleSimulatorButtons(true);
@@ -1436,27 +1542,6 @@ async function saveSimulatorConfig() {
   } catch (error) {
     setActionStatus(error.message || "模拟盘配置保存失败。", true);
     renderSimulatorUnavailable(error.message || "模拟盘配置保存失败。");
-  } finally {
-    toggleSimulatorButtons(false);
-  }
-}
-
-async function testSimulatorConnection() {
-  toggleSimulatorButtons(true);
-  setActionStatus("正在测试外部模拟盘连接…", false);
-  try {
-    const result = await requestJson("/api/simulator/test-connection", { method: "POST" });
-    state.simulatorState = result.state;
-    const historyReady = await loadSimulatorHistory({
-      swallowError: true,
-      connectionEmptyMessage: "连接测试成功，但连接日志暂未刷新。",
-      orderEmptyMessage: "连接测试成功，但委托历史暂未刷新。",
-    });
-    renderSimulatorState(result.state, state.selectedSimulatorOrder, { preserveInputs: true });
-    setActionStatus(buildHistoryRefreshStatusText(result.message, historyReady), false);
-  } catch (error) {
-    setActionStatus(error.message || "模拟盘连接测试失败。", true);
-    await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
   } finally {
     toggleSimulatorButtons(false);
   }
@@ -1572,7 +1657,6 @@ function extractErrorMessage(payload, status) {
 elements.bootstrapButton.addEventListener("click", bootstrap);
 elements.backfillButton.addEventListener("click", backfillStrategyMetadata);
 elements.simulatorSaveButton.addEventListener("click", saveSimulatorConfig);
-elements.simulatorTestButton.addEventListener("click", testSimulatorConnection);
 elements.simulatorSyncButton.addEventListener("click", syncSimulatorAccount);
 elements.simulatorSubmitButton.addEventListener("click", submitSelectedEventToSimulator);
 elements.refreshButton.addEventListener("click", () => {
@@ -1626,16 +1710,25 @@ elements.simulatorOpenSettings.addEventListener("mousedown", () => {
 elements.simulatorBaseUrl.addEventListener("input", () => {
   state.simulatorBaseUrlTouched = true;
   markSimulatorConfigDirty();
+  toggleSimulatorButtons(false);
 });
 
-elements.simulatorAccountId.addEventListener("input", markSimulatorConfigDirty);
-elements.simulatorApiToken.addEventListener("input", markSimulatorConfigDirty);
-
-elements.simulatorProvider.addEventListener("change", () => {
+elements.simulatorEnabled.addEventListener("change", () => {
   markSimulatorConfigDirty();
   if (!elements.simulatorBaseUrl.value.trim()) {
-    elements.simulatorBaseUrl.value = LOCAL_BRIDGE_DEMO_URL;
+    elements.simulatorBaseUrl.value = DEFAULT_SIMULATOR_BASE_URL;
   }
+  toggleSimulatorButtons(false);
+});
+
+elements.simulatorAccountId.addEventListener("input", () => {
+  markSimulatorConfigDirty();
+  toggleSimulatorButtons(false);
+});
+
+elements.simulatorApiToken.addEventListener("input", () => {
+  markSimulatorConfigDirty();
+  toggleSimulatorButtons(false);
 });
 
 refreshAll().catch((error) => {

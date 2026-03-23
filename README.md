@@ -67,19 +67,23 @@
 ### 4. 外部模拟盘接入
 
 - 核心入口：`app/api/simulator.py`
-- 默认 provider 语义：`gmtrade_simulator`
+- 当前内部 provider 语义统一归一化为：`gmtrade_simulator`
 - 当前主项目 Python 版本要求：`>=3.13`
-- gmtrade 官方 wheel 当前并不覆盖主项目运行环境，因此仓库内提供了 HTTP bridge fallback 路径
-- 内置 bridge demo：`app/simulator_bridge_demo.py`
-  - `GET /bridge-demo/health`
-  - `GET /bridge-demo/account`
-  - `POST /bridge-demo/orders`
+- gmtrade 官方 wheel 当前并不覆盖主项目运行环境，因此当前稳定路径是：
+  - 使用独立 HTTP bridge（例如 `gmtrade_bridge/`）
+  - 或在兼容环境中运行原生 gmtrade SDK
 
-当前开发/演示链路默认走：
+当前实现已经改成**显式接入开关**：
 
-- provider：`gmtrade_simulator`
-- base_url：`http://127.0.0.1:8000/bridge-demo`
-- 适配器：HTTP bridge fallback
+- 默认关闭仿真交易接入
+- 开启前必须完整填写并保存：
+  - `base_url`
+  - `account_id`
+  - `api_token`
+- 关闭时：
+  - `POST /api/simulator/test-connection` 会拒绝
+  - `POST /api/simulator/sync-account` 会拒绝
+  - `POST /api/simulator/events/{event_id}/submit` 会拒绝
 
 更详细的接入说明见：`docs/handoff-gmtrade-simulator-integration.md`。
 
@@ -173,12 +177,6 @@ uv run python app/scripts/run_ingest.py <csv 文件或目录> [--sector-map <sec
 - `POST /api/simulator/sync-account`
 - `POST /api/simulator/events/{event_id}/submit`
 
-### 本地 bridge demo
-
-- `GET /bridge-demo/health`
-- `GET /bridge-demo/account`
-- `POST /bridge-demo/orders`
-
 ## 目录速览
 
 - `app/main.py`：FastAPI 主入口
@@ -196,5 +194,5 @@ uv run python app/scripts/run_ingest.py <csv 文件或目录> [--sector-map <sec
 - 当前只支持基于 CSV 的离线导入，不包含真实实时行情接入
 - LOB 模型尚未接入真实模型推理能力，当前为降级占位
 - `run_ingest.py` 当前只负责事件入库，不自动重建完整纸面交易结果
-- gmtrade 原生链路受 Python 版本兼容性影响，当前默认演示路径是本地 HTTP bridge fallback
+- gmtrade 原生链路受 Python 版本兼容性影响，当前建议通过独立 HTTP bridge 或兼容环境接入，不再提供仓库内置桥接演示链路
 - 仓库当前没有成体系的自动化测试套件与构建流水线说明

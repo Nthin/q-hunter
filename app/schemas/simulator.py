@@ -3,10 +3,10 @@ from pydantic import BaseModel, Field
 
 class SimulatorConfigRequest(BaseModel):
     provider: str = "gmtrade_simulator"
-    base_url: str
-    account_id: str
+    base_url: str = ""
+    account_id: str = ""
     api_token: str | None = None
-    enabled: bool = True
+    enabled: bool = False
 
 
 class SimulatorConfigResponse(BaseModel):
@@ -18,6 +18,10 @@ class SimulatorConfigResponse(BaseModel):
     connection_status: str | None = None
     connection_error: str | None = None
     last_checked_at: str | None = None
+    bridge_session_state: str | None = None
+    bridge_session_error: str | None = None
+    bridge_session_last_synced_at: str | None = None
+    bridge_session_has_snapshot: bool | None = None
 
 
 class SimulatorAccountSnapshotResponse(BaseModel):
@@ -49,6 +53,8 @@ class SimulatorOrderSnapshotResponse(BaseModel):
     submitted_at: str
     updated_at: str | None = None
     note: str | None = None
+    quote_validation_status: str | None = None
+    quote_warning: str | None = None
 
 
 class SimulatorConnectionLogResponse(BaseModel):

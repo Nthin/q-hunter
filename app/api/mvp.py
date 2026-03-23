@@ -8,7 +8,7 @@ _bootstrap_service = MvpBootstrapService()
 
 
 @router.post("/bootstrap", response_model=BootstrapResponse)
-def bootstrap_demo_data() -> BootstrapResponse:
+def bootstrap_seed_data() -> BootstrapResponse:
     return _bootstrap_service.bootstrap()
 
 

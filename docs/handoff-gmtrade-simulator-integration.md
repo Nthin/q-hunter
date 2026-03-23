@@ -1,6 +1,6 @@
 # gmtrade 模拟盘接入现状
 
-本文件描述仓库当前已经落地的模拟盘接入行为，重点说明 **gmtrade provider 语义、HTTP bridge fallback 逻辑、前端默认配置和接口边界**。
+本文件描述仓库当前已经落地的模拟盘接入行为，重点说明 **显式接入开关、gmtrade provider 语义、HTTP bridge / 原生 gmtrade 适配逻辑，以及前端页面与后端状态边界**。
 
 ## 文档定位
 
@@ -8,9 +8,10 @@
 - 结论一律以当前代码为准：
   - `app/api/simulator.py`
   - `app/services/simulator_integration_service.py`
-  - `app/simulator_bridge_demo.py`
+  - `app/main.py`
   - `app/static/index.html`
   - `app/static/app.js`
+  - `gmtrade_bridge/main.py`
 
 ## 当前接入目标
 
@@ -18,7 +19,7 @@
 
 > 识别量化事件 -> 生成策略提示 -> 回放纸面交易 -> 将当前事件提交到外部模拟盘
 
-这里的“外部模拟盘”当前默认按 **`gmtrade_simulator` 语义** 组织，但为了适配主项目 `Python >= 3.13` 的运行环境，仓库内又提供了 **HTTP bridge fallback**。
+这里的“外部模拟盘”当前统一按 **`gmtrade_simulator` 语义** 组织；前端和后端都已经切到显式“仿真交易接入”开关，不再提供仓库内置桥接演示链路。
 
 ## 当前接口总览
 
@@ -33,76 +34,89 @@
 - `POST /api/simulator/sync-account`
 - `POST /api/simulator/events/{event_id}/submit`
 
-### 仓库内置 bridge demo
+### 外部 bridge 契约
 
-- `GET /bridge-demo/health`
-- `GET /bridge-demo/account?account_id=...`
-- `POST /bridge-demo/orders`
+当前主应用期望对接的外部 HTTP bridge 契约为：
 
-这些 bridge demo 路由已经在 `app/main.py` 中注册，跟主应用一起启动。
+- `GET /health`
+- `GET /account?account_id=...`
+- `POST /orders`
+
+该契约由独立服务提供，当前仓库中的参考实现位于 `gmtrade_bridge/main.py`，不再由 `app/main.py` 内嵌挂载。
 
 ## 配置模型
 
 `app/schemas/simulator.py` 中当前请求模型为：
 
 - `provider`：默认值 `gmtrade_simulator`
-- `base_url`
-- `account_id`
+- `base_url`：默认空字符串
+- `account_id`：默认空字符串
 - `api_token`
-- `enabled`
+- `enabled`：默认 `False`
 
-当前前端页面默认也会把 provider 填成 `gmtrade_simulator`。
+说明：`provider` 字段仍保留在协议里，但前端不再暴露 provider 选择器，后端会把它归一化为 `gmtrade_simulator`。
+
+## 开关与校验语义
+
+当前行为是：
+
+- 默认关闭仿真交易接入
+- 只有在用户显式开启时，才允许外部模拟盘动作
+- 开启前必须完整填写并保存：
+  - `base_url`
+  - `account_id`
+  - `api_token`
+
+关闭状态下：
+
+- `POST /api/simulator/test-connection` 会返回 `400`
+- `POST /api/simulator/sync-account` 会返回 `400`
+- `POST /api/simulator/events/{event_id}/submit` 会返回 `400`
+
+当前错误文案统一围绕“仿真交易接入未开启”或“开启前缺少必填项”。
 
 ## 适配器选择逻辑
 
 `app/services/simulator_integration_service.py` 当前核心逻辑可以概括为：
 
-1. 如果 `provider == "gmtrade_simulator"`
-2. 且 `base_url` 是 `http://` 或 `https://` 地址
-3. 且当前环境没有安装 gmtrade
-4. 则自动走 `HttpSimulatorAdapter`
-5. 否则走 `GmTradeSimulatorAdapter`
-
-对于其他 provider，当前也会走 `HttpSimulatorAdapter`。
+1. `provider` 会先被归一化为 `gmtrade_simulator`
+2. 若当前配置未开启，直接拒绝执行外部模拟盘动作
+3. 若 `base_url` 是 `http://` 或 `https://` 地址，且当前环境没有安装 gmtrade，则走 `HttpSimulatorAdapter`
+4. 否则走 `GmTradeSimulatorAdapter`
 
 ### 一个容易误解的点
 
 `gmtrade_simulator` **并不等于一定走 HTTP bridge**。
 
-只有同时满足下面两个条件，才会触发 fallback：
+只有同时满足下面两个条件，才会触发 HTTP bridge 路径：
 
 - `base_url` 明确是 HTTP/HTTPS 地址
 - 当前环境不可用 gmtrade 原生 SDK
 
-如果 `base_url` 留空，后端会通过 `_resolve_simulator_base_url()` 自动补成：
-
-```text
-api.myquant.cn:9000
-```
-
-这时它不再是 HTTP bridge 地址，因此不会进入 bridge fallback，而是会尝试 gmtrade 原生链路。
+与旧实现不同，当前后端**不会再对空 `base_url` 自动补默认 endpoint**；空地址会被视为未完整配置。
 
 ## 当前推荐运行路径
 
-在当前仓库和默认前端配置下，推荐路径是：
+在当前仓库下，推荐路径是：
 
 - provider：`gmtrade_simulator`
-- base_url：`http://127.0.0.1:8000/bridge-demo`
-- account_id：任意非空值，前端默认工作流通常使用 `paper-demo`
+- base_url：指向独立部署的 gmtrade bridge，例如 `http://47.103.113.160:44000`
+- account_id：真实仿真账户 ID
+- api_token：真实 API Token
 
 在这条路径下：
 
 - 模拟盘语义仍然保持为 `gmtrade_simulator`
-- 实际网络对接走仓库内置 HTTP bridge demo
+- 主项目通过 HTTP bridge 或兼容环境里的 gmtrade 原生 SDK 访问外部模拟盘
 - 可以在 Python 3.13 主项目里跑通保存配置、测连接、同步账户、提交事件的完整链路
 
 ## 前端默认行为
 
-前端实现位于 `app/static/index.html` 与 `app/static/app.js`，当前行为包括：
+当前前端实现位于 `app/static/index.html` 与 `app/static/app.js`，当前行为包括：
 
-- 默认 provider 标签：`gmtrade_simulator（默认）`
-- 默认 fallback 文案：当前通过本地 HTTP bridge demo fallback 运行
-- 默认 bridge 地址常量：`http://127.0.0.1:8000/bridge-demo`
+- 页面不再暴露 provider 下拉，而是提供单一“仿真交易接入”开关
+- 默认文案强调“默认关闭，开启前必须填写服务器地址、账户 ID 与 API Token”
+- 默认 bridge 地址填充值仍可指向远程 bridge，但页面真实状态以 `/api/simulator/state` 为准
 - 页面支持以下操作：
   - 保存模拟盘配置
   - 测试连接
@@ -117,65 +131,19 @@ api.myquant.cn:9000
 
 当前前端在模拟盘操作失败时，会优先刷新 simulator state，而不是把整页打成统一错误态。
 
-## bridge demo 当前契约
+## 外部 bridge 契约摘要
 
-### `GET /bridge-demo/health`
+当前主应用对接独立 bridge 时，关键字段语义是：
 
-返回健康状态，当前固定包含：
+- `GET /health`：返回 bridge 健康状态
+- `GET /account?account_id=...`：返回账户快照，包括 `cash / available_cash / market_value / total_equity / position_count / positions / note`
+- `POST /orders`：提交委托，返回 `provider_order_id / order_status / filled_quantity / avg_fill_price / message / account`
 
-- `status = "ok"`
-- `provider = "bridge_demo"`
-- `message = "local bridge demo ready"`
+其中：
 
-### `GET /bridge-demo/account`
-
-要求：
-
-- 查询参数 `account_id` 必填
-
-当前返回字段包括：
-
-- `account_id`
-- `cash`
-- `available_cash`
-- `market_value`
-- `total_equity`
-- `position_count`
-- `positions`
-- `note`
-
-### `POST /bridge-demo/orders`
-
-当前请求体支持字段包括：
-
-- `client_order_id`
-- `event_id`
-- `account_id`
-- `symbol`
-- `order_side`
-- `order_type`
-- `requested_quantity`
-- `limit_price`
-- `policy_hint`
-- `operation_profile`
-- `strategy_template`
-- `strategy_action`
-- `planned_holding_minutes`
-
-当前返回字段包括：
-
-- `provider_order_id`
-- `order_side`
-- `order_type`
-- `requested_quantity`
-- `limit_price`
-- `order_status`
-- `filled_quantity`
-- `avg_fill_price`
-- `message`
-- `account`
-
-当前 bridge demo 会把下单结果固定为 `submitted`，用于演示链路打通，而不是用于真实撮合仿真。
+- 主应用会把 `api_token` 以 `Authorization: Bearer <token>` 形式转发给 bridge
+- `account_id` 由前端保存到主应用，再由主应用传给 bridge
+- `gmtrade_bridge/main.py` 是当前仓库中的参考实现
 
 ## 状态落库与可观测性
 
@@ -194,13 +162,14 @@ api.myquant.cn:9000
 - `GET /api/simulator/connection-logs` 用于读取最近连接日志
 - `GET /api/simulator/orders` 用于读取最近委托历史
 - `GET /api/simulator/events/{event_id}` 用于读取当前事件对应的最新外部委托
+- 服务启动、读取状态、保存配置时会主动清理历史内置桥接残留数据（例如旧演示账户或旧演示地址模式对应的配置与历史）
 
 ## 当前限制
 
 - 主项目要求 `Python >= 3.13`，而 gmtrade 官方 wheel 当前并未覆盖该运行环境
-- 因此默认可用的稳定演示路径是本地 HTTP bridge fallback，不是原生 gmtrade SDK
-- bridge demo 当前只提供健康检查、账户查询和下单受理，不提供真实成交回报与复杂撮合语义
-- provider 虽然可以传入其他值，但仓库当前长期维护和页面文案聚焦的仍是 `gmtrade_simulator` 这条路径
+- 因此当前建议通过独立 HTTP bridge 或兼容环境运行原生 gmtrade SDK
+- 当前仓库不再内置桥接演示链路，联调必须依赖真实 bridge 地址、真实账户 ID 与真实 API Token
+- provider 虽然仍存在于协议里，但页面和后端当前都围绕 `gmtrade_simulator` 这条路径维护
 
 ## 最小使用流程
 
@@ -208,11 +177,15 @@ api.myquant.cn:9000
 2. 打开工作台：`http://127.0.0.1:8000/`
 3. 先执行一次“初始化演示数据”
 4. 选择任意事件
-5. 在“设置与接入”或模拟盘区域保持默认 provider 与默认 bridge 地址
-6. 依次执行：
+5. 在“设置与接入”里填写：
+   - 服务器地址
+   - 账户 ID
+   - API Token
+6. 打开“仿真交易接入”开关并保存配置
+7. 依次执行：
    - 保存模拟盘配置
    - 测试连接
    - 同步账户
    - 提交当前事件
 
-这条路径是当前仓库中与实现最一致的模拟盘演示流程。
+这条路径是当前仓库中与实现最一致的真实仿真联调流程。

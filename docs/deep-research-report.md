@@ -89,11 +89,8 @@
 
 - `/api/simulator/*` 一组接口
 - `gmtrade_simulator` provider 语义
-- HTTP bridge fallback
-- 仓库内置 bridge demo：
-  - `/bridge-demo/health`
-  - `/bridge-demo/account`
-  - `/bridge-demo/orders`
+- 显式“仿真交易接入”开关
+- 通过独立 HTTP bridge 或兼容环境中的原生 gmtrade 进行联调
 - 页面端的保存配置、测连接、同步账户、提交当前事件
 
 ## 当前只是“部分实现”或“降级实现”的部分
@@ -120,7 +117,7 @@
 因此当前真正稳定可跑的路径是：
 
 - 保留 `gmtrade_simulator` provider 语义
-- 通过本地 HTTP bridge demo 完成 fallback
+- 通过独立 HTTP bridge 或兼容环境中的原生 gmtrade 完成接入
 
 ### 3. 导入后的完整闭环重建
 
@@ -185,7 +182,7 @@
 
 如果只看今天仓库里的代码，可以把项目理解成：
 
-> 一个基于 FastAPI 的 A 股量化事件研究工作台，支持 CSV 导入、事件识别、策略提示、纸面交易摘要和外部模拟盘演示接入。
+> 一个基于 FastAPI 的 A 股量化事件研究工作台，支持 CSV 导入、事件识别、策略提示、纸面交易摘要和外部模拟盘真实仿真接入。
 
 这个描述比原先那份大而全的 PRD 更接近当前实现。
 

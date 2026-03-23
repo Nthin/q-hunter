@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
-from importlib import import_module
 from datetime import datetime, timezone
+from enum import Enum
+from importlib import import_module
 from urllib import error, parse, request
 
-from sqlalchemy import desc, select
+from sqlalchemy import delete, desc, or_, select
 
 from app.db.base import Base, SessionLocal, engine
 from app.db.models import (
@@ -31,18 +32,39 @@ from app.schemas.simulator import (
 
 
 _HTTP_TIMEOUT_SECONDS = 8.0
-_GMTRADE_DEFAULT_BASE_URL = "api.myquant.cn:9000"
+_SIMULATOR_PROVIDER = "gmtrade_simulator"
+# 历史内置模拟接入遗留标记：仅用于清理旧配置与旧记录。
+_LEGACY_SIMULATOR_ACCOUNT_IDS = frozenset({"paper-demo"})
+_LEGACY_SIMULATOR_BASE_URL_PATTERNS = ("%/bridge-demo%",)
+_ORDER_STATUS_MAP = {
+    "1": "submitted",
+    "2": "partially_filled",
+    "3": "filled",
+    "5": "cancelled",
+    "6": "pending_cancel",
+    "8": "rejected",
+    "10": "pending_new",
+    "12": "expired",
+    "15": "pending_trigger",
+    "16": "triggered",
+}
 
 
 class SimulatorIntegrationService:
     def __init__(self) -> None:
         Base.metadata.create_all(bind=engine)
+        with SessionLocal() as session:
+            _purge_legacy_simulator_data(session)
+            _normalize_historical_order_statuses(session)
+            session.commit()
 
     def get_state(self) -> SimulatorStateResponse:
         with SessionLocal() as session:
             return _build_state(session)
 
-    def get_connection_logs(self, limit: int = 10) -> SimulatorConnectionLogListResponse:
+    def get_connection_logs(
+        self, limit: int = 10
+    ) -> SimulatorConnectionLogListResponse:
         with SessionLocal() as session:
             items = _list_connection_logs(session, limit)
             return SimulatorConnectionLogListResponse(
@@ -58,24 +80,26 @@ class SimulatorIntegrationService:
 
     def configure(self, payload: SimulatorConfigRequest) -> SimulatorActionResponse:
         with SessionLocal() as session:
-            config = _get_or_create_config(session, payload.provider)
-            if payload.enabled:
-                other_configs = (
-                    session.execute(
-                        select(BrokerSimulatorConfig).where(
-                            BrokerSimulatorConfig.provider != payload.provider
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                for other_config in other_configs:
-                    other_config.enabled = False
-            config.base_url = _resolve_simulator_base_url(
-                payload.provider, payload.base_url
+            _purge_legacy_simulator_data(session)
+            provider = _normalize_provider(payload.provider)
+            normalized_base_url = _normalize_simulator_base_url(payload.base_url)
+            normalized_account_id = payload.account_id.strip()
+            normalized_api_token = (
+                payload.api_token.strip() if payload.api_token else None
             )
-            config.account_id = payload.account_id.strip()
-            config.api_token = payload.api_token.strip() if payload.api_token else None
+
+            if payload.enabled:
+                if not normalized_base_url:
+                    raise ValueError("开启仿真交易接入前，请先填写服务器地址。")
+                if not normalized_account_id:
+                    raise ValueError("开启仿真交易接入前，请先填写账户 ID。")
+                if not normalized_api_token:
+                    raise ValueError("开启仿真交易接入前，请先填写 API Token。")
+
+            config = _get_or_create_config(session, provider)
+            config.base_url = normalized_base_url
+            config.account_id = normalized_account_id
+            config.api_token = normalized_api_token
             config.enabled = payload.enabled
             config.connection_status = None
             config.connection_error = None
@@ -85,40 +109,25 @@ class SimulatorIntegrationService:
                 config,
                 action="configure",
                 status="success",
-                message="外部模拟盘配置已保存。",
+                message=(
+                    "仿真交易接入已开启并保存配置。"
+                    if payload.enabled
+                    else "仿真交易接入已关闭。"
+                ),
             )
             session.commit()
             return SimulatorActionResponse(
-                message="外部模拟盘配置已保存。",
+                message=(
+                    "仿真交易接入已开启并保存配置。"
+                    if payload.enabled
+                    else "仿真交易接入已关闭。"
+                ),
                 state=_build_state(session),
             )
 
     def test_connection(self) -> SimulatorActionResponse:
-        with SessionLocal() as session:
-            config = _require_enabled_config(session)
-            adapter = _build_adapter(config)
-            payload = _run_simulator_action(
-                session=session,
-                config=config,
-                action_name="test_connection",
-                action_fn=adapter.test_connection,
-                fallback_message="外部模拟盘连接测试失败。",
-            )
-            config.connection_status = str(payload.get("status") or "ok")
-            config.connection_error = None
-            config.last_checked_at = _utcnow()
-            _record_connection_log(
-                session,
-                config,
-                action="test_connection",
-                status="success",
-                message="外部模拟盘连接测试成功。",
-            )
-            session.commit()
-            return SimulatorActionResponse(
-                message="外部模拟盘连接测试成功。",
-                state=_build_state(session),
-            )
+        # 兼容保留旧对外接口语义；内部已经统一收口为真实同步。
+        return self.sync_account()
 
     def sync_account(self) -> SimulatorActionResponse:
         with SessionLocal() as session:
@@ -128,7 +137,7 @@ class SimulatorIntegrationService:
                 session=session,
                 config=config,
                 action_name="sync_account",
-                action_fn=adapter.fetch_account,
+                action_fn=adapter.sync_account,
                 fallback_message="外部模拟盘账户同步失败。",
             )
             snapshot = BrokerSimulatorAccountSnapshot(
@@ -233,7 +242,9 @@ class SimulatorIntegrationService:
                 limit_price=_coerce_float(
                     payload.get("limit_price"), order_request["limit_price"]
                 ),
-                order_status=str(payload.get("order_status") or "submitted"),
+                order_status=_normalize_order_status(
+                    payload.get("order_status") or "submitted"
+                ),
                 filled_quantity=int(payload.get("filled_quantity") or 0),
                 avg_fill_price=_coerce_optional_float(payload.get("avg_fill_price")),
                 submitted_at=now,
@@ -293,6 +304,11 @@ class SimulatorIntegrationService:
     def get_event_order(self, event_id: int) -> SimulatorEventOrderResponse:
         with SessionLocal() as session:
             order = _get_latest_event_order(session, event_id)
+            config = _get_preferred_config(session)
+            if config is not None:
+                order = _refresh_order_from_adapter(session, config, order)
+                if session.dirty:
+                    session.commit()
             return SimulatorEventOrderResponse(
                 event_id=event_id, order=_to_order_response(order)
             )
@@ -302,22 +318,59 @@ class HttpSimulatorAdapter:
     def __init__(self, config: BrokerSimulatorConfig) -> None:
         self._config = config
 
-    def test_connection(self) -> dict:
-        return self._request_json("GET", "/health")
+    def sync_account(self) -> dict:
+        return self.fetch_account()
 
     def fetch_account(self) -> dict:
         query = parse.urlencode({"account_id": self._config.account_id})
         return self._request_json("GET", f"/account?{query}")
 
+    def fetch_session(self) -> dict | None:
+        query = parse.urlencode({"account_id": self._config.account_id})
+        try:
+            return self._request_json("GET", f"/session?{query}")
+        except ValueError as exc:
+            message = str(exc)
+            if "404" in message or "No active gmtrade session" in message:
+                return None
+            return {
+                "state": "error",
+                "last_error": message,
+                "last_synced_at": None,
+                "has_snapshot": None,
+            }
+
     def submit_order(self, payload: dict) -> dict:
         return self._request_json("POST", "/orders", payload)
+
+    def query_order(
+        self,
+        *,
+        provider_order_id: str | None = None,
+        symbol: str | None = None,
+    ) -> dict | None:
+        query_payload = {"account_id": self._config.account_id}
+        if provider_order_id:
+            query_payload["provider_order_id"] = provider_order_id
+        if symbol:
+            query_payload["symbol"] = symbol
+        query = parse.urlencode(query_payload)
+        try:
+            payload = self._request_json("GET", f"/orders/query?{query}")
+        except ValueError as exc:
+            message = str(exc)
+            if "404" in message or "No gmtrade order found" in message:
+                return None
+            raise
+        items = payload.get("items") if isinstance(payload, dict) else None
+        if not isinstance(items, list) or not items:
+            return None
+        return items[0] if isinstance(items[0], dict) else None
 
     def _request_json(
         self, method: str, path: str, payload: dict | None = None
     ) -> dict:
-        base_url = _resolve_simulator_base_url(
-            self._config.provider, self._config.base_url
-        )
+        base_url = _normalize_simulator_base_url(self._config.base_url)
         url = f"{base_url}{path}"
         headers = {"Accept": "application/json"}
         data = None
@@ -347,17 +400,15 @@ class GmTradeSimulatorAdapter:
     def __init__(self, config: BrokerSimulatorConfig) -> None:
         self._config = config
 
-    def test_connection(self) -> dict:
-        api = self._login()
-        cash = api["get_cash"](account_id=self._config.account_id)
-        return {"status": "ok", "cash": _as_plain_object(cash)}
+    def sync_account(self) -> dict:
+        return self.fetch_account()
 
     def fetch_account(self) -> dict:
         api = self._login()
-        cash = _as_plain_object(api["get_cash"](account_id=self._config.account_id))
+        cash = _as_plain_object(api["get_cash"](api["account"]))
         positions = [
             _as_plain_object(item)
-            for item in (api["get_position"](account_id=self._config.account_id) or [])
+            for item in (api["get_positions"](api["account"]) or [])
         ]
         market_value = _coerce_float(
             cash.get("market_value"),
@@ -398,7 +449,7 @@ class GmTradeSimulatorAdapter:
             if str(payload.get("order_side", "BUY")).upper() == "BUY"
             else api["PositionEffect_Close"],
             price=float(payload.get("limit_price") or 0),
-            account=self._config.account_id,
+            account=api["account"],
         )
         order = _as_plain_object(
             orders[0] if isinstance(orders, list) and orders else orders
@@ -424,6 +475,14 @@ class GmTradeSimulatorAdapter:
             "account": account,
         }
 
+    def query_order(
+        self,
+        *,
+        provider_order_id: str | None = None,
+        symbol: str | None = None,
+    ) -> dict | None:
+        return None
+
     def _login(self) -> dict:
         if not self._config.api_token:
             raise ValueError("掘金仿真需要先配置 API Token。")
@@ -436,16 +495,23 @@ class GmTradeSimulatorAdapter:
                 "或切换到通用 HTTP 模拟盘适配器。"
             ) from exc
 
+        get_positions = getattr(gm_api, "get_positions", None)
+        if get_positions is None:
+            get_positions = getattr(gm_api, "get_position", None)
+        if get_positions is None:
+            raise ValueError("当前 gmtrade SDK 缺少 get_positions/get_position 接口。")
+
         endpoint = _normalize_gm_endpoint(
-            _resolve_simulator_base_url(self._config.provider, self._config.base_url)
+            _normalize_simulator_base_url(self._config.base_url)
         )
         gm_api.set_token(self._config.api_token)
         gm_api.set_endpoint(endpoint)
         account = gm_api.account(account_id=self._config.account_id, account_alias="")
         gm_api.login(account)
         return {
+            "account": account,
             "get_cash": gm_api.get_cash,
-            "get_position": gm_api.get_position,
+            "get_positions": get_positions,
             "order_volume": gm_api.order_volume,
             "OrderSide_Buy": gm_api.OrderSide_Buy,
             "OrderSide_Sell": gm_api.OrderSide_Sell,
@@ -468,7 +534,7 @@ def _get_or_create_config(session, provider: str) -> BrokerSimulatorConfig:
             provider=provider,
             base_url="",
             account_id="",
-            enabled=True,
+            enabled=False,
         )
         session.add(config)
         session.flush()
@@ -476,18 +542,21 @@ def _get_or_create_config(session, provider: str) -> BrokerSimulatorConfig:
 
 
 def _require_enabled_config(session) -> BrokerSimulatorConfig:
+    _purge_legacy_simulator_data(session)
     config = session.execute(
         select(BrokerSimulatorConfig)
         .where(BrokerSimulatorConfig.enabled.is_(True))
         .order_by(desc(BrokerSimulatorConfig.id))
         .limit(1)
     ).scalar_one_or_none()
-    if config is None or not config.account_id:
-        raise ValueError("请先保存外部模拟盘配置。")
-    if not _resolve_simulator_base_url(config.provider, config.base_url):
-        raise ValueError("请先保存外部模拟盘配置。")
-    if not config.enabled:
-        raise ValueError("当前外部模拟盘配置已停用。")
+    if config is None or not config.enabled:
+        raise ValueError("仿真交易接入未开启。")
+    if not config.account_id:
+        raise ValueError("仿真交易接入未开启：缺少账户 ID。")
+    if not _normalize_simulator_base_url(config.base_url):
+        raise ValueError("仿真交易接入未开启：缺少服务器地址。")
+    if not config.api_token:
+        raise ValueError("仿真交易接入未开启：缺少 API Token。")
     return config
 
 
@@ -500,7 +569,7 @@ def _get_preferred_config(session) -> BrokerSimulatorConfig | None:
 
 
 def _build_adapter(config: BrokerSimulatorConfig):
-    if config.provider == "gmtrade_simulator":
+    if config.provider == _SIMULATOR_PROVIDER:
         if _should_use_http_bridge_for_gmtrade(config):
             return HttpSimulatorAdapter(config)
         return GmTradeSimulatorAdapter(config)
@@ -508,7 +577,7 @@ def _build_adapter(config: BrokerSimulatorConfig):
 
 
 def _should_use_http_bridge_for_gmtrade(config: BrokerSimulatorConfig) -> bool:
-    base_url = _resolve_simulator_base_url(config.provider, config.base_url)
+    base_url = _normalize_simulator_base_url(config.base_url)
     if not _is_http_base_url(base_url):
         return False
     return not _is_gmtrade_available()
@@ -528,8 +597,10 @@ def _is_gmtrade_available() -> bool:
 
 
 def _build_state(session) -> SimulatorStateResponse:
+    _purge_legacy_simulator_data(session)
     config = _get_preferred_config(session)
     account = None
+    bridge_session = None
     if config is not None:
         account = session.execute(
             select(BrokerSimulatorAccountSnapshot)
@@ -543,8 +614,18 @@ def _build_state(session) -> SimulatorStateResponse:
             )
             .limit(1)
         ).scalar_one_or_none()
+        if config.enabled and _should_use_http_bridge_for_gmtrade(config):
+            try:
+                bridge_session = HttpSimulatorAdapter(config).fetch_session()
+            except Exception:
+                bridge_session = {
+                    "state": "error",
+                    "last_error": "bridge session 状态读取失败。",
+                    "last_synced_at": None,
+                    "has_snapshot": None,
+                }
     return SimulatorStateResponse(
-        config=_to_config_response(config),
+        config=_to_config_response(config, bridge_session=bridge_session),
         account=_to_account_response(account),
     )
 
@@ -560,6 +641,100 @@ def _get_latest_event_order(session, event_id: int) -> BrokerSimulatorOrder | No
     ).scalar_one_or_none()
 
 
+def _can_refresh_order_status(order: BrokerSimulatorOrder | None) -> bool:
+    if order is None:
+        return False
+    status = _normalize_order_status(order.order_status)
+    return status in {
+        "submitted",
+        "pending_new",
+        "partially_filled",
+        "pending_cancel",
+        "pending_trigger",
+        "triggered",
+    }
+
+
+def _refresh_order_from_adapter(
+    session,
+    config: BrokerSimulatorConfig,
+    order: BrokerSimulatorOrder | None,
+) -> BrokerSimulatorOrder | None:
+    if not config.enabled or not _should_use_http_bridge_for_gmtrade(config):
+        return order
+    if not _can_refresh_order_status(order):
+        return order
+    if not order or not order.provider_order_id:
+        return order
+
+    adapter = HttpSimulatorAdapter(config)
+    try:
+        payload = adapter.query_order(
+            provider_order_id=order.provider_order_id,
+            symbol=order.symbol,
+        )
+    except Exception:
+        return order
+    if not isinstance(payload, dict):
+        raw_response = dict(order.raw_response or {})
+        quote_validation_status = _coerce_optional_str(
+            raw_response.get("quote_validation_status")
+        )
+        if (
+            quote_validation_status == "warning_only"
+            and not _normalize_order_status(order.order_status) == "rejected"
+        ):
+            fallback_note = (
+                "当前委托提交时未完成合法价校验；外部交易端当前也未返回可追溯的委托记录，"
+                "请以本地已落库结果为准。"
+            )
+            if order.note != fallback_note:
+                order.note = fallback_note[:255]
+                order.updated_at = _utcnow()
+        return order
+
+    next_status = _normalize_order_status(
+        payload.get("order_status") or order.order_status
+    )
+    next_filled_quantity = int(
+        payload.get("filled_quantity")
+        or payload.get("filled_volume")
+        or order.filled_quantity
+        or 0
+    )
+    next_avg_fill_price = _coerce_optional_float(
+        payload.get("avg_fill_price") or payload.get("filled_vwap")
+    )
+    next_limit_price = _coerce_optional_float(payload.get("limit_price"))
+    next_note = _coerce_optional_str(
+        payload.get("note") or payload.get("ord_rej_reason_detail") or order.note
+    )
+
+    changed = False
+    if order.order_status != next_status:
+        order.order_status = next_status
+        changed = True
+    if order.filled_quantity != next_filled_quantity:
+        order.filled_quantity = next_filled_quantity
+        changed = True
+    if next_avg_fill_price is not None and order.avg_fill_price != next_avg_fill_price:
+        order.avg_fill_price = next_avg_fill_price
+        changed = True
+    if next_limit_price is not None and order.limit_price != next_limit_price:
+        order.limit_price = next_limit_price
+        changed = True
+    if next_note and order.note != next_note:
+        order.note = next_note[:255]
+        changed = True
+
+    if changed:
+        raw_response = dict(order.raw_response or {})
+        raw_response["status_query"] = payload
+        order.raw_response = raw_response
+        order.updated_at = _utcnow()
+    return order
+
+
 def _list_connection_logs(session, limit: int) -> list[BrokerSimulatorConnectionLog]:
     normalized_limit = _normalize_limit(limit)
     config = _get_preferred_config(session)
@@ -567,7 +742,9 @@ def _list_connection_logs(session, limit: int) -> list[BrokerSimulatorConnection
     if config is not None:
         query = query.where(BrokerSimulatorConnectionLog.provider == config.provider)
         if config.account_id:
-            query = query.where(BrokerSimulatorConnectionLog.account_id == config.account_id)
+            query = query.where(
+                BrokerSimulatorConnectionLog.account_id == config.account_id
+            )
     return (
         session.execute(
             query.order_by(
@@ -588,7 +765,7 @@ def _list_order_history(session, limit: int) -> list[BrokerSimulatorOrder]:
         query = query.where(BrokerSimulatorOrder.provider == config.provider)
         if config.account_id:
             query = query.where(BrokerSimulatorOrder.account_id == config.account_id)
-    return (
+    items = (
         session.execute(
             query.order_by(
                 desc(BrokerSimulatorOrder.submitted_at),
@@ -598,14 +775,24 @@ def _list_order_history(session, limit: int) -> list[BrokerSimulatorOrder]:
         .scalars()
         .all()
     )
+    if config is None:
+        return items
+    refreshed_items = []
+    for item in items:
+        refreshed = _refresh_order_from_adapter(session, config, item)
+        refreshed_items.append(refreshed)
+    if session.dirty:
+        session.commit()
+    return refreshed_items
 
 
 def _to_config_response(
     config: BrokerSimulatorConfig | None,
+    bridge_session: dict | None = None,
 ) -> SimulatorConfigResponse | None:
     if config is None:
         return None
-    base_url = _resolve_simulator_base_url(config.provider, config.base_url)
+    base_url = _normalize_simulator_base_url(config.base_url)
     token_mask = None
     if config.api_token:
         token_mask = (
@@ -620,6 +807,22 @@ def _to_config_response(
         connection_status=config.connection_status,
         connection_error=config.connection_error,
         last_checked_at=_format_dt(config.last_checked_at),
+        bridge_session_state=_coerce_optional_str(
+            bridge_session.get("state") if bridge_session else None
+        ),
+        bridge_session_error=_coerce_optional_str(
+            bridge_session.get("last_error") if bridge_session else None
+        ),
+        bridge_session_last_synced_at=_format_dt(
+            _parse_bridge_datetime(
+                bridge_session.get("last_synced_at") if bridge_session else None
+            )
+        ),
+        bridge_session_has_snapshot=(
+            bool(bridge_session.get("has_snapshot"))
+            if bridge_session and bridge_session.get("has_snapshot") is not None
+            else None
+        ),
     )
 
 
@@ -647,6 +850,7 @@ def _to_order_response(
 ) -> SimulatorOrderSnapshotResponse | None:
     if order is None:
         return None
+    raw_response = dict(order.raw_response or {})
     return SimulatorOrderSnapshotResponse(
         event_id=order.event_id,
         symbol=order.symbol,
@@ -656,13 +860,17 @@ def _to_order_response(
         order_type=order.order_type,
         requested_quantity=order.requested_quantity,
         limit_price=order.limit_price,
-        order_status=order.order_status,
+        order_status=_normalize_order_status(order.order_status),
         provider_order_id=order.provider_order_id,
         filled_quantity=order.filled_quantity,
         avg_fill_price=order.avg_fill_price,
         submitted_at=_format_dt(order.submitted_at) or "",
         updated_at=_format_dt(order.updated_at),
         note=order.note,
+        quote_validation_status=_coerce_optional_str(
+            raw_response.get("quote_validation_status")
+        ),
+        quote_warning=_coerce_optional_str(raw_response.get("quote_warning")),
     )
 
 
@@ -699,13 +907,87 @@ def _coerce_optional_str(value) -> str | None:
     return text or None
 
 
-def _resolve_simulator_base_url(provider: str, value: str | None) -> str:
-    base_url = str(value or "").strip().rstrip("/")
-    if base_url:
-        return base_url
-    if provider == "gmtrade_simulator":
-        return _GMTRADE_DEFAULT_BASE_URL
-    return ""
+def _normalize_order_status(value) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return "submitted"
+
+    normalized = text.lower().replace("-", "_").replace(" ", "_")
+    if normalized in _ORDER_STATUS_MAP.values():
+        return normalized
+    return _ORDER_STATUS_MAP.get(normalized, text)
+
+
+def _normalize_historical_order_statuses(session) -> None:
+    orders = session.execute(select(BrokerSimulatorOrder)).scalars().all()
+    for order in orders:
+        normalized = _normalize_order_status(order.order_status)
+        if order.order_status != normalized:
+            order.order_status = normalized
+
+
+def _normalize_provider(_: str | None) -> str:
+    return _SIMULATOR_PROVIDER
+
+
+def _normalize_simulator_base_url(value: str | None) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+def _purge_legacy_simulator_data(session) -> None:
+    legacy_config_filters = [
+        BrokerSimulatorConfig.account_id.in_(_LEGACY_SIMULATOR_ACCOUNT_IDS),
+        *[
+            BrokerSimulatorConfig.base_url.ilike(pattern)
+            for pattern in _LEGACY_SIMULATOR_BASE_URL_PATTERNS
+        ],
+    ]
+
+    legacy_configs = (
+        session.execute(
+            select(BrokerSimulatorConfig).where(or_(*legacy_config_filters))
+        )
+        .scalars()
+        .all()
+    )
+
+    if not legacy_configs:
+        return
+
+    legacy_accounts = {
+        config.account_id
+        for config in legacy_configs
+        if config.account_id and config.account_id.strip()
+    }
+    legacy_providers = {config.provider for config in legacy_configs if config.provider}
+    legacy_accounts.update(_LEGACY_SIMULATOR_ACCOUNT_IDS)
+
+    session.execute(
+        delete(BrokerSimulatorConnectionLog).where(
+            or_(
+                BrokerSimulatorConnectionLog.account_id.in_(legacy_accounts),
+                BrokerSimulatorConnectionLog.provider.in_(legacy_providers),
+            )
+        )
+    )
+    session.execute(
+        delete(BrokerSimulatorAccountSnapshot).where(
+            or_(
+                BrokerSimulatorAccountSnapshot.account_id.in_(legacy_accounts),
+                BrokerSimulatorAccountSnapshot.provider.in_(legacy_providers),
+            )
+        )
+    )
+    session.execute(
+        delete(BrokerSimulatorOrder).where(
+            or_(
+                BrokerSimulatorOrder.account_id.in_(legacy_accounts),
+                BrokerSimulatorOrder.provider.in_(legacy_providers),
+            )
+        )
+    )
+    for config in legacy_configs:
+        session.delete(config)
 
 
 def _normalize_limit(value: int, default: int = 10, max_limit: int = 50) -> int:
@@ -771,17 +1053,45 @@ def _run_simulator_action(
         raise ValueError(message) from exc
 
 
+def _to_json_safe(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return _to_json_safe(value.value)
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        return {str(key): _to_json_safe(val) for key, val in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_to_json_safe(item) for item in value]
+    if hasattr(value, "ListFields") and hasattr(value, "DESCRIPTOR"):
+        fields = {}
+        for descriptor, field_value in value.ListFields():
+            fields[str(descriptor.name)] = _to_json_safe(field_value)
+        return fields
+    if hasattr(value, "__dict__"):
+        return {
+            str(key): _to_json_safe(val)
+            for key, val in vars(value).items()
+            if not key.startswith("_") and not callable(val)
+        }
+    return str(value)
+
+
 def _as_plain_object(value):
     if value is None:
         return {}
     if isinstance(value, dict):
-        return value
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
+    if hasattr(value, "ListFields") and hasattr(value, "DESCRIPTOR"):
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
     if hasattr(value, "__dict__"):
-        return {
-            key: val
-            for key, val in vars(value).items()
-            if not key.startswith("_") and not callable(val)
-        }
+        normalized = _to_json_safe(value)
+        return normalized if isinstance(normalized, dict) else {}
     return {}
 
 
@@ -812,3 +1122,17 @@ def _format_dt(value: datetime | None) -> str | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_bridge_datetime(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None

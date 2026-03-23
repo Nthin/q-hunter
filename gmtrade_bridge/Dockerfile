@@ -5,7 +5,8 @@ WORKDIR /app
 # Copy requirements first for caching
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-RUN pip install --no-cache-dir gmtrade || pip install --no-cache-dir gm
+RUN pip install --no-cache-dir gmtrade
+RUN pip install --no-cache-dir gm
 
 # Copy application code
 COPY . .

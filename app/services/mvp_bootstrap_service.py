@@ -52,7 +52,7 @@ class MvpBootstrapService:
     def bootstrap(self) -> BootstrapResponse:
         Base.metadata.create_all(bind=engine)
         ensure_runtime_schema()
-        windows = _build_demo_windows()
+        windows = _build_bootstrap_windows()
         candidates = generate_event_candidates(windows)
         _mark_weak_label_hits(candidates)
         paper_trading_service = PaperTradingService()
@@ -90,7 +90,7 @@ class MvpBootstrapService:
         )
 
 
-def _build_demo_windows() -> list[NormalizedWindow]:
+def _build_bootstrap_windows() -> list[NormalizedWindow]:
     start_dt = datetime(2026, 3, 20, 9, 30, tzinfo=_SHANGHAI_TZ)
     start_ts_ms = int(start_dt.astimezone(timezone.utc).timestamp() * 1000)
     window_ms = 120_000
