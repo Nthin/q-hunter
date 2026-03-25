@@ -659,36 +659,48 @@ def _merge_historical_strategy_metadata(plan, trade: PaperTrade):
     )
 
 
-def build_strategy_plan_from_trade(trade: PaperTrade | None):
+def _require_non_empty_str(value: str | None) -> str | None:
+    if not isinstance(value, str) or value == "":
+        return None
+    return value
+
+
+def build_strategy_plan_from_trade(trade: PaperTrade | None) -> StrategyPlan | None:
     if trade is None:
         return None
 
-    operation_profile = trade.operation_profile
-    if not isinstance(operation_profile, str) or operation_profile == "":
+    symbol = _require_non_empty_str(trade.symbol)
+    if symbol is None:
         return None
 
-    strategy_family = trade.strategy_family
-    if not isinstance(strategy_family, str) or strategy_family == "":
+    operation_profile = _require_non_empty_str(trade.operation_profile)
+    if operation_profile is None:
         return None
 
-    strategy_template = trade.strategy_template or trade.strategy_name
-    if not isinstance(strategy_template, str) or strategy_template == "":
+    strategy_family = _require_non_empty_str(trade.strategy_family)
+    if strategy_family is None:
         return None
 
-    strategy_name = trade.strategy_name
-    if not isinstance(strategy_name, str) or strategy_name == "":
+    strategy_template = _require_non_empty_str(trade.strategy_template)
+    if strategy_template is None:
+        strategy_template = _require_non_empty_str(trade.strategy_name)
+    if strategy_template is None:
         return None
 
-    action = trade.strategy_action
-    if not isinstance(action, str) or action == "":
+    strategy_name = _require_non_empty_str(trade.strategy_name)
+    if strategy_name is None:
         return None
 
-    policy_hint = trade.policy_hint
-    if not isinstance(policy_hint, str) or policy_hint == "":
+    action = _require_non_empty_str(trade.strategy_action)
+    if action is None:
         return None
 
-    rationale = trade.strategy_rationale
-    if not isinstance(rationale, str) or rationale == "":
+    policy_hint = _require_non_empty_str(trade.policy_hint)
+    if policy_hint is None:
+        return None
+
+    rationale = _require_non_empty_str(trade.strategy_rationale)
+    if rationale is None:
         return None
 
     target_position_pct = trade.target_position_pct
@@ -713,7 +725,7 @@ def build_strategy_plan_from_trade(trade: PaperTrade | None):
 
     return StrategyService().build_plan_from_snapshot(
         event_id=trade.event_id,
-        symbol=trade.symbol,
+        symbol=symbol,
         operation_profile=operation_profile,
         strategy_family=strategy_family,
         strategy_template=strategy_template,
