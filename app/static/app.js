@@ -1,17 +1,43 @@
+const MAIN_PAGES = ["overview", "orchestration", "settings"];
+const SECONDARY_PAGES = ["manual-review", "execution-monitor"];
+
 const state = {
-  currentPage: "workbench",
+  route: {
+    mainPage: "overview",
+    secondaryPage: null,
+    lastMainPage: "overview",
+  },
+  currentPage: "overview",
+  drawer: {
+    active: null,
+    context: null,
+  },
   selectedEventId: null,
+  selectedEventContext: null,
+  selectedOrchestrationRunDetail: null,
+  selectedManualReviewTask: null,
   events: [],
+  manualReviewTasks: [],
+  manualReviewDrawerTaskId: null,
+  manualReviewActionSubmitting: false,
+  manualReviewDetailRequestToken: 0,
+  executionMonitorRecords: [],
+  selectedExecutionMonitorRecordKey: null,
+  executionMonitorRequestToken: 0,
+  executionMonitorDetailRequestToken: 0,
   eventsRequestToken: 0,
   detailRequestToken: 0,
   simulatorState: null,
   selectedSimulatorOrder: null,
   simulatorConnectionLogs: [],
+  selectedSimulatorConnectionLogIndex: null,
+  selectedSimulatorConnectionLogKey: null,
   simulatorOrderHistory: [],
   simulatorBaseUrlTouched: false,
   simulatorConfigDirty: false,
   systemHealthy: null,
   lastRefreshAt: null,
+  pageLoadToken: 0,
 };
 
 const DEFAULT_SIMULATOR_BASE_URL = "http://47.103.113.160:44000";
@@ -19,120 +45,278 @@ const DEFAULT_PROVIDER_LABEL = "仿真交易接入";
 const DEFAULT_FALLBACK_NOTE =
   "仿真交易接入默认关闭；开启前必须填写服务器地址、账户 ID 与 API Token。";
 
-const elements = {
-  pageTabs: Array.from(document.querySelectorAll("[data-page-target]")),
-  pageWorkbench: document.getElementById("page-workbench"),
-  pageSettings: document.getElementById("page-settings"),
-  simulatorOpenSettings: document.getElementById("simulator-open-settings"),
-  eventsPanel: document.querySelector(".events-panel"),
-  detailPanel: document.querySelector(".detail-panel"),
-  healthDot: document.getElementById("health-dot"),
-  healthText: document.getElementById("health-text"),
-  totalEvents: document.getElementById("total-events"),
-  highSeverityEvents: document.getElementById("high-severity-events"),
-  coveredSymbols: document.getElementById("covered-symbols"),
-  avgHoldingMinutes: document.getElementById("avg-holding-minutes"),
-  endingTotalEquity: document.getElementById("ending-total-equity"),
-  endingSnapshotAsof: document.getElementById("ending-snapshot-asof"),
-  portfolioReturnRate: document.getElementById("portfolio-return-rate"),
-  dominantStrategyTemplate: document.getElementById("dominant-strategy-template"),
-  dominantTemplateMeta: document.getElementById("dominant-template-meta"),
-  strategyHintTitle: document.getElementById("strategy-hint-title"),
-  strategyHintBody: document.getElementById("strategy-hint-body"),
-  workbenchSimulatorKpiStatus: document.getElementById("workbench-simulator-kpi-status"),
-  workbenchSimulatorKpiEquity: document.getElementById("workbench-simulator-kpi-equity"),
-  workbenchSimulatorKpiMeta: document.getElementById("workbench-simulator-kpi-meta"),
-  workbenchSimulatorRouteLine: document.getElementById("workbench-simulator-route-line"),
-  eventsTableBody: document.getElementById("events-table-body"),
-  bootstrapButton: document.getElementById("bootstrap-button"),
-  backfillButton: document.getElementById("backfill-button"),
-  refreshButton: document.getElementById("refresh-button"),
-  actionStatus: document.getElementById("action-status"),
-  filterForm: document.getElementById("filter-form"),
-  simulatorConfigForm: document.getElementById("simulator-config-form"),
-  simulatorEnabled: document.getElementById("simulator-enabled"),
-  simulatorBaseUrl: document.getElementById("simulator-base-url"),
-  simulatorAccountId: document.getElementById("simulator-account-id"),
-  simulatorApiToken: document.getElementById("simulator-api-token"),
-  simulatorSaveButton: document.getElementById("simulator-save-button"),
-  simulatorSyncButton: document.getElementById("simulator-sync-button"),
-  simulatorSubmitButton: document.getElementById("simulator-submit-button"),
-  simulatorConnectionStatus: document.getElementById("simulator-connection-status"),
-  simulatorConnectionDetail: document.getElementById("simulator-connection-detail"),
-  simulatorTotalEquity: document.getElementById("simulator-total-equity"),
-  simulatorAvailableCash: document.getElementById("simulator-available-cash"),
-  simulatorOrderStatus: document.getElementById("simulator-order-status"),
-  simulatorOrderDetail: document.getElementById("simulator-order-detail"),
-  simulatorStatusMessage: document.getElementById("simulator-status-message"),
-  settingsConnectionStatus: document.getElementById("settings-connection-status"),
-  settingsConnectionDetail: document.getElementById("settings-connection-detail"),
-  settingsProviderLabel: document.getElementById("settings-provider-label"),
-  settingsActiveRoute: document.getElementById("settings-active-route"),
-  settingsAccountIdText: document.getElementById("settings-account-id-text"),
-  settingsLastChecked: document.getElementById("settings-last-checked"),
-  settingsBridgeSessionState: document.getElementById("settings-bridge-session-state"),
-  settingsBridgeSessionSnapshot: document.getElementById("settings-bridge-session-snapshot"),
-  settingsBridgeSessionLastSynced: document.getElementById("settings-bridge-session-last-synced"),
-  settingsConnectionError: document.getElementById("settings-connection-error"),
-  settingsFallbackNote: document.getElementById("settings-fallback-note"),
-  settingsConnectionLogsBody: document.getElementById("settings-connection-logs-body"),
-  settingsTotalEquity: document.getElementById("settings-total-equity"),
-  settingsAvailableCash: document.getElementById("settings-available-cash"),
-  settingsMarketValue: document.getElementById("settings-market-value"),
-  settingsPositionCount: document.getElementById("settings-position-count"),
-  settingsLastSync: document.getElementById("settings-last-sync"),
-  settingsAccountNote: document.getElementById("settings-account-note"),
-  settingsOrderStatus: document.getElementById("settings-order-status"),
-  settingsOrderDetail: document.getElementById("settings-order-detail"),
-  settingsOrderFill: document.getElementById("settings-order-fill"),
-  settingsOrderSubmitted: document.getElementById("settings-order-submitted"),
-  settingsOrderNote: document.getElementById("settings-order-note"),
-  settingsOrderHistoryBody: document.getElementById("settings-order-history-body"),
-  detailEmpty: document.getElementById("detail-empty"),
-  detailContent: document.getElementById("detail-content"),
-  detailEventType: document.getElementById("detail-event-type"),
-  detailSymbol: document.getElementById("detail-symbol"),
-  detailReasoning: document.getElementById("detail-reasoning"),
-  detailStartTime: document.getElementById("detail-start-time"),
-  detailSector: document.getElementById("detail-sector"),
-  detailSeverityLabel: document.getElementById("detail-severity-label"),
-  detailPolicy: document.getElementById("detail-policy"),
-  detailBaselineScore: document.getElementById("detail-baseline-score"),
-  detailBaselineStatus: document.getElementById("detail-baseline-status"),
-  detailLobScore: document.getElementById("detail-lob-score"),
-  detailLobStatus: document.getElementById("detail-lob-status"),
-  detailRiskScore: document.getElementById("detail-risk-score"),
-  detailWeakLabel: document.getElementById("detail-weak-label"),
-  detailDataQuality: document.getElementById("detail-data-quality"),
-  detailOperationProfile: document.getElementById("detail-operation-profile"),
-  detailStrategyFamily: document.getElementById("detail-strategy-family"),
-  detailStrategyTemplate: document.getElementById("detail-strategy-template"),
-  detailPolicyContext: document.getElementById("detail-policy-context"),
-  detailStrategyAction: document.getElementById("detail-strategy-action"),
-  detailStrategyName: document.getElementById("detail-strategy-name"),
-  detailTargetPosition: document.getElementById("detail-target-position"),
-  detailStrategyWindow: document.getElementById("detail-strategy-window"),
-  detailExpectedEdge: document.getElementById("detail-expected-edge"),
-  detailStrategyConfidence: document.getElementById("detail-strategy-confidence"),
-  detailStrategyRationale: document.getElementById("detail-strategy-rationale"),
-  detailTradeStatus: document.getElementById("detail-trade-status"),
-  detailTradeWindow: document.getElementById("detail-trade-window"),
-  detailNetPnl: document.getElementById("detail-net-pnl"),
-  detailReturnBps: document.getElementById("detail-return-bps"),
-  detailDrawdownBps: document.getElementById("detail-drawdown-bps"),
-  detailTradeNote: document.getElementById("detail-trade-note"),
-  detailReplaySummary: document.getElementById("detail-replay-summary"),
-  detailReplayPath: document.getElementById("detail-replay-path"),
-  detailAccountAction: document.getElementById("detail-account-action"),
-  detailExecutedQuantity: document.getElementById("detail-executed-quantity"),
-  detailPositionQty: document.getElementById("detail-position-qty"),
-  detailOpenPositions: document.getElementById("detail-open-positions"),
-  detailTotalEquity: document.getElementById("detail-total-equity"),
-  detailCashAfter: document.getElementById("detail-cash-after"),
-  detailAccountAsof: document.getElementById("detail-account-asof"),
-  detailAccountNote: document.getElementById("detail-account-note"),
-  detailTopFeatures: document.getElementById("detail-top-features"),
+const elementGroups = {
+  navigation: {
+    pageTabs: Array.from(document.querySelectorAll(".topbar-nav .nav-tab[data-page-target]")),
+    pageViews: Array.from(document.querySelectorAll("[data-page-name]")),
+  },
+  pages: {
+    pageOverview: document.getElementById("page-overview"),
+    pageOrchestration: document.getElementById("page-orchestration"),
+    pageSettings: document.getElementById("page-settings"),
+    pageManualReview: document.getElementById("page-manual-review"),
+    pageExecutionMonitor: document.getElementById("page-execution-monitor"),
+  },
+  drawers: {
+    manualReviewDrawer: document.getElementById("manual-review-drawer"),
+    executionMonitorDrawer: document.getElementById("execution-monitor-drawer"),
+    settingsLogDrawer: document.getElementById("settings-log-drawer"),
+  },
+  sharedStatus: {
+    healthDot: document.getElementById("health-dot"),
+    healthText: document.getElementById("health-text"),
+    simulatorOpenSettings: document.getElementById("simulator-open-settings"),
+  },
+  overview: {
+    totalEvents: document.getElementById("total-events"),
+    highSeverityEvents: document.getElementById("high-severity-events"),
+    coveredSymbols: document.getElementById("covered-symbols"),
+    avgHoldingMinutes: document.getElementById("avg-holding-minutes"),
+    endingTotalEquity: document.getElementById("ending-total-equity"),
+    endingSnapshotAsof: document.getElementById("ending-snapshot-asof"),
+    portfolioReturnRate: document.getElementById("portfolio-return-rate"),
+    overviewSimulatorKpiStatus: document.getElementById("overview-simulator-kpi-status"),
+    overviewSimulatorKpiEquity: document.getElementById("overview-simulator-kpi-equity"),
+    overviewSimulatorKpiMeta: document.getElementById("overview-simulator-kpi-meta"),
+    overviewRecentRunsList: document.getElementById("overview-recent-runs-list"),
+    overviewRecentEventsList: document.getElementById("overview-recent-events-list"),
+    overviewRiskQueueList: document.getElementById("overview-risk-queue-list"),
+    overviewReviewPendingCount: document.getElementById("overview-review-pending-count"),
+    overviewReviewPriority: document.getElementById("overview-review-priority"),
+    overviewReviewStatus: document.getElementById("overview-review-status"),
+  },
+  orchestrationContext: {
+    orchestrationContextCard: document.getElementById("orchestration-context-card"),
+    orchestrationDetailContent: document.getElementById("detail-content"),
+    orchestrationSimulatorRouteLine: document.getElementById("orchestration-simulator-route-line"),
+    orchestrationBasicList: document.getElementById("orchestration-basic-list"),
+    orchestrationParamsList: document.getElementById("orchestration-params-list"),
+    orchestrationRangeList: document.getElementById("orchestration-range-list"),
+    orchestrationWorkflowList: document.getElementById("orchestration-workflow-list"),
+    orchestrationValidationList: document.getElementById("orchestration-validation-list"),
+    orchestrationHistoryList: document.getElementById("orchestration-history-list"),
+    orchestrationReviewStatusBadge: document.getElementById("orchestration-review-status-badge"),
+    orchestrationReviewStatusText: document.getElementById("orchestration-review-status-text"),
+    orchestrationContextSummary: document.getElementById("orchestration-context-summary"),
+    orchestrationContextMeta: document.getElementById("orchestration-context-meta"),
+    orchestrationSaveButton: document.getElementById("orchestration-save-button"),
+    orchestrationSaveRunButton: document.getElementById("orchestration-save-run-button"),
+    eventsTableBody: document.getElementById("events-table-body"),
+    filterForm: document.getElementById("filter-form"),
+    refreshButton: document.getElementById("refresh-button"),
+    detailEmpty: document.getElementById("detail-empty"),
+    detailContent: document.getElementById("detail-content"),
+    detailEventType: document.getElementById("detail-event-type"),
+    detailSymbol: document.getElementById("detail-symbol"),
+    detailReasoning: document.getElementById("detail-reasoning"),
+    detailStartTime: document.getElementById("detail-start-time"),
+    detailSector: document.getElementById("detail-sector"),
+    detailSeverityLabel: document.getElementById("detail-severity-label"),
+    detailPolicy: document.getElementById("detail-policy"),
+    detailBaselineScore: document.getElementById("detail-baseline-score"),
+    detailBaselineStatus: document.getElementById("detail-baseline-status"),
+    detailLobScore: document.getElementById("detail-lob-score"),
+    detailLobStatus: document.getElementById("detail-lob-status"),
+    detailRiskScore: document.getElementById("detail-risk-score"),
+    detailWeakLabel: document.getElementById("detail-weak-label"),
+    detailDataQuality: document.getElementById("detail-data-quality"),
+    detailOperationProfile: document.getElementById("detail-operation-profile"),
+    detailStrategyFamily: document.getElementById("detail-strategy-family"),
+    detailStrategyTemplate: document.getElementById("detail-strategy-template"),
+    detailPolicyContext: document.getElementById("detail-policy-context"),
+    detailStrategyAction: document.getElementById("detail-strategy-action"),
+    detailStrategyName: document.getElementById("detail-strategy-name"),
+    detailTargetPosition: document.getElementById("detail-target-position"),
+    detailStrategyWindow: document.getElementById("detail-strategy-window"),
+    detailExpectedEdge: document.getElementById("detail-expected-edge"),
+    detailStrategyConfidence: document.getElementById("detail-strategy-confidence"),
+    detailStrategyRationale: document.getElementById("detail-strategy-rationale"),
+    detailTradeStatus: document.getElementById("detail-trade-status"),
+    detailTradeWindow: document.getElementById("detail-trade-window"),
+    detailNetPnl: document.getElementById("detail-net-pnl"),
+    detailReturnBps: document.getElementById("detail-return-bps"),
+    detailDrawdownBps: document.getElementById("detail-drawdown-bps"),
+    detailTradeNote: document.getElementById("detail-trade-note"),
+    detailReplaySummary: document.getElementById("detail-replay-summary"),
+    detailReplayPath: document.getElementById("detail-replay-path"),
+    detailAccountAction: document.getElementById("detail-account-action"),
+    detailExecutedQuantity: document.getElementById("detail-executed-quantity"),
+    detailPositionQty: document.getElementById("detail-position-qty"),
+    detailOpenPositions: document.getElementById("detail-open-positions"),
+    detailTotalEquity: document.getElementById("detail-total-equity"),
+    detailCashAfter: document.getElementById("detail-cash-after"),
+    detailAccountAsof: document.getElementById("detail-account-asof"),
+    detailAccountNote: document.getElementById("detail-account-note"),
+    detailTopFeatures: document.getElementById("detail-top-features"),
+  },
+  settingsAndSimulator: {
+    simulatorConfigForm:
+      document.getElementById("settings-simulator-config-form") ||
+      document.getElementById("simulator-config-form"),
+    simulatorEnabled:
+      document.getElementById("settings-simulator-enabled") ||
+      document.getElementById("simulator-enabled"),
+    simulatorBaseUrl:
+      document.getElementById("settings-simulator-base-url") ||
+      document.getElementById("simulator-base-url"),
+    simulatorAccountId:
+      document.getElementById("settings-simulator-account-id") ||
+      document.getElementById("simulator-account-id"),
+    simulatorApiToken:
+      document.getElementById("settings-simulator-api-token") ||
+      document.getElementById("simulator-api-token"),
+    simulatorSaveButton:
+      document.getElementById("settings-simulator-save-button") ||
+      document.getElementById("simulator-save-button"),
+    simulatorSyncButton:
+      document.getElementById("settings-simulator-sync-button") ||
+      document.getElementById("simulator-sync-button"),
+    simulatorSubmitButton: document.getElementById("simulator-submit-button"),
+    simulatorConnectionStatus: document.getElementById("simulator-connection-status"),
+    simulatorConnectionDetail: document.getElementById("simulator-connection-detail"),
+    simulatorTotalEquity: document.getElementById("simulator-total-equity"),
+    simulatorAvailableCash: document.getElementById("simulator-available-cash"),
+    simulatorOrderStatus: document.getElementById("simulator-order-status"),
+    simulatorOrderDetail: document.getElementById("simulator-order-detail"),
+    simulatorStatusMessage: document.getElementById("simulator-status-message"),
+    settingsConnectionStatus:
+      document.getElementById("settings-v2-connection-status") ||
+      document.getElementById("settings-connection-status"),
+    settingsConnectionDetail:
+      document.getElementById("settings-v2-connection-detail") ||
+      document.getElementById("settings-connection-detail"),
+    settingsProviderLabel:
+      document.getElementById("settings-v2-provider-label") ||
+      document.getElementById("settings-provider-label"),
+    settingsActiveRoute:
+      document.getElementById("settings-v2-active-route") ||
+      document.getElementById("settings-active-route"),
+    settingsAccountIdText:
+      document.getElementById("settings-v2-account-id-text") ||
+      document.getElementById("settings-account-id-text"),
+    settingsLastChecked:
+      document.getElementById("settings-v2-last-checked") ||
+      document.getElementById("settings-last-checked"),
+    settingsBridgeSessionState:
+      document.getElementById("settings-v2-bridge-session-state") ||
+      document.getElementById("settings-bridge-session-state"),
+    settingsBridgeSessionSnapshot:
+      document.getElementById("settings-v2-bridge-session-snapshot") ||
+      document.getElementById("settings-bridge-session-snapshot"),
+    settingsBridgeSessionLastSynced:
+      document.getElementById("settings-v2-bridge-session-last-synced") ||
+      document.getElementById("settings-bridge-session-last-synced"),
+    settingsConnectionError:
+      document.getElementById("settings-v2-connection-error") ||
+      document.getElementById("settings-connection-error"),
+    settingsFallbackNote:
+      document.getElementById("settings-v2-fallback-note") ||
+      document.getElementById("settings-fallback-note"),
+    settingsConnectionLogsBody:
+      document.getElementById("settings-v2-connection-logs-body") ||
+      document.getElementById("settings-connection-logs-body"),
+    settingsTotalEquity:
+      document.getElementById("settings-v2-total-equity") ||
+      document.getElementById("settings-total-equity"),
+    settingsAvailableCash:
+      document.getElementById("settings-v2-available-cash") ||
+      document.getElementById("settings-available-cash"),
+    settingsMarketValue:
+      document.getElementById("settings-v2-market-value") ||
+      document.getElementById("settings-market-value"),
+    settingsPositionCount:
+      document.getElementById("settings-v2-position-count") ||
+      document.getElementById("settings-position-count"),
+    settingsLastSync:
+      document.getElementById("settings-v2-last-sync") ||
+      document.getElementById("settings-last-sync"),
+    settingsAccountNote:
+      document.getElementById("settings-v2-account-note") ||
+      document.getElementById("settings-account-note"),
+    settingsEnabledStatus: document.getElementById("settings-v2-enabled-status"),
+    settingsAccessScope: document.getElementById("settings-v2-access-scope"),
+    settingsLogDetailButton: document.getElementById("settings-log-detail-button"),
+    settingsOrderStatus: document.getElementById("settings-order-status"),
+    settingsOrderDetail: document.getElementById("settings-order-detail"),
+    settingsOrderFill: document.getElementById("settings-order-fill"),
+    settingsOrderSubmitted: document.getElementById("settings-order-submitted"),
+    settingsOrderNote: document.getElementById("settings-order-note"),
+    settingsOrderHistoryBody: document.getElementById("settings-order-history-body"),
+  },
+  settingsLogDrawer: {
+    settingsLogDrawerClose: document.getElementById("settings-log-drawer-close"),
+    settingsLogDrawerTitle: document.getElementById("settings-log-drawer-title"),
+    settingsLogDrawerStatus: document.getElementById("settings-log-drawer-status"),
+    settingsLogDrawerCreatedAt: document.getElementById("settings-log-drawer-created-at"),
+    settingsLogDrawerProvider: document.getElementById("settings-log-drawer-provider"),
+    settingsLogDrawerAccountId: document.getElementById("settings-log-drawer-account-id"),
+    settingsLogDrawerAction: document.getElementById("settings-log-drawer-action"),
+    settingsLogDrawerMessage: document.getElementById("settings-log-drawer-message"),
+  },
+  secondaryViews: {
+    manualReviewQueueBody: document.getElementById("manual-review-queue-body"),
+    manualReviewListSummary: document.getElementById("manual-review-list-summary"),
+    manualReviewRefreshButton: document.getElementById("manual-review-refresh-button"),
+    executionMonitorPageCard: document.querySelector("#page-execution-monitor .secondary-page-card"),
+    executionMonitorSummary: document.getElementById("execution-monitor-summary"),
+    executionMonitorOrderFlow: document.getElementById("execution-monitor-order-flow"),
+    executionMonitorOrderFlowMeta: document.getElementById("execution-monitor-order-flow-meta"),
+    executionMonitorRouteStatus: document.getElementById("execution-monitor-route-status"),
+    executionMonitorRouteStatusMeta: document.getElementById("execution-monitor-route-status-meta"),
+    executionMonitorFailureSummary: document.getElementById("execution-monitor-failure-summary"),
+    executionMonitorFailureSummaryMeta: document.getElementById("execution-monitor-failure-summary-meta"),
+    executionMonitorRecordsBody: document.getElementById("execution-monitor-records-body"),
+  },
+  executionMonitorDrawer: {
+    executionMonitorDrawerClose: document.getElementById("execution-monitor-drawer-close"),
+    executionMonitorDrawerTitle: document.getElementById("execution-monitor-drawer-title"),
+    executionMonitorDrawerStatus: document.getElementById("execution-monitor-drawer-status"),
+    executionMonitorDrawerEventId: document.getElementById("execution-monitor-drawer-event-id"),
+    executionMonitorDrawerSymbol: document.getElementById("execution-monitor-drawer-symbol"),
+    executionMonitorDrawerRunId: document.getElementById("execution-monitor-drawer-run-id"),
+    executionMonitorDrawerIntentId: document.getElementById("execution-monitor-drawer-intent-id"),
+    executionMonitorDrawerRoute: document.getElementById("execution-monitor-drawer-route"),
+    executionMonitorDrawerUpdatedAt: document.getElementById("execution-monitor-drawer-updated-at"),
+    executionMonitorDrawerDecision: document.getElementById("execution-monitor-drawer-decision"),
+    executionMonitorDrawerSimulatorOrder: document.getElementById(
+      "execution-monitor-drawer-simulator-order",
+    ),
+    executionMonitorDrawerOrders: document.getElementById("execution-monitor-drawer-orders"),
+    executionMonitorDrawerFills: document.getElementById("execution-monitor-drawer-fills"),
+    executionMonitorDrawerLogs: document.getElementById("execution-monitor-drawer-logs"),
+  },
+  manualReviewDrawer: {
+    manualReviewDrawerClose: document.getElementById("manual-review-drawer-close"),
+    manualReviewDrawerTitle: document.getElementById("manual-review-drawer-title"),
+    manualReviewDrawerTaskStatus: document.getElementById("manual-review-drawer-task-status"),
+    manualReviewDrawerTaskId: document.getElementById("manual-review-drawer-task-id"),
+    manualReviewDrawerScope: document.getElementById("manual-review-drawer-scope"),
+    manualReviewDrawerRunId: document.getElementById("manual-review-drawer-run-id"),
+    manualReviewDrawerRequired: document.getElementById("manual-review-drawer-required"),
+    manualReviewDrawerDeadline: document.getElementById("manual-review-drawer-deadline"),
+    manualReviewDrawerUpdatedAt: document.getElementById("manual-review-drawer-updated-at"),
+    manualReviewDrawerSummary: document.getElementById("manual-review-drawer-summary"),
+    manualReviewDrawerReason: document.getElementById("manual-review-drawer-reason"),
+    manualReviewDrawerTimeline: document.getElementById("manual-review-drawer-timeline"),
+    manualReviewDrawerComment: document.getElementById("manual-review-drawer-comment"),
+    manualReviewDrawerActionStatus: document.getElementById("manual-review-drawer-action-status"),
+    manualReviewDrawerActionButtons: Array.from(
+      document.querySelectorAll("#manual-review-drawer [data-manual-review-action]"),
+    ),
+  },
+  actions: {
+    bootstrapButton: document.getElementById("bootstrap-button"),
+    backfillButton: document.getElementById("backfill-button"),
+    actionStatus: document.getElementById("action-status"),
+  },
 };
+
+const elements = Object.freeze(
+  Object.values(elementGroups).reduce((acc, group) => {
+    Object.assign(acc, group);
+    return acc;
+  }, {}),
+);
 
 function setTone(element, tone) {
   if (!element) {
@@ -523,14 +707,24 @@ function renderConnectionLogsTable(logs, emptyMessage = "暂无连接日志。")
   }
 
   elements.settingsConnectionLogsBody.innerHTML = logs
-    .map((item) => {
+    .map((item, index) => {
+      const stableKey = buildConnectionLogStableKey(item);
       const createdAt = escapeHtml(formatDateTime(item.created_at, { withSeconds: true }));
       const action = escapeHtml(formatConnectionLogActionLabel(item.action));
       const status = escapeHtml(formatConnectionLogStatusLabel(item.status));
       const message = escapeHtml(item.message || "-");
       const tone = escapeHtml(getLifecycleTone(item.status));
+      const isActive = state.selectedSimulatorConnectionLogKey
+        ? state.selectedSimulatorConnectionLogKey === stableKey
+        : state.selectedSimulatorConnectionLogIndex === index;
+      const rowClass = isActive
+        ? "settings-log-row is-active"
+        : "settings-log-row";
+      const ariaLabel = escapeHtml(
+        `查看连接日志详情：${formatConnectionLogActionLabel(item.action)} ${formatConnectionLogStatusLabel(item.status)} ${formatDateTime(item.created_at, { withSeconds: true })}`,
+      );
       return `
-        <tr>
+        <tr class="${rowClass}" data-connection-log-index="${index}" tabindex="0" role="button" aria-label="${ariaLabel}">
           <td>${createdAt}</td>
           <td>${action}</td>
           <td><span class="table-badge" data-tone="${tone}">${status}</span></td>
@@ -539,6 +733,75 @@ function renderConnectionLogsTable(logs, emptyMessage = "暂无连接日志。")
       `;
     })
     .join("");
+}
+
+function getConnectionLogTimestamp(log) {
+  const ts = parseDate(log?.created_at)?.getTime();
+  return Number.isFinite(ts) ? ts : -Infinity;
+}
+
+function buildConnectionLogStableKey(log) {
+  return [
+    log?.created_at || "",
+    log?.action || "",
+    log?.status || "",
+    log?.message || "",
+    log?.provider || "",
+    log?.account_id || "",
+  ]
+    .map((item) => String(item))
+    .join("|");
+}
+
+function findConnectionLogIndexByKey(logs, key) {
+  if (!Array.isArray(logs) || !logs.length || !key) {
+    return -1;
+  }
+  return logs.findIndex((item) => buildConnectionLogStableKey(item) === key);
+}
+
+function pickLatestConnectionLogIndex(logs, predicate = null) {
+  if (!Array.isArray(logs) || !logs.length) {
+    return -1;
+  }
+  let latestIndex = -1;
+  let latestTs = -Infinity;
+  for (let index = 0; index < logs.length; index += 1) {
+    const item = logs[index];
+    if (typeof predicate === "function" && !predicate(item)) {
+      continue;
+    }
+    const ts = getConnectionLogTimestamp(item);
+    if (ts >= latestTs) {
+      latestTs = ts;
+      latestIndex = index;
+    }
+  }
+  return latestIndex;
+}
+
+function findPreferredConnectionLogIndex(logs) {
+  const errorIndex = pickLatestConnectionLogIndex(logs, (item) =>
+    hasAnyKeyword(`${item?.status || ""} ${item?.message || ""}`, [
+      "error",
+      "failed",
+      "reject",
+      "异常",
+      "失败",
+    ]),
+  );
+  if (errorIndex >= 0) {
+    return errorIndex;
+  }
+  return pickLatestConnectionLogIndex(logs);
+}
+
+function getSelectedConnectionLogItem() {
+  const index = state.selectedSimulatorConnectionLogIndex;
+  if (!Number.isInteger(index) || index < 0) {
+    return null;
+  }
+  return state.simulatorConnectionLogs[index] || null;
 }
 
 function renderOrderHistoryTable(orders, emptyMessage = "暂无委托历史。") {
@@ -576,7 +839,775 @@ function renderOrderHistoryTable(orders, emptyMessage = "暂无委托历史。")
     .join("");
 }
 
+function isExecutionAbnormalStatus(status) {
+  return hasAnyKeyword(status, [
+    "error",
+    "fail",
+    "reject",
+    "cancel",
+    "blocked",
+    "异常",
+    "失败",
+    "阻断",
+    "驳回",
+  ]);
+}
+
+function formatExecutionRouteLabel(routeTarget) {
+  const route = String(routeTarget ?? "").trim().toLowerCase();
+  if (!route) {
+    return "-";
+  }
+  if (route === "paper") {
+    return "Paper";
+  }
+  if (route === "simulator") {
+    return "Simulator";
+  }
+  if (route === "future_live") {
+    return "Future Live";
+  }
+  return routeTarget;
+}
+
+function buildExecutionMonitorRecordKey(orchestrationRunId) {
+  return `run:${orchestrationRunId}`;
+}
+
+function getExecutionMonitorRecordByKey(recordKey) {
+  if (!recordKey) {
+    return null;
+  }
+  return state.executionMonitorRecords.find((item) => item.key === recordKey) || null;
+}
+
+function updateExecutionMonitorRecordTime(record, rawValue) {
+  if (!record || !rawValue) {
+    return;
+  }
+  const ts = parseDate(rawValue)?.getTime();
+  if (!Number.isFinite(ts)) {
+    return;
+  }
+  if (!Number.isFinite(record.updatedAtTs) || ts >= record.updatedAtTs) {
+    record.updatedAtTs = ts;
+    record.updatedAtRaw = rawValue;
+  }
+}
+
+function ensureExecutionMonitorRecord(recordMap, orchestrationRunId) {
+  const runId = Number(orchestrationRunId);
+  if (!Number.isFinite(runId)) {
+    return null;
+  }
+  if (!recordMap.has(runId)) {
+    recordMap.set(runId, {
+      key: buildExecutionMonitorRecordKey(runId),
+      orchestrationRunId: runId,
+      intentId: null,
+      symbol: "-",
+      scopeLabel: "-",
+      routeTarget: "",
+      intentStatus: "",
+      latestOrderStatus: "",
+      orderTotal: 0,
+      filledOrderCount: 0,
+      abnormalOrderCount: 0,
+      requiredManualReview: false,
+      failureReason: "",
+      updatedAtRaw: null,
+      updatedAtTs: -Infinity,
+    });
+  }
+  return recordMap.get(runId);
+}
+
+function buildExecutionMonitorRecords(intents, orders) {
+  const recordMap = new Map();
+  const latestIntentByRunId = new Map();
+  const ordersByIntentId = new Map();
+
+  const intentList = Array.isArray(intents) ? intents : [];
+  for (const intent of intentList) {
+    const runId = Number(intent?.orchestration_run_id);
+    if (!Number.isFinite(runId)) {
+      continue;
+    }
+    const latest = latestIntentByRunId.get(runId);
+    if (!latest) {
+      latestIntentByRunId.set(runId, intent);
+      continue;
+    }
+    const latestIntentId = Number(latest?.id);
+    const intentId = Number(intent?.id);
+    if (!Number.isFinite(latestIntentId) || (Number.isFinite(intentId) && intentId >= latestIntentId)) {
+      latestIntentByRunId.set(runId, intent);
+    }
+  }
+
+  const orderList = Array.isArray(orders) ? orders : [];
+  for (const order of orderList) {
+    const intentId = Number(order?.execution_intent_id);
+    if (!Number.isFinite(intentId)) {
+      continue;
+    }
+    if (!ordersByIntentId.has(intentId)) {
+      ordersByIntentId.set(intentId, []);
+    }
+    ordersByIntentId.get(intentId).push(order);
+  }
+
+  for (const [runId, latestIntent] of latestIntentByRunId.entries()) {
+    const record = ensureExecutionMonitorRecord(recordMap, runId);
+    if (!record || !latestIntent) {
+      continue;
+    }
+    record.intentId = latestIntent?.id ?? null;
+    record.symbol = latestIntent?.symbol || "-";
+    record.scopeLabel = `${latestIntent?.scope_level || "-"} / ${latestIntent?.scope_key || "-"}`;
+    record.routeTarget = latestIntent?.route_target || "";
+    record.intentStatus = latestIntent?.intent_status || "";
+    record.requiredManualReview = Boolean(latestIntent?.required_manual_review);
+    updateExecutionMonitorRecordTime(
+      record,
+      latestIntent?.updated_at || latestIntent?.submitted_at || latestIntent?.created_at,
+    );
+
+    if (isExecutionAbnormalStatus(latestIntent?.intent_status)) {
+      record.failureReason = latestIntent?.rationale || `执行意图状态：${latestIntent?.intent_status || "异常"}`;
+    }
+
+    const intentOrders = Array.isArray(ordersByIntentId.get(Number(latestIntent?.id)))
+      ? ordersByIntentId.get(Number(latestIntent?.id))
+      : [];
+    record.orderTotal = intentOrders.length;
+    let latestOrder = null;
+    let latestOrderTs = -Infinity;
+    let latestOrderId = -Infinity;
+    for (const order of intentOrders) {
+      const orderTs = parseDate(order?.updated_at || order?.created_at)?.getTime() ?? -Infinity;
+      const orderId = Number(order?.id);
+      if (
+        !latestOrder
+        || orderTs > latestOrderTs
+        || (orderTs === latestOrderTs && Number.isFinite(orderId) && orderId >= latestOrderId)
+      ) {
+        latestOrder = order;
+        latestOrderTs = orderTs;
+        latestOrderId = Number.isFinite(orderId) ? orderId : latestOrderId;
+      }
+
+      if (!record.symbol || record.symbol === "-") {
+        record.symbol = order?.symbol || record.symbol;
+      }
+      if (hasAnyKeyword(order?.order_status, ["filled", "成交"])) {
+        record.filledOrderCount += 1;
+      }
+      if (isExecutionAbnormalStatus(order?.order_status)) {
+        record.abnormalOrderCount += 1;
+        if (!record.failureReason) {
+          record.failureReason = order?.note || `委托状态：${order?.order_status || "异常"}`;
+        }
+      }
+      updateExecutionMonitorRecordTime(record, order?.updated_at || order?.created_at);
+    }
+    record.latestOrderStatus = latestOrder?.order_status || "";
+  }
+
+  const fallbackOrdersByRunId = new Map();
+  for (const order of orderList) {
+    const runId = Number(order?.orchestration_run_id);
+    if (!Number.isFinite(runId) || latestIntentByRunId.has(runId)) {
+      continue;
+    }
+    if (!fallbackOrdersByRunId.has(runId)) {
+      fallbackOrdersByRunId.set(runId, []);
+    }
+    fallbackOrdersByRunId.get(runId).push(order);
+  }
+
+  for (const [runId, runOrders] of fallbackOrdersByRunId.entries()) {
+    const fallbackIntentId = runOrders.reduce((maxIntentId, item) => {
+      const intentId = Number(item?.execution_intent_id);
+      if (!Number.isFinite(intentId)) {
+        return maxIntentId;
+      }
+      return Number.isFinite(maxIntentId) ? Math.max(maxIntentId, intentId) : intentId;
+    }, -Infinity);
+    const alignedOrders = Number.isFinite(fallbackIntentId)
+      ? runOrders.filter((item) => Number(item?.execution_intent_id) === fallbackIntentId)
+      : runOrders;
+
+    const record = ensureExecutionMonitorRecord(recordMap, runId);
+    if (!record) {
+      continue;
+    }
+    record.intentId = Number.isFinite(fallbackIntentId) ? fallbackIntentId : record.intentId;
+    record.orderTotal = alignedOrders.length;
+
+    let latestOrder = null;
+    let latestOrderTs = -Infinity;
+    let latestOrderId = -Infinity;
+
+    for (const order of alignedOrders) {
+      const orderTs = parseDate(order?.updated_at || order?.created_at)?.getTime() ?? -Infinity;
+      const orderId = Number(order?.id);
+      if (
+        !latestOrder
+        || orderTs > latestOrderTs
+        || (orderTs === latestOrderTs && Number.isFinite(orderId) && orderId >= latestOrderId)
+      ) {
+        latestOrder = order;
+        latestOrderTs = orderTs;
+        latestOrderId = Number.isFinite(orderId) ? orderId : latestOrderId;
+      }
+
+      if (!record.symbol || record.symbol === "-") {
+        record.symbol = order?.symbol || record.symbol;
+      }
+      const orderStatus = order?.order_status || "";
+      if (hasAnyKeyword(orderStatus, ["filled", "成交"])) {
+        record.filledOrderCount += 1;
+      }
+      if (isExecutionAbnormalStatus(orderStatus)) {
+        record.abnormalOrderCount += 1;
+        if (!record.failureReason) {
+          record.failureReason = order?.note || `委托状态：${orderStatus || "异常"}`;
+        }
+      }
+      updateExecutionMonitorRecordTime(record, order?.updated_at || order?.created_at);
+    }
+
+    if (!record.routeTarget) {
+      record.routeTarget = latestOrder?.route_target || "";
+    }
+    record.latestOrderStatus = latestOrder?.order_status || "";
+  }
+
+  return Array.from(recordMap.values()).sort((left, right) => {
+    return (right.updatedAtTs || -Infinity) - (left.updatedAtTs || -Infinity);
+  });
+}
+
+function summarizeExecutionMonitorMetrics(records, rules) {
+  const recordList = Array.isArray(records) ? records : [];
+  const totalChains = recordList.length;
+  let totalOrders = 0;
+  let totalFilledOrders = 0;
+  let totalAbnormalOrders = 0;
+  let warningChains = 0;
+  const routeCounter = new Map();
+
+  for (const item of recordList) {
+    totalOrders += Number(item?.orderTotal || 0);
+    totalFilledOrders += Number(item?.filledOrderCount || 0);
+    totalAbnormalOrders += Number(item?.abnormalOrderCount || 0);
+    if (Number(item?.abnormalOrderCount || 0) > 0 || isExecutionAbnormalStatus(item?.intentStatus)) {
+      warningChains += 1;
+    }
+    const routeKey = String(item?.routeTarget || "").trim().toLowerCase();
+    if (routeKey) {
+      routeCounter.set(routeKey, Number(routeCounter.get(routeKey) || 0) + 1);
+    }
+  }
+
+  const routeStats = Array.from(routeCounter.entries()).sort((left, right) => right[1] - left[1]);
+  const topRoute = routeStats.length ? routeStats[0] : null;
+
+  const ruleList = Array.isArray(rules) ? rules : [];
+  const activeRuleCount = ruleList.filter((rule) => {
+    const normalizedStatus = String(rule?.status ?? "").trim().toLowerCase();
+    return ["active", "enabled", "生效", "启用"].includes(normalizedStatus);
+  }).length;
+
+  return {
+    totalChains,
+    totalOrders,
+    totalFilledOrders,
+    totalAbnormalOrders,
+    warningChains,
+    routeKinds: routeStats.length,
+    topRouteKey: topRoute ? topRoute[0] : "",
+    topRouteCount: topRoute ? Number(topRoute[1]) : 0,
+    activeRuleCount,
+  };
+}
+
+function renderExecutionMonitorSummary(metrics, { loading = false, errorMessage = "" } = {}) {
+  if (!elements.executionMonitorSummary) {
+    return;
+  }
+
+  if (loading) {
+    elements.executionMonitorSummary.textContent = "正在加载执行监控摘要…";
+    setTone(elements.executionMonitorSummary, "muted");
+    if (elements.executionMonitorOrderFlow) {
+      elements.executionMonitorOrderFlow.textContent = "-";
+      setTone(elements.executionMonitorOrderFlow, "muted");
+    }
+    if (elements.executionMonitorRouteStatus) {
+      elements.executionMonitorRouteStatus.textContent = "-";
+      setTone(elements.executionMonitorRouteStatus, "muted");
+    }
+    if (elements.executionMonitorFailureSummary) {
+      elements.executionMonitorFailureSummary.textContent = "-";
+      setTone(elements.executionMonitorFailureSummary, "muted");
+    }
+    if (elements.executionMonitorOrderFlowMeta) {
+      elements.executionMonitorOrderFlowMeta.textContent = "统计执行委托与成交状态";
+    }
+    if (elements.executionMonitorRouteStatusMeta) {
+      elements.executionMonitorRouteStatusMeta.textContent = "统计各路由执行意图分布";
+    }
+    if (elements.executionMonitorFailureSummaryMeta) {
+      elements.executionMonitorFailureSummaryMeta.textContent = "统计异常委托与生效规则";
+    }
+    return;
+  }
+
+  if (errorMessage) {
+    elements.executionMonitorSummary.textContent = errorMessage;
+    setTone(elements.executionMonitorSummary, "negative");
+    if (elements.executionMonitorOrderFlow) {
+      elements.executionMonitorOrderFlow.textContent = "异常";
+      setTone(elements.executionMonitorOrderFlow, "negative");
+    }
+    if (elements.executionMonitorRouteStatus) {
+      elements.executionMonitorRouteStatus.textContent = "异常";
+      setTone(elements.executionMonitorRouteStatus, "negative");
+    }
+    if (elements.executionMonitorFailureSummary) {
+      elements.executionMonitorFailureSummary.textContent = "异常";
+      setTone(elements.executionMonitorFailureSummary, "negative");
+    }
+    if (elements.executionMonitorOrderFlowMeta) {
+      elements.executionMonitorOrderFlowMeta.textContent = "执行委托汇总加载失败";
+    }
+    if (elements.executionMonitorRouteStatusMeta) {
+      elements.executionMonitorRouteStatusMeta.textContent = "路由状态摘要加载失败";
+    }
+    if (elements.executionMonitorFailureSummaryMeta) {
+      elements.executionMonitorFailureSummaryMeta.textContent = "失败原因 / 控制规则摘要加载失败";
+    }
+    return;
+  }
+
+  const resolved = metrics || {
+    totalChains: 0,
+    totalOrders: 0,
+    totalFilledOrders: 0,
+    totalAbnormalOrders: 0,
+    warningChains: 0,
+    routeKinds: 0,
+    topRouteKey: "",
+    topRouteCount: 0,
+    activeRuleCount: 0,
+  };
+
+  elements.executionMonitorSummary.textContent =
+    `当前共 ${resolved.totalChains} 条执行链，摘要保持对象级展示；细明细请在下方列表进入单条详情抽屉。`;
+  setTone(elements.executionMonitorSummary, resolved.warningChains > 0 ? "warning" : "muted");
+
+  if (elements.executionMonitorOrderFlow) {
+    elements.executionMonitorOrderFlow.textContent = `${resolved.totalOrders} 单 / ${resolved.totalFilledOrders} 成交`;
+    setTone(elements.executionMonitorOrderFlow, resolved.totalAbnormalOrders > 0 ? "warning" : "positive");
+  }
+  if (elements.executionMonitorOrderFlowMeta) {
+    elements.executionMonitorOrderFlowMeta.textContent =
+      `${resolved.totalAbnormalOrders} 条异常委托 · ${resolved.totalChains} 条执行链`;
+  }
+
+  if (elements.executionMonitorRouteStatus) {
+    elements.executionMonitorRouteStatus.textContent =
+      resolved.topRouteCount > 0
+        ? `${formatExecutionRouteLabel(resolved.topRouteKey)} ${resolved.topRouteCount} 条`
+        : "暂无执行路由";
+    setTone(elements.executionMonitorRouteStatus, resolved.topRouteCount > 0 ? "accent" : "muted");
+  }
+  if (elements.executionMonitorRouteStatusMeta) {
+    elements.executionMonitorRouteStatusMeta.textContent =
+      resolved.routeKinds > 0
+        ? `共 ${resolved.routeKinds} 类路由状态`
+        : "尚未返回可统计的路由记录";
+  }
+
+  if (elements.executionMonitorFailureSummary) {
+    elements.executionMonitorFailureSummary.textContent = `${resolved.warningChains} 条需关注`;
+    setTone(elements.executionMonitorFailureSummary, resolved.warningChains > 0 ? "negative" : "positive");
+  }
+  if (elements.executionMonitorFailureSummaryMeta) {
+    elements.executionMonitorFailureSummaryMeta.textContent =
+      `异常委托 ${resolved.totalAbnormalOrders} 条 · 生效控制规则 ${resolved.activeRuleCount} 条`;
+  }
+}
+
+function renderExecutionMonitorRecordsTable(records, { errorMessage = "", loadingMessage = "" } = {}) {
+  if (!elements.executionMonitorRecordsBody) {
+    return;
+  }
+  if (errorMessage) {
+    elements.executionMonitorRecordsBody.innerHTML =
+      `<tr><td colspan="6" class="empty-row">${escapeHtml(errorMessage)}</td></tr>`;
+    return;
+  }
+  if (loadingMessage) {
+    elements.executionMonitorRecordsBody.innerHTML =
+      `<tr><td colspan="6" class="empty-row">${escapeHtml(loadingMessage)}</td></tr>`;
+    return;
+  }
+
+  const recordList = Array.isArray(records) ? records : [];
+  if (!recordList.length) {
+    elements.executionMonitorRecordsBody.innerHTML =
+      '<tr><td colspan="6" class="empty-row">当前暂无执行记录。</td></tr>';
+    return;
+  }
+
+  elements.executionMonitorRecordsBody.innerHTML = recordList
+    .map((record) => {
+      const updatedAt = formatDateTime(record.updatedAtRaw, {
+        includeYear: false,
+        withSeconds: true,
+      });
+      const routeLabel = formatExecutionRouteLabel(record.routeTarget);
+      const statusRaw = record.latestOrderStatus || record.intentStatus || "pending";
+      const statusLabel = formatExecutionStatusLabel(statusRaw, statusRaw || "处理中");
+      const failureSummary = record.failureReason
+        || (record.abnormalOrderCount > 0
+          ? `异常委托 ${record.abnormalOrderCount} 条`
+          : record.requiredManualReview
+            ? "待人工审核"
+            : "-"
+        );
+      const isActive = state.selectedExecutionMonitorRecordKey === record.key;
+      const rowClass = isActive
+        ? "execution-monitor-record-row is-active"
+        : "execution-monitor-record-row";
+      const scopeLabel = record.scopeLabel || "-";
+      const objectLabel = `${record.symbol || "-"} · 运行 #${record.orchestrationRunId}`;
+      const subLabel =
+        `Intent #${record.intentId || "-"} · ${scopeLabel} · 订单 ${record.orderTotal} 单`;
+
+      return `
+        <tr class="${rowClass}" data-execution-monitor-open="${escapeHtml(record.key)}">
+          <td>${escapeHtml(updatedAt)}</td>
+          <td>
+            <strong>${escapeHtml(objectLabel)}</strong>
+            <small>${escapeHtml(subLabel)}</small>
+          </td>
+          <td>${escapeHtml(routeLabel)}</td>
+          <td><span class="table-badge" data-tone="${escapeHtml(getLifecycleTone(statusRaw))}">${escapeHtml(statusLabel)}</span></td>
+          <td>${escapeHtml(failureSummary)}</td>
+          <td>
+            <button type="button" class="secondary-button" data-execution-monitor-open="${escapeHtml(record.key)}">
+              查看详情
+            </button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderExecutionMonitorDrawerList(element, htmlItems, emptyMessage) {
+  if (!element) {
+    return;
+  }
+  const items = Array.isArray(htmlItems) ? htmlItems : [];
+  if (!items.length) {
+    element.innerHTML =
+      `<li><div><strong>暂无记录</strong><small>-</small></div><p>${escapeHtml(emptyMessage)}</p></li>`;
+    return;
+  }
+  element.innerHTML = items.join("");
+}
+
+function renderExecutionMonitorDrawerLoading(record) {
+  if (elements.executionMonitorDrawerTitle) {
+    elements.executionMonitorDrawerTitle.textContent = record
+      ? `执行链 #${record.orchestrationRunId}`
+      : "单条执行链详情";
+  }
+  if (elements.executionMonitorDrawerStatus) {
+    elements.executionMonitorDrawerStatus.textContent = "加载中";
+    setTone(elements.executionMonitorDrawerStatus, "muted");
+  }
+  if (elements.executionMonitorDrawerEventId) {
+    elements.executionMonitorDrawerEventId.textContent = "事件：-";
+  }
+  if (elements.executionMonitorDrawerSymbol) {
+    elements.executionMonitorDrawerSymbol.textContent = record?.symbol || "-";
+  }
+  if (elements.executionMonitorDrawerRunId) {
+    elements.executionMonitorDrawerRunId.textContent = record ? `#${record.orchestrationRunId}` : "-";
+  }
+  if (elements.executionMonitorDrawerIntentId) {
+    elements.executionMonitorDrawerIntentId.textContent = record?.intentId ? `#${record.intentId}` : "-";
+  }
+  if (elements.executionMonitorDrawerRoute) {
+    elements.executionMonitorDrawerRoute.textContent = formatExecutionRouteLabel(record?.routeTarget);
+  }
+  if (elements.executionMonitorDrawerUpdatedAt) {
+    elements.executionMonitorDrawerUpdatedAt.textContent = "-";
+  }
+  if (elements.executionMonitorDrawerDecision) {
+    elements.executionMonitorDrawerDecision.textContent = "正在拉取执行链摘要…";
+  }
+  if (elements.executionMonitorDrawerSimulatorOrder) {
+    elements.executionMonitorDrawerSimulatorOrder.textContent = "正在拉取模拟盘订单快照…";
+  }
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerOrders,
+    [],
+    "正在加载订单步骤…",
+  );
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerFills,
+    [],
+    "正在加载成交记录…",
+  );
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerLogs,
+    [],
+    "正在加载控制动作日志…",
+  );
+}
+
+function renderExecutionMonitorDrawerError(record, message) {
+  const errorText = message || "执行详情加载失败";
+  if (elements.executionMonitorDrawerTitle) {
+    elements.executionMonitorDrawerTitle.textContent = record
+      ? `执行链 #${record.orchestrationRunId}`
+      : "单条执行链详情";
+  }
+  if (elements.executionMonitorDrawerStatus) {
+    elements.executionMonitorDrawerStatus.textContent = "加载失败";
+    setTone(elements.executionMonitorDrawerStatus, "negative");
+  }
+  if (elements.executionMonitorDrawerDecision) {
+    elements.executionMonitorDrawerDecision.textContent = errorText;
+  }
+  if (elements.executionMonitorDrawerSimulatorOrder) {
+    elements.executionMonitorDrawerSimulatorOrder.textContent = "模拟盘快照暂不可用。";
+  }
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerOrders,
+    [],
+    "订单详情加载失败，请重试。",
+  );
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerFills,
+    [],
+    "成交详情加载失败，请重试。",
+  );
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerLogs,
+    [],
+    "控制动作日志加载失败，请重试。",
+  );
+}
+
+function renderExecutionMonitorDrawerBundle(bundle, simulatorOrder, record) {
+  const orchestrationRun = bundle?.orchestration_run || null;
+  const finalDecision = bundle?.final_decision || null;
+  const intent = bundle?.intent || null;
+  const orders = Array.isArray(bundle?.orders) ? bundle.orders : [];
+  const fills = Array.isArray(bundle?.fills) ? bundle.fills : [];
+  const logs = Array.isArray(bundle?.logs) ? bundle.logs : [];
+
+  const latestOrder = orders.length ? orders[orders.length - 1] : null;
+  const statusRaw =
+    intent?.intent_status
+    || latestOrder?.order_status
+    || finalDecision?.decision_status
+    || orchestrationRun?.run_status
+    || "pending";
+  const statusLabel = formatExecutionStatusLabel(statusRaw, statusRaw || "处理中");
+  const routeLabel = formatExecutionRouteLabel(
+    intent?.route_target || finalDecision?.route_candidate || record?.routeTarget,
+  );
+
+  if (elements.executionMonitorDrawerTitle) {
+    elements.executionMonitorDrawerTitle.textContent =
+      orchestrationRun?.id != null
+        ? `执行链 #${orchestrationRun.id}`
+        : record
+          ? `执行链 #${record.orchestrationRunId}`
+          : "单条执行链详情";
+  }
+  if (elements.executionMonitorDrawerStatus) {
+    elements.executionMonitorDrawerStatus.textContent = statusLabel;
+    setTone(elements.executionMonitorDrawerStatus, getLifecycleTone(statusRaw));
+  }
+  if (elements.executionMonitorDrawerEventId) {
+    elements.executionMonitorDrawerEventId.textContent =
+      orchestrationRun?.event_id != null ? `事件：#${orchestrationRun.event_id}` : "事件：-";
+  }
+  if (elements.executionMonitorDrawerSymbol) {
+    elements.executionMonitorDrawerSymbol.textContent =
+      orchestrationRun?.symbol || intent?.symbol || record?.symbol || "-";
+  }
+  if (elements.executionMonitorDrawerRunId) {
+    elements.executionMonitorDrawerRunId.textContent =
+      orchestrationRun?.id != null ? `#${orchestrationRun.id}` : record ? `#${record.orchestrationRunId}` : "-";
+  }
+  if (elements.executionMonitorDrawerIntentId) {
+    elements.executionMonitorDrawerIntentId.textContent = intent?.id != null ? `#${intent.id}` : "-";
+  }
+  if (elements.executionMonitorDrawerRoute) {
+    elements.executionMonitorDrawerRoute.textContent = routeLabel;
+  }
+  if (elements.executionMonitorDrawerUpdatedAt) {
+    elements.executionMonitorDrawerUpdatedAt.textContent = formatDateTime(
+      latestOrder?.updated_at
+        || intent?.updated_at
+        || orchestrationRun?.updated_at
+        || orchestrationRun?.started_at,
+      {
+        includeYear: false,
+        withSeconds: true,
+      },
+    );
+  }
+
+  if (elements.executionMonitorDrawerDecision) {
+    const decisionStatus = finalDecision
+      ? `${formatExecutionStatusLabel(finalDecision.decision_status, finalDecision.decision_status || "-")} · ${finalDecision.decision_action || "-"}`
+      : "未返回 final decision";
+    const reviewGate = finalDecision?.required_manual_review
+      ? finalDecision?.review_before_submit
+        ? "必审（提交前）"
+        : "必审（可延后）"
+      : "未开启人工审核门";
+    const reason = finalDecision?.reason || finalDecision?.summary || "无补充说明";
+    elements.executionMonitorDrawerDecision.textContent =
+      `Final Decision：${decisionStatus} · ${reviewGate} · ${reason}`;
+  }
+
+  if (elements.executionMonitorDrawerSimulatorOrder) {
+    if (simulatorOrder) {
+      const simulatorStatus = formatExecutionStatusLabel(
+        simulatorOrder.order_status,
+        simulatorOrder.order_status || "处理中",
+      );
+      const qty = simulatorOrder.requested_quantity == null ? 0 : Number(simulatorOrder.requested_quantity);
+      const providerOrderId = simulatorOrder.provider_order_id || "无外部单号";
+      elements.executionMonitorDrawerSimulatorOrder.textContent =
+        `模拟盘：${simulatorStatus} · ${formatOrderSideLabel(simulatorOrder.order_side)} ${qty} 股 · ${providerOrderId}`;
+    } else {
+      elements.executionMonitorDrawerSimulatorOrder.textContent =
+        "模拟盘：当前未返回对应订单快照（非 simulator 路由或尚未提交）。";
+    }
+  }
+
+  const orderItems = orders.map((item) => {
+    const statusText = formatExecutionStatusLabel(item.order_status, item.order_status || "-");
+    const qtyText = `委托 ${item.requested_quantity ?? 0} 股 · 成交 ${item.filled_quantity ?? 0} 股`;
+    const note = item.note || `step_kind=${item.step_kind || "-"}`;
+    return `
+      <li>
+        <div><strong>步骤 ${escapeHtml(item.step_index ?? "-")} · ${escapeHtml(formatOrderSideLabel(item.order_side))} ${escapeHtml(item.symbol || "-")}</strong><small>${escapeHtml(formatDateTime(item.updated_at || item.created_at, { includeYear: false, withSeconds: true }))}</small></div>
+        <p><span class="table-badge" data-tone="${escapeHtml(getLifecycleTone(item.order_status))}">${escapeHtml(statusText)}</span> · ${escapeHtml(qtyText)} · ${escapeHtml(note)}</p>
+      </li>
+    `;
+  });
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerOrders,
+    orderItems,
+    "当前执行链暂无订单步骤。",
+  );
+
+  const fillItems = fills.map((item) => {
+    const sideLabel = formatOrderSideLabel(item.fill_side);
+    const detail = `成交 ${item.fill_quantity ?? 0} 股 · ${formatCurrency(item.fill_price)}`;
+    return `
+      <li>
+        <div><strong>${escapeHtml(sideLabel)} ${escapeHtml(item.symbol || "-")}</strong><small>${escapeHtml(formatDateTime(item.fill_ts, { includeYear: false, withSeconds: true }))}</small></div>
+        <p>${escapeHtml(detail)}</p>
+      </li>
+    `;
+  });
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerFills,
+    fillItems,
+    "当前执行链暂无成交记录。",
+  );
+
+  const logItems = logs.map((item) => {
+    const actionStatus = formatExecutionStatusLabel(item.action_status, item.action_status || "-");
+    const reason = item.reason || "无补充原因";
+    return `
+      <li>
+        <div><strong>${escapeHtml(item.action || "-")}</strong><small>${escapeHtml(formatDateTime(item.created_at, { includeYear: false, withSeconds: true }))}</small></div>
+        <p><span class="table-badge" data-tone="${escapeHtml(getLifecycleTone(item.action_status))}">${escapeHtml(actionStatus)}</span> · ${escapeHtml(reason)}</p>
+      </li>
+    `;
+  });
+  renderExecutionMonitorDrawerList(
+    elements.executionMonitorDrawerLogs,
+    logItems,
+    "当前执行链暂无控制动作日志。",
+  );
+}
+
+async function openExecutionMonitorRecordDrawer(recordKey) {
+  const record = getExecutionMonitorRecordByKey(recordKey);
+  if (!record) {
+    return;
+  }
+  state.selectedExecutionMonitorRecordKey = record.key;
+  renderExecutionMonitorRecordsTable(state.executionMonitorRecords);
+  openDrawer("executionMonitor", {
+    source: "execution-monitor-page",
+    recordKey: record.key,
+  });
+  renderExecutionMonitorDrawerLoading(record);
+
+  const requestToken = ++state.executionMonitorDetailRequestToken;
+  try {
+    const bundleResult = await Promise.allSettled([
+      requestJson(`/api/execution/runs/${record.orchestrationRunId}/bundle`),
+    ]);
+    if (requestToken !== state.executionMonitorDetailRequestToken) {
+      return;
+    }
+
+    if (bundleResult[0]?.status !== "fulfilled") {
+      throw bundleResult[0]?.reason instanceof Error
+        ? bundleResult[0].reason
+        : new Error("执行详情加载失败");
+    }
+
+    const bundlePayload = bundleResult[0].value;
+    const rawEventId = bundlePayload?.orchestration_run?.event_id;
+    let simulatorOrder = null;
+    if (rawEventId != null) {
+      const eventId = Number(rawEventId);
+      if (Number.isFinite(eventId)) {
+        const simulatorResult = await Promise.allSettled([
+          requestJson(`/api/simulator/events/${eventId}`),
+        ]);
+        if (requestToken !== state.executionMonitorDetailRequestToken) {
+          return;
+        }
+        simulatorOrder =
+          simulatorResult[0]?.status === "fulfilled"
+            ? simulatorResult[0].value?.order || null
+            : null;
+      }
+    }
+
+    renderExecutionMonitorDrawerBundle(bundlePayload, simulatorOrder, record);
+  } catch (error) {
+    if (requestToken !== state.executionMonitorDetailRequestToken) {
+      return;
+    }
+    renderExecutionMonitorDrawerError(record, error?.message || "执行详情加载失败");
+  }
+}
+
 function renderSimulatorHistoryTables() {
+  updateSettingsPageConnectionLogSelection();
   renderConnectionLogsTable(state.simulatorConnectionLogs);
   renderOrderHistoryTable(state.simulatorOrderHistory);
 }
@@ -589,20 +1620,214 @@ function setActionStatus(message, isError) {
   setTone(elements.actionStatus, isError ? "negative" : "muted");
 }
 
-function clearWorkbenchLoadingState() {
-  setPanelLoading(elements.eventsPanel, false);
-  setPanelLoading(elements.detailPanel, false);
+function clearDetailLoadingState() {
+  setPanelLoading(elements.orchestrationContextCard, false);
+  setPanelLoading(elements.orchestrationDetailContent, false);
+}
+
+function syncRouteStateForPage(pageName) {
+  if (MAIN_PAGES.includes(pageName)) {
+    state.route.mainPage = pageName;
+    state.route.lastMainPage = pageName;
+    state.route.secondaryPage = null;
+  } else if (SECONDARY_PAGES.includes(pageName)) {
+    state.route.secondaryPage = pageName;
+  }
+  state.currentPage = pageName;
+}
+
+function getCurrentMainPage() {
+  if (MAIN_PAGES.includes(state.route.mainPage)) {
+    return state.route.mainPage;
+  }
+  return "overview";
+}
+
+function openDrawer(drawerName, context = null) {
+  closeDrawers();
+  if (drawerName === "manualReview") {
+    elements.manualReviewDrawer?.classList.remove("hidden");
+  }
+  if (drawerName === "executionMonitor") {
+    elements.executionMonitorDrawer?.classList.remove("hidden");
+  }
+  if (drawerName === "settingsLog") {
+    elements.settingsLogDrawer?.classList.remove("hidden");
+  }
+  state.drawer.active = drawerName;
+  state.drawer.context = context;
+}
+
+function closeDrawers() {
+  elements.manualReviewDrawer?.classList.add("hidden");
+  elements.executionMonitorDrawer?.classList.add("hidden");
+  elements.settingsLogDrawer?.classList.add("hidden");
+  state.executionMonitorDetailRequestToken += 1;
+  state.drawer.active = null;
+  state.drawer.context = null;
+}
+
+function ensureRouteVisibility() {
+  if (!elements.pageViews.some((view) => !view.classList.contains("hidden"))) {
+    showPage(getCurrentMainPage());
+  }
+}
+
+async function loadOverviewPage() {
+  await Promise.all([
+    loadHealth(),
+    loadSummary(),
+    loadOverviewRecentRunsSummary(),
+    loadOverviewRecentEventsAndRiskSummary(),
+    loadOverviewManualReviewSummary(),
+  ]);
+  await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
+}
+
+async function loadOrchestrationPage() {
+  renderOrchestrationDetailSkeleton();
+  try {
+    await loadEvents();
+  } catch (error) {
+    degradeContextChain(error?.message);
+  }
+  await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
+}
+
+async function loadSettingsPage() {
+  await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
+  updateSettingsPageConnectionLogSelection();
+}
+
+async function loadManualReviewPage() {
+  if (!elements.manualReviewQueueBody) {
+    return;
+  }
+  try {
+    const tasks = await loadManualReviewTasks();
+    renderManualReviewQueue(tasks);
+  } catch (error) {
+    renderManualReviewQueue([], {
+      errorMessage: `人工审核任务加载失败：${error?.message || "接口异常"}`,
+    });
+  }
+}
+
+async function loadExecutionMonitorPage() {
+  if (!elements.executionMonitorPageCard) {
+    return;
+  }
+  elements.executionMonitorPageCard.dataset.loadState = "loading";
+  renderExecutionMonitorSummary(null, { loading: true });
+  renderExecutionMonitorRecordsTable([], {
+    loadingMessage: "正在加载执行记录…",
+  });
+
+  const requestToken = ++state.executionMonitorRequestToken;
+  try {
+    const [intentsPayload, ordersPayload, rulesPayload] = await Promise.all([
+      requestJson("/api/execution/intents?limit=200&offset=0"),
+      requestJson("/api/execution/orders?limit=500&offset=0"),
+      requestJson("/api/execution/control-rules"),
+    ]);
+    if (requestToken !== state.executionMonitorRequestToken) {
+      return;
+    }
+
+    const intents = Array.isArray(intentsPayload?.items) ? intentsPayload.items : [];
+    const orders = Array.isArray(ordersPayload?.items) ? ordersPayload.items : [];
+    const rules = Array.isArray(rulesPayload?.items) ? rulesPayload.items : [];
+    const records = buildExecutionMonitorRecords(intents, orders);
+    state.executionMonitorRecords = records;
+
+    if (!records.length) {
+      state.selectedExecutionMonitorRecordKey = null;
+    } else if (!getExecutionMonitorRecordByKey(state.selectedExecutionMonitorRecordKey)) {
+      state.selectedExecutionMonitorRecordKey = null;
+    }
+
+    const metrics = summarizeExecutionMonitorMetrics(records, rules);
+    renderExecutionMonitorSummary(metrics);
+    renderExecutionMonitorRecordsTable(records);
+    elements.executionMonitorPageCard.dataset.loadState = "ready";
+  } catch (error) {
+    if (requestToken !== state.executionMonitorRequestToken) {
+      return;
+    }
+    state.executionMonitorRecords = [];
+    state.selectedExecutionMonitorRecordKey = null;
+    renderExecutionMonitorSummary(null, {
+      errorMessage: `执行监控摘要加载失败：${error?.message || "接口异常"}`,
+    });
+    renderExecutionMonitorRecordsTable([], {
+      errorMessage: `执行记录加载失败：${error?.message || "接口异常"}`,
+    });
+    elements.executionMonitorPageCard.dataset.loadState = "error";
+  }
+}
+
+async function loadPageData(pageName) {
+  switch (pageName) {
+    case "overview":
+      await loadOverviewPage();
+      return;
+    case "orchestration":
+      await loadOrchestrationPage();
+      return;
+    case "settings":
+      await loadSettingsPage();
+      return;
+    case "manual-review":
+      await loadManualReviewPage();
+      return;
+    case "execution-monitor":
+      await loadExecutionMonitorPage();
+      return;
+    default:
+      return;
+  }
+}
+
+async function activatePage(pageName) {
+  const pageLoadToken = ++state.pageLoadToken;
+  showPage(pageName);
+  try {
+    await loadPageData(pageName);
+    if (pageLoadToken !== state.pageLoadToken) {
+      return;
+    }
+    state.lastRefreshAt = new Date();
+    renderSystemStatus();
+  } catch (error) {
+    if (pageLoadToken !== state.pageLoadToken) {
+      return;
+    }
+    setActionStatus(error?.message || "页面数据加载失败。", true);
+  }
 }
 
 function showPage(pageName) {
-  state.currentPage = pageName;
-  const isWorkbench = pageName === "workbench";
-  elements.pageWorkbench.classList.toggle("hidden", !isWorkbench);
-  elements.pageWorkbench.classList.toggle("page-view--active", isWorkbench);
-  elements.pageSettings.classList.toggle("hidden", isWorkbench);
-  elements.pageSettings.classList.toggle("page-view--active", !isWorkbench);
+  const availablePages = elements.pageViews
+    .map((view) => view.dataset.pageName)
+    .filter((name) => typeof name === "string" && name.length > 0);
+  const resolvedPage = availablePages.includes(pageName) ? pageName : "overview";
+  syncRouteStateForPage(resolvedPage);
+  closeDrawers();
+
+  for (const view of elements.pageViews) {
+    const active = view.dataset.pageName === resolvedPage;
+    view.classList.toggle("hidden", !active);
+    view.classList.toggle("page-view--active", active);
+  }
+
+  const activeMainPage = ["overview", "orchestration", "settings"].includes(resolvedPage)
+    ? resolvedPage
+    : null;
   for (const button of elements.pageTabs) {
-    button.classList.toggle("is-active", button.dataset.pageTarget === pageName);
+    if (!button.classList.contains("nav-tab")) {
+      continue;
+    }
+    button.classList.toggle("is-active", button.dataset.pageTarget === activeMainPage);
   }
 }
 
@@ -615,6 +1840,22 @@ function renderSystemStatus() {
     : "-";
   elements.healthText.textContent = `${statusText}｜最近刷新：${refreshText}`;
   setTone(elements.healthText, healthy ? "positive" : "negative");
+
+  const overviewHealthSummary = document.getElementById("overview-health-summary");
+  const overviewHealthMeta = document.getElementById("overview-health-meta");
+  const overviewLastUpdated = document.getElementById("overview-last-updated");
+  if (overviewHealthSummary) {
+    overviewHealthSummary.textContent = healthy ? "系统状态正常" : "系统状态异常";
+    setTone(overviewHealthSummary, healthy ? "positive" : "negative");
+  }
+  if (overviewHealthMeta) {
+    overviewHealthMeta.textContent = healthy
+      ? "核心链路可用，支持继续巡检"
+      : "请优先排查异常后再执行关键操作";
+  }
+  if (overviewLastUpdated) {
+    overviewLastUpdated.textContent = refreshText;
+  }
 }
 
 async function requestJson(url, options = {}) {
@@ -651,12 +1892,1008 @@ async function loadSummary() {
     payload.ending_snapshot_timeline_seq,
   );
   elements.portfolioReturnRate.textContent = formatPercent(payload.portfolio_return_rate);
-  elements.dominantStrategyTemplate.textContent =
-    payload.dominant_strategy_template || "当前主导画像内暂无模板匹配结果";
-  elements.dominantTemplateMeta.textContent = buildDominantTemplateMeta(payload);
-  elements.strategyHintTitle.textContent =
-    payload.dominant_operation_profile || payload.top_event_type || "等待数据";
-  elements.strategyHintBody.textContent = payload.strategy_hint || "等待总览数据返回。";
+}
+
+function buildOverviewSummaryItem({ title, meta, detail, tone }) {
+  const metaHtml = meta
+    ? `<span class="overview-summary-meta"${tone ? ` data-tone="${escapeHtml(tone)}"` : ""}>${escapeHtml(meta)}</span>`
+    : "";
+  const detailHtml = detail ? `<p class="detail-copy compact">${escapeHtml(detail)}</p>` : "";
+  return `<li class="overview-summary-item"><div class="overview-summary-heading"><strong>${escapeHtml(title || "-")}</strong>${metaHtml}</div>${detailHtml}</li>`;
+}
+
+function renderOverviewSummaryList(element, items, { emptyText = "暂无数据。", isError = false } = {}) {
+  if (!element) {
+    return;
+  }
+  if (!Array.isArray(items) || !items.length) {
+    const toneAttr = isError ? ' data-tone="negative"' : "";
+    element.innerHTML = `<li class="overview-summary-empty"${toneAttr}>${escapeHtml(emptyText)}</li>`;
+    return;
+  }
+  element.innerHTML = items.map(buildOverviewSummaryItem).join("");
+}
+
+function getLatestItemByFields(items, fields) {
+  if (!Array.isArray(items) || !items.length) {
+    return null;
+  }
+  return items.reduce((latest, current) => {
+    if (!latest) {
+      return current;
+    }
+    const latestRaw = fields.map((field) => latest?.[field]).find(Boolean);
+    const currentRaw = fields.map((field) => current?.[field]).find(Boolean);
+    const latestTs = parseDate(latestRaw)?.getTime() ?? -Infinity;
+    const currentTs = parseDate(currentRaw)?.getTime() ?? -Infinity;
+    return currentTs > latestTs ? current : latest;
+  }, null);
+}
+
+function isManualReviewPendingStatus(status) {
+  return !hasAnyKeyword(status, [
+    "approved",
+    "reject",
+    "cancel",
+    "closed",
+    "done",
+    "complete",
+    "resolved",
+    "已完成",
+    "已拒绝",
+    "已取消",
+  ]);
+}
+
+function getReviewPriorityMeta(tasks) {
+  if (!Array.isArray(tasks) || !tasks.length) {
+    return { label: "正常", tone: "positive", statusText: "当前无待审核任务，可继续主流程。" };
+  }
+
+  const now = Date.now();
+  const hasOverdue = tasks.some((task) => {
+    const deadline = parseDate(task?.deadline_at);
+    return Boolean(deadline && deadline.getTime() < now);
+  });
+  const hasHighSignal = tasks.some((task) =>
+    hasAnyKeyword(`${task?.task_status || ""} ${task?.summary || ""} ${task?.reason || ""}`, [
+      "high",
+      "critical",
+      "urgent",
+      "高",
+      "紧急",
+    ]),
+  );
+
+  if (hasOverdue || hasHighSignal) {
+    return {
+      label: "高",
+      tone: "negative",
+      statusText: `当前有 ${tasks.length} 条待审核任务，存在高优先级项，建议优先处理。`,
+    };
+  }
+  return {
+    label: "中",
+    tone: "warning",
+    statusText: `当前有 ${tasks.length} 条待审核任务，请进入人工审核列表页处理。`,
+  };
+}
+
+function getManualReviewPriorityLabel(task) {
+  if (!task) {
+    return { label: "正常", tone: "positive" };
+  }
+  const statusText = `${task.task_status || ""} ${task.summary || ""} ${task.reason || ""}`;
+  const deadline = parseDate(task.deadline_at);
+  const now = Date.now();
+  if (deadline && deadline.getTime() < now) {
+    return { label: "逾期", tone: "negative" };
+  }
+  if (hasAnyKeyword(statusText, ["critical", "urgent", "high", "紧急", "高"])) {
+    return { label: "高", tone: "negative" };
+  }
+  if (hasAnyKeyword(statusText, ["pending", "await", "待", "review", "审核"])) {
+    return { label: "中", tone: "warning" };
+  }
+  return { label: "正常", tone: "positive" };
+}
+
+function renderOrchestrationKvList(element, items) {
+  if (!element) {
+    return;
+  }
+  const safeItems = Array.isArray(items) ? items : [];
+  if (!safeItems.length) {
+    element.innerHTML = '<div class="orchestration-kv-item"><span>状态</span><strong data-tone="muted">暂无可用数据</strong></div>';
+    return;
+  }
+  element.innerHTML = safeItems
+    .map((item) => {
+      const toneAttr = item?.tone ? ` data-tone="${escapeHtml(item.tone)}"` : "";
+      const label = escapeHtml(item?.label || "-");
+      const value = escapeHtml(item?.value ?? "-");
+      return `<div class="orchestration-kv-item"><span>${label}</span><strong${toneAttr}>${value}</strong></div>`;
+    })
+    .join("");
+}
+
+function buildManualReviewTaskMap(tasks) {
+  const map = new Map();
+  if (!Array.isArray(tasks)) {
+    return map;
+  }
+  for (const task of tasks) {
+    if (!task || task.orchestration_run_id == null) {
+      continue;
+    }
+    const key = Number(task.orchestration_run_id);
+    if (!map.has(key)) {
+      map.set(key, []);
+    }
+    map.get(key).push(task);
+  }
+  return map;
+}
+
+function pickBestTaskForRun(tasks) {
+  if (!Array.isArray(tasks) || !tasks.length) {
+    return null;
+  }
+  const pending = tasks.filter((item) => isManualReviewPendingStatus(item?.task_status));
+  if (pending.length) {
+    return pending[0];
+  }
+  return tasks[0];
+}
+
+function summarizeRunStatus(runDetail) {
+  const runStatus = runDetail?.run?.run_status;
+  return formatExecutionStatusLabel(runStatus, runStatus || "-");
+}
+
+function summarizeValidationStatus(runDetail) {
+  const finalDecision = runDetail?.final_decision;
+  if (!finalDecision) {
+    return { label: "待生成", tone: "warning", reason: "尚未生成 final decision。" };
+  }
+  const runStatus = runDetail?.run?.run_status || "";
+  const reason = finalDecision.reason || finalDecision.summary || "未提供校验说明。";
+  if (hasAnyKeyword(runStatus, ["failed", "error", "blocked", "rejected", "异常", "阻断"])) {
+    return { label: "阻断", tone: "negative", reason };
+  }
+  if (finalDecision.required_manual_review || hasAnyKeyword(runStatus, ["manual", "review", "await"])) {
+    return { label: "待人工审核", tone: "warning", reason };
+  }
+  if (hasAnyKeyword(runStatus, ["decided", "done", "complete", "approved", "success", "完成"])) {
+    return { label: "通过", tone: "positive", reason };
+  }
+  return { label: "处理中", tone: "warning", reason };
+}
+
+function summarizeReviewGateStatus(task) {
+  if (!task) {
+    return {
+      label: "未关联审核任务",
+      tone: "muted",
+      text: "当前对象暂无人工审核任务，可通过人工审核列表页查看全量任务。",
+    };
+  }
+  const statusLabel = formatExecutionStatusLabel(task.task_status, task.task_status || "-");
+  if (isManualReviewPendingStatus(task.task_status)) {
+    return {
+      label: `审核中 · ${statusLabel}`,
+      tone: "warning",
+      text: `任务 #${task.id} 待处理：${task.summary || task.reason || "请前往人工审核列表页处理。"}`,
+    };
+  }
+  const terminalTone = hasAnyKeyword(task.task_status, ["reject", "cancel", "failed", "异常", "拒绝", "取消"])
+    ? "negative"
+    : "positive";
+  return {
+    label: `已完成 · ${statusLabel}`,
+    tone: terminalTone,
+    text: `最近审核任务 #${task.id}：${task.approval_comment || task.summary || "已完成审核。"}`,
+  };
+}
+
+function setOrchestrationReviewSummary(task) {
+  const summary = summarizeReviewGateStatus(task);
+  if (elements.orchestrationReviewStatusBadge) {
+    elements.orchestrationReviewStatusBadge.textContent = summary.label;
+    setTone(elements.orchestrationReviewStatusBadge, summary.tone);
+  }
+  if (elements.orchestrationReviewStatusText) {
+    elements.orchestrationReviewStatusText.textContent = summary.text;
+    setTone(elements.orchestrationReviewStatusText, summary.tone === "muted" ? "muted" : null);
+  }
+}
+
+function renderOrchestrationDetailSkeleton() {
+  renderOrchestrationKvList(elements.orchestrationBasicList, [
+    { label: "对象标识", value: "-" },
+    { label: "对象类型", value: "-" },
+    { label: "当前状态", value: "待选择对象", tone: "warning" },
+    { label: "最近更新时间", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.orchestrationParamsList, [
+    { label: "风险评分", value: "-" },
+    { label: "对象执行结果", value: "-" },
+    { label: "目标仓位", value: "-" },
+    { label: "执行模式", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.orchestrationRangeList, [
+    { label: "作用域级别", value: "-" },
+    { label: "作用域标识", value: "-" },
+    { label: "事件来源", value: "-" },
+    { label: "数据窗口", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.orchestrationWorkflowList, [
+    { label: "运行链路", value: "等待对象选择" },
+    { label: "Guard 汇总", value: "-" },
+    { label: "Income 汇总", value: "-" },
+    { label: "Final Decision", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.orchestrationValidationList, [
+    { label: "校验结果", value: "待检查", tone: "warning" },
+    { label: "阻断原因", value: "-" },
+    { label: "人工审核门", value: "-" },
+    { label: "可执行判断", value: "待检查" },
+  ]);
+  renderOrchestrationKvList(elements.orchestrationHistoryList, [
+    { label: "最近运行", value: "-" },
+    { label: "最近变更", value: "-" },
+    { label: "最近审核动作", value: "-" },
+    { label: "最近更新时间", value: "-" },
+  ]);
+  setOrchestrationReviewSummary(null);
+  if (elements.orchestrationContextSummary) {
+    elements.orchestrationContextSummary.textContent =
+      "请先从对象链路中选择目标对象，页面将展示对应对象的详情信息。";
+  }
+  if (elements.orchestrationContextMeta) {
+    elements.orchestrationContextMeta.textContent =
+      "当前可见层仅保留对象相关的必要信息，聚焦稳定的详情阅读体验。";
+  }
+  state.selectedManualReviewTask = null;
+}
+
+async function loadManualReviewTasks({ keepSummaryMessage = false } = {}) {
+  if (!keepSummaryMessage && elements.manualReviewListSummary) {
+    elements.manualReviewListSummary.textContent = "正在加载审核任务列表…";
+    setTone(elements.manualReviewListSummary, "muted");
+  }
+  const payload = await requestJson("/api/orchestration/manual-review-tasks");
+  const tasks = Array.isArray(payload?.items) ? payload.items : [];
+  state.manualReviewTasks = tasks;
+  return tasks;
+}
+
+function renderManualReviewQueue(tasks, { errorMessage = "" } = {}) {
+  if (!elements.manualReviewQueueBody) {
+    return;
+  }
+  if (errorMessage) {
+    elements.manualReviewQueueBody.innerHTML = `<tr><td colspan="6" class="empty-row">${escapeHtml(errorMessage)}</td></tr>`;
+    if (elements.manualReviewListSummary) {
+      elements.manualReviewListSummary.textContent = errorMessage;
+      setTone(elements.manualReviewListSummary, "negative");
+    }
+    return;
+  }
+
+  const taskList = Array.isArray(tasks) ? tasks : [];
+  const pendingCount = taskList.filter((task) => isManualReviewPendingStatus(task?.task_status)).length;
+  if (elements.manualReviewListSummary) {
+    elements.manualReviewListSummary.textContent = `共 ${taskList.length} 条任务，待处理 ${pendingCount} 条。`;
+    setTone(elements.manualReviewListSummary, taskList.length ? (pendingCount > 0 ? "warning" : "muted") : "muted");
+  }
+
+  if (!taskList.length) {
+    elements.manualReviewQueueBody.innerHTML =
+      '<tr><td colspan="6" class="empty-row">当前没有人工审核任务。</td></tr>';
+    return;
+  }
+
+  elements.manualReviewQueueBody.innerHTML = taskList
+    .map((task) => {
+      const taskIdText = `#${task.id}`;
+      const scopeLabel = `${task.review_scope_level || "-"} / ${task.review_scope_key || "-"}`;
+      const priority = getManualReviewPriorityLabel(task);
+      const statusLabel = formatExecutionStatusLabel(task.task_status, task.task_status || "-");
+      const updatedAt = formatDateTime(task.updated_at || task.created_at, {
+        includeYear: false,
+        withSeconds: true,
+      });
+      return `
+        <tr>
+          <td><strong>${escapeHtml(taskIdText)}</strong></td>
+          <td>
+            <strong>${escapeHtml(scopeLabel)}</strong>
+            <small>${escapeHtml(task.summary || task.reason || "无补充摘要")}</small>
+          </td>
+          <td><span class="table-badge" data-tone="${escapeHtml(priority.tone)}">${escapeHtml(priority.label)}</span></td>
+          <td><span class="table-badge" data-tone="${escapeHtml(getLifecycleTone(task.task_status))}">${escapeHtml(statusLabel)}</span></td>
+          <td>${escapeHtml(updatedAt)}</td>
+          <td>
+            <button type="button" class="secondary-button" data-manual-review-open="${escapeHtml(task.id)}">查看/处理</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderManualReviewDrawerLoading(taskId) {
+  if (elements.manualReviewDrawerTitle) {
+    elements.manualReviewDrawerTitle.textContent = `审核任务 #${taskId || "-"}`;
+  }
+  if (elements.manualReviewDrawerTaskStatus) {
+    elements.manualReviewDrawerTaskStatus.textContent = "加载中";
+    setTone(elements.manualReviewDrawerTaskStatus, "muted");
+  }
+  if (elements.manualReviewDrawerTaskId) {
+    elements.manualReviewDrawerTaskId.textContent = `任务 ID：${taskId || "-"}`;
+  }
+  if (elements.manualReviewDrawerActionStatus) {
+    elements.manualReviewDrawerActionStatus.textContent = "正在加载审核详情…";
+    setTone(elements.manualReviewDrawerActionStatus, "muted");
+  }
+  for (const item of [
+    elements.manualReviewDrawerScope,
+    elements.manualReviewDrawerRunId,
+    elements.manualReviewDrawerRequired,
+    elements.manualReviewDrawerDeadline,
+    elements.manualReviewDrawerUpdatedAt,
+    elements.manualReviewDrawerSummary,
+    elements.manualReviewDrawerReason,
+  ]) {
+    if (item) {
+      item.textContent = "-";
+    }
+  }
+  if (elements.manualReviewDrawerTimeline) {
+    elements.manualReviewDrawerTimeline.innerHTML =
+      '<li><div><strong>加载中</strong><small>-</small></div><p>正在获取时间线与动作记录…</p></li>';
+  }
+}
+
+function normalizeAuditTimelineItem(item) {
+  const rawTs = item?.ts || item?.created_at || null;
+  const ts = formatDateTime(rawTs, {
+    includeYear: false,
+    withSeconds: true,
+  });
+  const event = item?.event || item?.action || "timeline";
+  const status = item?.status || item?.action_status || "-";
+  const note = item?.comment || item?.reason || item?.actor || item?.actor_ref || "";
+  return {
+    rawTs,
+    ts,
+    event,
+    status,
+    note,
+  };
+}
+
+function renderManualReviewDrawerTimeline(task) {
+  if (!elements.manualReviewDrawerTimeline) {
+    return;
+  }
+  const actionTimeline = Array.isArray(task?.actions)
+    ? task.actions.map((item) => ({
+        ts: item?.created_at,
+        event: item?.action || "action",
+        status: item?.action_status || "-",
+        comment: item?.comment,
+        actor_ref: item?.actor_ref,
+      }))
+    : [];
+  const auditTimeline = Array.isArray(task?.audit_timeline) ? task.audit_timeline : [];
+  const merged = [...auditTimeline, ...actionTimeline]
+    .map((item) => normalizeAuditTimelineItem(item))
+    .sort((a, b) => {
+      const aTs = parseDate(a.rawTs)?.getTime() ?? 0;
+      const bTs = parseDate(b.rawTs)?.getTime() ?? 0;
+      return bTs - aTs;
+    })
+    .slice(0, 8);
+
+  if (!merged.length) {
+    elements.manualReviewDrawerTimeline.innerHTML =
+      '<li><div><strong>暂无记录</strong><small>-</small></div><p>当前任务尚无可展示的时间线。</p></li>';
+    return;
+  }
+
+  elements.manualReviewDrawerTimeline.innerHTML = merged
+    .map((item) => {
+      const eventLabel = formatExecutionStatusLabel(item.event, item.event || "-");
+      const statusLabel = formatExecutionStatusLabel(item.status, item.status || "-");
+      const note = item.note || "无补充说明";
+      return `
+        <li>
+          <div><strong>${escapeHtml(eventLabel)}</strong><small>${escapeHtml(item.ts)}</small></div>
+          <p><span class="table-badge" data-tone="${escapeHtml(getLifecycleTone(item.status))}">${escapeHtml(statusLabel)}</span> · ${escapeHtml(note)}</p>
+        </li>
+      `;
+    })
+    .join("");
+}
+
+function renderManualReviewDrawerTask(task) {
+  state.selectedManualReviewTask = task || null;
+  if (!task) {
+    renderManualReviewDrawerLoading(state.manualReviewDrawerTaskId);
+    return;
+  }
+  if (elements.manualReviewDrawerTitle) {
+    elements.manualReviewDrawerTitle.textContent = `审核任务 #${task.id}`;
+  }
+  if (elements.manualReviewDrawerTaskStatus) {
+    elements.manualReviewDrawerTaskStatus.textContent = formatExecutionStatusLabel(
+      task.task_status,
+      task.task_status || "-",
+    );
+    setTone(elements.manualReviewDrawerTaskStatus, getLifecycleTone(task.task_status));
+  }
+  if (elements.manualReviewDrawerTaskId) {
+    elements.manualReviewDrawerTaskId.textContent = `任务 ID：${task.id}`;
+  }
+  if (elements.manualReviewDrawerScope) {
+    elements.manualReviewDrawerScope.textContent = `${task.review_scope_level || "-"} / ${task.review_scope_key || "-"}`;
+  }
+  if (elements.manualReviewDrawerRunId) {
+    elements.manualReviewDrawerRunId.textContent = task.orchestration_run_id == null
+      ? "-"
+      : `#${task.orchestration_run_id}`;
+  }
+  if (elements.manualReviewDrawerRequired) {
+    elements.manualReviewDrawerRequired.textContent = task.required_manual_review
+      ? task.review_before_submit
+        ? "必审（提交前）"
+        : "必审（可延后）"
+      : "可选审核";
+  }
+  if (elements.manualReviewDrawerDeadline) {
+    elements.manualReviewDrawerDeadline.textContent = formatDateTime(task.deadline_at);
+  }
+  if (elements.manualReviewDrawerUpdatedAt) {
+    elements.manualReviewDrawerUpdatedAt.textContent = formatDateTime(task.updated_at || task.created_at, {
+      withSeconds: true,
+    });
+  }
+  if (elements.manualReviewDrawerSummary) {
+    elements.manualReviewDrawerSummary.textContent = task.summary || "无摘要";
+  }
+  if (elements.manualReviewDrawerReason) {
+    const reviewer = task.reviewed_by ? ` · 审核人 ${task.reviewed_by}` : "";
+    const reviewedAt = task.reviewed_at ? ` · 审核时间 ${formatDateTime(task.reviewed_at, { withSeconds: true })}` : "";
+    elements.manualReviewDrawerReason.textContent = `${task.reason || "无补充原因"}${reviewer}${reviewedAt}`;
+  }
+  renderManualReviewDrawerTimeline(task);
+  if (elements.manualReviewDrawerActionStatus) {
+    elements.manualReviewDrawerActionStatus.textContent = "可在抽屉内执行 approve/reject/comment/cancel。";
+    setTone(elements.manualReviewDrawerActionStatus, "muted");
+  }
+}
+
+function toggleManualReviewDrawerActions(disabled) {
+  const actionButtons = Array.isArray(elements.manualReviewDrawerActionButtons)
+    ? elements.manualReviewDrawerActionButtons
+    : [];
+  for (const button of actionButtons) {
+    button.disabled = disabled;
+  }
+  if (elements.manualReviewDrawerComment) {
+    elements.manualReviewDrawerComment.disabled = disabled;
+  }
+}
+
+async function openManualReviewTaskDrawer(taskId) {
+  if (!Number.isFinite(Number(taskId))) {
+    return;
+  }
+  const normalizedTaskId = Number(taskId);
+  state.manualReviewDrawerTaskId = normalizedTaskId;
+  openDrawer("manualReview", { source: "manual-review-page", taskId: normalizedTaskId });
+  renderManualReviewDrawerLoading(normalizedTaskId);
+  const requestToken = ++state.manualReviewDetailRequestToken;
+  try {
+    const task = await requestJson(`/api/orchestration/manual-review-tasks/${normalizedTaskId}`);
+    if (requestToken !== state.manualReviewDetailRequestToken) {
+      return;
+    }
+    renderManualReviewDrawerTask(task);
+  } catch (error) {
+    if (requestToken !== state.manualReviewDetailRequestToken) {
+      return;
+    }
+    if (elements.manualReviewDrawerActionStatus) {
+      elements.manualReviewDrawerActionStatus.textContent = `审核详情加载失败：${error?.message || "接口异常"}`;
+      setTone(elements.manualReviewDrawerActionStatus, "negative");
+    }
+    if (elements.manualReviewDrawerTimeline) {
+      elements.manualReviewDrawerTimeline.innerHTML =
+        '<li><div><strong>加载失败</strong><small>-</small></div><p>请重试或返回人工审核列表页刷新。</p></li>';
+    }
+  }
+}
+
+async function submitManualReviewAction(action) {
+  if (state.manualReviewActionSubmitting) {
+    return;
+  }
+  const taskId = state.manualReviewDrawerTaskId;
+  if (!Number.isFinite(Number(taskId))) {
+    return;
+  }
+  const comment = elements.manualReviewDrawerComment?.value?.trim() || null;
+  state.manualReviewActionSubmitting = true;
+  toggleManualReviewDrawerActions(true);
+  if (elements.manualReviewDrawerActionStatus) {
+    elements.manualReviewDrawerActionStatus.textContent = `正在提交 ${action} 动作…`;
+    setTone(elements.manualReviewDrawerActionStatus, "muted");
+  }
+  try {
+    const payload = {
+      action,
+      comment,
+      actor_type: "user",
+      actor_ref: "frontend",
+      metadata: {
+        source: "manual-review-drawer",
+      },
+    };
+    await requestJson(`/api/orchestration/manual-review-tasks/${Number(taskId)}/actions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+
+    if (elements.manualReviewDrawerComment) {
+      elements.manualReviewDrawerComment.value = "";
+    }
+    if (elements.manualReviewDrawerActionStatus) {
+      elements.manualReviewDrawerActionStatus.textContent = `${action} 动作已提交。`;
+      setTone(elements.manualReviewDrawerActionStatus, "positive");
+    }
+
+    await loadManualReviewPage();
+    await openManualReviewTaskDrawer(Number(taskId));
+    await loadOverviewManualReviewSummary();
+    await refreshOrchestrationReviewStatusFromTasks();
+  } catch (error) {
+    if (elements.manualReviewDrawerActionStatus) {
+      elements.manualReviewDrawerActionStatus.textContent = `动作提交失败：${error?.message || "接口异常"}`;
+      setTone(elements.manualReviewDrawerActionStatus, "negative");
+    }
+  } finally {
+    state.manualReviewActionSubmitting = false;
+    toggleManualReviewDrawerActions(false);
+  }
+}
+
+async function refreshOrchestrationReviewStatusFromTasks() {
+  try {
+    const tasks = await loadManualReviewTasks({ keepSummaryMessage: true });
+    const runId = Number(state.selectedOrchestrationRunDetail?.run?.id);
+    if (!Number.isFinite(runId)) {
+      setOrchestrationReviewSummary(null);
+      return;
+    }
+    const taskMap = buildManualReviewTaskMap(tasks);
+    const selectedTask = pickBestTaskForRun(taskMap.get(runId) || []);
+    setOrchestrationReviewSummary(selectedTask);
+  } catch {
+    setOrchestrationReviewSummary(null);
+  }
+}
+
+async function loadOrchestrationRunDetailForEvent(eventPayload) {
+  if (!eventPayload || eventPayload.id == null) {
+    return null;
+  }
+  const targetEventId = Number(eventPayload.id);
+  if (!Number.isFinite(targetEventId)) {
+    return null;
+  }
+  const pageLimit = 100;
+  let offset = 0;
+  let total = null;
+  try {
+    while (true) {
+      const query = new URLSearchParams();
+      query.set("limit", String(pageLimit));
+      query.set("offset", String(offset));
+      const listPayload = await requestJson(`/api/orchestration/runs?${query.toString()}`);
+      const runs = Array.isArray(listPayload?.items) ? listPayload.items : [];
+      const matchedRun = runs.find((item) => {
+        if (!item) {
+          return false;
+        }
+        return item.event_id != null && Number(item.event_id) === targetEventId;
+      });
+      if (matchedRun?.id) {
+        const runDetail = await requestJson(`/api/orchestration/runs/${matchedRun.id}`);
+        return runDetail;
+      }
+
+      const fetchedCount = runs.length;
+      if (fetchedCount === 0) {
+        return null;
+      }
+      offset += fetchedCount;
+      if (Number.isFinite(Number(listPayload?.total))) {
+        total = Number(listPayload.total);
+      }
+      if (total != null && offset >= total) {
+        return null;
+      }
+      if (fetchedCount < pageLimit) {
+        return null;
+      }
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function renderOrchestrationObjectSummary(
+  eventPayload,
+  signalPayload,
+  strategySnapshot,
+  paperTrade,
+  replayPath,
+  eventId,
+  requestToken,
+) {
+  const isRequestActive = () =>
+    requestToken === state.detailRequestToken && Number(state.selectedEventId) === Number(eventId);
+
+  const [runDetail, tasks, executionBundle] = await Promise.all([
+    loadOrchestrationRunDetailForEvent(eventPayload),
+    loadManualReviewTasks({ keepSummaryMessage: true }).catch(() => []),
+    requestJson(`/api/execution/events/${Number(eventId)}/bundle`).catch(() => null),
+  ]);
+  if (!isRequestActive()) {
+    return;
+  }
+
+  state.selectedOrchestrationRunDetail = runDetail;
+
+  const runId = Number(runDetail?.run?.id);
+  const taskMap = buildManualReviewTaskMap(tasks);
+  const selectedTask = Number.isFinite(runId) ? pickBestTaskForRun(taskMap.get(runId) || []) : null;
+
+  const basicRows = [
+    {
+      label: "对象标识",
+      value: `${eventPayload.symbol || "-"} · 事件 #${eventPayload.id || "-"}`,
+    },
+    { label: "对象类型", value: formatEventTypeLabel(eventPayload.event_type) },
+    {
+      label: "当前状态",
+      value: runDetail ? summarizeRunStatus(runDetail) : formatExecutionStatusLabel(eventPayload.paper_trade_status, "待编排"),
+      tone: runDetail ? getLifecycleTone(runDetail?.run?.run_status) : getLifecycleTone(eventPayload.paper_trade_status),
+    },
+    { label: "最近更新时间", value: formatDateTime(runDetail?.run?.updated_at || eventPayload.updated_at || eventPayload.start_ts) },
+  ];
+  renderOrchestrationKvList(elements.orchestrationBasicList, basicRows);
+
+  const paramsRows = [
+    { label: "风险评分", value: formatScore(signalPayload?.risk_score), tone: getRiskTone(signalPayload?.risk_score) },
+    {
+      label: "对象执行结果",
+      value: executionBundle?.intent
+        ? `${formatExecutionStatusLabel(executionBundle.intent.intent_status, executionBundle.intent.intent_status || "-")} · ${formatExecutionRouteLabel(executionBundle.intent.route_target)}`
+        : runDetail?.final_decision
+          ? formatExecutionStatusLabel(
+            runDetail.final_decision.decision_status,
+            runDetail.final_decision.decision_status || "-",
+          )
+          : "暂无执行结果",
+      tone: getLifecycleTone(executionBundle?.intent?.intent_status || runDetail?.final_decision?.decision_status),
+    },
+    { label: "目标仓位", value: strategySnapshot?.targetPosition || "-" },
+    {
+      label: "执行模式",
+      value:
+        executionBundle?.final_decision?.execution_mode
+        || runDetail?.final_decision?.execution_mode
+        || runDetail?.run?.run_mode
+        || "paper",
+      tone: "accent",
+    },
+  ];
+  renderOrchestrationKvList(elements.orchestrationParamsList, paramsRows);
+
+  const rangeRows = [
+    { label: "作用域级别", value: runDetail?.run?.scope_level || "event" },
+    { label: "作用域标识", value: runDetail?.run?.scope_key || eventPayload.symbol || "-" },
+    { label: "事件来源", value: runDetail?.run?.trigger_source_type || "event" },
+    {
+      label: "数据窗口",
+      value: paperTrade ? buildTradeWindowText(paperTrade, { status: "fulfilled" }) : buildTradeWindowText(null, { status: "rejected" }),
+    },
+  ];
+  renderOrchestrationKvList(elements.orchestrationRangeList, rangeRows);
+
+  const workflowRows = [
+    {
+      label: "运行链路",
+      value: runDetail
+        ? `${runDetail?.run?.trigger_source_type || "event"} → runtime_context → final_decision`
+        : "event → signal → decision",
+    },
+    {
+      label: "Guard 汇总",
+      value: runDetail?.guard_decisions?.length ? `${runDetail.guard_decisions.length} 条决策` : "未返回 guard 决策",
+    },
+    {
+      label: "Income 汇总",
+      value: runDetail?.income_decisions?.length ? `${runDetail.income_decisions.length} 条决策` : "未返回 income 决策",
+    },
+    {
+      label: "Final Decision",
+      value: runDetail?.final_decision?.decision_action || strategySnapshot?.strategyAction || "未生成",
+      tone: getLifecycleTone(runDetail?.final_decision?.decision_status || strategySnapshot?.strategyAction),
+    },
+  ];
+  renderOrchestrationKvList(elements.orchestrationWorkflowList, workflowRows);
+
+  const validation = summarizeValidationStatus(runDetail);
+  const validationRows = [
+    { label: "校验结果", value: validation.label, tone: validation.tone },
+    { label: "阻断原因", value: validation.reason || "-" },
+    {
+      label: "人工审核门",
+      value: runDetail?.final_decision?.required_manual_review ? "已开启" : selectedTask ? "任务存在" : "未开启",
+      tone: runDetail?.final_decision?.required_manual_review || selectedTask ? "warning" : "muted",
+    },
+    {
+      label: "可执行判断",
+      value: validation.tone === "negative" ? "不可直接执行" : validation.tone === "warning" ? "需人工审核" : "可执行",
+      tone: validation.tone === "negative" ? "negative" : validation.tone === "warning" ? "warning" : "positive",
+    },
+  ];
+  renderOrchestrationKvList(elements.orchestrationValidationList, validationRows);
+
+  const latestAction = Array.isArray(selectedTask?.actions) && selectedTask.actions.length
+    ? selectedTask.actions[selectedTask.actions.length - 1]
+    : null;
+  const historyRows = [
+    {
+      label: "最近运行",
+      value: runDetail?.run ? `#${runDetail.run.id} · ${formatDateTime(runDetail.run.started_at, { includeYear: false })}` : "未命中运行记录",
+    },
+    {
+      label: "最近变更",
+      value: runDetail?.run?.updated_at
+        ? `运行状态更新于 ${formatDateTime(runDetail.run.updated_at, { includeYear: false, withSeconds: true })}`
+        : `事件触发于 ${formatDateTime(eventPayload.start_ts, { includeYear: false })}`,
+    },
+    {
+      label: "最近审核动作",
+      value: latestAction
+        ? `${latestAction.action || "-"} · ${formatDateTime(latestAction.created_at, { includeYear: false, withSeconds: true })}`
+        : selectedTask
+          ? `任务 #${selectedTask.id} 暂无动作`
+          : "暂无审核动作",
+    },
+    {
+      label: "历史摘要",
+      value: replayPath?.length ? `回放阶段 ${replayPath.length} 个` : "暂无回放阶段摘要",
+    },
+  ];
+  renderOrchestrationKvList(elements.orchestrationHistoryList, historyRows);
+
+  setOrchestrationReviewSummary(selectedTask);
+  if (elements.orchestrationContextSummary) {
+    const executionSummary = executionBundle?.intent
+      ? `${formatExecutionStatusLabel(executionBundle.intent.intent_status, executionBundle.intent.intent_status || "-")} · ${formatExecutionRouteLabel(executionBundle.intent.route_target)}`
+      : "暂无执行结果";
+    elements.orchestrationContextSummary.textContent =
+      `${eventPayload.symbol || "-"} · ${formatEventTypeLabel(eventPayload.event_type)}：对象执行结果 ${executionSummary}。`;
+  }
+  if (elements.orchestrationContextMeta) {
+    const runMeta = runDetail?.run?.id ? `关联运行 #${runDetail.run.id}` : "未命中运行记录";
+    const reviewMeta = selectedTask ? `审核任务 #${selectedTask.id}` : "无审核任务";
+    elements.orchestrationContextMeta.textContent = `${runMeta} · ${reviewMeta} · 细明细请前往执行监控页。`;
+  }
+}
+
+async function loadOverviewRecentRunsSummary() {
+  renderOverviewSummaryList(elements.overviewRecentRunsList, [], {
+    emptyText: "正在加载最近运行摘要…",
+  });
+  try {
+    const payload = await requestJson("/api/orchestration/runs?limit=3&offset=0");
+    const runs = Array.isArray(payload?.items) ? payload.items : [];
+    if (!runs.length) {
+      renderOverviewSummaryList(elements.overviewRecentRunsList, [], {
+        emptyText: "暂无最近运行记录。",
+      });
+      return;
+    }
+    const items = runs.map((run) => {
+      const statusLabel = formatExecutionStatusLabel(run?.run_status, run?.run_status || "-");
+      return {
+        title: `${run?.symbol || run?.scope_key || "-"} · #${run?.id ?? "-"}`,
+        meta: statusLabel,
+        detail: `触发 ${run?.trigger_source_type || "-"} · ${formatDateTime(run?.started_at, { includeYear: false })}`,
+        tone: getLifecycleTone(run?.run_status),
+      };
+    });
+    renderOverviewSummaryList(elements.overviewRecentRunsList, items);
+  } catch (error) {
+    renderOverviewSummaryList(elements.overviewRecentRunsList, [], {
+      emptyText: `最近运行加载失败：${error?.message || "接口异常"}`,
+      isError: true,
+    });
+  }
+}
+
+async function loadOverviewManualReviewSummary() {
+  if (!elements.overviewReviewPendingCount || !elements.overviewReviewPriority) {
+    return;
+  }
+
+  elements.overviewReviewPendingCount.textContent = "-";
+  elements.overviewReviewPriority.textContent = "加载中";
+  if (elements.overviewReviewStatus) {
+    elements.overviewReviewStatus.textContent = "正在加载待审核摘要…";
+    setTone(elements.overviewReviewStatus, "muted");
+  }
+
+  try {
+    const payload = await requestJson("/api/orchestration/manual-review-tasks");
+    const tasks = Array.isArray(payload?.items) ? payload.items : [];
+    const pendingTasks = tasks.filter((task) => isManualReviewPendingStatus(task?.task_status));
+    const priority = getReviewPriorityMeta(pendingTasks);
+
+    elements.overviewReviewPendingCount.textContent = String(pendingTasks.length);
+    elements.overviewReviewPriority.textContent = priority.label;
+    setTone(elements.overviewReviewPendingCount, pendingTasks.length > 0 ? "warning" : "positive");
+    setTone(elements.overviewReviewPriority, priority.tone);
+    if (elements.overviewReviewStatus) {
+      elements.overviewReviewStatus.textContent = priority.statusText;
+      setTone(elements.overviewReviewStatus, pendingTasks.length > 0 ? "warning" : "muted");
+    }
+  } catch (error) {
+    elements.overviewReviewPendingCount.textContent = "-";
+    elements.overviewReviewPriority.textContent = "异常";
+    setTone(elements.overviewReviewPendingCount, "muted");
+    setTone(elements.overviewReviewPriority, "negative");
+    if (elements.overviewReviewStatus) {
+      elements.overviewReviewStatus.textContent = `待审核摘要加载失败：${error?.message || "接口异常"}`;
+      setTone(elements.overviewReviewStatus, "negative");
+    }
+  }
+}
+
+async function loadOverviewRecentEventsAndRiskSummary() {
+  renderOverviewSummaryList(elements.overviewRecentEventsList, [], {
+    emptyText: "正在加载最近事件摘要…",
+  });
+  renderOverviewSummaryList(elements.overviewRiskQueueList, [], {
+    emptyText: "正在加载风险队列摘要…",
+  });
+
+  const [summaryResult, intentsResult, ordersResult, rulesResult, manualReviewTasksResult] = await Promise.allSettled([
+    requestJson("/api/dashboard/summary"),
+    requestJson("/api/execution/intents?limit=50&offset=0"),
+    requestJson("/api/execution/orders?limit=50&offset=0"),
+    requestJson("/api/execution/control-rules"),
+    requestJson("/api/orchestration/manual-review-tasks"),
+  ]);
+
+  const summary = summaryResult.status === "fulfilled" ? summaryResult.value : null;
+  const intents = intentsResult.status === "fulfilled" ? intentsResult.value?.items || [] : [];
+  const orders = ordersResult.status === "fulfilled" ? ordersResult.value?.items || [] : [];
+  const rules = rulesResult.status === "fulfilled" ? rulesResult.value?.items || [] : [];
+  const reviewTasks = manualReviewTasksResult.status === "fulfilled"
+    ? manualReviewTasksResult.value?.items || []
+    : [];
+
+  const totalIntents = intents.length;
+  const pendingIntentCount = intents.filter((item) =>
+    hasAnyKeyword(item?.intent_status, ["pending", "queue", "new", "submitted", "route_pending", "待", "处理"]),
+  ).length;
+  const abnormalIntentCount = intents.filter((item) => isExecutionAbnormalStatus(item?.intent_status)).length;
+  const totalOrders = orders.length;
+  const abnormalOrders = orders.filter((item) => isExecutionAbnormalStatus(item?.order_status));
+  const filledOrderCount = orders.filter((item) => hasAnyKeyword(item?.order_status, ["filled", "成交"]))
+    .length;
+
+  const eventItems = [];
+  if (summary) {
+    const totalEvents = Number(summary?.total_events ?? 0);
+    const highSeverityEvents = Number(summary?.high_severity_events ?? 0);
+    eventItems.push({
+      title: `今日监控事件 ${totalEvents} 条`,
+      meta: `高严重度 ${highSeverityEvents}`,
+      detail: "来源：平台总览摘要",
+      tone: highSeverityEvents > 0 ? "warning" : "positive",
+    });
+  }
+
+  if (intentsResult.status === "fulfilled") {
+    eventItems.push({
+      title: `平台执行意图 ${totalIntents} 条`,
+      meta: abnormalIntentCount > 0 ? `异常 ${abnormalIntentCount}` : `处理中 ${pendingIntentCount}`,
+      detail: "首页仅展示平台级执行汇总，不展开单条执行明细。",
+      tone: abnormalIntentCount > 0 ? "negative" : pendingIntentCount > 0 ? "warning" : "positive",
+    });
+  }
+
+  if (ordersResult.status === "fulfilled") {
+    eventItems.push({
+      title: `平台执行订单 ${totalOrders} 单`,
+      meta: `成交 ${filledOrderCount} · 异常 ${abnormalOrders.length}`,
+      detail: "订单细明细统一下沉至执行监控次级页与单条详情抽屉。",
+      tone: abnormalOrders.length > 0 ? "warning" : "positive",
+    });
+  }
+
+  if (!eventItems.length && summaryResult.status !== "fulfilled" && intentsResult.status !== "fulfilled" && ordersResult.status !== "fulfilled") {
+    renderOverviewSummaryList(elements.overviewRecentEventsList, [], {
+      emptyText: "最近事件摘要加载失败。",
+      isError: true,
+    });
+  } else {
+    renderOverviewSummaryList(elements.overviewRecentEventsList, eventItems, {
+      emptyText: "暂无事件与执行动态。",
+    });
+  }
+
+  const pendingManualGateCount = reviewTasks.filter((task) => isManualReviewPendingStatus(task?.task_status)).length;
+  const abnormalOrderCount = abnormalOrders.length;
+  const activeRuleCount = rules.filter((item) => {
+    const normalizedStatus = String(item?.status ?? "").trim().toLowerCase();
+    return ["active", "enabled", "生效", "启用"].includes(normalizedStatus);
+  }).length;
+
+  const riskItems = [];
+  if (pendingManualGateCount > 0) {
+    riskItems.push({
+        title: `人工闸门待放行 ${pendingManualGateCount} 条`,
+        meta: "待审核",
+        detail: "存在待处理人工审核任务。",
+        tone: "warning",
+      });
+  }
+  if (abnormalOrderCount > 0) {
+    riskItems.push({
+      title: `异常委托 ${abnormalOrderCount} 条`,
+      meta: "需跟进",
+      detail: "建议前往执行监控页查看失败原因。",
+      tone: "negative",
+    });
+  }
+  if (activeRuleCount > 0) {
+    riskItems.push({
+      title: `生效控制规则 ${activeRuleCount} 条`,
+      meta: "策略约束中",
+      detail: "当前存在执行控制规则影响提交流程。",
+      tone: "accent",
+    });
+  }
+
+  if (
+    !riskItems.length
+    && intentsResult.status !== "fulfilled"
+    && ordersResult.status !== "fulfilled"
+    && rulesResult.status !== "fulfilled"
+    && manualReviewTasksResult.status !== "fulfilled"
+  ) {
+    renderOverviewSummaryList(elements.overviewRiskQueueList, [], {
+      emptyText: "风险队列摘要加载失败。",
+      isError: true,
+    });
+    return;
+  }
+
+  renderOverviewSummaryList(elements.overviewRiskQueueList, riskItems, {
+    emptyText: "当前风险队列为空。",
+  });
 }
 
 async function loadSimulatorState(options = {}) {
@@ -689,6 +2926,7 @@ async function loadSimulatorHistory(options = {}) {
   } catch (error) {
     state.simulatorConnectionLogs = [];
     state.simulatorOrderHistory = [];
+    updateSettingsPageConnectionLogSelection();
     renderConnectionLogsTable([], connectionEmptyMessage);
     renderOrderHistoryTable([], orderEmptyMessage);
     if (swallowError) {
@@ -703,10 +2941,11 @@ function renderSimulatorUnavailable(message) {
   state.simulatorState = null;
   state.simulatorConnectionLogs = [];
   state.simulatorOrderHistory = [];
-  elements.workbenchSimulatorKpiStatus.textContent = "接口异常";
-  elements.workbenchSimulatorKpiEquity.textContent = "-";
-  elements.workbenchSimulatorKpiMeta.textContent = buildFallbackNarrative();
-  elements.workbenchSimulatorRouteLine.textContent = buildRouteLineText(null);
+  updateSettingsPageConnectionLogSelection();
+  elements.overviewSimulatorKpiStatus.textContent = "接口异常";
+  elements.overviewSimulatorKpiEquity.textContent = "-";
+  elements.overviewSimulatorKpiMeta.textContent = buildFallbackNarrative();
+  elements.orchestrationSimulatorRouteLine.textContent = buildRouteLineText(null);
 
   elements.simulatorConnectionStatus.textContent = "接口异常";
   elements.simulatorConnectionDetail.textContent = fallbackMessage;
@@ -729,21 +2968,16 @@ function renderSimulatorUnavailable(message) {
   elements.settingsLastChecked.textContent = "未同步";
   elements.settingsConnectionError.textContent = fallbackMessage;
   elements.settingsFallbackNote.textContent = buildFallbackNarrative();
+  updateSettingsPermissionSummary(null);
   elements.settingsTotalEquity.textContent = "-";
   elements.settingsAvailableCash.textContent = "-";
   elements.settingsMarketValue.textContent = "-";
   elements.settingsPositionCount.textContent = "-";
   elements.settingsLastSync.textContent = "最近同步：-";
   elements.settingsAccountNote.textContent = "暂无账户附注。";
-  elements.settingsOrderStatus.textContent = state.selectedSimulatorOrder
-    ? formatExecutionStatusLabel(state.selectedSimulatorOrder.order_status, "处理中")
-    : "未提交";
-  elements.settingsOrderDetail.textContent = state.selectedSimulatorOrder
-    ? buildSimulatorOrderDetail(state.selectedSimulatorOrder)
-    : "当前未选择事件，暂无最新委托摘要。";
-  elements.settingsOrderFill.textContent = "成交明细：-";
-  elements.settingsOrderSubmitted.textContent = "提交时间：-";
-  elements.settingsOrderNote.textContent = fallbackMessage;
+  renderLegacySettingsOrderSummary(state.selectedSimulatorOrder, {
+    forceNote: fallbackMessage,
+  });
   renderConnectionLogsTable([], "接口异常，暂无法读取连接日志。");
   renderOrderHistoryTable([], "接口异常，暂无法读取委托历史。");
 
@@ -751,12 +2985,15 @@ function renderSimulatorUnavailable(message) {
   setTone(elements.simulatorTotalEquity, "muted");
   setTone(elements.simulatorOrderStatus, getLifecycleTone(state.selectedSimulatorOrder?.order_status));
   setTone(elements.settingsConnectionStatus, "negative");
+  if (state.drawer.active === "settingsLog") {
+    renderSettingsLogDrawerContent(null);
+  }
 }
 
 async function refreshSimulatorModule(options = {}) {
   const {
     preserveInputs = state.simulatorConfigDirty,
-    degradedMessage = "外部模拟盘状态暂不可用，不影响主工作台浏览。",
+    degradedMessage = "外部模拟盘状态暂不可用，不影响控制台浏览。",
     surfaceStatus = true,
   } = options;
   try {
@@ -796,22 +3033,27 @@ function buildEventQuery() {
 async function loadEvents() {
   const requestToken = ++state.eventsRequestToken;
   const query = buildEventQuery();
-  setPanelLoading(elements.eventsPanel, true);
-  const payload = await requestJson(`/api/events?${query}`);
-  if (requestToken !== state.eventsRequestToken) {
-    return;
+  setPanelLoading(elements.orchestrationContextCard, true);
+  try {
+    const payload = await requestJson(`/api/events?${query}`);
+    if (requestToken !== state.eventsRequestToken) {
+      return;
+    }
+    state.events = payload.items || [];
+    renderEventsTable(state.events);
+    if (!state.events.length) {
+      clearDetail();
+      return;
+    }
+    const preferredId = state.events.some((item) => item.id === state.selectedEventId)
+      ? state.selectedEventId
+      : state.events[0].id;
+    await selectEvent(preferredId);
+  } finally {
+    if (requestToken === state.eventsRequestToken) {
+      setPanelLoading(elements.orchestrationContextCard, false);
+    }
   }
-  state.events = payload.items || [];
-  renderEventsTable(state.events);
-  setPanelLoading(elements.eventsPanel, false);
-  if (!state.events.length) {
-    clearDetail();
-    return;
-  }
-  const preferredId = state.events.some((item) => item.id === state.selectedEventId)
-    ? state.selectedEventId
-    : state.events[0].id;
-  await selectEvent(preferredId);
 }
 
 function handleEventSelectionRequest(eventId) {
@@ -819,21 +3061,28 @@ function handleEventSelectionRequest(eventId) {
     return;
   }
   selectEvent(eventId).catch((error) => {
-    showError(error.message);
+    degradeContextChain(error.message);
   });
 }
 
 function handlePageSwitchRequest(pageName) {
-  if (!pageName || pageName === state.currentPage) {
+  if (!pageName) {
     return;
   }
-  showPage(pageName);
+  if (SECONDARY_PAGES.includes(pageName)) {
+    const intendedMain = getCurrentMainPage();
+    state.route.lastMainPage = intendedMain;
+  }
+  if (pageName === state.currentPage && !SECONDARY_PAGES.includes(pageName)) {
+    return;
+  }
+  activatePage(pageName).catch(() => {});
 }
 
 function renderEventsTable(events) {
   if (!events.length) {
     elements.eventsTableBody.innerHTML =
-      '<tr><td colspan="4" class="empty-row">当前筛选范围内暂无事件，请调整条件或先初始化演示数据。</td></tr>';
+      '<tr><td colspan="4" class="empty-row">当前筛选范围内暂无对象，请调整条件或先初始化演示数据。</td></tr>';
     return;
   }
 
@@ -846,7 +3095,7 @@ function renderEventsTable(events) {
       const sector = escapeHtml(event.sector || "未分类行业");
       const startTs = escapeHtml(formatDateTime(event.start_ts));
       const severity = escapeHtml(formatSeverityLabel(event.severity));
-      const selectLabel = escapeHtml(`选择事件 ${formatEventTypeLabel(event.event_type)} ${event.symbol || "-"} ${formatDateTime(event.start_ts)}`);
+      const selectLabel = escapeHtml(`选择对象 ${formatEventTypeLabel(event.event_type)} ${event.symbol || "-"} ${formatDateTime(event.start_ts)}`);
       return `
         <tr class="${activeClass}" data-event-id="${event.id}">
           <td>
@@ -876,180 +3125,310 @@ async function selectEvent(eventId) {
   state.selectedEventId = eventId;
   const requestToken = ++state.detailRequestToken;
   renderEventsTable(state.events);
-  setPanelLoading(elements.detailPanel, true);
+  setPanelLoading(elements.orchestrationDetailContent, true);
+  try {
+    const [eventDetail, signal, decisionResult] = await Promise.allSettled([
+      requestJson(`/api/events/${eventId}`),
+      requestJson(`/api/signals/from-event/${eventId}`),
+      requestJson(`/api/paper-trading/events/${eventId}`),
+    ]);
 
-  const [eventDetail, signal, decisionResult] = await Promise.allSettled([
-    requestJson(`/api/events/${eventId}`),
-    requestJson(`/api/signals/from-event/${eventId}`),
-    requestJson(`/api/paper-trading/events/${eventId}`),
-  ]);
+    if (requestToken !== state.detailRequestToken || state.selectedEventId !== eventId) {
+      return;
+    }
 
-  if (requestToken !== state.detailRequestToken || state.selectedEventId !== eventId) {
-    return;
+    if (eventDetail.status !== "fulfilled" || signal.status !== "fulfilled") {
+      const error = eventDetail.status === "rejected" ? eventDetail.reason : signal.reason;
+      throw error instanceof Error ? error : new Error("事件详情加载失败");
+    }
+
+    const eventPayload = eventDetail.value;
+    const signalPayload = signal.value;
+    const decision = decisionResult.status === "fulfilled" ? decisionResult.value : null;
+    state.selectedEventContext = {
+      event: eventPayload,
+      signal: signalPayload,
+      decision,
+    };
+    state.selectedSimulatorOrder = null;
+
+    elements.detailEmpty.classList.add("hidden");
+    elements.detailContent.classList.remove("hidden");
+    elements.detailEventType.textContent = formatEventTypeLabel(eventPayload.event_type);
+    elements.detailSymbol.textContent = eventPayload.symbol || "-";
+    elements.detailReasoning.textContent = signalPayload.reasoning || "当前暂无识别说明。";
+    elements.detailStartTime.textContent = formatDateTime(eventPayload.start_ts);
+    elements.detailSector.textContent = eventPayload.sector || "未分类行业";
+    elements.detailSeverityLabel.textContent = formatSeverityLabel(eventPayload.severity);
+    elements.detailBaselineScore.textContent = formatScore(eventPayload.baseline_score);
+    elements.detailBaselineStatus.textContent = eventPayload.baseline_status || "-";
+    elements.detailLobScore.textContent = formatScore(eventPayload.lob_score);
+    elements.detailLobStatus.textContent = eventPayload.lob_status || "-";
+    elements.detailRiskScore.textContent = formatScore(signalPayload.risk_score);
+    elements.detailWeakLabel.textContent = eventPayload.weak_label_hit ? "命中弱标签监控" : "未命中弱标签监控";
+    elements.detailDataQuality.textContent = eventPayload.data_quality_status || "待校验";
+    setTone(elements.detailBaselineScore, getScoreTone(eventPayload.baseline_score));
+    setTone(elements.detailBaselineStatus, getLifecycleTone(eventPayload.baseline_status));
+    setTone(elements.detailLobScore, getScoreTone(eventPayload.lob_score));
+    setTone(elements.detailLobStatus, getLifecycleTone(eventPayload.lob_status));
+    setTone(elements.detailRiskScore, getRiskTone(signalPayload.risk_score));
+    setTone(elements.detailWeakLabel, eventPayload.weak_label_hit ? "warning" : "muted");
+    setTone(elements.detailDataQuality, getLifecycleTone(eventPayload.data_quality_status));
+    setTone(elements.detailSeverityLabel, getSeverityTone(eventPayload.severity));
+
+    const strategyPlan = decision?.strategy_plan;
+    const strategySnapshot = buildStrategySnapshot(strategyPlan, eventPayload);
+    elements.detailOperationProfile.textContent = strategySnapshot.operationProfile;
+    elements.detailStrategyFamily.textContent = strategySnapshot.strategyFamily;
+    elements.detailStrategyTemplate.textContent = strategySnapshot.strategyTemplate;
+    elements.detailPolicyContext.textContent = strategySnapshot.policyContext;
+    elements.detailStrategyAction.textContent = strategySnapshot.strategyAction;
+    elements.detailStrategyName.textContent = strategySnapshot.strategyName;
+    elements.detailTargetPosition.textContent = strategySnapshot.targetPosition;
+    elements.detailStrategyWindow.textContent = strategySnapshot.strategyWindow;
+    elements.detailExpectedEdge.textContent = strategySnapshot.expectedEdge;
+    elements.detailStrategyConfidence.textContent = strategySnapshot.strategyConfidence;
+    elements.detailStrategyRationale.textContent = strategySnapshot.strategyRationale;
+    setTone(elements.detailOperationProfile, getLifecycleTone(strategySnapshot.operationProfile));
+    setTone(elements.detailStrategyTemplate, getLifecycleTone(strategySnapshot.strategyTemplate));
+    setTone(elements.detailStrategyAction, getLifecycleTone(strategySnapshot.strategyAction));
+    setTone(elements.detailTargetPosition, getLifecycleTone(strategySnapshot.targetPosition));
+    setTone(
+      elements.detailExpectedEdge,
+      getSignedTone(strategyPlan?.expected_edge_bps ?? eventPayload.expected_edge_bps),
+    );
+    setTone(
+      elements.detailStrategyConfidence,
+      getScoreTone(strategyPlan?.confidence ?? eventPayload.strategy_confidence),
+    );
+
+    elements.detailPolicy.textContent = signalPayload.policy_hint || "-";
+    elements.detailPolicy.className = `policy-pill ${normalizePolicyState(signalPayload.policy_hint)}`;
+
+    const paperTrade = decision?.paper_trade;
+    const replayPath = decision?.replay_path || [];
+    const portfolioSnapshot = decision?.portfolio_snapshot;
+    elements.detailTradeStatus.textContent = formatExecutionStatusLabel(
+      paperTrade?.trade_status || eventPayload.paper_trade_status,
+      "未生成模拟交易",
+    );
+    elements.detailTradeWindow.textContent = buildTradeWindowText(paperTrade, decisionResult);
+    elements.detailNetPnl.textContent = formatCurrency(
+      paperTrade?.net_pnl ?? eventPayload.paper_trade_net_pnl,
+    );
+    elements.detailReturnBps.textContent = formatBps(
+      paperTrade?.net_return_bps ?? eventPayload.paper_trade_return_bps,
+    );
+    elements.detailDrawdownBps.textContent = formatBps(
+      paperTrade?.max_drawdown_bps ?? eventPayload.paper_trade_drawdown_bps,
+    );
+    elements.detailTradeNote.textContent = paperTrade?.note || buildTradeFallbackNote(decisionResult);
+    elements.detailReplaySummary.textContent = buildReplaySummary(eventPayload, replayPath, decisionResult);
+    elements.detailReplayPath.innerHTML = buildReplayPathItems(replayPath, eventPayload);
+    elements.detailAccountAction.textContent = formatAccountAction(
+      portfolioSnapshot?.account_action || eventPayload.account_action,
+    );
+    elements.detailExecutedQuantity.textContent = buildExecutedQuantityText(
+      portfolioSnapshot?.executed_quantity ?? eventPayload.executed_quantity,
+    );
+    elements.detailPositionQty.textContent = buildPositionQtyText(
+      portfolioSnapshot?.position_qty_after ?? eventPayload.position_qty_after,
+    );
+    elements.detailOpenPositions.textContent = buildOpenPositionText(
+      portfolioSnapshot?.open_position_count_after ?? eventPayload.open_position_count_after,
+    );
+    elements.detailTotalEquity.textContent = formatCurrency(
+      portfolioSnapshot?.total_equity_after ?? eventPayload.total_equity_after,
+    );
+    elements.detailCashAfter.textContent = buildCashAfterText(
+      portfolioSnapshot?.cash_after ?? eventPayload.cash_after,
+      portfolioSnapshot?.asof_ts ?? eventPayload.account_asof_ts,
+    );
+    elements.detailAccountAsof.textContent = buildAccountAsofText(
+      portfolioSnapshot?.asof_ts ?? eventPayload.account_asof_ts,
+      portfolioSnapshot?.timeline_seq ?? eventPayload.account_timeline_seq,
+    );
+    elements.detailAccountNote.textContent =
+      portfolioSnapshot?.note || buildAccountFallbackNote(eventPayload, decisionResult);
+    setTone(elements.detailTradeStatus, getLifecycleTone(paperTrade?.trade_status || eventPayload.paper_trade_status));
+    setTone(elements.detailNetPnl, getSignedTone(paperTrade?.net_pnl ?? eventPayload.paper_trade_net_pnl));
+    setTone(
+      elements.detailReturnBps,
+      getSignedTone(paperTrade?.net_return_bps ?? eventPayload.paper_trade_return_bps),
+    );
+    setTone(
+      elements.detailDrawdownBps,
+      getDrawdownTone(paperTrade?.max_drawdown_bps ?? eventPayload.paper_trade_drawdown_bps),
+    );
+    setTone(
+      elements.detailAccountAction,
+      getAccountActionTone(portfolioSnapshot?.account_action || eventPayload.account_action),
+    );
+    setTone(
+      elements.detailTotalEquity,
+      getSignedTone(portfolioSnapshot?.total_equity_after ?? eventPayload.total_equity_after),
+    );
+
+    const features = eventPayload.top_features?.length ? eventPayload.top_features : signalPayload.explain_topk;
+    elements.detailTopFeatures.innerHTML = Array.isArray(features) && features.length
+      ? features
+          .map((item) => {
+            const name = escapeHtml(item.name || item.feature || "-");
+            const value = item.value ?? item.contribution;
+            return `<li><span>${name}</span><strong>${Number(value).toFixed(4)}</strong></li>`;
+          })
+          .join("")
+      : "<li><span>暂无解释特征</span><strong>-</strong></li>";
+
+    renderSimulatorState(state.simulatorState, state.selectedSimulatorOrder, { preserveInputs: true });
+
+    await renderOrchestrationObjectSummary(
+      eventPayload,
+      signalPayload,
+      strategySnapshot,
+      paperTrade,
+      replayPath,
+      eventId,
+      requestToken,
+    );
+
+    requestJson(`/api/simulator/events/${eventId}`)
+      .then((payload) => {
+        if (requestToken !== state.detailRequestToken || state.selectedEventId !== eventId) {
+          return;
+        }
+        state.selectedSimulatorOrder = payload?.order || null;
+        renderSimulatorState(state.simulatorState, state.selectedSimulatorOrder, {
+          preserveInputs: true,
+        });
+      })
+      .catch(() => {});
+  } finally {
+    if (requestToken === state.detailRequestToken && state.selectedEventId === eventId) {
+      setPanelLoading(elements.orchestrationDetailContent, false);
+    }
   }
+}
 
-  if (eventDetail.status !== "fulfilled" || signal.status !== "fulfilled") {
-    const error = eventDetail.status === "rejected" ? eventDetail.reason : signal.reason;
-    throw error instanceof Error ? error : new Error("事件详情加载失败");
-  }
+function degradeContextChain(message) {
+  const safeMessage = escapeHtml(message || "对象上下文链路暂不可用");
+  elements.eventsTableBody.innerHTML = `<tr><td colspan="4" class="empty-row">${safeMessage}</td></tr>`;
+  clearDetail();
+  elements.detailEmpty.textContent = "对象上下文链路暂不可用，当前仅展示编排骨架。";
+  setActionStatus("对象上下文链路暂不可用，已降级为骨架视图。", true);
+}
 
-  const eventPayload = eventDetail.value;
-  const signalPayload = signal.value;
-  const decision = decisionResult.status === "fulfilled" ? decisionResult.value : null;
-  state.selectedSimulatorOrder = null;
-
-  elements.detailEmpty.classList.add("hidden");
-  elements.detailContent.classList.remove("hidden");
-  elements.detailEventType.textContent = formatEventTypeLabel(eventPayload.event_type);
-  elements.detailSymbol.textContent = eventPayload.symbol || "-";
-  elements.detailReasoning.textContent = signalPayload.reasoning || "当前暂无识别说明。";
-  elements.detailStartTime.textContent = formatDateTime(eventPayload.start_ts);
-  elements.detailSector.textContent = eventPayload.sector || "未分类行业";
-  elements.detailSeverityLabel.textContent = formatSeverityLabel(eventPayload.severity);
-  elements.detailBaselineScore.textContent = formatScore(eventPayload.baseline_score);
-  elements.detailBaselineStatus.textContent = eventPayload.baseline_status || "-";
-  elements.detailLobScore.textContent = formatScore(eventPayload.lob_score);
-  elements.detailLobStatus.textContent = eventPayload.lob_status || "-";
-  elements.detailRiskScore.textContent = formatScore(signalPayload.risk_score);
-  elements.detailWeakLabel.textContent = eventPayload.weak_label_hit ? "命中弱标签监控" : "未命中弱标签监控";
-  elements.detailDataQuality.textContent = eventPayload.data_quality_status || "待校验";
-  setTone(elements.detailBaselineScore, getScoreTone(eventPayload.baseline_score));
-  setTone(elements.detailBaselineStatus, getLifecycleTone(eventPayload.baseline_status));
-  setTone(elements.detailLobScore, getScoreTone(eventPayload.lob_score));
-  setTone(elements.detailLobStatus, getLifecycleTone(eventPayload.lob_status));
-  setTone(elements.detailRiskScore, getRiskTone(signalPayload.risk_score));
-  setTone(elements.detailWeakLabel, eventPayload.weak_label_hit ? "warning" : "muted");
-  setTone(elements.detailDataQuality, getLifecycleTone(eventPayload.data_quality_status));
-  setTone(elements.detailSeverityLabel, getSeverityTone(eventPayload.severity));
-
-  const strategyPlan = decision?.strategy_plan;
-  const strategySnapshot = buildStrategySnapshot(strategyPlan, eventPayload);
-  elements.detailOperationProfile.textContent = strategySnapshot.operationProfile;
-  elements.detailStrategyFamily.textContent = strategySnapshot.strategyFamily;
-  elements.detailStrategyTemplate.textContent = strategySnapshot.strategyTemplate;
-  elements.detailPolicyContext.textContent = strategySnapshot.policyContext;
-  elements.detailStrategyAction.textContent = strategySnapshot.strategyAction;
-  elements.detailStrategyName.textContent = strategySnapshot.strategyName;
-  elements.detailTargetPosition.textContent = strategySnapshot.targetPosition;
-  elements.detailStrategyWindow.textContent = strategySnapshot.strategyWindow;
-  elements.detailExpectedEdge.textContent = strategySnapshot.expectedEdge;
-  elements.detailStrategyConfidence.textContent = strategySnapshot.strategyConfidence;
-  elements.detailStrategyRationale.textContent = strategySnapshot.strategyRationale;
-  setTone(elements.detailOperationProfile, getLifecycleTone(strategySnapshot.operationProfile));
-  setTone(elements.detailStrategyTemplate, getLifecycleTone(strategySnapshot.strategyTemplate));
-  setTone(elements.detailStrategyAction, getLifecycleTone(strategySnapshot.strategyAction));
-  setTone(elements.detailTargetPosition, getLifecycleTone(strategySnapshot.targetPosition));
-  setTone(
-    elements.detailExpectedEdge,
-    getSignedTone(strategyPlan?.expected_edge_bps ?? eventPayload.expected_edge_bps),
-  );
-  setTone(
-    elements.detailStrategyConfidence,
-    getScoreTone(strategyPlan?.confidence ?? eventPayload.strategy_confidence),
-  );
-
-  elements.detailPolicy.textContent = signalPayload.policy_hint || "-";
-  elements.detailPolicy.className = `policy-pill ${normalizePolicyState(signalPayload.policy_hint)}`;
-
-  const paperTrade = decision?.paper_trade;
-  const replayPath = decision?.replay_path || [];
-  const portfolioSnapshot = decision?.portfolio_snapshot;
-  elements.detailTradeStatus.textContent = formatExecutionStatusLabel(
-    paperTrade?.trade_status || eventPayload.paper_trade_status,
-    "未生成模拟交易",
-  );
-  elements.detailTradeWindow.textContent = buildTradeWindowText(paperTrade, decisionResult);
-  elements.detailNetPnl.textContent = formatCurrency(
-    paperTrade?.net_pnl ?? eventPayload.paper_trade_net_pnl,
-  );
-  elements.detailReturnBps.textContent = formatBps(
-    paperTrade?.net_return_bps ?? eventPayload.paper_trade_return_bps,
-  );
-  elements.detailDrawdownBps.textContent = formatBps(
-    paperTrade?.max_drawdown_bps ?? eventPayload.paper_trade_drawdown_bps,
-  );
-  elements.detailTradeNote.textContent = paperTrade?.note || buildTradeFallbackNote(decisionResult);
-  elements.detailReplaySummary.textContent = buildReplaySummary(eventPayload, replayPath, decisionResult);
-  elements.detailReplayPath.innerHTML = buildReplayPathItems(replayPath, eventPayload);
-  elements.detailAccountAction.textContent = formatAccountAction(
-    portfolioSnapshot?.account_action || eventPayload.account_action,
-  );
-  elements.detailExecutedQuantity.textContent = buildExecutedQuantityText(
-    portfolioSnapshot?.executed_quantity ?? eventPayload.executed_quantity,
-  );
-  elements.detailPositionQty.textContent = buildPositionQtyText(
-    portfolioSnapshot?.position_qty_after ?? eventPayload.position_qty_after,
-  );
-  elements.detailOpenPositions.textContent = buildOpenPositionText(
-    portfolioSnapshot?.open_position_count_after ?? eventPayload.open_position_count_after,
-  );
-  elements.detailTotalEquity.textContent = formatCurrency(
-    portfolioSnapshot?.total_equity_after ?? eventPayload.total_equity_after,
-  );
-  elements.detailCashAfter.textContent = buildCashAfterText(
-    portfolioSnapshot?.cash_after ?? eventPayload.cash_after,
-    portfolioSnapshot?.asof_ts ?? eventPayload.account_asof_ts,
-  );
-  elements.detailAccountAsof.textContent = buildAccountAsofText(
-    portfolioSnapshot?.asof_ts ?? eventPayload.account_asof_ts,
-    portfolioSnapshot?.timeline_seq ?? eventPayload.account_timeline_seq,
-  );
-  elements.detailAccountNote.textContent =
-    portfolioSnapshot?.note || buildAccountFallbackNote(eventPayload, decisionResult);
-  setTone(elements.detailTradeStatus, getLifecycleTone(paperTrade?.trade_status || eventPayload.paper_trade_status));
-  setTone(elements.detailNetPnl, getSignedTone(paperTrade?.net_pnl ?? eventPayload.paper_trade_net_pnl));
-  setTone(
-    elements.detailReturnBps,
-    getSignedTone(paperTrade?.net_return_bps ?? eventPayload.paper_trade_return_bps),
-  );
-  setTone(
-    elements.detailDrawdownBps,
-    getDrawdownTone(paperTrade?.max_drawdown_bps ?? eventPayload.paper_trade_drawdown_bps),
-  );
-  setTone(
-    elements.detailAccountAction,
-    getAccountActionTone(portfolioSnapshot?.account_action || eventPayload.account_action),
-  );
-  setTone(
-    elements.detailTotalEquity,
-    getSignedTone(portfolioSnapshot?.total_equity_after ?? eventPayload.total_equity_after),
-  );
-
-  const features = eventPayload.top_features?.length ? eventPayload.top_features : signalPayload.explain_topk;
-  elements.detailTopFeatures.innerHTML = Array.isArray(features) && features.length
-    ? features
-        .map((item) => {
-          const name = escapeHtml(item.name || item.feature || "-");
-          const value = item.value ?? item.contribution;
-          return `<li><span>${name}</span><strong>${Number(value).toFixed(4)}</strong></li>`;
-        })
-        .join("")
-    : "<li><span>暂无解释特征</span><strong>-</strong></li>";
-
-  setPanelLoading(elements.detailPanel, false);
-  renderSimulatorState(state.simulatorState, state.selectedSimulatorOrder, { preserveInputs: true });
-
-  requestJson(`/api/simulator/events/${eventId}`)
-    .then((payload) => {
-      if (requestToken !== state.detailRequestToken || state.selectedEventId !== eventId) {
-        return;
-      }
-      state.selectedSimulatorOrder = payload?.order || null;
-      renderSimulatorState(state.simulatorState, state.selectedSimulatorOrder, {
-        preserveInputs: true,
-      });
-    })
-    .catch(() => {});
+async function refreshCurrentPageData() {
+  const targetPage = state.route.secondaryPage || getCurrentMainPage();
+  await activatePage(targetPage);
 }
 
 function clearDetail() {
   state.selectedEventId = null;
+  state.selectedEventContext = null;
+  state.selectedOrchestrationRunDetail = null;
   state.selectedSimulatorOrder = null;
   elements.detailEmpty.classList.remove("hidden");
   elements.detailContent.classList.add("hidden");
-  elements.detailEmpty.textContent = "请选择左侧事件，进入正式工作台联动视图。";
-  setPanelLoading(elements.detailPanel, false);
+  elements.detailEmpty.textContent = "请选择对象，进入编排详情联动视图。";
+  renderOrchestrationDetailSkeleton();
+  setPanelLoading(elements.orchestrationDetailContent, false);
   renderSimulatorState(state.simulatorState, null, { preserveInputs: true });
+}
+
+function returnFromSecondaryPage() {
+  const targetMainPage = state.route.lastMainPage || state.route.mainPage || "overview";
+  closeDrawers();
+  activatePage(targetMainPage).catch(() => {});
+}
+
+function bindManualReviewListEvents() {
+  if (!elements.pageManualReview) {
+    return;
+  }
+  elements.pageManualReview.addEventListener("click", (event) => {
+    const actionTarget =
+      event.target instanceof Element ? event.target.closest("[data-manual-review-open]") : null;
+    if (actionTarget) {
+      const taskId = Number(actionTarget.dataset.manualReviewOpen);
+      if (Number.isFinite(taskId)) {
+        event.preventDefault();
+        event.stopPropagation();
+        openManualReviewTaskDrawer(taskId).catch(() => {});
+      }
+      return;
+    }
+    const target = event.target instanceof Element ? event.target.closest("[data-page-target]") : null;
+    if (!target) {
+      return;
+    }
+    const pageTarget = target.dataset.pageTarget;
+    if (pageTarget === "overview" || pageTarget === "orchestration") {
+      event.preventDefault();
+      event.stopPropagation();
+      activatePage(pageTarget).catch(() => {});
+    }
+  });
+}
+
+function bindExecutionMonitorPageEvents() {
+  if (!elements.pageExecutionMonitor) {
+    return;
+  }
+  elements.pageExecutionMonitor.addEventListener("click", (event) => {
+    const recordTarget =
+      event.target instanceof Element
+        ? event.target.closest("[data-execution-monitor-open]")
+        : null;
+    if (recordTarget) {
+      const recordKey = String(recordTarget.dataset.executionMonitorOpen || "").trim();
+      if (recordKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        openExecutionMonitorRecordDrawer(recordKey).catch(() => {});
+      }
+      return;
+    }
+
+    const target = event.target instanceof Element ? event.target.closest("[data-page-target]") : null;
+    if (!target) {
+      return;
+    }
+    const pageTarget = target.dataset.pageTarget;
+    if (pageTarget === "overview" || pageTarget === "orchestration") {
+      event.preventDefault();
+      event.stopPropagation();
+      activatePage(pageTarget).catch(() => {});
+    }
+  });
+}
+
+function bindExecutionMonitorDrawerEvents() {
+  if (elements.executionMonitorDrawerClose) {
+    elements.executionMonitorDrawerClose.addEventListener("click", () => {
+      closeDrawers();
+    });
+  }
+}
+
+function bindManualReviewDrawerEvents() {
+  if (elements.manualReviewDrawerClose) {
+    elements.manualReviewDrawerClose.addEventListener("click", () => {
+      closeDrawers();
+    });
+  }
+  const actionButtons = Array.isArray(elements.manualReviewDrawerActionButtons)
+    ? elements.manualReviewDrawerActionButtons
+    : [];
+  for (const button of actionButtons) {
+    button.addEventListener("click", () => {
+      const action = button.dataset.manualReviewAction;
+      if (!action) {
+        return;
+      }
+      submitManualReviewAction(action).catch(() => {});
+    });
+  }
 }
 
 function buildTradeWindowText(paperTrade, decisionResult) {
@@ -1108,16 +3487,6 @@ function buildEndingSnapshotText(value, timelineSeq) {
   }
   const seqSuffix = timelineSeq == null ? "" : ` · 序号 #${timelineSeq}`;
   return `末次快照 ${formatShortTime(value)}${seqSuffix}`;
-}
-
-function buildDominantTemplateMeta(payload) {
-  if (!payload.dominant_strategy_template) {
-    return "当前主导画像内暂无模板匹配结果";
-  }
-  const matchCount = payload.dominant_template_match_count ?? 0;
-  const executedCount = payload.dominant_template_executed_count ?? 0;
-  const netPnl = formatCurrency(payload.dominant_template_net_pnl);
-  return `当前主导画像内：匹配 ${matchCount} 次 · 成交 ${executedCount} 次 · 净收益 ${netPnl}`;
 }
 
 function buildBackfillStatusText(payload) {
@@ -1260,7 +3629,7 @@ function buildAccountAsofText(value, timelineSeq) {
 }
 
 function formatSimulatorConnectionStatus(config) {
-  if (!config.enabled) {
+  if (!config?.enabled) {
     return "未开启";
   }
   if (!config?.base_url) {
@@ -1347,6 +3716,237 @@ function buildSimulatorStatusMessage(config, account, order) {
   return buildFallbackNarrative();
 }
 
+function updateSettingsPermissionSummary(config) {
+  if (elements.settingsEnabledStatus) {
+    const enabledText = config?.enabled ? "已启用" : "未启用";
+    elements.settingsEnabledStatus.textContent = enabledText;
+    setTone(elements.settingsEnabledStatus, config?.enabled ? "positive" : "muted");
+  }
+  if (elements.settingsAccessScope) {
+    const accessScope = config?.enabled
+      ? (config?.connection_status === "ok" ? "读写（可同步）" : "读写（待校验）")
+      : "只读（未启用）";
+    elements.settingsAccessScope.textContent = accessScope;
+    setTone(
+      elements.settingsAccessScope,
+      config?.enabled ? (config?.connection_status === "ok" ? "positive" : "warning") : "muted",
+    );
+  }
+}
+
+function renderLegacySettingsOrderSummary(order, options = {}) {
+  const {
+    fallbackNote = "-",
+    forceNote = null,
+  } = options;
+  if (elements.settingsOrderStatus) {
+    const orderStatus = order ? formatExecutionStatusLabel(order.order_status, "处理中") : "未提交";
+    elements.settingsOrderStatus.textContent = orderStatus;
+    setTone(elements.settingsOrderStatus, getLifecycleTone(order?.order_status));
+  }
+  if (elements.settingsOrderDetail) {
+    elements.settingsOrderDetail.textContent = buildSimulatorOrderDetail(order);
+  }
+  if (elements.settingsOrderFill) {
+    elements.settingsOrderFill.textContent = buildSimulatorFillDetail(order);
+  }
+  if (elements.settingsOrderSubmitted) {
+    elements.settingsOrderSubmitted.textContent = order?.submitted_at
+      ? `提交时间：${formatDateTime(order.submitted_at, { withSeconds: true })}`
+      : "提交时间：-";
+  }
+  if (elements.settingsOrderNote) {
+    const defaultNote = order?.note
+      ? order.note
+      : state.selectedEventId
+        ? "当前展示的是所选事件的最新外部委托。"
+        : "当前未选择事件，暂无最新委托摘要。";
+    elements.settingsOrderNote.textContent = order?.quote_validation_status === "warning_only" && order?.quote_warning
+      ? `${defaultNote}（${order.quote_warning}）`
+      : defaultNote;
+    if (typeof forceNote === "string") {
+      elements.settingsOrderNote.textContent = forceNote;
+      return;
+    }
+    if (!order && fallbackNote && fallbackNote !== "-") {
+      elements.settingsOrderNote.textContent = fallbackNote;
+    }
+  }
+}
+
+function resolveConnectionLogByIndex(index) {
+  if (!Number.isInteger(index) || index < 0) {
+    return null;
+  }
+  return state.simulatorConnectionLogs[index] || null;
+}
+
+function ensureSettingsConnectionLogSelection() {
+  if (!Array.isArray(state.simulatorConnectionLogs) || !state.simulatorConnectionLogs.length) {
+    state.selectedSimulatorConnectionLogIndex = null;
+    state.selectedSimulatorConnectionLogKey = null;
+    return;
+  }
+
+  let resolvedIndex = -1;
+  const selectedKey = state.selectedSimulatorConnectionLogKey;
+  if (selectedKey) {
+    resolvedIndex = findConnectionLogIndexByKey(
+      state.simulatorConnectionLogs,
+      selectedKey,
+    );
+  }
+
+  if (resolvedIndex < 0 && !selectedKey && Number.isInteger(state.selectedSimulatorConnectionLogIndex)) {
+    const fallbackByIndex = resolveConnectionLogByIndex(state.selectedSimulatorConnectionLogIndex);
+    const fallbackKey = fallbackByIndex ? buildConnectionLogStableKey(fallbackByIndex) : null;
+    if (fallbackKey) {
+      resolvedIndex = findConnectionLogIndexByKey(state.simulatorConnectionLogs, fallbackKey);
+    }
+  }
+
+  if (resolvedIndex < 0) {
+    resolvedIndex = findPreferredConnectionLogIndex(state.simulatorConnectionLogs);
+  }
+
+  if (resolvedIndex >= 0) {
+    state.selectedSimulatorConnectionLogIndex = resolvedIndex;
+    state.selectedSimulatorConnectionLogKey = buildConnectionLogStableKey(
+      state.simulatorConnectionLogs[resolvedIndex],
+    );
+    return;
+  }
+
+  state.selectedSimulatorConnectionLogIndex = null;
+  state.selectedSimulatorConnectionLogKey = null;
+}
+
+function renderSettingsLogDrawerContent(log) {
+  if (elements.settingsLogDrawerTitle) {
+    elements.settingsLogDrawerTitle.textContent = "连接日志详情";
+  }
+  if (elements.settingsLogDrawerStatus) {
+    const statusLabel = log ? formatConnectionLogStatusLabel(log.status) : "无可用日志";
+    elements.settingsLogDrawerStatus.textContent = statusLabel;
+    setTone(elements.settingsLogDrawerStatus, log ? getLifecycleTone(log.status) : "muted");
+  }
+  if (elements.settingsLogDrawerCreatedAt) {
+    elements.settingsLogDrawerCreatedAt.textContent = log?.created_at
+      ? `时间：${formatDateTime(log.created_at, { withSeconds: true })}`
+      : "时间：-";
+  }
+  if (elements.settingsLogDrawerProvider) {
+    elements.settingsLogDrawerProvider.textContent = log?.provider || "-";
+  }
+  if (elements.settingsLogDrawerAccountId) {
+    elements.settingsLogDrawerAccountId.textContent = log?.account_id || "-";
+  }
+  if (elements.settingsLogDrawerAction) {
+    elements.settingsLogDrawerAction.textContent = formatConnectionLogActionLabel(log?.action);
+  }
+  if (elements.settingsLogDrawerMessage) {
+    elements.settingsLogDrawerMessage.textContent = log?.message || "暂无消息。";
+  }
+}
+
+function setSelectedConnectionLogIndex(index) {
+  ensureSettingsConnectionLogSelection();
+  const log = resolveConnectionLogByIndex(index);
+  if (!log) {
+    state.selectedSimulatorConnectionLogIndex = null;
+    state.selectedSimulatorConnectionLogKey = null;
+    renderConnectionLogsTable(state.simulatorConnectionLogs);
+    return null;
+  }
+  state.selectedSimulatorConnectionLogIndex = index;
+  state.selectedSimulatorConnectionLogKey = buildConnectionLogStableKey(log);
+  renderConnectionLogsTable(state.simulatorConnectionLogs);
+  return log;
+}
+
+function openSettingsLogDrawerByIndex(index) {
+  const log = setSelectedConnectionLogIndex(index);
+  renderSettingsLogDrawerContent(log);
+  openDrawer("settingsLog", {
+    source: "settings-page",
+    connectionLogIndex: log ? state.selectedSimulatorConnectionLogIndex : null,
+  });
+}
+
+function openPreferredSettingsLogDrawer() {
+  const logs = state.simulatorConnectionLogs;
+  const preferredIndex = findPreferredConnectionLogIndex(logs);
+  if (preferredIndex >= 0) {
+    openSettingsLogDrawerByIndex(preferredIndex);
+    return;
+  }
+  state.selectedSimulatorConnectionLogIndex = null;
+  state.selectedSimulatorConnectionLogKey = null;
+  renderConnectionLogsTable(logs);
+  renderSettingsLogDrawerContent(null);
+  openDrawer("settingsLog", {
+    source: "settings-page",
+    connectionLogIndex: null,
+  });
+}
+
+function updateSettingsPageConnectionLogSelection() {
+  ensureSettingsConnectionLogSelection();
+
+  if (state.drawer.active === "settingsLog") {
+    renderSettingsLogDrawerContent(getSelectedConnectionLogItem());
+  }
+}
+
+function bindSettingsPageEvents() {
+  if (elements.pageSettings) {
+    elements.pageSettings.addEventListener("click", (event) => {
+      const row =
+        event.target instanceof Element
+          ? event.target.closest("[data-connection-log-index]")
+          : null;
+      if (row) {
+        event.preventDefault();
+        event.stopPropagation();
+        openSettingsLogDrawerByIndex(Number(row.dataset.connectionLogIndex));
+        return;
+      }
+
+      const detailButton =
+        event.target instanceof Element
+          ? event.target.closest("#settings-log-detail-button")
+          : null;
+      if (detailButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        openPreferredSettingsLogDrawer();
+      }
+    });
+
+    elements.pageSettings.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") {
+        return;
+      }
+      const row =
+        event.target instanceof Element
+          ? event.target.closest("[data-connection-log-index]")
+          : null;
+      if (!row) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      openSettingsLogDrawerByIndex(Number(row.dataset.connectionLogIndex));
+    });
+  }
+
+  if (elements.settingsLogDrawerClose) {
+    elements.settingsLogDrawerClose.addEventListener("click", () => {
+      closeDrawers();
+    });
+  }
+}
+
 function renderSimulatorState(simulatorState, order, options = {}) {
   const { preserveInputs = false } = options;
   const shouldPreserveInputs = preserveInputs && state.simulatorConfigDirty;
@@ -1371,10 +3971,10 @@ function renderSimulatorState(simulatorState, order, options = {}) {
     state.simulatorConfigDirty = false;
   }
 
-  elements.workbenchSimulatorKpiStatus.textContent = connectionStatus;
-  elements.workbenchSimulatorKpiEquity.textContent = formatCurrency(account?.total_equity);
-  elements.workbenchSimulatorKpiMeta.textContent = routeLine;
-  elements.workbenchSimulatorRouteLine.textContent = routeLine;
+  elements.overviewSimulatorKpiStatus.textContent = connectionStatus;
+  elements.overviewSimulatorKpiEquity.textContent = formatCurrency(account?.total_equity);
+  elements.overviewSimulatorKpiMeta.textContent = routeLine;
+  elements.orchestrationSimulatorRouteLine.textContent = routeLine;
 
   elements.simulatorConnectionStatus.textContent = connectionStatus;
   elements.simulatorConnectionDetail.textContent = buildSimulatorConnectionDetail(config);
@@ -1404,6 +4004,7 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   elements.settingsConnectionError.textContent =
     config?.connection_error || config?.bridge_session_error || "无";
   elements.settingsFallbackNote.textContent = fallbackNarrative;
+  updateSettingsPermissionSummary(config);
 
   elements.settingsTotalEquity.textContent = formatCurrency(account?.total_equity);
   elements.settingsAvailableCash.textContent = formatCurrency(account?.available_cash);
@@ -1415,23 +4016,10 @@ function renderSimulatorState(simulatorState, order, options = {}) {
     : "最近同步：-";
   elements.settingsAccountNote.textContent = account?.note || "暂无账户附注。";
 
-  elements.settingsOrderStatus.textContent = orderStatus;
-  elements.settingsOrderDetail.textContent = buildSimulatorOrderDetail(order);
-  elements.settingsOrderFill.textContent = buildSimulatorFillDetail(order);
-  elements.settingsOrderSubmitted.textContent = order?.submitted_at
-    ? `提交时间：${formatDateTime(order.submitted_at, { withSeconds: true })}`
-    : "提交时间：-";
-  elements.settingsOrderNote.textContent = order?.note
-    ? order.note
-    : state.selectedEventId
-      ? "当前展示的是所选事件的最新外部委托。"
-      : "当前未选择事件，暂无最新委托摘要。";
-  if (order?.quote_validation_status === "warning_only" && order?.quote_warning) {
-    elements.settingsOrderNote.textContent = `${elements.settingsOrderNote.textContent}（${order.quote_warning}）`;
-  }
+  renderLegacySettingsOrderSummary(order);
 
-  setTone(elements.workbenchSimulatorKpiStatus, connectionTone);
-  setTone(elements.workbenchSimulatorKpiEquity, getSignedTone(account?.total_equity));
+  setTone(elements.overviewSimulatorKpiStatus, connectionTone);
+  setTone(elements.overviewSimulatorKpiEquity, getSignedTone(account?.total_equity));
   setTone(elements.simulatorConnectionStatus, connectionTone);
   setTone(elements.simulatorTotalEquity, getSignedTone(account?.total_equity));
   setTone(elements.simulatorOrderStatus, getLifecycleTone(order?.order_status));
@@ -1443,7 +4031,6 @@ function renderSimulatorState(simulatorState, order, options = {}) {
   setTone(elements.settingsTotalEquity, getSignedTone(account?.total_equity));
   setTone(elements.settingsAvailableCash, getSignedTone(account?.available_cash));
   setTone(elements.settingsMarketValue, getSignedTone(account?.market_value));
-  setTone(elements.settingsOrderStatus, getLifecycleTone(order?.order_status));
   toggleSimulatorButtons(false);
 }
 
@@ -1468,7 +4055,7 @@ async function bootstrap() {
       setActionStatus("演示数据已重新初始化。", false);
     }
   } catch (error) {
-    clearWorkbenchLoadingState();
+    clearDetailLoadingState();
     setActionStatus(error.message || "演示数据初始化失败。", true);
   } finally {
     elements.bootstrapButton.disabled = false;
@@ -1491,7 +4078,7 @@ async function backfillStrategyMetadata() {
       setActionStatus(buildBackfillStatusText(payload), false);
     }
   } catch (error) {
-    clearWorkbenchLoadingState();
+    clearDetailLoadingState();
     setActionStatus(error.message || "历史策略元数据回填失败。", true);
   } finally {
     elements.backfillButton.disabled = false;
@@ -1597,15 +4184,7 @@ async function submitSelectedEventToSimulator() {
 }
 
 async function refreshAll() {
-  try {
-    await Promise.all([loadHealth(), loadSummary(), loadEvents()]);
-    await refreshSimulatorModule({ preserveInputs: true });
-    state.lastRefreshAt = new Date();
-    renderSystemStatus();
-  } catch (error) {
-    showError(error.message);
-    throw error;
-  }
+  await refreshCurrentPageData();
 }
 
 function showError(message) {
@@ -1613,11 +4192,11 @@ function showError(message) {
   elements.eventsTableBody.innerHTML = `<tr><td colspan="4" class="empty-row">${safeMessage}</td></tr>`;
   elements.detailEmpty.classList.remove("hidden");
   elements.detailContent.classList.add("hidden");
-  elements.detailEmpty.textContent = message || "工作台数据载入异常";
+  elements.detailEmpty.textContent = message || "编排详情数据载入异常";
   state.systemHealthy = false;
   renderSystemStatus();
-  setPanelLoading(elements.eventsPanel, false);
-  setPanelLoading(elements.detailPanel, false);
+  setPanelLoading(elements.orchestrationContextCard, false);
+  setPanelLoading(elements.orchestrationDetailContent, false);
 }
 
 function extractErrorMessage(payload, status) {
@@ -1660,7 +4239,7 @@ elements.simulatorSaveButton.addEventListener("click", saveSimulatorConfig);
 elements.simulatorSyncButton.addEventListener("click", syncSimulatorAccount);
 elements.simulatorSubmitButton.addEventListener("click", submitSelectedEventToSimulator);
 elements.refreshButton.addEventListener("click", () => {
-  refreshAll().catch(() => {});
+  refreshCurrentPageData().catch(() => {});
 });
 function handleEventsTableInteraction(event) {
   const target = event.target instanceof Element ? event.target.closest("[data-event-id]") : null;
@@ -1670,70 +4249,132 @@ function handleEventsTableInteraction(event) {
   handleEventSelectionRequest(Number(target.dataset.eventId));
 }
 
-elements.eventsTableBody.addEventListener("click", handleEventsTableInteraction);
-elements.eventsTableBody.addEventListener("pointerup", handleEventsTableInteraction);
-elements.filterForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  try {
-    await loadEvents();
-  } catch (error) {
-    showError(error.message);
+function handleMainPageEntryNavigation(event) {
+  const target = event.target instanceof Element ? event.target.closest("[data-page-target]") : null;
+  if (!target) {
+    return;
   }
-});
-elements.simulatorConfigForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  await saveSimulatorConfig();
-});
+  handlePageSwitchRequest(target.dataset.pageTarget);
+}
+
+if (elements.eventsTableBody) {
+  elements.eventsTableBody.addEventListener("click", handleEventsTableInteraction);
+  elements.eventsTableBody.addEventListener("pointerup", handleEventsTableInteraction);
+}
+if (elements.filterForm) {
+  elements.filterForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      await loadOrchestrationPage();
+      if (state.currentPage !== "orchestration") {
+        showPage("orchestration");
+      }
+      state.lastRefreshAt = new Date();
+      renderSystemStatus();
+    } catch (error) {
+      degradeContextChain(error.message);
+    }
+  });
+}
+if (elements.simulatorConfigForm) {
+  elements.simulatorConfigForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await saveSimulatorConfig();
+  });
+}
 
 for (const button of elements.pageTabs) {
   button.addEventListener("click", () => {
     handlePageSwitchRequest(button.dataset.pageTarget);
   });
-  button.addEventListener("pointerup", () => {
-    handlePageSwitchRequest(button.dataset.pageTarget);
-  });
-  button.addEventListener("mousedown", () => {
-    handlePageSwitchRequest(button.dataset.pageTarget);
+}
+
+for (const pageEntryContainer of [elements.pageOverview, elements.pageOrchestration, elements.pageSettings]) {
+  if (!pageEntryContainer) {
+    continue;
+  }
+  pageEntryContainer.addEventListener("click", handleMainPageEntryNavigation);
+}
+
+if (elements.simulatorOpenSettings) {
+  elements.simulatorOpenSettings.addEventListener("click", () => {
+    handlePageSwitchRequest("settings");
   });
 }
 
-elements.simulatorOpenSettings.addEventListener("click", () => {
-  handlePageSwitchRequest("settings");
-});
-elements.simulatorOpenSettings.addEventListener("pointerup", () => {
-  handlePageSwitchRequest("settings");
-});
-elements.simulatorOpenSettings.addEventListener("mousedown", () => {
-  handlePageSwitchRequest("settings");
-});
+if (elements.simulatorBaseUrl) {
+  elements.simulatorBaseUrl.addEventListener("input", () => {
+    state.simulatorBaseUrlTouched = true;
+    markSimulatorConfigDirty();
+    toggleSimulatorButtons(false);
+  });
+}
 
-elements.simulatorBaseUrl.addEventListener("input", () => {
-  state.simulatorBaseUrlTouched = true;
-  markSimulatorConfigDirty();
-  toggleSimulatorButtons(false);
-});
+if (elements.simulatorEnabled) {
+  elements.simulatorEnabled.addEventListener("change", () => {
+    markSimulatorConfigDirty();
+    if (!elements.simulatorBaseUrl.value.trim()) {
+      elements.simulatorBaseUrl.value = DEFAULT_SIMULATOR_BASE_URL;
+    }
+    toggleSimulatorButtons(false);
+  });
+}
 
-elements.simulatorEnabled.addEventListener("change", () => {
-  markSimulatorConfigDirty();
-  if (!elements.simulatorBaseUrl.value.trim()) {
-    elements.simulatorBaseUrl.value = DEFAULT_SIMULATOR_BASE_URL;
+if (elements.simulatorAccountId) {
+  elements.simulatorAccountId.addEventListener("input", () => {
+    markSimulatorConfigDirty();
+    toggleSimulatorButtons(false);
+  });
+}
+
+if (elements.simulatorApiToken) {
+  elements.simulatorApiToken.addEventListener("input", () => {
+    markSimulatorConfigDirty();
+    toggleSimulatorButtons(false);
+  });
+}
+
+if (elements.manualReviewDrawer) {
+  elements.manualReviewDrawer.addEventListener("click", (event) => {
+    if (event.target === elements.manualReviewDrawer) {
+      closeDrawers();
+    }
+  });
+}
+if (elements.executionMonitorDrawer) {
+  elements.executionMonitorDrawer.addEventListener("click", (event) => {
+    if (event.target === elements.executionMonitorDrawer) {
+      closeDrawers();
+    }
+  });
+}
+if (elements.settingsLogDrawer) {
+  elements.settingsLogDrawer.addEventListener("click", (event) => {
+    if (event.target === elements.settingsLogDrawer) {
+      closeDrawers();
+    }
+  });
+}
+
+bindManualReviewListEvents();
+bindManualReviewDrawerEvents();
+bindSettingsPageEvents();
+bindExecutionMonitorPageEvents();
+bindExecutionMonitorDrawerEvents();
+if (elements.manualReviewRefreshButton) {
+  elements.manualReviewRefreshButton.addEventListener("click", () => {
+    loadManualReviewPage().catch(() => {});
+  });
+}
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.drawer.active) {
+    closeDrawers();
   }
-  toggleSimulatorButtons(false);
 });
 
-elements.simulatorAccountId.addEventListener("input", () => {
-  markSimulatorConfigDirty();
-  toggleSimulatorButtons(false);
-});
-
-elements.simulatorApiToken.addEventListener("input", () => {
-  markSimulatorConfigDirty();
-  toggleSimulatorButtons(false);
-});
-
-refreshAll().catch((error) => {
-  showError(error.message);
-});
+ensureRouteVisibility();
+activatePage(state.currentPage).catch(() => {});
 
 function escapeHtml(value) {
   return String(value)

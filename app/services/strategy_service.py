@@ -1,11 +1,106 @@
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.db.models import EventInstance
-from app.schemas.strategy import StrategyPlan
 from app.schemas.signals import EventSignalResponse
+from app.schemas.strategy import StrategyPlan
+from app.services.strategy_compiler_service import StrategyCompilerService
+from app.services.strategy_registry_service import StrategyRegistryService
 
 
 class StrategyService:
+    def __init__(
+        self,
+        registry_service: StrategyRegistryService | None = None,
+        compiler_service: StrategyCompilerService | None = None,
+    ) -> None:
+        self._registry_service = registry_service or StrategyRegistryService()
+        self._compiler_service = compiler_service or StrategyCompilerService()
+
     def build_plan(
         self,
+        event: EventInstance,
+        signal: EventSignalResponse,
+    ) -> StrategyPlan:
+        builtin_plan = self._try_build_plan_with_builtin_spec(event=event, signal=signal)
+        if builtin_plan is not None:
+            return builtin_plan
+
+        return self._build_plan_with_legacy_mapping(event=event, signal=signal)
+
+    def build_plan_from_snapshot(
+        self,
+        *,
+        event_id: int,
+        symbol: str,
+        operation_profile: str,
+        strategy_family: str,
+        strategy_template: str,
+        strategy_name: str,
+        action: str,
+        policy_hint: str,
+        target_position_pct: float,
+        entry_delay_minutes: int,
+        planned_holding_minutes: int,
+        expected_edge_bps: float,
+        confidence: float,
+        rationale: str,
+    ) -> StrategyPlan:
+        return StrategyPlan(
+            event_id=event_id,
+            symbol=symbol,
+            operation_profile=operation_profile,
+            strategy_family=strategy_family,
+            strategy_template=strategy_template,
+            strategy_name=strategy_name,
+            action=action,
+            policy_hint=policy_hint,
+            target_position_pct=target_position_pct,
+            entry_delay_minutes=entry_delay_minutes,
+            planned_holding_minutes=planned_holding_minutes,
+            expected_edge_bps=expected_edge_bps,
+            confidence=confidence,
+            rationale=rationale,
+        )
+
+    def _try_build_plan_with_builtin_spec(
+        self,
+        *,
+        event: EventInstance,
+        signal: EventSignalResponse,
+    ) -> StrategyPlan | None:
+        try:
+            matched = self._registry_service.resolve_builtin_spec(
+                event_type_code=event.event_type_code,
+                policy_hint=signal.policy_hint,
+            )
+        except SQLAlchemyError:
+            return None
+
+        if matched is None:
+            return None
+
+        spec, version = matched
+        parameter_set, data_requirements, extension_bindings = (
+            self._registry_service.get_compile_inputs(version_id=version.id)
+        )
+        compiled_strategy = self._compiler_service.compile_strategy(
+            spec=spec,
+            version=version,
+            parameter_set=parameter_set,
+            data_requirements=data_requirements,
+            extension_bindings=extension_bindings,
+        )
+        return self._compiler_service.compile_plan(
+            event=event,
+            signal=signal,
+            spec=spec,
+            version=version,
+            compiled_strategy=compiled_strategy,
+        )
+
+    def _build_plan_with_legacy_mapping(
+        self,
+        *,
         event: EventInstance,
         signal: EventSignalResponse,
     ) -> StrategyPlan:
@@ -54,76 +149,6 @@ class StrategyService:
             strategy_name=strategy_template,
             action=action,
             policy_hint=signal.policy_hint,
-            target_position_pct=target_position_pct,
-            entry_delay_minutes=entry_delay_minutes,
-            planned_holding_minutes=planned_holding_minutes,
-            expected_edge_bps=expected_edge_bps,
-            confidence=confidence,
-            rationale=rationale,
-        )
-
-    def build_plan_from_snapshot(
-        self,
-        *,
-        event_id: int,
-        symbol: str,
-        operation_profile: str,
-        strategy_family: str,
-        strategy_template: str,
-        strategy_name: str,
-        action: str,
-        policy_hint: str,
-        target_position_pct: float,
-        entry_delay_minutes: int,
-        planned_holding_minutes: int,
-        expected_edge_bps: float,
-        confidence: float,
-        rationale: str,
-    ) -> StrategyPlan:
-        return StrategyPlan(
-            event_id=event_id,
-            symbol=symbol,
-            operation_profile=operation_profile,
-            strategy_family=strategy_family,
-            strategy_template=strategy_template,
-            strategy_name=strategy_name,
-            action=action,
-            policy_hint=policy_hint,
-            target_position_pct=target_position_pct,
-            entry_delay_minutes=entry_delay_minutes,
-            planned_holding_minutes=planned_holding_minutes,
-            expected_edge_bps=expected_edge_bps,
-            confidence=confidence,
-            rationale=rationale,
-        )
-
-    def build_plan_from_snapshot(
-        self,
-        *,
-        event_id: int,
-        symbol: str,
-        operation_profile: str,
-        strategy_family: str,
-        strategy_template: str,
-        strategy_name: str,
-        action: str,
-        policy_hint: str,
-        target_position_pct: float,
-        entry_delay_minutes: int,
-        planned_holding_minutes: int,
-        expected_edge_bps: float,
-        confidence: float,
-        rationale: str,
-    ) -> StrategyPlan:
-        return StrategyPlan(
-            event_id=event_id,
-            symbol=symbol,
-            operation_profile=operation_profile,
-            strategy_family=strategy_family,
-            strategy_template=strategy_template,
-            strategy_name=strategy_name,
-            action=action,
-            policy_hint=policy_hint,
             target_position_pct=target_position_pct,
             entry_delay_minutes=entry_delay_minutes,
             planned_holding_minutes=planned_holding_minutes,

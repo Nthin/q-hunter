@@ -214,6 +214,12 @@ Task 1 基础设施与迁移开关
   - 新增 `strategy_data_requirements`
   - 新增 `strategy_extension_bindings`
   - 所有表都保留 `created_at / updated_at` 或等价冻结时间字段
+  - 本任务必须把设计稿 7.1~7.5 的关键建模项落到字段级，而不是只停留在表名：
+    - `trading_constraints / allowed_order_types / entry_style_constraints / symbol_trading_restrictions / execution_mode_override`
+    - 多层作用域：`symbol / strategy_instance / strategy_family / account / portfolio / global`
+    - `strategy_priority / guard_priority / conflict_resolution_policy`
+    - `runtime_readiness`
+    - `market_regime_tags / preferred_environment / forbidden_environment`
 
 - [ ] **Step 2: 新建 `app/schemas/strategy_definition.py`**
   - 定义 `StrategySpecRead / StrategySpecWrite`
@@ -221,6 +227,7 @@ Task 1 基础设施与迁移开关
   - 定义 `StrategyParameterSetPayload`
   - 定义 `StrategyDataRequirementPayload`
   - 定义 `StrategyExtensionBindingPayload`
+  - 上述 schema 必须显式覆盖设计稿 7.1~7.5 的核心字段，避免后续再做破坏性补迁移
 
 - [ ] **Step 3: 新建 `app/services/strategy_registry_service.py`**
   - 提供 `list_specs()`、`get_spec()`、`create_spec()`、`create_version()`、`publish_version()`
@@ -273,18 +280,23 @@ Task 1 基础设施与迁移开关
   - 新增 `income_decisions`
   - 新增 `final_decisions`
   - 新增 `strategy_state_transitions`
+  - 新增 `manual_review_tasks`
+  - 新增 `manual_review_task_actions`
   - 所有 runtime / decision 表必须能回溯到 `orchestration_run_id`
+  - `manual_review_tasks` 必须能直接关联 `orchestration_run_id` 与 `final_decision_id`，保证 runtime 阶段可以独立产出审核任务
 
 - [ ] **Step 2: 新建 `app/schemas/runtime.py`**
   - 明确定义 `RuntimeContext`
   - 定义 `GuardDecisionSchema`、`GuardEnvelopeSchema`
   - 定义 `IncomeDecisionSchema`、`FinalDecisionSchema`
   - 定义 orchestration 列表 / 详情响应
+  - `RuntimeContext / FinalDecisionSchema` 必须显式携带或映射：`runtime_readiness`、作用域信息、priority / conflict policy、market regime 信息
 
 - [ ] **Step 3: 新建 `app/schemas/approval.py` 的人工审核 schema**
   - 定义 `ManualReviewTaskRead`
   - 定义 `ManualReviewActionWrite`
   - 定义 `ExecutionControlRuleRead` 的基础结构，先供 runtime 层引用
+  - `ManualReviewTaskRead` 必须覆盖 `required_manual_review`、`review_before_submit`、审批状态、审批意见、审计时间轴
 
 - [ ] **Step 4: 改造 `app/services/signal_service.py`**
   - 保留现有对 `EventInstance` 的评分逻辑
@@ -311,13 +323,16 @@ Task 1 基础设施与迁移开关
   - 负责 guard / income 冲突裁决
   - 生成 `FinalDecision`
   - 把 `manual_confirm_required`、`review_before_submit` 写入 `required_manual_review`
+  - 明确落实 `hard_blocker > income`、`global_guard > symbol_guard`、`force_exit > reduce_position` 等优先级规则
 
 - [ ] **Step 9: 新建 `app/services/manual_review_service.py`**
   - 先提供待审核任务写入与状态流转骨架
   - 当前阶段不接前端，只保证 runtime 可以产出任务
+  - 审核任务的写入必须发生在 `ExecutionIntent` 之前；未批准时只能停留在 `FinalDecision + ManualReviewTask`
 
 - [ ] **Step 10: 新建 `app/api/orchestration.py` 并注册到 `app/api/router.py`**
   - 提供编排运行列表、详情、待审核任务列表接口
+  - 提供 `POST /api/orchestration/manual-review-tasks/{task_id}/actions` 作为唯一人工审核动作入口
 
 - [ ] **Step 11: 用 `lsp_diagnostics` 校验 runtime / approval / orchestration 相关文件**
 
@@ -344,8 +359,6 @@ Task 1 基础设施与迁移开关
   - 新增 `execution_positions`
   - 新增 `execution_control_rules`
   - 新增 `execution_control_action_logs`
-  - 新增 `manual_review_tasks`
-  - 新增 `manual_review_task_actions`
 
 - [ ] **Step 2: 新建 `app/schemas/execution.py`**
   - 定义 `ExecutionIntentRead`
@@ -361,9 +374,10 @@ Task 1 基础设施与迁移开关
   - 不再把冻结/观察/模式切换散落到 if/else 中
 
 - [ ] **Step 4: 新建 `app/services/execution_intent_service.py`**
-  - 输入 `FinalDecision`
+  - 输入“已满足提交条件的 `FinalDecision`”
   - 输出 `ExecutionIntent`
   - 明确 `route_target`、`risk_limits_json`、`idempotency_key`
+  - 明确 `Manual Review Gate` 位于 `ExecutionIntent` 之前：当 `required_manual_review=true` 且任务未批准时，不得创建 `ExecutionIntent`
 
 - [ ] **Step 5: 新建 `app/services/order_plan_service.py`**
   - 把目标动作拆解成 `submit_order / cancel_order / replace_order / wait_until / force_exit_position`
@@ -373,6 +387,7 @@ Task 1 基础设施与迁移开关
   - 串联 `PolicyNormalizer`、`RiskCheckGate`、`RouteSelector`、`OrderPlanBuilder`
   - 先以 paper 为默认主路由
   - 所有执行动作都先落 `execution_intents` / `execution_orders`
+  - 硬验收：`required_manual_review=true` 且未批准时，不得创建可提交订单，不得进入 simulator 路由
 
 - [ ] **Step 7: 改造 `app/services/paper_trading_service.py`**
   - 从 `StrategyPlan -> PaperTrade` 改为 `ExecutionIntent / OrderPlan -> paper orders/fills/projections`
@@ -384,7 +399,7 @@ Task 1 基础设施与迁移开关
   - 输出统一到账户与组合投影
 
 - [ ] **Step 9: 新建 `app/api/execution.py`，并补 `app/schemas/paper_trading.py` 兼容字段**
-  - execution API 提供执行意图、订单流、人工审核动作入口
+  - execution API 只提供执行意图、订单流、控制面规则入口
   - 旧 paper-trading API 继续返回兼容结构
 
 - [ ] **Step 10: 用 `lsp_diagnostics` 校验 execution 相关文件**
@@ -589,6 +604,7 @@ Task 1 基础设施与迁移开关
 
 - builtin 策略已迁入 `strategy_specs + strategy_versions`
 - `avoid` 可先于 `income` 生效
+- `Manual Review Gate` 已位于 `FinalDecision -> ExecutionIntent` 之间，未审批决策不会进入下单路径
 - `FinalDecision -> ExecutionIntent -> PaperExecution` 路径已替代旧 `StrategyPlan -> PaperTrade`
 - simulator 提交已基于 `execution_orders` 而非 `PaperTrade`
 - 事件详情 / 仪表盘 / 静态控制台至少能从 projection 读取核心数据

@@ -29,6 +29,11 @@ class PaperTradeSnapshot(BaseModel):
     gross_return_bps: float | None = None
     net_return_bps: float | None = None
     max_drawdown_bps: float | None = None
+    execution_intent_id: int | None = None
+    execution_route_target: str | None = None
+    execution_intent_status: str | None = None
+    execution_order_count: int | None = None
+    execution_fill_count: int | None = None
     note: str | None = None
 
 
@@ -64,6 +69,8 @@ class PaperPortfolioSnapshotResponse(BaseModel):
     unrealized_pnl_after: float
     position_weight_after: float
     open_position_count_after: int
+    execution_account_route: str | None = None
+    execution_account_key: str | None = None
     note: str | None = None
 
 

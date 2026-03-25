@@ -3,7 +3,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from sqlalchemy import select
+
+from app.db.base import SessionLocal
 from app.db.models import EventInstance, PaperPortfolioSnapshot, PaperTrade, PaperTradeReplayPoint
+from app.db.models import (
+    ExecutionAccount,
+    ExecutionFill,
+    ExecutionIntent,
+    ExecutionOrder,
+    ExecutionPosition,
+    OrchestrationRun,
+)
 
 _INITIAL_CASH = 100_000.0
 _COMMISSION_RATE = 0.0003
@@ -105,6 +116,141 @@ class PaperPortfolioService:
             )
 
         return [snapshots_by_event_id[event.id] for event in events if event.id in snapshots_by_event_id]
+
+    def get_event_snapshot_from_execution(self, *, event_id: int) -> PaperPortfolioSnapshot | None:
+        with SessionLocal() as session:
+            run = session.execute(
+                select(OrchestrationRun)
+                .where(OrchestrationRun.event_id == event_id)
+                .order_by(OrchestrationRun.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if run is None:
+                return None
+
+            intent = session.execute(
+                select(ExecutionIntent)
+                .where(ExecutionIntent.orchestration_run_id == run.id)
+                .order_by(ExecutionIntent.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if intent is None:
+                return None
+
+            account_key = "paper-default"
+            payload = dict(intent.risk_limits_json or {})
+            if isinstance(payload.get("account_key"), str) and payload["account_key"]:
+                account_key = payload["account_key"]
+
+            account = session.execute(
+                select(ExecutionAccount)
+                .where(
+                    ExecutionAccount.route_target == intent.route_target,
+                    ExecutionAccount.account_key == account_key,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            position = session.execute(
+                select(ExecutionPosition)
+                .where(
+                    ExecutionPosition.route_target == intent.route_target,
+                    ExecutionPosition.account_key == account_key,
+                    ExecutionPosition.symbol == intent.symbol,
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            orders = session.execute(
+                select(ExecutionOrder)
+                .where(ExecutionOrder.execution_intent_id == intent.id)
+                .order_by(ExecutionOrder.id.desc())
+            ).scalars().all()
+            fills = session.execute(
+                select(ExecutionFill)
+                .where(ExecutionFill.execution_intent_id == intent.id)
+                .order_by(ExecutionFill.fill_ts.asc(), ExecutionFill.id.asc())
+            ).scalars().all()
+
+            if str(intent.route_target or "") != "paper":
+                return None
+
+            if account is None:
+                return None
+
+            executed_quantity = (
+                sum(int(item.fill_quantity or 0) for item in fills)
+                if fills
+                else sum(int(item.filled_quantity or 0) for item in orders)
+            )
+
+            net_position_delta = 0
+            cash_flow = 0.0
+            if fills:
+                for fill in fills:
+                    qty = int(fill.fill_quantity or 0)
+                    price = float(fill.fill_price or 0.0)
+                    if qty <= 0 or price <= 0:
+                        continue
+                    side = str(fill.fill_side).upper()
+                    if side == "BUY":
+                        net_position_delta += qty
+                        cash_flow -= price * qty
+                    elif side == "SELL":
+                        net_position_delta -= qty
+                        cash_flow += price * qty
+            else:
+                for order in orders:
+                    qty = int(order.filled_quantity or 0)
+                    price = float(order.limit_price or 0.0)
+                    if qty <= 0 or price <= 0:
+                        continue
+                    side = str(order.order_side).upper()
+                    if side == "BUY":
+                        net_position_delta += qty
+                        cash_flow -= price * qty
+                    elif side == "SELL":
+                        net_position_delta -= qty
+                        cash_flow += price * qty
+
+            symbol = intent.symbol
+            position_qty_after = int(position.quantity if position is not None else max(net_position_delta, 0))
+            position_qty_before = max(position_qty_after - net_position_delta, 0)
+            asof_ts = intent.submitted_at
+            if fills:
+                asof_ts = fills[-1].fill_ts
+            elif asof_ts is None:
+                asof_ts = intent.updated_at
+
+            cash_before = round(account.cash - cash_flow, 2)
+            total_equity = float(account.total_equity)
+            position_market_value = float(position.market_value if position is not None else 0.0)
+            position_weight = round(position_market_value / total_equity, 4) if total_equity > 0 else 0.0
+            return PaperPortfolioSnapshot(
+                event_id=event_id,
+                symbol=symbol,
+                account_action=intent.intent_status,
+                asof_ts=asof_ts,
+                timeline_seq=None,
+                executed_quantity=executed_quantity,
+                cash_before=cash_before,
+                cash_after=account.cash,
+                position_qty_before=position_qty_before,
+                position_qty_after=position_qty_after,
+                sellable_qty_after=int(
+                    position.sellable_quantity if position is not None else 0
+                ),
+                avg_cost_after=position.avg_cost if position is not None else None,
+                mark_price_after=position.mark_price if position is not None else None,
+                position_market_value_after=position_market_value,
+                total_equity_after=account.total_equity,
+                realized_pnl_delta=0.0,
+                realized_pnl_after=account.realized_pnl,
+                unrealized_pnl_after=account.unrealized_pnl,
+                position_weight_after=position_weight,
+                open_position_count_after=1
+                if position_qty_after > 0
+                else 0,
+                note="兼容投影：基于 execution account/order/fill/position。",
+            )
 
 
 def _build_timeline_actions(

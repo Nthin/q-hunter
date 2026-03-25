@@ -2,6 +2,7 @@ from typing import Literal
 
 from app.db.base import SessionLocal
 from app.db.models import EventInstance
+from app.schemas.runtime import RuntimeContext
 from app.schemas.signals import EventSignalResponse, SignalExplainFeature
 
 PolicyHint = Literal["ALLOW", "THROTTLE", "DEFER", "BLOCK"]
@@ -18,6 +19,21 @@ class SignalService:
 
 def build_signal_from_event_instance(event: EventInstance) -> EventSignalResponse:
     return _build_signal_response(event)
+
+
+def build_signal_from_runtime_context(runtime_context: RuntimeContext) -> EventSignalResponse:
+    signal = runtime_context.signal
+    return EventSignalResponse(
+        event_id=signal.event_id,
+        symbol=runtime_context.symbol,
+        event_type=runtime_context.event_type_code or signal.event_type,
+        risk_score=signal.risk_score,
+        algo_intensity_score=signal.algo_intensity_score,
+        toxicity_score=signal.toxicity_score,
+        policy_hint=signal.policy_hint,
+        reasoning=signal.reasoning,
+        explain_topk=list(signal.explain_topk),
+    )
 
 
 def _build_signal_response(event: EventInstance) -> EventSignalResponse:

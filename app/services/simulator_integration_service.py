@@ -29,6 +29,7 @@ from app.schemas.simulator import (
     SimulatorOrderSnapshotResponse,
     SimulatorStateResponse,
 )
+from app.services.execution_sync_service import ExecutionSyncService
 
 
 _HTTP_TIMEOUT_SECONDS = 8.0
@@ -53,6 +54,7 @@ _ORDER_STATUS_MAP = {
 class SimulatorIntegrationService:
     def __init__(self) -> None:
         Base.metadata.create_all(bind=engine)
+        self._execution_sync_service = ExecutionSyncService()
         with SessionLocal() as session:
             _purge_legacy_simulator_data(session)
             _normalize_historical_order_statuses(session)
@@ -178,6 +180,17 @@ class SimulatorIntegrationService:
             )
 
     def submit_event(self, event_id: int) -> SimulatorActionResponse:
+        execution_bundle = self._execution_sync_service.get_event_execution_bundle(
+            event_id=event_id
+        )
+        if execution_bundle is not None:
+            intent = execution_bundle.get("intent")
+            if intent is not None:
+                if getattr(intent, "route_target", "") != "simulator":
+                    raise ValueError("当前事件 ExecutionIntent 未路由到 simulator。")
+                if getattr(intent, "intent_status", "") in {"blocked", "pending"}:
+                    raise ValueError("当前事件 ExecutionIntent 尚未达到可提交状态。")
+
         with SessionLocal() as session:
             config = _require_enabled_config(session)
             event = session.get(EventInstance, event_id)

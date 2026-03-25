@@ -5,12 +5,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import delete, select
 
 from app.db.base import SessionLocal, ensure_runtime_schema
-from app.db.models import (
-    EventInstance,
-    PaperPortfolioSnapshot,
-    PaperTrade,
-    PaperTradeReplayPoint,
-)
+from app.db.models import EventInstance, PaperPortfolioSnapshot, PaperTrade, PaperTradeReplayPoint
+from app.schemas.strategy import StrategyPlan
 from app.schemas.paper_trading import (
     EventDecisionResponse,
     PaperPortfolioSnapshotResponse,
@@ -18,6 +14,7 @@ from app.schemas.paper_trading import (
     PaperTradeSnapshot,
 )
 from app.services.paper_portfolio_service import PaperPortfolioService
+from app.services.execution_sync_service import ExecutionSyncService
 from app.services.signal_service import build_signal_from_event_instance
 from app.services.strategy_service import StrategyService
 
@@ -32,6 +29,7 @@ class PaperTradingService:
     def __init__(self) -> None:
         self._strategy_service = StrategyService()
         self._portfolio_service = PaperPortfolioService()
+        self._execution_sync_service = ExecutionSyncService()
 
     def rebuild_from_events(self, session) -> int:
         ensure_runtime_schema()
@@ -80,6 +78,35 @@ class PaperTradingService:
             if event is None:
                 return None
 
+        execution_bundle = self._execution_sync_service.get_event_execution_bundle(
+            event_id=event_id
+        )
+        if execution_bundle is not None:
+            execution_intent = execution_bundle.get("intent")
+            final_decision = execution_bundle.get("final_decision")
+            orchestration_run = execution_bundle.get("orchestration_run")
+            execution_portfolio_projection = (
+                self._portfolio_service.get_event_snapshot_from_execution(event_id=event_id)
+            )
+            if execution_intent is not None:
+                return _build_event_decision_from_execution(
+                    event=event,
+                    intent=execution_intent,
+                    orders=list(execution_bundle.get("orders") or []),
+                    portfolio_projection=execution_portfolio_projection,
+                )
+            if _should_use_execution_blocked_view(
+                run=orchestration_run,
+                final_decision=final_decision,
+            ):
+                return _build_event_decision_blocked_by_gate(
+                    event=event,
+                    logs=list(execution_bundle.get("logs") or []),
+                    run=orchestration_run,
+                    final_decision=final_decision,
+                )
+
+        with SessionLocal() as session:
             trade = session.execute(
                 select(PaperTrade).where(PaperTrade.event_id == event_id)
             ).scalar_one_or_none()
@@ -636,42 +663,290 @@ def build_strategy_plan_from_trade(trade: PaperTrade | None):
     if trade is None:
         return None
 
-    required_text_values = [
-        trade.operation_profile,
-        trade.strategy_family,
-        trade.strategy_template or trade.strategy_name,
-        trade.strategy_name,
-        trade.strategy_action,
-        trade.policy_hint,
-        trade.strategy_rationale,
-    ]
-    required_numeric_values = [
-        trade.target_position_pct,
-        trade.entry_delay_minutes,
-        trade.planned_holding_minutes,
-        trade.expected_edge_bps,
-        trade.strategy_confidence,
-    ]
-    if any(value in (None, "") for value in required_text_values) or any(
-        value is None for value in required_numeric_values
-    ):
+    operation_profile = trade.operation_profile
+    if not isinstance(operation_profile, str) or operation_profile == "":
+        return None
+
+    strategy_family = trade.strategy_family
+    if not isinstance(strategy_family, str) or strategy_family == "":
+        return None
+
+    strategy_template = trade.strategy_template or trade.strategy_name
+    if not isinstance(strategy_template, str) or strategy_template == "":
+        return None
+
+    strategy_name = trade.strategy_name
+    if not isinstance(strategy_name, str) or strategy_name == "":
+        return None
+
+    action = trade.strategy_action
+    if not isinstance(action, str) or action == "":
+        return None
+
+    policy_hint = trade.policy_hint
+    if not isinstance(policy_hint, str) or policy_hint == "":
+        return None
+
+    rationale = trade.strategy_rationale
+    if not isinstance(rationale, str) or rationale == "":
+        return None
+
+    target_position_pct = trade.target_position_pct
+    if target_position_pct is None:
+        return None
+
+    entry_delay_minutes = trade.entry_delay_minutes
+    if entry_delay_minutes is None:
+        return None
+
+    planned_holding_minutes = trade.planned_holding_minutes
+    if planned_holding_minutes is None:
+        return None
+
+    expected_edge_bps = trade.expected_edge_bps
+    if expected_edge_bps is None:
+        return None
+
+    confidence = trade.strategy_confidence
+    if confidence is None:
         return None
 
     return StrategyService().build_plan_from_snapshot(
         event_id=trade.event_id,
         symbol=trade.symbol,
-        operation_profile=trade.operation_profile,
-        strategy_family=trade.strategy_family,
-        strategy_template=trade.strategy_template or trade.strategy_name,
-        strategy_name=trade.strategy_name,
-        action=trade.strategy_action,
-        policy_hint=trade.policy_hint,
-        target_position_pct=float(trade.target_position_pct),
-        entry_delay_minutes=int(trade.entry_delay_minutes),
-        planned_holding_minutes=int(trade.planned_holding_minutes),
-        expected_edge_bps=float(trade.expected_edge_bps),
-        confidence=float(trade.strategy_confidence),
-        rationale=trade.strategy_rationale,
+        operation_profile=operation_profile,
+        strategy_family=strategy_family,
+        strategy_template=strategy_template,
+        strategy_name=strategy_name,
+        action=action,
+        policy_hint=policy_hint,
+        target_position_pct=float(target_position_pct),
+        entry_delay_minutes=int(entry_delay_minutes),
+        planned_holding_minutes=int(planned_holding_minutes),
+        expected_edge_bps=float(expected_edge_bps),
+        confidence=float(confidence),
+        rationale=rationale,
+    )
+
+
+def _build_event_decision_from_execution(
+    *,
+    event: EventInstance,
+    intent,
+    orders: list,
+    portfolio_projection: PaperPortfolioSnapshot | None,
+) -> EventDecisionResponse:
+    strategy_plan = _build_strategy_plan_from_execution(intent=intent)
+    paper_trade = _build_paper_trade_snapshot_from_execution(
+        event=event,
+        intent=intent,
+        orders=orders,
+    )
+    portfolio = _to_portfolio_snapshot(portfolio_projection) or _build_portfolio_snapshot_from_execution(
+        event=event,
+        intent=intent,
+        orders=orders,
+    )
+    return EventDecisionResponse(
+        event_id=event.id,
+        symbol=event.symbol,
+        strategy_plan=strategy_plan,
+        paper_trade=paper_trade,
+        replay_path=[],
+        portfolio_snapshot=portfolio,
+    )
+
+
+def _build_event_decision_blocked_by_gate(
+    *,
+    event: EventInstance,
+    logs: list,
+    run,
+    final_decision,
+) -> EventDecisionResponse:
+    note = "当前 execution 链路尚未生成 ExecutionIntent。"
+    route_target = "paper"
+    run_status = getattr(run, "run_status", None)
+    if final_decision is not None and bool(getattr(final_decision, "required_manual_review", False)):
+        decision_status = getattr(final_decision, "decision_status", None)
+        if decision_status == "rejected":
+            note = "人工审核未通过，当前不会生成 ExecutionIntent。"
+        elif run_status == "awaiting_manual_review":
+            note = "等待人工审核通过后才可生成 ExecutionIntent。"
+    if logs:
+        reason = getattr(logs[-1], "reason", None)
+        if isinstance(reason, str) and reason:
+            note = reason
+    if final_decision is not None:
+        route_candidate = getattr(final_decision, "route_candidate", None)
+        if isinstance(route_candidate, str) and route_candidate:
+            route_target = route_candidate
+    return EventDecisionResponse(
+        event_id=event.id,
+        symbol=event.symbol,
+        strategy_plan=_build_blocked_strategy_plan(event=event, note=note),
+        paper_trade=PaperTradeSnapshot(
+            event_id=event.id,
+            symbol=event.symbol,
+            strategy_name="execution-gate",
+            strategy_action="blocked",
+            policy_hint="BLOCK",
+            trade_status="blocked",
+            quantity=0,
+            execution_intent_id=None,
+            execution_route_target=route_target,
+            execution_intent_status="blocked",
+            execution_order_count=0,
+            execution_fill_count=0,
+            note=note,
+        ),
+        replay_path=[],
+        portfolio_snapshot=None,
+    )
+
+
+def _should_use_execution_blocked_view(*, run, final_decision) -> bool:
+    if final_decision is not None:
+        return True
+    if run is None:
+        return False
+    run_status = getattr(run, "run_status", None)
+    return run_status == "awaiting_manual_review"
+
+
+def _build_strategy_plan_from_execution(*, intent):
+    action = str(getattr(intent, "decision_action", "hold") or "hold")
+    policy_hint = _resolve_execution_policy_hint(intent)
+    orchestration_run_id = int(getattr(intent, "orchestration_run_id", 0) or 0)
+    raw_payload = dict(getattr(intent, "risk_limits_json", {}) or {})
+    event_id = int(raw_payload.get("event_id") or orchestration_run_id)
+
+    return StrategyPlan(
+        event_id=event_id,
+        symbol=getattr(intent, "symbol", "unknown"),
+        operation_profile="execution-compat",
+        strategy_family="execution-intent",
+        strategy_template="execution-order-plan",
+        strategy_name="execution-intent",
+        action=action,
+        policy_hint=policy_hint,
+        target_position_pct=0.0,
+        entry_delay_minutes=0,
+        planned_holding_minutes=0,
+        expected_edge_bps=0.0,
+        confidence=1.0,
+        rationale=str(getattr(intent, "rationale", "execution compatibility view")),
+    )
+
+
+def _resolve_execution_policy_hint(intent) -> str:
+    action = str(getattr(intent, "decision_action", "") or "").lower()
+    if action in {"force_exit", "block"}:
+        return "BLOCK"
+    if action in {"reduce_position", "throttle_size"}:
+        return "THROTTLE"
+    if action == "defer_entry":
+        return "DEFER"
+    return "ALLOW"
+
+
+def _build_blocked_strategy_plan(*, event: EventInstance, note: str):
+    return StrategyPlan(
+        event_id=event.id,
+        symbol=event.symbol,
+        operation_profile="manual-review-gate",
+        strategy_family="execution-gate",
+        strategy_template="manual-review-before-execution",
+        strategy_name="execution-gate",
+        action="blocked",
+        policy_hint="BLOCK",
+        target_position_pct=0.0,
+        entry_delay_minutes=0,
+        planned_holding_minutes=0,
+        expected_edge_bps=0.0,
+        confidence=1.0,
+        rationale=note,
+    )
+
+
+def _build_paper_trade_snapshot_from_execution(*, event: EventInstance, intent, orders: list):
+    filled_orders = [item for item in orders if getattr(item, "order_status", "") == "filled"]
+    total_qty = sum(int(getattr(item, "filled_quantity", 0) or 0) for item in filled_orders)
+    first_limit = None
+    for item in filled_orders:
+        price = getattr(item, "limit_price", None)
+        if isinstance(price, (int, float)):
+            first_limit = float(price)
+            break
+    return PaperTradeSnapshot(
+        event_id=event.id,
+        symbol=event.symbol,
+        strategy_name="execution-intent",
+        strategy_action=getattr(intent, "decision_action", "hold"),
+        policy_hint=_resolve_execution_policy_hint(intent),
+        trade_status=getattr(intent, "intent_status", "unknown"),
+        target_position_pct=None,
+        entry_delay_minutes=None,
+        planned_holding_minutes=None,
+        quantity=total_qty,
+        entry_price=first_limit,
+        exit_price=None,
+        execution_intent_id=getattr(intent, "id", None),
+        execution_route_target=getattr(intent, "route_target", None),
+        execution_intent_status=getattr(intent, "intent_status", None),
+        execution_order_count=len(orders),
+        execution_fill_count=len(filled_orders),
+        note="兼容视图：优先来自 execution_intent/execution_orders。",
+    )
+
+
+def _build_portfolio_snapshot_from_execution(*, event: EventInstance, intent, orders: list):
+    position_after = 0
+    for item in orders:
+        qty = int(getattr(item, "filled_quantity", 0) or 0)
+        side = str(getattr(item, "order_side", "")).upper()
+        if side == "BUY":
+            position_after += qty
+        elif side == "SELL":
+            position_after -= qty
+    position_after = max(position_after, 0)
+    cash_before = 100_000.0
+    trade_notional = 0.0
+    for item in orders:
+        qty = int(getattr(item, "filled_quantity", 0) or 0)
+        price = getattr(item, "limit_price", None)
+        if not isinstance(price, (int, float)):
+            continue
+        side = str(getattr(item, "order_side", "")).upper()
+        if side == "BUY":
+            trade_notional -= float(price) * qty
+        elif side == "SELL":
+            trade_notional += float(price) * qty
+    cash_after = round(cash_before + trade_notional, 2)
+    return PaperPortfolioSnapshotResponse(
+        event_id=event.id,
+        symbol=event.symbol,
+        account_action=getattr(intent, "intent_status", "unknown"),
+        asof_ts=_format_dt(getattr(intent, "submitted_at", None)),
+        timeline_seq=None,
+        executed_quantity=position_after,
+        cash_before=cash_before,
+        cash_after=cash_after,
+        position_qty_before=0,
+        position_qty_after=position_after,
+        sellable_qty_after=position_after,
+        avg_cost_after=None,
+        mark_price_after=None,
+        position_market_value_after=0.0,
+        total_equity_after=cash_after,
+        realized_pnl_delta=0.0,
+        realized_pnl_after=0.0,
+        unrealized_pnl_after=0.0,
+        position_weight_after=0.0,
+        open_position_count_after=1 if position_after > 0 else 0,
+        execution_account_route=getattr(intent, "route_target", None),
+        execution_account_key="paper-default",
+        note="兼容视图：基于 execution orders 估算。",
     )
 
 
