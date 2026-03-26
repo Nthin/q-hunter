@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from app.api.dashboard import router as dashboard_router
 from app.api.execution import router as execution_router
 from app.api.events import router as events_router
+from app.api.historical_eval import router as historical_eval_router
 from app.api.mvp import router as mvp_router
 from app.api.orchestration import router as orchestration_router
 from app.api.paper_trading import router as paper_trading_router
@@ -20,3 +21,4 @@ api_router.include_router(simulator_router)
 api_router.include_router(strategy_router)
 api_router.include_router(orchestration_router)
 api_router.include_router(execution_router)
+api_router.include_router(historical_eval_router)
