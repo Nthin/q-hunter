@@ -36,7 +36,14 @@ class ExecutionOrchestratorService:
         self._intent_service = ExecutionIntentService()
         self._plan_service = OrderPlanService()
 
-    def run_for_orchestration(self, *, orchestration_run_id: int) -> ExecutionIntent | None:
+    def _run_for_orchestration_core(
+        self,
+        *,
+        orchestration_run_id: int,
+        route_target_override: str | None = None,
+        action_source: str,
+        check_existing_intent: bool = False,
+    ) -> dict[str, object]:
         with SessionLocal() as session:
             final_decision = session.execute(
                 select(FinalDecision)
@@ -45,7 +52,17 @@ class ExecutionOrchestratorService:
                 .limit(1)
             ).scalar_one_or_none()
             if final_decision is None:
-                return None
+                return {"intent": None, "created": False}
+
+            if check_existing_intent:
+                existing_intent = session.execute(
+                    select(ExecutionIntent)
+                    .where(ExecutionIntent.orchestration_run_id == orchestration_run_id)
+                    .order_by(ExecutionIntent.id.desc())
+                    .limit(1)
+                ).scalar_one_or_none()
+                if existing_intent is not None:
+                    return {"intent": existing_intent, "created": False}
 
             if final_decision.required_manual_review:
                 manual_task = session.execute(
@@ -66,9 +83,9 @@ class ExecutionOrchestratorService:
                         },
                     )
                     session.commit()
-                    return None
+                    return {"intent": None, "created": False}
 
-            route_target = _route_selector(final_decision)
+            route_target = route_target_override or _route_selector(final_decision)
             control_flags = self._control_service.resolve_flags(
                 session=session,
                 scope_level=final_decision.scope_level,
@@ -83,7 +100,7 @@ class ExecutionOrchestratorService:
                 control_flags=control_flags,
             )
             if intent is None:
-                return None
+                return {"intent": None, "created": False}
 
             if intent.intent_status == EXECUTION_INTENT_STATUS_BLOCKED:
                 reason = "manual review gate 或 control rule 阻断执行"
@@ -103,7 +120,7 @@ class ExecutionOrchestratorService:
                 )
                 session.commit()
                 session.refresh(intent)
-                return intent
+                return {"intent": intent, "created": True}
 
             steps = self._plan_service.build_steps(intent=intent)
             intent.intent_status = EXECUTION_INTENT_STATUS_PLANNED
@@ -135,7 +152,26 @@ class ExecutionOrchestratorService:
 
             session.commit()
             session.refresh(intent)
-            return intent
+            return {"intent": intent, "created": True}
+
+    def run_for_orchestration(self, *, orchestration_run_id: int) -> ExecutionIntent | None:
+        result = self._run_for_orchestration_core(
+            orchestration_run_id=orchestration_run_id,
+            action_source="execution_orchestrator_service.run_for_orchestration",
+            check_existing_intent=False,
+        )
+        intent = result.get("intent")
+        return intent if isinstance(intent, ExecutionIntent) else None
+
+    def run_realtime_paper_for_orchestration(
+        self, *, orchestration_run_id: int
+    ) -> dict[str, object]:
+        return self._run_for_orchestration_core(
+            orchestration_run_id=orchestration_run_id,
+            route_target_override=EXECUTION_ROUTE_PAPER,
+            action_source="execution_orchestrator_service.run_realtime_paper_for_orchestration",
+            check_existing_intent=True,
+        )
 
     def list_control_action_logs(
         self,

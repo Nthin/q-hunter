@@ -9,7 +9,11 @@ from sqlalchemy import select
 
 from app.db.base import SessionLocal
 from app.db.models import EventInstance, EventType
-from app.services.data_ingest import ingest_csv_inputs
+from app.services.data_ingest import (
+    NormalizedWindow,
+    build_tumbling_windows_from_ticks,
+    ingest_csv_inputs,
+)
 from app.services.feature_pipeline import (
     EVENT_TYPE_LABELS,
     EventCandidate,
@@ -33,10 +37,12 @@ def run_pipeline(
 
     with SessionLocal() as session:
         _upsert_event_types(session)
-        inserted = _insert_event_instances(
+        inserted = len(
+            _insert_event_instances(
             session=session,
             candidates=candidates,
             sector_mapping=sector_mapping,
+        )
         )
         session.commit()
 
@@ -45,6 +51,30 @@ def run_pipeline(
         "candidates": len(candidates),
         "inserted": inserted,
         "missing_column_files": len(ingest_result.missing_column_files),
+    }
+
+
+def run_realtime_pipeline(
+    windows: list[NormalizedWindow],
+    sector_map_path: str | None = None,
+) -> dict[str, object]:
+    candidates = generate_event_candidates(windows)
+    sector_mapping = _load_sector_mapping(sector_map_path)
+
+    with SessionLocal() as session:
+        _upsert_event_types(session)
+        inserted_event_ids = _insert_event_instances(
+            session=session,
+            candidates=candidates,
+            sector_mapping=sector_mapping,
+        )
+        session.commit()
+
+    return {
+        "windows": len(windows),
+        "candidates": len(candidates),
+        "inserted_events": len(inserted_event_ids),
+        "inserted_event_ids": inserted_event_ids,
     }
 
 
@@ -63,8 +93,8 @@ def _insert_event_instances(
     session,
     candidates: list[EventCandidate],
     sector_mapping: dict[str, str],
-) -> int:
-    count = 0
+) -> list[int]:
+    inserted_event_ids: list[int] = []
     for candidate in candidates:
         event = EventInstance(
             event_type_code=candidate.event_type_code,
@@ -82,8 +112,10 @@ def _insert_event_instances(
             data_quality_status=candidate.data_quality_status,
         )
         session.add(event)
-        count += 1
-    return count
+        session.flush()
+        if event.id is not None:
+            inserted_event_ids.append(event.id)
+    return inserted_event_ids
 
 
 def _ms_to_dt(ts_ms: int) -> datetime:

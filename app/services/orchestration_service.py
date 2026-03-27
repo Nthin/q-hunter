@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
+from dataclasses import dataclass
+from typing import cast
 
 from sqlalchemy import func, select
 
@@ -49,6 +51,16 @@ from app.services.strategy_registry_service import StrategyRegistryService
 from app.services.strategy_service import StrategyService
 
 
+@dataclass(slots=True)
+class RealtimeAutoOrchestrationResult:
+    detail: OrchestrationRunDetailResponse | None
+    orchestration_created: bool
+    execution_created: bool
+    execution_intent_id: int | None
+    execution_status: str | None
+    downstream_failed: bool
+
+
 class OrchestrationService:
     def __init__(
         self,
@@ -82,6 +94,55 @@ class OrchestrationService:
         portfolio_scope_id: str | None = None,
         account_scope_id: str | None = None,
     ) -> OrchestrationRunDetailResponse | None:
+        result = self._run_from_event_core(
+            event_id=event_id,
+            trigger_source_type=trigger_source_type,
+            trigger_source_id=trigger_source_id,
+            scope_level=scope_level,
+            scope_key=scope_key,
+            portfolio_scope_id=portfolio_scope_id,
+            account_scope_id=account_scope_id,
+            auto_route_mode="legacy",
+        )
+        return cast(OrchestrationRunDetailResponse | None, result)
+
+    def run_from_event_realtime_auto(
+        self,
+        *,
+        event_id: int,
+        trigger_source_type: str = "event",
+        trigger_source_id: str | None = None,
+        scope_level: str = "symbol",
+        scope_key: str | None = None,
+        portfolio_scope_id: str | None = None,
+        account_scope_id: str | None = None,
+    ) -> RealtimeAutoOrchestrationResult | None:
+        result = self._run_from_event_core(
+            event_id=event_id,
+            trigger_source_type=trigger_source_type,
+            trigger_source_id=trigger_source_id,
+            scope_level=scope_level,
+            scope_key=scope_key,
+            portfolio_scope_id=portfolio_scope_id,
+            account_scope_id=account_scope_id,
+            auto_route_mode="realtime_paper_only",
+            realtime_return_mode=True,
+        )
+        return cast(RealtimeAutoOrchestrationResult | None, result)
+
+    def _run_from_event_core(
+        self,
+        *,
+        event_id: int,
+        trigger_source_type: str,
+        trigger_source_id: str | None,
+        scope_level: str,
+        scope_key: str | None,
+        portfolio_scope_id: str | None,
+        account_scope_id: str | None,
+        auto_route_mode: str,
+        realtime_return_mode: bool = False,
+    ) -> object | None:
         with SessionLocal() as session:
             event = session.get(EventInstance, event_id)
             if event is None:
@@ -267,11 +328,17 @@ class OrchestrationService:
                 and detail.final_decision is not None
                 and detail.run.run_status == ORCHESTRATION_RUN_STATUS_DECIDED
             )
+            execution_result: dict[str, object] | None = None
             if should_trigger_execution:
                 try:
-                    self._execution_orchestrator_service.maybe_run_for_orchestration(
-                        orchestration_run_id=result_run_id
-                    )
+                    if auto_route_mode == "realtime_paper_only":
+                        execution_result = self._execution_orchestrator_service.run_realtime_paper_for_orchestration(
+                            orchestration_run_id=result_run_id
+                        )
+                    else:
+                        self._execution_orchestrator_service.maybe_run_for_orchestration(
+                            orchestration_run_id=result_run_id
+                        )
                 except Exception as exc:
                     with SessionLocal() as log_session:
                         self._execution_control_service.record_action(
@@ -286,6 +353,30 @@ class OrchestrationService:
                             },
                         )
                         log_session.commit()
+            if realtime_return_mode:
+                execution_intent = None
+                execution_created = False
+                execution_intent_id = None
+                execution_status = None
+                downstream_failed = detail.run.run_status == ORCHESTRATION_RUN_STATUS_FAILED
+                if isinstance(execution_result, dict):
+                    execution_intent = execution_result.get("intent")
+                    execution_created = bool(execution_result.get("created"))
+                    if execution_intent is not None:
+                        execution_intent_id = getattr(execution_intent, "id", None)
+                        execution_status = getattr(execution_intent, "intent_status", None)
+                    downstream_failed = downstream_failed or execution_intent is None or execution_status is None
+                else:
+                    downstream_failed = True
+                return RealtimeAutoOrchestrationResult(
+                    detail=detail,
+                    orchestration_created=run.id == result_run_id,
+                    execution_created=execution_created,
+                    execution_intent_id=execution_intent_id,
+                    execution_status=execution_status,
+                    downstream_failed=downstream_failed,
+                )
+
             return detail
 
     def list_runs(self, *, limit: int = 100, offset: int = 0) -> OrchestrationRunListResponse:

@@ -332,6 +332,15 @@ def _coerce_optional_float(value: Any) -> float | None:
         return None
 
 
+def _coerce_optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
 def _coerce_optional_str(value: Any) -> str | None:
     if value is None:
         return None
@@ -412,6 +421,29 @@ def _build_quote_unavailable_result(
         "price_adjusted": False,
         "adjust_reason": None,
         "adjust_reference": None,
+    }
+
+
+def _build_flat_quote_unavailable_result(
+    *,
+    config: BridgeRuntimeConfig,
+    status: str,
+    warning: str,
+    source: str,
+    symbol: str,
+) -> dict[str, Any]:
+    return {
+        "quote_validation_status": status,
+        "quote_warning": warning,
+        "quote_source": source,
+        "symbol": symbol,
+        "ts": None,
+        "bid_px_1": None,
+        "bid_vol_1": None,
+        "ask_px_1": None,
+        "ask_vol_1": None,
+        "last_px": None,
+        "last_vol": None,
     }
 
 
@@ -632,6 +664,176 @@ def _fetch_quote_context(
     }
     _set_quote_cache(symbol, quote_context)
     return quote_context
+
+
+def _snapshot_payload_sources(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = [snapshot]
+    quote_context = snapshot.get("quote_context")
+    if isinstance(quote_context, dict):
+        sources.append(quote_context)
+    quotes = snapshot.get("quotes")
+    if isinstance(quotes, list) and quotes:
+        first_quote = _as_plain_object(quotes[0])
+        if first_quote:
+            sources.append(first_quote)
+    return sources
+
+
+def _extract_snapshot_value(
+    snapshot: dict[str, Any], candidate_keys: tuple[str, ...]
+) -> Any:
+    for source in _snapshot_payload_sources(snapshot):
+        for key in candidate_keys:
+            value = source.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str) and not value.strip():
+                continue
+            return value
+    return None
+
+
+def _extract_observation_ts(snapshot: dict[str, Any]) -> Any:
+    value = snapshot.get("observation_ts")
+    if value is not None:
+        return value
+
+    quotes = snapshot.get("quotes")
+    if isinstance(quotes, list) and quotes:
+        first_quote = _as_plain_object(quotes[0])
+        if first_quote:
+            return first_quote.get("observation_ts")
+
+    return None
+
+
+def _coerce_quote_ts_millis(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            numeric = float(text)
+        except ValueError:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp() * 1000)
+        if numeric <= 0:
+            return None
+        return int(numeric * 1000) if numeric < 1_000_000_000_000 else int(numeric)
+    if isinstance(value, (int, float)):
+        numeric = float(value)
+        if numeric <= 0:
+            return None
+        return int(numeric * 1000) if numeric < 1_000_000_000_000 else int(numeric)
+    return None
+
+
+def _build_flat_quote_snapshot_result(
+    *,
+    status: str,
+    warning: str | None,
+    source: str,
+    symbol: str,
+    ts: int | None,
+    bid_px_1: float | None,
+    bid_vol_1: float | None,
+    ask_px_1: float | None,
+    ask_vol_1: float | None,
+    last_px: float | None,
+    last_vol: float | None,
+) -> dict[str, Any]:
+    return {
+        "quote_validation_status": status,
+        "quote_warning": warning,
+        "quote_source": source,
+        "symbol": symbol,
+        "ts": ts,
+        "bid_px_1": bid_px_1,
+        "bid_vol_1": bid_vol_1,
+        "ask_px_1": ask_px_1,
+        "ask_vol_1": ask_vol_1,
+        "last_px": last_px,
+        "last_vol": last_vol,
+    }
+
+
+def _fetch_flat_quote_snapshot(
+    token: str, symbol: str, config: BridgeRuntimeConfig
+) -> dict[str, Any]:
+    with _GMTRADE_CALL_LOCK:
+        quote_api = _build_quote_client(token, config)
+        snapshot = _load_quote_snapshot(quote_api, symbol)
+
+    ts = _coerce_quote_ts_millis(_extract_observation_ts(snapshot))
+    bid_px_1 = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("bid_px_1", "bid_p", "bid_price"))
+    )
+    bid_vol_1 = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot, ("bid_vol_1", "bid_v", "bid_vol", "bid_volume", "bid_qty")
+        )
+    )
+    ask_px_1 = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("ask_px_1", "ask_p", "ask_price"))
+    )
+    ask_vol_1 = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot, ("ask_vol_1", "ask_v", "ask_vol", "ask_volume", "ask_qty")
+        )
+    )
+    last_px = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot,
+            ("last_px", "price", "last_price", "last", "current_price", "close"),
+        )
+    )
+    last_vol = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot, ("last_vol", "volume", "last_volume", "trade_volume")
+        )
+    )
+
+    missing_fields: list[str] = []
+    if ts is None:
+        missing_fields.append("ts")
+    if bid_px_1 is None:
+        missing_fields.append("bid_px_1")
+    if bid_vol_1 is None:
+        missing_fields.append("bid_vol_1")
+    if ask_px_1 is None:
+        missing_fields.append("ask_px_1")
+    if ask_vol_1 is None:
+        missing_fields.append("ask_vol_1")
+    if last_px is None:
+        missing_fields.append("last_px")
+    if last_vol is None:
+        missing_fields.append("last_vol")
+
+    if missing_fields:
+        raise RuntimeError(
+            f"gm quote snapshot missing usable fields: {', '.join(missing_fields)}"
+        )
+
+    return _build_flat_quote_snapshot_result(
+        status="validated",
+        warning=None,
+        source="gm.api",
+        symbol=symbol,
+        ts=ts,
+        bid_px_1=bid_px_1,
+        bid_vol_1=bid_vol_1,
+        ask_px_1=ask_px_1,
+        ask_vol_1=ask_vol_1,
+        last_px=last_px,
+        last_vol=last_vol,
+    )
 
 
 def _resolve_submit_price(
@@ -1073,46 +1275,19 @@ def quotes_snapshot(
     config, config_error = _load_bridge_runtime_config()
     normalized_symbol = _normalize_gm_symbol(symbol)
     if config_error:
-        return _ensure_json_serializable(
-            {
-                "symbol": normalized_symbol,
-                "quote_validation_status": "failed",
-                "quote_warning": config_error,
-                "quote_source": "config_error",
-                "quote_context": _build_quote_unavailable_result(
-                    config=config,
-                    status="failed",
-                    warning=config_error,
-                    source="config_error",
-                )["quote_context"],
-            },
-            context="/quotes/snapshot",
+        raise HTTPException(
+            status_code=503,
+            detail=config_error,
         )
     try:
-        quote_context = _fetch_quote_context(token, normalized_symbol, config)
-        status = "validated"
-        warning = None
-        source = "gm.api"
+        quote_snapshot = _fetch_flat_quote_snapshot(token, normalized_symbol, config)
     except Exception as exc:
-        status = (
-            "warning_only" if config.allow_submit_without_quote_validation else "failed"
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc),
         )
-        warning = str(exc)
-        source = "gm.api_unavailable"
-        quote_context = _build_quote_unavailable_result(
-            config=config,
-            status=status,
-            warning=warning,
-            source=source,
-        )["quote_context"]
     return _ensure_json_serializable(
-        {
-            "symbol": normalized_symbol,
-            "quote_validation_status": status,
-            "quote_warning": warning,
-            "quote_source": source,
-            "quote_context": quote_context,
-        },
+        quote_snapshot,
         context="/quotes/snapshot",
     )
 

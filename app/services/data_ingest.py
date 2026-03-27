@@ -103,7 +103,9 @@ def ingest_csv_inputs(
         all_ticks.extend(ticks)
 
     all_ticks.sort(key=lambda item: (item.symbol, item.ts))
-    windows = _build_tumbling_windows(all_ticks=all_ticks, window_size=window_size)
+    windows = build_tumbling_windows_from_ticks(
+        all_ticks=all_ticks, window_size=window_size
+    )
     windows.sort(key=lambda item: (item.start_ts, item.symbol))
 
     return IngestResult(windows=windows, missing_column_files=missing_column_files)
@@ -178,33 +180,22 @@ def _parse_float(raw_value: str | None) -> tuple[float, bool]:
         return 0.0, True
 
 
-def _build_tumbling_windows(
+def build_tumbling_windows_from_ticks(
     all_ticks: list[NormalizedTick],
     window_size: int,
 ) -> list[NormalizedWindow]:
-    if window_size <= 0:
-        raise ValueError("window_size must be positive")
+    if window_size != 120:
+        raise ValueError("window_size must be 120")
 
-    window_ms = window_size * 1000
+    window_ms = 120 * 1000
     windows: list[NormalizedWindow] = []
 
-    current_symbol: str | None = None
-    symbol_ticks: list[NormalizedTick] = []
-
+    symbol_ticks_map: dict[str, list[NormalizedTick]] = {}
     for tick in all_ticks:
-        if current_symbol is None:
-            current_symbol = tick.symbol
+        symbol_ticks_map.setdefault(tick.symbol, []).append(tick)
 
-        if tick.symbol != current_symbol:
-            windows.extend(
-                _build_symbol_windows(symbol_ticks=symbol_ticks, window_ms=window_ms)
-            )
-            symbol_ticks = [tick]
-            current_symbol = tick.symbol
-        else:
-            symbol_ticks.append(tick)
-
-    if symbol_ticks:
+    for symbol in sorted(symbol_ticks_map):
+        symbol_ticks = sorted(symbol_ticks_map[symbol], key=lambda item: item.ts)
         windows.extend(
             _build_symbol_windows(symbol_ticks=symbol_ticks, window_ms=window_ms)
         )
@@ -229,7 +220,7 @@ def _build_symbol_windows(
     for start_ts in sorted(grouped):
         end_ts = start_ts + window_ms
 
-        # 丢弃尾部不足 120 秒（或给定 window_size）的残缺窗口。
+        # 丢弃尾部不足 120 秒的残缺窗口。
         if end_ts > max_ts:
             continue
 

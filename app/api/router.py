@@ -7,6 +7,7 @@ from app.api.historical_eval import router as historical_eval_router
 from app.api.mvp import router as mvp_router
 from app.api.orchestration import router as orchestration_router
 from app.api.paper_trading import router as paper_trading_router
+from app.api.realtime import router as realtime_router
 from app.api.signals import router as signals_router
 from app.api.simulator import router as simulator_router
 from app.api.strategy import router as strategy_router
@@ -22,3 +23,4 @@ api_router.include_router(strategy_router)
 api_router.include_router(orchestration_router)
 api_router.include_router(execution_router)
 api_router.include_router(historical_eval_router)
+api_router.include_router(realtime_router)
