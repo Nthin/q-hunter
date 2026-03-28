@@ -218,6 +218,50 @@ def _ensure_execution_schema(connection) -> None:
         )
 
 
+def _ensure_simulator_trading_mode_schema(connection) -> None:
+    if not _sqlite_table_exists(connection, "broker_simulator_configs"):
+        return
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_configs",
+        column_name="trading_mode",
+        ddl="ALTER TABLE broker_simulator_configs ADD COLUMN trading_mode VARCHAR(16) NOT NULL DEFAULT 'manual'",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_configs",
+        column_name="auto_max_amount",
+        ddl="ALTER TABLE broker_simulator_configs ADD COLUMN auto_max_amount FLOAT",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_configs",
+        column_name="auto_max_daily_trades",
+        ddl="ALTER TABLE broker_simulator_configs ADD COLUMN auto_max_daily_trades INTEGER",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_configs",
+        column_name="auto_max_position_pct",
+        ddl="ALTER TABLE broker_simulator_configs ADD COLUMN auto_max_position_pct FLOAT",
+    )
+
+    if not _sqlite_table_exists(connection, "broker_simulator_orders"):
+        return
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_orders",
+        column_name="strategy_id",
+        ddl="ALTER TABLE broker_simulator_orders ADD COLUMN strategy_id INTEGER",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_orders",
+        column_name="trigger_event_type",
+        ddl="ALTER TABLE broker_simulator_orders ADD COLUMN trigger_event_type VARCHAR(64)",
+    )
+
+
 def ensure_runtime_schema() -> None:
     if engine.url.get_backend_name() != "sqlite":
         return
@@ -228,3 +272,4 @@ def ensure_runtime_schema() -> None:
         _ensure_strategy_scope_schema(connection)
         _ensure_manual_review_schema(connection)
         _ensure_execution_schema(connection)
+        _ensure_simulator_trading_mode_schema(connection)

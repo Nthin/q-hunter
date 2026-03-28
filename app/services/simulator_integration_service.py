@@ -16,6 +16,10 @@ from app.db.models import (
     BrokerSimulatorOrder,
     EventInstance,
     PaperTrade,
+    TRADING_MODE_AUTO,
+    TRADING_MODE_MANUAL,
+    TRADING_MODE_PAPER,
+    TRADING_MODES,
 )
 from app.schemas.simulator import (
     SimulatorAccountSnapshotResponse,
@@ -27,7 +31,10 @@ from app.schemas.simulator import (
     SimulatorEventOrderResponse,
     SimulatorOrderHistoryResponse,
     SimulatorOrderSnapshotResponse,
+    SimulatorPendingOrderListResponse,
+    SimulatorPendingOrderResponse,
     SimulatorStateResponse,
+    TradingModeRequest,
 )
 from app.services.execution_sync_service import ExecutionSyncService
 
@@ -54,6 +61,8 @@ _ORDER_STATUS_MAP = {
 class SimulatorIntegrationService:
     def __init__(self) -> None:
         Base.metadata.create_all(bind=engine)
+        from app.db.base import ensure_runtime_schema
+        ensure_runtime_schema()
         self._execution_sync_service = ExecutionSyncService()
         with SessionLocal() as session:
             _purge_legacy_simulator_data(session)
@@ -72,6 +81,48 @@ class SimulatorIntegrationService:
             return SimulatorConnectionLogListResponse(
                 items=[_to_connection_log_response(item) for item in items]
             )
+
+    def get_pending_orders(self) -> SimulatorPendingOrderListResponse:
+        """Return paper trades eligible for manual submission to the external simulator."""
+        with SessionLocal() as session:
+            config = _get_preferred_config(session)
+            trading_mode = config.trading_mode if config else TRADING_MODE_MANUAL
+            if trading_mode != TRADING_MODE_MANUAL:
+                return SimulatorPendingOrderListResponse(items=[])
+
+            # Find closed PaperTrades that have NOT been submitted to BrokerSimulatorOrder
+            submitted_event_ids_subq = (
+                select(BrokerSimulatorOrder.event_id).distinct().scalar_subquery()
+            )
+            pending_trades = (
+                session.execute(
+                    select(PaperTrade)
+                    .where(
+                        PaperTrade.trade_status == "closed",
+                        PaperTrade.quantity > 0,
+                        PaperTrade.entry_price.isnot(None),
+                        PaperTrade.event_id.notin_(submitted_event_ids_subq),
+                    )
+                    .order_by(PaperTrade.id.desc())
+                    .limit(50)
+                )
+                .scalars()
+                .all()
+            )
+            items = [
+                SimulatorPendingOrderResponse(
+                    event_id=t.event_id,
+                    symbol=t.symbol,
+                    strategy_name=t.strategy_name,
+                    order_side="BUY",
+                    requested_quantity=t.quantity,
+                    limit_price=t.entry_price,
+                    trigger_event_type=t.policy_hint,
+                    created_at=t.entry_ts.isoformat() if t.entry_ts else None,
+                )
+                for t in pending_trades
+            ]
+            return SimulatorPendingOrderListResponse(items=items)
 
     def get_order_history(self, limit: int = 10) -> SimulatorOrderHistoryResponse:
         with SessionLocal() as session:
@@ -312,6 +363,39 @@ class SimulatorIntegrationService:
                 message="当前事件已提交到外部模拟盘。",
                 state=_build_state(session),
                 order=_to_order_response(order),
+            )
+
+    def set_trading_mode(self, payload: TradingModeRequest) -> SimulatorActionResponse:
+        mode = payload.trading_mode.strip().lower()
+        if mode not in TRADING_MODES:
+            raise ValueError(f"不支持的交易模式：{mode}，可选值：{', '.join(TRADING_MODES)}")
+        with SessionLocal() as session:
+            config = _get_preferred_config(session)
+            if config is None:
+                config = _get_or_create_config(session, _SIMULATOR_PROVIDER)
+            if mode == TRADING_MODE_AUTO:
+                if not config.enabled:
+                    raise ValueError("切换到自动模式前，请先启用仿真交易接入并配置 MyQuant 连接。")
+                if not config.api_token:
+                    raise ValueError("切换到自动模式前，请先配置 API Token。")
+            config.trading_mode = mode
+            if payload.auto_max_amount is not None:
+                config.auto_max_amount = payload.auto_max_amount
+            if payload.auto_max_daily_trades is not None:
+                config.auto_max_daily_trades = payload.auto_max_daily_trades
+            if payload.auto_max_position_pct is not None:
+                config.auto_max_position_pct = payload.auto_max_position_pct
+            _record_connection_log(
+                session,
+                config,
+                action="set_trading_mode",
+                status="success",
+                message=f"交易模式已切换为：{mode}。",
+            )
+            session.commit()
+            return SimulatorActionResponse(
+                message=f"交易模式已切换为：{mode}。",
+                state=_build_state(session),
             )
 
     def get_event_order(self, event_id: int) -> SimulatorEventOrderResponse:
@@ -637,9 +721,11 @@ def _build_state(session) -> SimulatorStateResponse:
                     "last_synced_at": None,
                     "has_snapshot": None,
                 }
+    trading_mode = config.trading_mode if config is not None else TRADING_MODE_MANUAL
     return SimulatorStateResponse(
         config=_to_config_response(config, bridge_session=bridge_session),
         account=_to_account_response(account),
+        trading_mode=trading_mode,
     )
 
 
@@ -816,6 +902,10 @@ def _to_config_response(
         base_url=base_url,
         account_id=config.account_id,
         enabled=config.enabled,
+        trading_mode=config.trading_mode or TRADING_MODE_MANUAL,
+        auto_max_amount=config.auto_max_amount,
+        auto_max_daily_trades=config.auto_max_daily_trades,
+        auto_max_position_pct=config.auto_max_position_pct,
         api_token_masked=token_mask,
         connection_status=config.connection_status,
         connection_error=config.connection_error,
@@ -869,6 +959,8 @@ def _to_order_response(
         symbol=order.symbol,
         strategy_template=order.strategy_template,
         operation_profile=order.operation_profile,
+        strategy_id=order.strategy_id,
+        trigger_event_type=order.trigger_event_type,
         order_side=order.order_side,
         order_type=order.order_type,
         requested_quantity=order.requested_quantity,

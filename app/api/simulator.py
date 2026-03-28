@@ -6,7 +6,9 @@ from app.schemas.simulator import (
     SimulatorConfigRequest,
     SimulatorEventOrderResponse,
     SimulatorOrderHistoryResponse,
+    SimulatorPendingOrderListResponse,
     SimulatorStateResponse,
+    TradingModeRequest,
 )
 from app.services.simulator_integration_service import SimulatorIntegrationService
 
@@ -64,3 +66,18 @@ def submit_event_to_simulator(event_id: int) -> SimulatorActionResponse:
         return _service.submit_event(event_id)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.put("/trading-mode", response_model=SimulatorActionResponse)
+def set_trading_mode(payload: TradingModeRequest) -> SimulatorActionResponse:
+    try:
+        return _service.set_trading_mode(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/pending-orders", response_model=SimulatorPendingOrderListResponse)
+def get_pending_orders() -> SimulatorPendingOrderListResponse:
+    """Return paper trades eligible for manual confirmation."""
+    return _service.get_pending_orders()
+

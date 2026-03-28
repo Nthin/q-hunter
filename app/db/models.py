@@ -29,6 +29,15 @@ EXECUTION_ROUTE_PAPER = "paper"
 EXECUTION_ROUTE_SIMULATOR = "simulator"
 EXECUTION_ROUTE_FUTURE_LIVE = "future_live"
 
+TRADING_MODE_MANUAL = "manual"
+TRADING_MODE_AUTO = "auto"
+TRADING_MODE_PAPER = "paper"
+TRADING_MODES = (
+    TRADING_MODE_MANUAL,
+    TRADING_MODE_AUTO,
+    TRADING_MODE_PAPER,
+)
+
 CANONICAL_ORDER_STATUS_PENDING_NEW = "pending_new"
 CANONICAL_ORDER_STATUS_SUBMITTED = "submitted"
 CANONICAL_ORDER_STATUS_PARTIALLY_FILLED = "partially_filled"
@@ -326,6 +335,9 @@ class StrategySpec(Base):
         String(64),
         nullable=False,
         default=STRATEGY_CONFLICT_RESOLUTION_HIGHEST_PRIORITY_WINS,
+    )
+    expected_return_bps: Mapped[float | None] = mapped_column(
+        Float, nullable=True, default=None, doc="预期边际收益（bp）"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1719,6 +1731,12 @@ class BrokerSimulatorConfig(Base):
     account_id: Mapped[str] = mapped_column(String(128), nullable=False)
     api_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    trading_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TRADING_MODE_MANUAL
+    )
+    auto_max_amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    auto_max_daily_trades: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    auto_max_position_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     connection_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     connection_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
     last_checked_at: Mapped[datetime | None] = mapped_column(
@@ -1789,6 +1807,38 @@ class BrokerSimulatorOrder(Base):
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    strategy_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    trigger_event_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
     raw_request: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     raw_response: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class BacktestRun(Base):
+    """Persisted backtest execution history."""
+
+    __tablename__ = "backtest_runs"
+    __table_args__ = (
+        Index("ix_backtest_runs_strategy_key_run_at", "strategy_key", "run_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    strategy_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    strategy_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    start_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    end_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    total_events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completed_trades: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    win_rate: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    total_net_pnl: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    sharpe_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_drawdown_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    avg_net_return_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    symbols_evaluated: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    run_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=datetime.utcnow,
+        index=True,
+    )

@@ -1,6 +1,13 @@
 from pydantic import BaseModel, Field
 
 
+class TradingModeRequest(BaseModel):
+    trading_mode: str = "manual"
+    auto_max_amount: float | None = None
+    auto_max_daily_trades: int | None = None
+    auto_max_position_pct: float | None = None
+
+
 class SimulatorConfigRequest(BaseModel):
     provider: str = "gmtrade_simulator"
     base_url: str = ""
@@ -14,6 +21,10 @@ class SimulatorConfigResponse(BaseModel):
     base_url: str
     account_id: str
     enabled: bool
+    trading_mode: str = "manual"
+    auto_max_amount: float | None = None
+    auto_max_daily_trades: int | None = None
+    auto_max_position_pct: float | None = None
     api_token_masked: str | None = None
     connection_status: str | None = None
     connection_error: str | None = None
@@ -42,6 +53,8 @@ class SimulatorOrderSnapshotResponse(BaseModel):
     symbol: str
     strategy_template: str | None = None
     operation_profile: str | None = None
+    strategy_id: int | None = None
+    trigger_event_type: str | None = None
     order_side: str
     order_type: str
     requested_quantity: int
@@ -69,6 +82,7 @@ class SimulatorConnectionLogResponse(BaseModel):
 class SimulatorStateResponse(BaseModel):
     config: SimulatorConfigResponse | None = None
     account: SimulatorAccountSnapshotResponse | None = None
+    trading_mode: str = "manual"
 
 
 class SimulatorActionResponse(BaseModel):
@@ -84,6 +98,22 @@ class SimulatorEventOrderResponse(BaseModel):
 
 class SimulatorConnectionLogListResponse(BaseModel):
     items: list[SimulatorConnectionLogResponse] = Field(default_factory=list)
+
+
+class SimulatorPendingOrderResponse(BaseModel):
+    event_id: int
+    symbol: str
+    strategy_name: str | None = None
+    strategy_id: int | None = None
+    order_side: str
+    requested_quantity: int
+    limit_price: float | None = None
+    trigger_event_type: str | None = None
+    created_at: str | None = None
+
+
+class SimulatorPendingOrderListResponse(BaseModel):
+    items: list[SimulatorPendingOrderResponse] = Field(default_factory=list)
 
 
 class SimulatorOrderHistoryResponse(BaseModel):

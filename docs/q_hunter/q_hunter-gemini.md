@@ -139,29 +139,3 @@
 * **自动化操作：** 在中证指数公司公布换股名单前两周，由系统自动将符合因子条件的标的加入自选池并均分仓位买入。换股生效日（通常为特定周五）的 14:56 分，系统利用定时任务触发限价卖单，吃掉指数基金尾盘被动配置的溢价。
 
 ## ---
-
-**6\. 结语**
-
-在日趋复杂且充满算法博弈的A股资本市场中，量化交易软件及其背后的万亿级资本绝非是无法解析的神秘黑箱。通过对订单簿微观结构（Level-2）的解析、社交媒体舆情（NLP）的洞察以及算法底层数学逻辑的深度解构，其行为模式都可以被量化为精准的代码阈值。  
-随着《程序化交易管理实施细则》的落地，量化行业正经历被迫降频降速、向基本面逻辑迁徙的重塑期。在这个由冷酷代码与产业逻辑紧密交织的新型资本生态圈中，唯有“用代码打败代码”——构建融合高频盘口毒性（VPIN）监测与多模态舆情分析的自动化交易系统，坚决摒弃与机器拼瞬时速度的劣势，转而在其刚性风控破绽与算法执行周期的右侧进行高维度的反向狩猎，方能真正跨越市场牛熊，在高度智能化的A股博弈中稳稳锁定超额阿尔法收益。
-
-#### **引用的著作**
-
-1. 明确高频交易标准对四类异常行为重点监控程序化交易管理细则发布 ..., 访问时间为 三月 18, 2026， [https://www.21jingji.com/article/20250404/f16ffa519a5ccd89d208e2d07747833c.html](https://www.21jingji.com/article/20250404/f16ffa519a5ccd89d208e2d07747833c.html)  
-2. 量化交易新规正式实施，对高频策略影响较大 \- 新华财经, 访问时间为 三月 18, 2026， [https://www.cnfin.com/yw-lb/detail/20250707/4263911\_1.html](https://www.cnfin.com/yw-lb/detail/20250707/4263911_1.html)  
-3. 私募基金年度策略和私募行业创新——量化产品新风向, 访问时间为 三月 18, 2026， [https://pdf.dfcfw.com/pdf/H301\_AP202511161782372008\_1.pdf](https://pdf.dfcfw.com/pdf/H301_AP202511161782372008_1.pdf)  
-4. 散户深陷算法围猎，人类操盘手写下“降书”？“反量化攻略”火爆私募圈 \- 新浪财经, 访问时间为 三月 18, 2026， [https://finance.sina.com.cn/roll/2026-03-16/doc-inhrequr8747027.shtml?cre=tianyi\&mod=pchp\&loc=18\&r=0\&rfunc=38\&tj=cxvertical\_pc\_hp\&tr=12](https://finance.sina.com.cn/roll/2026-03-16/doc-inhrequr8747027.shtml?cre=tianyi&mod=pchp&loc=18&r=0&rfunc=38&tj=cxvertical_pc_hp&tr=12)  
-5. 量化交易新规落地高频交易戴上“紧箍咒” \- 证券时报, 访问时间为 三月 18, 2026， [https://www.stcn.com/article/detail/2450321.html](https://www.stcn.com/article/detail/2450321.html)  
-6. 量化大扩张：量化交易占比究竟几成，程序化交易新规将带来什么？ | 界面新闻, 访问时间为 三月 18, 2026， [https://www.jiemian.com/article/12905780.html](https://www.jiemian.com/article/12905780.html)  
-7. 私募中长期业绩谁领跑？榜单出炉，百亿军团与细分黑马各守强项 \- 财联社, 访问时间为 三月 18, 2026， [https://www.cls.cn/detail/2248199](https://www.cls.cn/detail/2248199)  
-8. 量化领跑主观分化百亿级私募2025年平均收益32.77% \- 上海证券报, 访问时间为 三月 18, 2026， [https://paper.cnstock.com/html/2026-01/19/content\_2171435.htm](https://paper.cnstock.com/html/2026-01/19/content_2171435.htm)  
-9. 2025牛市里的私募“悲喜录”：灵均投资大赚73.5%夺冠，梁文锋旗下的幻方年度收益56%, 访问时间为 三月 18, 2026， [https://www.nbd.com.cn/articles/2026-01-14/4219963.html](https://www.nbd.com.cn/articles/2026-01-14/4219963.html)  
-10. 2025成绩单出炉！林园亏钱，但斌、梁宏“落后” \- 新浪财经\_为您发掘海量信息中的投资价值, 访问时间为 三月 18, 2026， [https://www.xincai.com/article/nhhvfsc9969026](https://www.xincai.com/article/nhhvfsc9969026)  
-11. 程序化交易监管新规出炉高频交易标准明确 \- 新华网, 访问时间为 三月 18, 2026， [http://www.news.cn/20250407/f02746dd4fd64f9bb8b0c41194bc71f4/c.html](http://www.news.cn/20250407/f02746dd4fd64f9bb8b0c41194bc71f4/c.html)  
-12. 上交所就正式发布程序化交易管理实施细则并就配套业务规则征求意见答记者问, 访问时间为 三月 18, 2026， [http://www.sse.com.cn/aboutus/mediacenter/hotandd/c/c\_20250403\_10776805.shtml](http://www.sse.com.cn/aboutus/mediacenter/hotandd/c/c_20250403_10776805.shtml)  
-13. 三大交易所出台新规！加强量化交易监管 \- 广州日报, 访问时间为 三月 18, 2026， [https://news.dayoo.com/finance/202504/03/171077\_54808022.htm](https://news.dayoo.com/finance/202504/03/171077_54808022.htm)  
-14. 量化交易新规落地高频交易戴上“紧箍咒” \- 新浪财经, 访问时间为 三月 18, 2026， [https://finance.sina.com.cn/roll/2025-07-08/doc-infetcsq9003246.shtml](https://finance.sina.com.cn/roll/2025-07-08/doc-infetcsq9003246.shtml)  
-15. A股大消息！明日实施, 访问时间为 三月 18, 2026， [https://www.jfdaily.com/news/detail?id=941785](https://www.jfdaily.com/news/detail?id=941785)  
-16. 什么是量化“T+0”策略，有何优势？ \- 用益信托网, 访问时间为 三月 18, 2026， [https://www.yanglee.com/Studio/Details.aspx?i=123236](https://www.yanglee.com/Studio/Details.aspx?i=123236)  
-17. T0 策略适合什么样的市场环境？, 访问时间为 三月 18, 2026， [https://pdf.dfcfw.com/pdf/H301\_AP202307041592034940\_1.pdf](https://pdf.dfcfw.com/pdf/H301_AP202307041592034940_1.pdf)  
-18. 操纵证券市场视角下，量化交易的边界与责任 \- 中伦律师事务所, 访问时间为 三月 18, 2026， [https://www.zhonglun.com/research/articles/54807.html](https://www.zhonglun.com/research/articles/54807.html)

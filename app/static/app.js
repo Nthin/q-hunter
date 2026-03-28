@@ -1,5 +1,7 @@
-const MAIN_PAGES = ["overview", "orchestration", "settings"];
-const SECONDARY_PAGES = ["manual-review", "execution-monitor"];
+const MAIN_PAGES = ["overview", "strategies", "simulator-console", "orchestration", "historical-eval", "manual-review", "execution-monitor", "settings"];
+const SECONDARY_PAGES = [];
+const DEFAULT_HISTORICAL_EVAL_LOOKBACK_DAYS = 90;
+const MAX_HISTORICAL_EVAL_SPAN_DAYS = 120;
 
 const state = {
   route: {
@@ -23,8 +25,16 @@ const state = {
   manualReviewDetailRequestToken: 0,
   executionMonitorRecords: [],
   selectedExecutionMonitorRecordKey: null,
+  historicalEvalSummary: null,
+  historicalEvalEvents: [],
+  selectedHistoricalEvalEventKey: null,
+  selectedHistoricalEvalDetail: null,
+  selectedHistoricalEvalDecision: null,
   executionMonitorRequestToken: 0,
   executionMonitorDetailRequestToken: 0,
+  historicalEvalSummaryRequestToken: 0,
+  historicalEvalEventsRequestToken: 0,
+  historicalEvalDetailRequestToken: 0,
   eventsRequestToken: 0,
   detailRequestToken: 0,
   simulatorState: null,
@@ -47,12 +57,14 @@ const DEFAULT_FALLBACK_NOTE =
 
 const elementGroups = {
   navigation: {
-    pageTabs: Array.from(document.querySelectorAll(".topbar-nav .nav-tab[data-page-target]")),
+    pageTabs: Array.from(document.querySelectorAll(".sidebar-item[data-page-target]")),
     pageViews: Array.from(document.querySelectorAll("[data-page-name]")),
   },
   pages: {
     pageOverview: document.getElementById("page-overview"),
+    pageStrategies: document.getElementById("page-strategies"),
     pageOrchestration: document.getElementById("page-orchestration"),
+    pageHistoricalEval: document.getElementById("page-historical-eval"),
     pageSettings: document.getElementById("page-settings"),
     pageManualReview: document.getElementById("page-manual-review"),
     pageExecutionMonitor: document.getElementById("page-execution-monitor"),
@@ -148,6 +160,57 @@ const elementGroups = {
     detailAccountAsof: document.getElementById("detail-account-asof"),
     detailAccountNote: document.getElementById("detail-account-note"),
     detailTopFeatures: document.getElementById("detail-top-features"),
+  },
+  historicalEval: {
+    historicalEvalSummaryCard: document.getElementById("historical-eval-summary-card"),
+    historicalEvalSummaryMeta: document.getElementById("historical-eval-summary-meta"),
+    historicalEvalSummaryScope: document.getElementById("historical-eval-summary-scope"),
+    historicalEvalTotalEvents: document.getElementById("historical-eval-total-events"),
+    historicalEvalCoveredSymbols: document.getElementById("historical-eval-covered-symbols"),
+    historicalEvalPaperTradeCount: document.getElementById("historical-eval-paper-trade-count"),
+    historicalEvalWinRate: document.getElementById("historical-eval-win-rate"),
+    historicalEvalWinningTradeMeta: document.getElementById("historical-eval-winning-trade-meta"),
+    historicalEvalTotalNetPnl: document.getElementById("historical-eval-total-net-pnl"),
+    historicalEvalAvgReturnMeta: document.getElementById("historical-eval-avg-return-meta"),
+    historicalEvalMaxDrawdown: document.getElementById("historical-eval-max-drawdown"),
+    historicalEvalContextCard: document.getElementById("historical-eval-context-card"),
+    historicalEvalFilterForm: document.getElementById("historical-eval-filter-form"),
+    historicalEvalStartDate: document.getElementById("historical-eval-start-date"),
+    historicalEvalEndDate: document.getElementById("historical-eval-end-date"),
+    historicalEvalAsOfDate: document.getElementById("historical-eval-as-of-date"),
+    historicalEvalSymbolsInput: document.getElementById("historical-eval-symbols-input"),
+    historicalEvalEventTypeSelect: document.getElementById("historical-eval-event-type-select"),
+    historicalEvalBoardSelect: document.getElementById("historical-eval-board-select"),
+    historicalEvalRefreshButton: document.getElementById("historical-eval-refresh-button"),
+    historicalEvalTableBody: document.getElementById("historical-eval-table-body"),
+    historicalEvalDetailEmpty: document.getElementById("historical-eval-detail-empty"),
+    historicalEvalDetailContent: document.getElementById("historical-eval-detail-content"),
+    historicalEvalDetailEventType: document.getElementById("historical-eval-detail-event-type"),
+    historicalEvalDetailSymbol: document.getElementById("historical-eval-detail-symbol"),
+    historicalEvalDetailSummary: document.getElementById("historical-eval-detail-summary"),
+    historicalEvalDetailTradeDate: document.getElementById("historical-eval-detail-trade-date"),
+    historicalEvalDetailAsOfDate: document.getElementById("historical-eval-detail-as-of-date"),
+    historicalEvalDetailStrategyAction: document.getElementById("historical-eval-detail-strategy-action"),
+    historicalEvalDetailTradeStatus: document.getElementById("historical-eval-detail-trade-status"),
+    historicalEvalDetailNetPnl: document.getElementById("historical-eval-detail-net-pnl"),
+    historicalEvalDetailGrossPnl: document.getElementById("historical-eval-detail-gross-pnl"),
+    historicalEvalDetailNetReturnBps: document.getElementById("historical-eval-detail-net-return-bps"),
+    historicalEvalDetailGrossReturnBps: document.getElementById("historical-eval-detail-gross-return-bps"),
+    historicalEvalDetailMaxDrawdown: document.getElementById("historical-eval-detail-max-drawdown"),
+    historicalEvalDetailHoldingDays: document.getElementById("historical-eval-detail-holding-days"),
+    historicalEvalDetailTargetPosition: document.getElementById("historical-eval-detail-target-position"),
+    historicalEvalDetailOperationProfile: document.getElementById("historical-eval-detail-operation-profile"),
+    historicalEvalDetailExpectedEdge: document.getElementById("historical-eval-detail-expected-edge"),
+    historicalEvalDetailConfidence: document.getElementById("historical-eval-detail-confidence"),
+    historicalEvalDetailDataAnchor: document.getElementById("historical-eval-detail-data-anchor"),
+    historicalEvalDetailDataQuality: document.getElementById("historical-eval-detail-data-quality"),
+    historicalEvalDetailBasicList: document.getElementById("historical-eval-detail-basic-list"),
+    historicalEvalDetailStrategyList: document.getElementById("historical-eval-detail-strategy-list"),
+    historicalEvalDetailRationale: document.getElementById("historical-eval-detail-rationale"),
+    historicalEvalDetailTopFeatures: document.getElementById("historical-eval-detail-top-features"),
+    historicalEvalDetailReplayPath: document.getElementById("historical-eval-detail-replay-path"),
+    historicalEvalDetailPortfolioList: document.getElementById("historical-eval-detail-portfolio-list"),
+    historicalEvalDetailPaperTradeList: document.getElementById("historical-eval-detail-paper-trade-list"),
   },
   settingsAndSimulator: {
     simulatorConfigForm:
@@ -1694,9 +1757,67 @@ async function loadOrchestrationPage() {
   await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
 }
 
+async function loadHistoricalEvalPageSafe() {
+  try {
+    await loadHistoricalEvalPage();
+  } catch (error) {
+    renderHistoricalEvalSummary(null, {
+      errorMessage: error?.message || "历史回溯分析页面加载失败。",
+    });
+    renderHistoricalEvalEventsTable([], {
+      errorMessage: error?.message || "历史回溯分析页面加载失败。",
+    });
+    clearHistoricalEvalDetail();
+  }
+}
+
 async function loadSettingsPage() {
   await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
   updateSettingsPageConnectionLogSelection();
+  loadEventSourcesList();
+}
+
+async function loadEventSourcesList() {
+  const container = document.getElementById("event-sources-list");
+  if (!container) return;
+  try {
+    const res = await requestJson("/api/event-sources");
+    const items = res.items || [];
+    if (!items.length) {
+      container.innerHTML = '<div class="empty-state">暂无已注册的事件源</div>';
+      return;
+    }
+    container.innerHTML = items.map(function(s) {
+      const rtBadge = s.supports_realtime
+        ? '<span class="status-badge" data-tone="positive">实时</span>'
+        : '<span class="status-badge">离线</span>';
+      return '<div class="event-source-row" style="display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--md-outline-variant,#e0e0e0)">'
+        + '<div><strong>' + escapeHtml(s.source_name) + '</strong>'
+        + ' <small style="color:var(--md-on-surface-variant,#666)">' + escapeHtml(s.source_type) + '</small></div>'
+        + '<div style="display:flex;gap:8px;align-items:center">' + rtBadge
+        + ' <button type="button" class="secondary-button" style="font-size:12px;padding:4px 10px" onclick="testEventSource(\'' + escapeHtml(s.source_type) + '\',this)">测试连接</button>'
+        + '</div></div>';
+    }).join("");
+  } catch (err) {
+    container.innerHTML = '<div class="empty-state" style="color:var(--md-error)">加载失败</div>';
+  }
+}
+
+async function testEventSource(sourceType, btn) {
+  if (btn) btn.textContent = "测试中…";
+  try {
+    const res = await requestJson("/api/event-sources/" + encodeURIComponent(sourceType) + "/test", { method: "POST" });
+    if (window._toast) {
+      if (res.test_result === "ok") {
+        window._toast.success(res.source_type + " 连接成功，获取 " + res.rows_fetched + " 行数据");
+      } else {
+        window._toast.error(res.source_type + " 连接失败：" + (res.error || "未知错误"));
+      }
+    }
+  } catch (err) {
+    if (window._toast) window._toast.error("测试失败：" + err.message);
+  }
+  if (btn) btn.textContent = "测试连接";
 }
 
 async function loadManualReviewPage() {
@@ -1774,6 +1895,10 @@ async function loadPageData(pageName) {
     case "orchestration":
       await loadOrchestrationPage();
       return;
+    case "historical-eval":
+      await populateHistoricalEvalStrategySelect();
+      await loadHistoricalEvalPageSafe();
+      return;
     case "settings":
       await loadSettingsPage();
       return;
@@ -1782,6 +1907,12 @@ async function loadPageData(pageName) {
       return;
     case "execution-monitor":
       await loadExecutionMonitorPage();
+      return;
+    case "strategies":
+      await loadStrategiesPage();
+      return;
+    case "simulator-console":
+      if (window._simulatorConsoleModule) await window._simulatorConsoleModule.load();
       return;
     default:
       return;
@@ -1820,11 +1951,11 @@ function showPage(pageName) {
     view.classList.toggle("page-view--active", active);
   }
 
-  const activeMainPage = ["overview", "orchestration", "settings"].includes(resolvedPage)
+  const activeMainPage = MAIN_PAGES.includes(resolvedPage)
     ? resolvedPage
     : null;
   for (const button of elements.pageTabs) {
-    if (!button.classList.contains("nav-tab")) {
+    if (!button.classList.contains("sidebar-item")) {
       continue;
     }
     button.classList.toggle("is-active", button.dataset.pageTarget === activeMainPage);
@@ -2015,6 +2146,646 @@ function renderOrchestrationKvList(element, items) {
       return `<div class="orchestration-kv-item"><span>${label}</span><strong${toneAttr}>${value}</strong></div>`;
     })
     .join("");
+}
+
+function formatDateInputValue(date) {
+  const resolved = date instanceof Date ? date : parseDate(date);
+  if (!resolved) {
+    return "";
+  }
+  const year = resolved.getFullYear();
+  const month = pad2(resolved.getMonth() + 1);
+  const day = pad2(resolved.getDate());
+  return `${year}-${month}-${day}`;
+}
+
+function getHistoricalEvalDefaultRange() {
+  const endDate = new Date();
+  endDate.setHours(0, 0, 0, 0);
+  const startDate = new Date(endDate);
+  startDate.setDate(startDate.getDate() - (DEFAULT_HISTORICAL_EVAL_LOOKBACK_DAYS - 1));
+  return {
+    startDate,
+    endDate,
+  };
+}
+
+function ensureHistoricalEvalDefaultFilters() {
+  if (!elements.historicalEvalFilterForm) {
+    return;
+  }
+  const { startDate, endDate } = getHistoricalEvalDefaultRange();
+  if (elements.historicalEvalStartDate && !elements.historicalEvalStartDate.value) {
+    elements.historicalEvalStartDate.value = formatDateInputValue(startDate);
+  }
+  if (elements.historicalEvalEndDate && !elements.historicalEvalEndDate.value) {
+    elements.historicalEvalEndDate.value = formatDateInputValue(endDate);
+  }
+}
+
+function buildHistoricalEvalQuery({ includeLimit = true } = {}) {
+  const params = new URLSearchParams();
+  const formData = new FormData(elements.historicalEvalFilterForm);
+  for (const [key, rawValue] of formData.entries()) {
+    const value = String(rawValue).trim();
+    if (value) {
+      params.set(key, value);
+    }
+  }
+  if (includeLimit) {
+    params.set("limit", "50");
+  }
+  return params.toString();
+}
+
+function validateHistoricalEvalRange() {
+  const startValue = elements.historicalEvalStartDate?.value || "";
+  const endValue = elements.historicalEvalEndDate?.value || "";
+  if (!startValue || !endValue) {
+    throw new Error("历史回溯分析必须填写开始日期和结束日期。");
+  }
+  const startDate = parseDate(startValue);
+  const endDate = parseDate(endValue);
+  if (!startDate || !endDate) {
+    throw new Error("历史回溯分析日期格式无效，请重新选择。");
+  }
+  if (startDate.getTime() > endDate.getTime()) {
+    throw new Error("开始日期不能晚于结束日期。");
+  }
+  const spanDays = Math.floor((endDate.getTime() - startDate.getTime()) / 86400000) + 1;
+  if (spanDays > MAX_HISTORICAL_EVAL_SPAN_DAYS) {
+    throw new Error(`历史回溯分析时间跨度不能超过 ${MAX_HISTORICAL_EVAL_SPAN_DAYS} 个自然日。`);
+  }
+}
+
+function renderHistoricalEvalSummary(summary, { loading = false, errorMessage = "" } = {}) {
+  if (!elements.historicalEvalSummaryCard) {
+    return;
+  }
+  if (loading) {
+    if (elements.historicalEvalSummaryMeta) {
+      elements.historicalEvalSummaryMeta.textContent = "正在加载历史回溯摘要…";
+      setTone(elements.historicalEvalSummaryMeta, "muted");
+    }
+    return;
+  }
+  if (errorMessage) {
+    if (elements.historicalEvalSummaryMeta) {
+      elements.historicalEvalSummaryMeta.textContent = errorMessage;
+      setTone(elements.historicalEvalSummaryMeta, "negative");
+    }
+    if (elements.historicalEvalSummaryScope) {
+      elements.historicalEvalSummaryScope.textContent = "摘要范围暂不可用。";
+    }
+    if (elements.historicalEvalTotalEvents) {
+      elements.historicalEvalTotalEvents.textContent = "-";
+    }
+    if (elements.historicalEvalCoveredSymbols) {
+      elements.historicalEvalCoveredSymbols.textContent = "-";
+    }
+    if (elements.historicalEvalPaperTradeCount) {
+      elements.historicalEvalPaperTradeCount.textContent = "-";
+    }
+    if (elements.historicalEvalWinRate) {
+      elements.historicalEvalWinRate.textContent = "-";
+    }
+    if (elements.historicalEvalWinningTradeMeta) {
+      elements.historicalEvalWinningTradeMeta.textContent = "盈利样本 -";
+    }
+    if (elements.historicalEvalTotalNetPnl) {
+      elements.historicalEvalTotalNetPnl.textContent = "-";
+      setTone(elements.historicalEvalTotalNetPnl, "muted");
+    }
+    if (elements.historicalEvalAvgReturnMeta) {
+      elements.historicalEvalAvgReturnMeta.textContent = "平均净收益率 -";
+    }
+    if (elements.historicalEvalMaxDrawdown) {
+      elements.historicalEvalMaxDrawdown.textContent = "-";
+      setTone(elements.historicalEvalMaxDrawdown, "muted");
+    }
+    return;
+  }
+
+  const resolved = summary || {};
+  if (elements.historicalEvalSummaryMeta) {
+    const totalEvents = Number(resolved.total_events || 0);
+    const coveredSymbols = Number(resolved.covered_symbols || 0);
+    elements.historicalEvalSummaryMeta.textContent =
+      `当前范围命中 ${totalEvents} 个历史样本，覆盖 ${coveredSymbols} 个标的。`;
+    setTone(elements.historicalEvalSummaryMeta, totalEvents > 0 ? "muted" : "warning");
+  }
+  if (elements.historicalEvalSummaryScope) {
+    const startDate = resolved.query_start_date || elements.historicalEvalStartDate?.value || "-";
+    const endDate = resolved.query_end_date || elements.historicalEvalEndDate?.value || "-";
+    const summaryScope = resolved.summary_scope || "最近 90 天";
+    elements.historicalEvalSummaryScope.textContent = `范围 ${startDate} 至 ${endDate} ｜ ${summaryScope}`;
+  }
+  if (elements.historicalEvalTotalEvents) {
+    elements.historicalEvalTotalEvents.textContent = String(resolved.total_events ?? 0);
+  }
+  if (elements.historicalEvalCoveredSymbols) {
+    elements.historicalEvalCoveredSymbols.textContent = String(resolved.covered_symbols ?? 0);
+  }
+  if (elements.historicalEvalPaperTradeCount) {
+    elements.historicalEvalPaperTradeCount.textContent = String(resolved.paper_trade_count ?? 0);
+  }
+  if (elements.historicalEvalWinRate) {
+    elements.historicalEvalWinRate.textContent = formatPercent(resolved.win_rate);
+    setTone(elements.historicalEvalWinRate, getScoreTone(resolved.win_rate));
+  }
+  if (elements.historicalEvalWinningTradeMeta) {
+    elements.historicalEvalWinningTradeMeta.textContent = `盈利样本 ${resolved.winning_trade_count ?? 0} 笔`;
+  }
+  if (elements.historicalEvalTotalNetPnl) {
+    elements.historicalEvalTotalNetPnl.textContent = formatCurrency(resolved.total_net_pnl);
+    setTone(elements.historicalEvalTotalNetPnl, getSignedTone(resolved.total_net_pnl));
+  }
+  if (elements.historicalEvalAvgReturnMeta) {
+    elements.historicalEvalAvgReturnMeta.textContent =
+      `平均净收益率 ${formatBps(resolved.avg_net_return_bps)}`;
+  }
+  if (elements.historicalEvalMaxDrawdown) {
+    elements.historicalEvalMaxDrawdown.textContent = formatBps(resolved.max_drawdown_bps);
+    setTone(elements.historicalEvalMaxDrawdown, getDrawdownTone(resolved.max_drawdown_bps));
+  }
+}
+
+function renderHistoricalEvalEventsTable(items, { errorMessage = "", loadingMessage = "" } = {}) {
+  if (!elements.historicalEvalTableBody) {
+    return;
+  }
+  if (errorMessage) {
+    elements.historicalEvalTableBody.innerHTML =
+      `<tr><td colspan="5" class="empty-row">${escapeHtml(errorMessage)}</td></tr>`;
+    return;
+  }
+  if (loadingMessage) {
+    elements.historicalEvalTableBody.innerHTML =
+      `<tr><td colspan="5" class="empty-row">${escapeHtml(loadingMessage)}</td></tr>`;
+    return;
+  }
+
+  const events = Array.isArray(items) ? items : [];
+  if (!events.length) {
+    elements.historicalEvalTableBody.innerHTML =
+      '<tr><td colspan="5" class="empty-row">当前筛选范围内暂无历史事件。</td></tr>';
+    return;
+  }
+
+  elements.historicalEvalTableBody.innerHTML = events
+    .map((item) => {
+      const eventKey = String(item?.event_key || "");
+      const isActive = eventKey && eventKey === state.selectedHistoricalEvalEventKey;
+      const activeClass = isActive ? "active" : "";
+      const selectLabel = escapeHtml(
+        `选择历史事件 ${formatEventTypeLabel(item?.event_type)} ${item?.symbol || "-"} ${formatDateTime(item?.start_ts)}`,
+      );
+      return `
+        <tr class="${activeClass}" data-historical-eval-event-key="${escapeHtml(eventKey)}">
+          <td>
+            <button type="button" class="event-cell-button" data-historical-eval-event-key="${escapeHtml(eventKey)}" aria-label="${selectLabel}" aria-pressed="${isActive}">${escapeHtml(formatEventTypeLabel(item?.event_type))}</button>
+          </td>
+          <td>
+            <button type="button" class="event-cell-button" data-historical-eval-event-key="${escapeHtml(eventKey)}" aria-label="${selectLabel}" aria-pressed="${isActive}">
+              <div class="identity-cell">
+                <strong>${escapeHtml(item?.symbol || "-")}</strong>
+                <small>${escapeHtml(item?.sector || "未分类行业")}</small>
+              </div>
+            </button>
+          </td>
+          <td>
+            <button type="button" class="event-cell-button" data-historical-eval-event-key="${escapeHtml(eventKey)}" aria-label="${selectLabel}" aria-pressed="${isActive}">${escapeHtml(formatDateTime(item?.start_ts))}</button>
+          </td>
+          <td>
+            <button type="button" class="event-cell-button" data-historical-eval-event-key="${escapeHtml(eventKey)}" aria-label="${selectLabel}" aria-pressed="${isActive}"><span class="table-badge" data-tone="${escapeHtml(getSeverityTone(item?.severity))}">${escapeHtml(formatSeverityLabel(item?.severity))}</span></button>
+          </td>
+          <td>
+            <button type="button" class="event-cell-button" data-historical-eval-event-key="${escapeHtml(eventKey)}" aria-label="${selectLabel}" aria-pressed="${isActive}">${escapeHtml(item?.as_of_date || "-")}</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderHistoricalEvalDetailSkeleton() {
+  renderOrchestrationKvList(elements.historicalEvalDetailBasicList, [
+    { label: "事件键", value: "-" },
+    { label: "策略名称", value: "-" },
+    { label: "回放版本", value: "待选择样本", tone: "warning" },
+    { label: "数据指纹", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailStrategyList, [
+    { label: "策略家族", value: "-" },
+    { label: "策略模板", value: "-" },
+    { label: "策略窗口", value: "-" },
+    { label: "策略提示", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailPortfolioList, [
+    { label: "初始资金", value: "-" },
+    { label: "分配资金", value: "-" },
+    { label: "剩余现金", value: "-" },
+    { label: "结束权益", value: "-" },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailPaperTradeList, [
+    { label: "入场价格", value: "-" },
+    { label: "离场价格", value: "-" },
+    { label: "交易数量", value: "-" },
+    { label: "持有天数", value: "-" },
+  ]);
+  if (elements.historicalEvalDetailEventType) {
+    elements.historicalEvalDetailEventType.textContent = "-";
+  }
+  if (elements.historicalEvalDetailSymbol) {
+    elements.historicalEvalDetailSymbol.textContent = "-";
+  }
+  if (elements.historicalEvalDetailSummary) {
+    elements.historicalEvalDetailSummary.textContent = "请选择历史事件后查看详情。";
+  }
+  if (elements.historicalEvalDetailTradeDate) {
+    elements.historicalEvalDetailTradeDate.textContent = "-";
+  }
+  if (elements.historicalEvalDetailAsOfDate) {
+    elements.historicalEvalDetailAsOfDate.textContent = "-";
+  }
+  if (elements.historicalEvalDetailStrategyAction) {
+    elements.historicalEvalDetailStrategyAction.textContent = "-";
+  }
+  if (elements.historicalEvalDetailTradeStatus) {
+    elements.historicalEvalDetailTradeStatus.textContent = "-";
+    setTone(elements.historicalEvalDetailTradeStatus, "muted");
+  }
+  if (elements.historicalEvalDetailNetPnl) {
+    elements.historicalEvalDetailNetPnl.textContent = "-";
+    setTone(elements.historicalEvalDetailNetPnl, "muted");
+  }
+  if (elements.historicalEvalDetailGrossPnl) {
+    elements.historicalEvalDetailGrossPnl.textContent = "毛收益 -";
+  }
+  if (elements.historicalEvalDetailNetReturnBps) {
+    elements.historicalEvalDetailNetReturnBps.textContent = "-";
+    setTone(elements.historicalEvalDetailNetReturnBps, "muted");
+  }
+  if (elements.historicalEvalDetailGrossReturnBps) {
+    elements.historicalEvalDetailGrossReturnBps.textContent = "毛收益率 -";
+  }
+  if (elements.historicalEvalDetailMaxDrawdown) {
+    elements.historicalEvalDetailMaxDrawdown.textContent = "-";
+    setTone(elements.historicalEvalDetailMaxDrawdown, "muted");
+  }
+  if (elements.historicalEvalDetailHoldingDays) {
+    elements.historicalEvalDetailHoldingDays.textContent = "持有天数 -";
+  }
+  if (elements.historicalEvalDetailTargetPosition) {
+    elements.historicalEvalDetailTargetPosition.textContent = "-";
+  }
+  if (elements.historicalEvalDetailOperationProfile) {
+    elements.historicalEvalDetailOperationProfile.textContent = "操作画像 -";
+  }
+  if (elements.historicalEvalDetailExpectedEdge) {
+    elements.historicalEvalDetailExpectedEdge.textContent = "-";
+    setTone(elements.historicalEvalDetailExpectedEdge, "muted");
+  }
+  if (elements.historicalEvalDetailConfidence) {
+    elements.historicalEvalDetailConfidence.textContent = "置信度 -";
+  }
+  if (elements.historicalEvalDetailDataAnchor) {
+    elements.historicalEvalDetailDataAnchor.textContent = "-";
+  }
+  if (elements.historicalEvalDetailDataQuality) {
+    elements.historicalEvalDetailDataQuality.textContent = "数据质量 -";
+    setTone(elements.historicalEvalDetailDataQuality, "muted");
+  }
+  if (elements.historicalEvalDetailRationale) {
+    elements.historicalEvalDetailRationale.textContent = "-";
+  }
+  if (elements.historicalEvalDetailTopFeatures) {
+    elements.historicalEvalDetailTopFeatures.innerHTML = "<li><span>暂无解释特征</span><strong>-</strong></li>";
+  }
+  if (elements.historicalEvalDetailReplayPath) {
+    elements.historicalEvalDetailReplayPath.innerHTML =
+      "<li><div><strong>暂无回放阶段</strong><small>-</small></div><div><span>-</span><small>-</small></div><p>等待加载历史回放路径。</p></li>";
+  }
+}
+
+function clearHistoricalEvalDetail() {
+  state.selectedHistoricalEvalEventKey = null;
+  state.selectedHistoricalEvalDetail = null;
+  state.selectedHistoricalEvalDecision = null;
+  if (elements.historicalEvalDetailEmpty) {
+    elements.historicalEvalDetailEmpty.classList.remove("hidden");
+    elements.historicalEvalDetailEmpty.textContent = "请选择历史事件，查看逐条回放、策略决策与组合快照。";
+  }
+  if (elements.historicalEvalDetailContent) {
+    elements.historicalEvalDetailContent.classList.add("hidden");
+    setPanelLoading(elements.historicalEvalDetailContent, false);
+  }
+  renderHistoricalEvalDetailSkeleton();
+}
+
+function buildHistoricalEvalReplayPathItems(replayPath) {
+  const items = Array.isArray(replayPath) ? replayPath : [];
+  if (!items.length) {
+    return "<li><div><strong>暂无回放阶段</strong><small>-</small></div><div><span>-</span><small>-</small></div><p>当前样本未返回 replay_path。</p></li>";
+  }
+  return items
+    .map((item) => {
+      const phase = escapeHtml(item?.phase || `阶段 #${item?.seq_no ?? "-"}`);
+      const timeText = escapeHtml(formatDateTime(item?.ts, { withSeconds: true }));
+      const priceSummary = [
+        item?.reference_price != null ? `基准 ${formatNumber(item.reference_price)}` : null,
+        item?.low_price != null ? `低 ${formatNumber(item.low_price)}` : null,
+        item?.high_price != null ? `高 ${formatNumber(item.high_price)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "价格锚点 -";
+      return `
+        <li>
+          <div>
+            <strong>${phase}</strong>
+            <small>${timeText}</small>
+          </div>
+          <div>
+            <span>${escapeHtml(priceSummary)}</span>
+            <small>序号 ${escapeHtml(item?.seq_no ?? "-")}</small>
+          </div>
+          <p>${escapeHtml(item?.note || "未提供阶段附注。")}</p>
+        </li>
+      `;
+    })
+    .join("");
+}
+
+function populateHistoricalEvalDetail(detail, decision) {
+  const eventDetail = detail || {};
+  const eventDecision = decision || {};
+  const strategyPlan = eventDecision.strategy_plan || {};
+  const replayPath = Array.isArray(eventDecision.replay_path) ? eventDecision.replay_path : [];
+  const portfolioSnapshot = eventDecision.portfolio_snapshot || {};
+  const paperTrade = eventDecision.paper_trade || {};
+
+  if (elements.historicalEvalDetailEmpty) {
+    elements.historicalEvalDetailEmpty.classList.add("hidden");
+  }
+  if (elements.historicalEvalDetailContent) {
+    elements.historicalEvalDetailContent.classList.remove("hidden");
+  }
+  if (elements.historicalEvalDetailEventType) {
+    elements.historicalEvalDetailEventType.textContent = formatEventTypeLabel(eventDetail.event_type);
+  }
+  if (elements.historicalEvalDetailSymbol) {
+    elements.historicalEvalDetailSymbol.textContent = eventDetail.symbol || "-";
+  }
+  if (elements.historicalEvalDetailSummary) {
+    elements.historicalEvalDetailSummary.textContent =
+      `${eventDetail.strategy_name || strategyPlan.strategy_name || "未命名策略"}｜${eventDetail.sector || "未分类行业"}｜${eventDetail.detector_version || "detector -"}`;
+  }
+  if (elements.historicalEvalDetailTradeDate) {
+    elements.historicalEvalDetailTradeDate.textContent = eventDetail.trade_date || "-";
+  }
+  if (elements.historicalEvalDetailAsOfDate) {
+    elements.historicalEvalDetailAsOfDate.textContent = eventDetail.as_of_date || "-";
+  }
+  if (elements.historicalEvalDetailStrategyAction) {
+    elements.historicalEvalDetailStrategyAction.textContent =
+      strategyPlan.action || eventDetail.strategy_action || "-";
+  }
+  if (elements.historicalEvalDetailTradeStatus) {
+    const tradeStatus = formatExecutionStatusLabel(eventDetail.paper_trade_status, eventDetail.paper_trade_status || "未回放");
+    elements.historicalEvalDetailTradeStatus.textContent = tradeStatus;
+    setTone(elements.historicalEvalDetailTradeStatus, getLifecycleTone(eventDetail.paper_trade_status));
+  }
+
+  if (elements.historicalEvalDetailNetPnl) {
+    elements.historicalEvalDetailNetPnl.textContent = formatCurrency(eventDetail.net_pnl);
+    setTone(elements.historicalEvalDetailNetPnl, getSignedTone(eventDetail.net_pnl));
+  }
+  if (elements.historicalEvalDetailGrossPnl) {
+    elements.historicalEvalDetailGrossPnl.textContent = `毛收益 ${formatCurrency(eventDetail.gross_pnl)}`;
+  }
+  if (elements.historicalEvalDetailNetReturnBps) {
+    elements.historicalEvalDetailNetReturnBps.textContent = formatBps(eventDetail.net_return_bps);
+    setTone(elements.historicalEvalDetailNetReturnBps, getSignedTone(eventDetail.net_return_bps));
+  }
+  if (elements.historicalEvalDetailGrossReturnBps) {
+    elements.historicalEvalDetailGrossReturnBps.textContent = `毛收益率 ${formatBps(eventDetail.gross_return_bps)}`;
+  }
+  if (elements.historicalEvalDetailMaxDrawdown) {
+    elements.historicalEvalDetailMaxDrawdown.textContent = formatBps(eventDetail.max_drawdown_bps);
+    setTone(elements.historicalEvalDetailMaxDrawdown, getDrawdownTone(eventDetail.max_drawdown_bps));
+  }
+  if (elements.historicalEvalDetailHoldingDays) {
+    elements.historicalEvalDetailHoldingDays.textContent = `持有天数 ${eventDetail.holding_days ?? "-"}`;
+  }
+  if (elements.historicalEvalDetailTargetPosition) {
+    elements.historicalEvalDetailTargetPosition.textContent = formatPositionPct(strategyPlan.target_position_pct);
+  }
+  if (elements.historicalEvalDetailOperationProfile) {
+    elements.historicalEvalDetailOperationProfile.textContent =
+      `操作画像 ${strategyPlan.operation_profile || "-"}`;
+    setTone(elements.historicalEvalDetailOperationProfile, getLifecycleTone(strategyPlan.operation_profile));
+  }
+  if (elements.historicalEvalDetailExpectedEdge) {
+    elements.historicalEvalDetailExpectedEdge.textContent = formatBps(strategyPlan.expected_edge_bps);
+    setTone(elements.historicalEvalDetailExpectedEdge, getSignedTone(strategyPlan.expected_edge_bps));
+  }
+  if (elements.historicalEvalDetailConfidence) {
+    elements.historicalEvalDetailConfidence.textContent = `置信度 ${formatPercent(strategyPlan.confidence)}`;
+  }
+  if (elements.historicalEvalDetailDataAnchor) {
+    const anchor = [eventDetail.replay_version, eventDetail.source_fingerprint]
+      .filter(Boolean)
+      .join(" ｜ ");
+    elements.historicalEvalDetailDataAnchor.textContent = anchor || "-";
+  }
+  if (elements.historicalEvalDetailDataQuality) {
+    elements.historicalEvalDetailDataQuality.textContent =
+      `数据质量 ${eventDetail.data_quality_status || "-"}`;
+    setTone(elements.historicalEvalDetailDataQuality, getLifecycleTone(eventDetail.data_quality_status));
+  }
+
+  renderOrchestrationKvList(elements.historicalEvalDetailBasicList, [
+    { label: "事件键", value: eventDetail.event_key || "-" },
+    { label: "事件区间", value: `${formatDateTime(eventDetail.start_ts)} → ${formatDateTime(eventDetail.end_ts)}` },
+    { label: "策略名称", value: eventDetail.strategy_name || "-" },
+    { label: "回放版本", value: eventDetail.replay_version || "-" },
+    { label: "识别模式", value: eventDetail.evaluation_mode || "-" },
+    { label: "参数哈希", value: eventDetail.parameter_hash || "-" },
+    { label: "数据源", value: eventDetail.data_source || "-" },
+    { label: "数据指纹", value: eventDetail.source_fingerprint || "-" },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailStrategyList, [
+    { label: "操作画像", value: strategyPlan.operation_profile || "-" },
+    { label: "策略家族", value: strategyPlan.strategy_family || "-" },
+    { label: "策略模板", value: strategyPlan.strategy_template || "-" },
+    { label: "策略名称", value: strategyPlan.strategy_name || eventDetail.strategy_name || "-" },
+    { label: "策略动作", value: strategyPlan.action || eventDetail.strategy_action || "-" },
+    { label: "策略提示", value: strategyPlan.policy_hint || "-" },
+    { label: "延迟入场", value: strategyPlan.entry_delay_minutes == null ? "-" : `${strategyPlan.entry_delay_minutes} 分钟` },
+    { label: "持有窗口", value: strategyPlan.planned_holding_trading_days == null ? (strategyPlan.planned_holding_minutes == null ? "-" : `${strategyPlan.planned_holding_minutes} 分钟`) : `${strategyPlan.planned_holding_trading_days} 个交易日` },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailPortfolioList, [
+    { label: "初始资金", value: formatCurrency(portfolioSnapshot.initial_cash) },
+    { label: "分配资金", value: formatCurrency(portfolioSnapshot.allocated_cash) },
+    { label: "剩余现金", value: formatCurrency(portfolioSnapshot.remaining_cash) },
+    { label: "持仓市值", value: formatCurrency(portfolioSnapshot.position_market_value) },
+    { label: "结束权益", value: formatCurrency(portfolioSnapshot.ending_equity), tone: getSignedTone(portfolioSnapshot.ending_equity) },
+    { label: "组合净收益", value: formatCurrency(portfolioSnapshot.net_pnl), tone: getSignedTone(portfolioSnapshot.net_pnl) },
+    { label: "组合收益率", value: formatBps(portfolioSnapshot.net_return_bps), tone: getSignedTone(portfolioSnapshot.net_return_bps) },
+    { label: "组合回撤", value: formatBps(portfolioSnapshot.max_drawdown_bps), tone: getDrawdownTone(portfolioSnapshot.max_drawdown_bps) },
+  ]);
+  renderOrchestrationKvList(elements.historicalEvalDetailPaperTradeList, [
+    { label: "入场日期", value: eventDetail.entry_date || "-" },
+    { label: "离场日期", value: eventDetail.exit_date || "-" },
+    { label: "入场价格", value: formatNumber(eventDetail.entry_price) },
+    { label: "离场价格", value: formatNumber(eventDetail.exit_price) },
+    { label: "交易数量", value: eventDetail.quantity == null ? "-" : String(eventDetail.quantity) },
+    { label: "成交状态", value: formatExecutionStatusLabel(eventDetail.paper_trade_status, eventDetail.paper_trade_status || "-") },
+    { label: "交易附注", value: paperTrade.note || "-" },
+    { label: "持有天数", value: eventDetail.holding_days == null ? "-" : `${eventDetail.holding_days} 天` },
+  ]);
+  if (elements.historicalEvalDetailRationale) {
+    elements.historicalEvalDetailRationale.textContent = strategyPlan.rationale || "未提供策略 rationale。";
+  }
+  if (elements.historicalEvalDetailTopFeatures) {
+    const features = Array.isArray(eventDetail.top_features) ? eventDetail.top_features : [];
+    elements.historicalEvalDetailTopFeatures.innerHTML = features.length
+      ? features
+          .map((item) => {
+            const name = escapeHtml(item?.name || item?.feature || "-");
+            const value = item?.value ?? item?.contribution;
+            const numberValue = value == null || Number.isNaN(Number(value)) ? "-" : Number(value).toFixed(4);
+            return `<li><span>${name}</span><strong>${escapeHtml(numberValue)}</strong></li>`;
+          })
+          .join("")
+      : "<li><span>暂无解释特征</span><strong>-</strong></li>";
+  }
+  if (elements.historicalEvalDetailReplayPath) {
+    elements.historicalEvalDetailReplayPath.innerHTML = buildHistoricalEvalReplayPathItems(replayPath);
+  }
+}
+
+async function selectHistoricalEvalEvent(eventKey) {
+  const normalizedKey = String(eventKey || "").trim();
+  if (!normalizedKey) {
+    return;
+  }
+  state.selectedHistoricalEvalEventKey = normalizedKey;
+  renderHistoricalEvalEventsTable(state.historicalEvalEvents);
+  if (elements.historicalEvalDetailContent) {
+    setPanelLoading(elements.historicalEvalDetailContent, true);
+  }
+  const requestToken = ++state.historicalEvalDetailRequestToken;
+  try {
+    const [detailPayload, decisionPayload] = await Promise.all([
+      requestJson(`/api/historical-eval/events/${encodeURIComponent(normalizedKey)}`),
+      requestJson(`/api/historical-eval/events/${encodeURIComponent(normalizedKey)}/decision`),
+    ]);
+    if (
+      requestToken !== state.historicalEvalDetailRequestToken
+      || state.selectedHistoricalEvalEventKey !== normalizedKey
+    ) {
+      return;
+    }
+    state.selectedHistoricalEvalDetail = detailPayload;
+    state.selectedHistoricalEvalDecision = decisionPayload;
+    populateHistoricalEvalDetail(detailPayload, decisionPayload);
+  } catch (error) {
+    if (
+      requestToken !== state.historicalEvalDetailRequestToken
+      || state.selectedHistoricalEvalEventKey !== normalizedKey
+    ) {
+      return;
+    }
+    clearHistoricalEvalDetail();
+    if (elements.historicalEvalDetailEmpty) {
+      elements.historicalEvalDetailEmpty.textContent = `历史事件详情加载失败：${error?.message || "接口异常"}`;
+    }
+    renderHistoricalEvalEventsTable(state.historicalEvalEvents);
+  } finally {
+    if (
+      requestToken === state.historicalEvalDetailRequestToken
+      && state.selectedHistoricalEvalEventKey === normalizedKey
+      && elements.historicalEvalDetailContent
+    ) {
+      setPanelLoading(elements.historicalEvalDetailContent, false);
+    }
+  }
+}
+
+function handleHistoricalEvalSelectionRequest(eventKey) {
+  const normalizedKey = String(eventKey || "").trim();
+  if (!normalizedKey || normalizedKey === state.selectedHistoricalEvalEventKey) {
+    return;
+  }
+  selectHistoricalEvalEvent(normalizedKey).catch(() => {});
+}
+
+async function loadHistoricalEvalSummary() {
+  const requestToken = ++state.historicalEvalSummaryRequestToken;
+  renderHistoricalEvalSummary(null, { loading: true });
+  try {
+    const query = buildHistoricalEvalQuery({ includeLimit: false });
+    const payload = await requestJson(`/api/historical-eval/dashboard/summary?${query}`);
+    if (requestToken !== state.historicalEvalSummaryRequestToken) {
+      return;
+    }
+    state.historicalEvalSummary = payload;
+    renderHistoricalEvalSummary(payload);
+  } catch (error) {
+    if (requestToken !== state.historicalEvalSummaryRequestToken) {
+      return;
+    }
+    state.historicalEvalSummary = null;
+    renderHistoricalEvalSummary(null, {
+      errorMessage: `历史回溯摘要加载失败：${error?.message || "接口异常"}`,
+    });
+  }
+}
+
+async function loadHistoricalEvalEvents() {
+  const requestToken = ++state.historicalEvalEventsRequestToken;
+  setPanelLoading(elements.historicalEvalContextCard, true);
+  renderHistoricalEvalEventsTable([], { loadingMessage: "正在加载历史事件…" });
+  try {
+    const query = buildHistoricalEvalQuery();
+    const payload = await requestJson(`/api/historical-eval/events?${query}`);
+    if (requestToken !== state.historicalEvalEventsRequestToken) {
+      return;
+    }
+    state.historicalEvalEvents = Array.isArray(payload?.items) ? payload.items : [];
+    renderHistoricalEvalEventsTable(state.historicalEvalEvents);
+    if (!state.historicalEvalEvents.length) {
+      clearHistoricalEvalDetail();
+      return;
+    }
+    const preferredKey = state.historicalEvalEvents.some(
+      (item) => String(item?.event_key || "") === state.selectedHistoricalEvalEventKey,
+    )
+      ? state.selectedHistoricalEvalEventKey
+      : String(state.historicalEvalEvents[0]?.event_key || "");
+    await selectHistoricalEvalEvent(preferredKey);
+  } catch (error) {
+    if (requestToken !== state.historicalEvalEventsRequestToken) {
+      return;
+    }
+    state.historicalEvalEvents = [];
+    renderHistoricalEvalEventsTable([], {
+      errorMessage: `历史事件列表加载失败：${error?.message || "接口异常"}`,
+    });
+    clearHistoricalEvalDetail();
+  } finally {
+    if (requestToken === state.historicalEvalEventsRequestToken) {
+      setPanelLoading(elements.historicalEvalContextCard, false);
+    }
+  }
+}
+
+async function loadHistoricalEvalPage() {
+  ensureHistoricalEvalDefaultFilters();
+  validateHistoricalEvalRange();
+  renderHistoricalEvalDetailSkeleton();
+  await Promise.all([loadHistoricalEvalSummary(), loadHistoricalEvalEvents()]);
 }
 
 function buildManualReviewTaskMap(tasks) {
@@ -3323,6 +4094,17 @@ async function refreshCurrentPageData() {
   await activatePage(targetPage);
 }
 
+function handleHistoricalEvalTableInteraction(event) {
+  const target =
+    event.target instanceof Element
+      ? event.target.closest("[data-historical-eval-event-key]")
+      : null;
+  if (!target) {
+    return;
+  }
+  handleHistoricalEvalSelectionRequest(target.dataset.historicalEvalEventKey);
+}
+
 function clearDetail() {
   state.selectedEventId = null;
   state.selectedEventContext = null;
@@ -4261,6 +5043,10 @@ if (elements.eventsTableBody) {
   elements.eventsTableBody.addEventListener("click", handleEventsTableInteraction);
   elements.eventsTableBody.addEventListener("pointerup", handleEventsTableInteraction);
 }
+if (elements.historicalEvalTableBody) {
+  elements.historicalEvalTableBody.addEventListener("click", handleHistoricalEvalTableInteraction);
+  elements.historicalEvalTableBody.addEventListener("pointerup", handleHistoricalEvalTableInteraction);
+}
 if (elements.filterForm) {
   elements.filterForm.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -4276,10 +5062,37 @@ if (elements.filterForm) {
     }
   });
 }
+if (elements.historicalEvalFilterForm) {
+  elements.historicalEvalFilterForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    try {
+      validateHistoricalEvalRange();
+      await loadHistoricalEvalPage();
+      if (state.currentPage !== "historical-eval") {
+        showPage("historical-eval");
+      }
+      state.lastRefreshAt = new Date();
+      renderSystemStatus();
+    } catch (error) {
+      renderHistoricalEvalSummary(null, {
+        errorMessage: error?.message || "历史回溯筛选失败。",
+      });
+      renderHistoricalEvalEventsTable([], {
+        errorMessage: error?.message || "历史回溯筛选失败。",
+      });
+      clearHistoricalEvalDetail();
+    }
+  });
+}
 if (elements.simulatorConfigForm) {
   elements.simulatorConfigForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     await saveSimulatorConfig();
+  });
+}
+if (elements.historicalEvalRefreshButton) {
+  elements.historicalEvalRefreshButton.addEventListener("click", () => {
+    loadHistoricalEvalPageSafe().catch(() => {});
   });
 }
 
@@ -4289,11 +5102,24 @@ for (const button of elements.pageTabs) {
   });
 }
 
-for (const pageEntryContainer of [elements.pageOverview, elements.pageOrchestration, elements.pageSettings]) {
+for (const pageEntryContainer of [
+  elements.pageOverview,
+  elements.pageStrategies,
+  elements.pageOrchestration,
+  elements.pageHistoricalEval,
+  elements.pageSettings,
+  document.getElementById("page-simulator-console"),
+]) {
   if (!pageEntryContainer) {
     continue;
   }
   pageEntryContainer.addEventListener("click", handleMainPageEntryNavigation);
+}
+
+/* Sidebar navigation click delegation */
+const sidebarEl = document.getElementById("app-sidebar");
+if (sidebarEl) {
+  sidebarEl.addEventListener("click", handleMainPageEntryNavigation);
 }
 
 if (elements.simulatorOpenSettings) {
@@ -4373,8 +5199,412 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+/* ═══ Strategy Management: data loading + rendering ═══ */
+
+const EVENT_TYPE_LABELS = {
+  book_flicker: "盘口闪断",
+  imbalance_spike: "委托失衡放大",
+  trade_intensity_spike: "成交强度异动",
+  northbound_flow: "北向资金异动",
+  announcement_event: "公告事件驱动",
+  dragon_tiger: "龙虎榜异动",
+};
+
+const POLICY_LABELS = {
+  ALLOW: "放行跟随",
+  DEFER: "延迟观察",
+  THROTTLE: "限流执行",
+  BLOCK: "禁入锁定",
+};
+
+function getStrategyEventSourceLabel(eventType) {
+  if (eventType?.startsWith("book_flicker") || eventType?.startsWith("imbalance_spike")) return "盘口微观";
+  if (eventType?.startsWith("trade_intensity")) return "日内成交";
+  if (eventType?.includes("northbound")) return "北向资金";
+  if (eventType?.includes("announcement")) return "公告事件";
+  if (eventType?.includes("dragon")) return "龙虎榜";
+  return "多源综合";
+}
+
+function renderStrategyCards(specs) {
+  const grid = document.getElementById("strategy-cards-grid");
+  if (!grid) return;
+
+  if (!specs || specs.length === 0) {
+    grid.innerHTML = `<div class="empty-state">暂无已注册策略。请先执行种子初始化（POST /api/strategy/seed-builtin）。</div>`;
+    return;
+  }
+
+  grid.innerHTML = specs.map((spec) => {
+    const category = spec.category || "income";
+    const isAvoid = category === "avoid";
+    const typeBadgeClass = isAvoid ? "strategy-type-badge--avoid" : "strategy-type-badge--income";
+    const typeLabel = isAvoid ? "Avoid" : "Income";
+    const statusClass = spec.enabled ? "strategy-status--active" : "strategy-status--inactive";
+    const statusLabel = spec.enabled ? "启用中" : "已停用";
+    const readiness = spec.environment?.runtime_readiness || "unknown";
+    const readinessLabel = readiness === "ready" ? "就绪" : readiness === "stub" ? "接口预留" : readiness;
+
+    const eventTypeLabel = EVENT_TYPE_LABELS[spec.event_type_code] || spec.event_type_code || "-";
+    const policyLabel = POLICY_LABELS[spec.policy_hint] || spec.policy_hint || "-";
+    const eventSource = getStrategyEventSourceLabel(spec.event_type_code);
+    const family = escapeHtml(spec.strategy_family || "-");
+    const template = escapeHtml(spec.strategy_template || "-");
+
+    const maxPos = spec.capabilities?.trading_constraints?.max_target_position_pct;
+    const maxPosLabel = maxPos != null ? `${(maxPos * 100).toFixed(0)}%` : "-";
+    const orderTypes = spec.capabilities?.allowed_order_types?.join(", ") || "-";
+    const delayMin = spec.capabilities?.entry_style_constraints?.delay_minutes;
+    const delayLabel = delayMin != null ? `${delayMin} 分钟` : "-";
+    const priority = spec.governance?.strategy_priority ?? "-";
+
+    return `
+      <article class="panel strategy-card" data-strategy-type="${escapeHtml(category)}" data-strategy-code="${escapeHtml(spec.code)}">
+        <div class="strategy-card-header">
+          <span class="strategy-type-badge ${typeBadgeClass}">${typeLabel}</span>
+          <div class="strategy-card-badges">
+            <span class="strategy-status-badge ${statusClass}">${statusLabel}</span>
+            ${readiness === "stub" ? '<span class="strategy-status-badge strategy-status--stub">接口预留</span>' : ""}
+          </div>
+        </div>
+        <h4 class="strategy-card-title">${escapeHtml(spec.name)}</h4>
+        <p class="strategy-card-desc">${escapeHtml(spec.description || "")}</p>
+        <div class="strategy-card-meta">
+          <span>事件类型：<strong>${escapeHtml(eventTypeLabel)}</strong></span>
+          <span>策略族：<strong>${family}</strong></span>
+          <span>事件源：${escapeHtml(eventSource)}</span>
+        </div>
+        <details class="strategy-card-details">
+          <summary>查看详情 ▸</summary>
+          <div class="strategy-detail-body">
+            <div class="strategy-kv"><span>策略编码</span><code>${escapeHtml(spec.code)}</code></div>
+            <div class="strategy-kv"><span>策略模板</span><span>${template}</span></div>
+            <div class="strategy-kv"><span>策略动作</span><span>${escapeHtml(policyLabel)}</span></div>
+            <div class="strategy-kv"><span>最大仓位</span><span>${maxPosLabel}</span></div>
+            <div class="strategy-kv"><span>入场延迟</span><span>${delayLabel}</span></div>
+            <div class="strategy-kv"><span>委托类型</span><span>${orderTypes}</span></div>
+            <div class="strategy-kv"><span>策略优先级</span><span>${priority}</span></div>
+            <div class="strategy-kv"><span>运行就绪</span><span>${escapeHtml(readinessLabel)}</span></div>
+            <div class="strategy-kv"><span>创建时间</span><span>${spec.created_at ? formatDateTime(spec.created_at) : "-"}</span></div>
+            ${!spec.is_builtin ? `<button type="button" class="secondary-button strategy-edit-btn" data-strategy-edit="${escapeHtml(spec.code)}">编辑策略</button>` : ""}
+          </div>
+        </details>
+        <button type="button" class="primary-button strategy-trigger-trade-btn" data-strategy-trigger-trade="${escapeHtml(spec.code)}">触发模拟交易</button>
+      </article>
+    `;
+  }).join("");
+}
+
+async function loadStrategiesPage() {
+  const grid = document.getElementById("strategy-cards-grid");
+  if (!grid) return;
+
+  grid.innerHTML = `<div class="empty-state">加载策略列表中…</div>`;
+
+  try {
+    const response = await fetch("/api/strategy/specs");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    renderStrategyCards(data.items || []);
+  } catch (error) {
+    grid.innerHTML = `<div class="empty-state" style="color:var(--md-error)">策略列表加载失败：${escapeHtml(error.message)}</div>`;
+  }
+}
+
+/* ═══ Strategy Management: filter tabs + create button ═══ */
+(function bindStrategyPageEvents() {
+  const filterBar = document.querySelector(".strategy-filter-tabs");
+  if (filterBar) {
+    filterBar.addEventListener("click", (e) => {
+      const tab = e.target.closest(".strategy-tab");
+      if (!tab) return;
+      filterBar.querySelectorAll(".strategy-tab").forEach((t) => t.classList.remove("is-active"));
+      tab.classList.add("is-active");
+      const filter = tab.dataset.strategyFilter;
+      document.querySelectorAll(".strategy-card").forEach((card) => {
+        if (filter === "all") {
+          card.style.display = "";
+        } else {
+          card.style.display = card.dataset.strategyType === filter ? "" : "none";
+        }
+      });
+    });
+  }
+  const createBtn = document.getElementById("btn-create-strategy");
+  if (createBtn) {
+    createBtn.addEventListener("click", () => openStrategyDialog());
+  }
+})();
+
+/* ═══ Strategy Dialog: create / edit ═══ */
+const strategyDialog = {
+  el: document.getElementById("strategy-dialog"),
+  form: document.getElementById("strategy-dialog-form"),
+  title: document.getElementById("strategy-dialog-title"),
+  closeBtn: document.getElementById("strategy-dialog-close"),
+  prevBtn: document.getElementById("strategy-dialog-prev"),
+  nextBtn: document.getElementById("strategy-dialog-next"),
+  submitBtn: document.getElementById("strategy-dialog-submit"),
+  errorEl: document.getElementById("strategy-dialog-error"),
+  confirmDetails: document.getElementById("strategy-confirm-details"),
+  stepsIndicator: document.getElementById("strategy-steps-indicator"),
+  currentStep: 1,
+  totalSteps: 4,
+  editMode: false,
+  editKey: null,
+};
+
+function openStrategyDialog(editSpec) {
+  if (!strategyDialog.el) return;
+  strategyDialog.editMode = Boolean(editSpec);
+  strategyDialog.editKey = editSpec?.code || null;
+  strategyDialog.title.textContent = editSpec ? `编辑策略：${editSpec.name}` : "创建新策略";
+  strategyDialog.form.reset();
+  if (editSpec) {
+    document.getElementById("strategy-field-name").value = editSpec.name || "";
+    document.getElementById("strategy-field-code").value = editSpec.code || "";
+    document.getElementById("strategy-field-code").readOnly = true;
+    document.getElementById("strategy-field-category").value = editSpec.category || "";
+    document.getElementById("strategy-field-description").value = editSpec.description || "";
+    document.getElementById("strategy-field-event-type").value = editSpec.event_type_code || "";
+    document.getElementById("strategy-field-policy").value = editSpec.policy_hint || "";
+    document.getElementById("strategy-field-family").value = editSpec.strategy_family || "";
+    document.getElementById("strategy-field-template").value = editSpec.strategy_template || "";
+    const maxPos = editSpec.capabilities?.trading_constraints?.max_target_position_pct;
+    if (maxPos != null) document.getElementById("strategy-field-max-position").value = maxPos;
+    const delay = editSpec.capabilities?.entry_style_constraints?.delay_minutes;
+    if (delay != null) document.getElementById("strategy-field-delay").value = delay;
+    const orderTypes = editSpec.capabilities?.allowed_order_types;
+    if (orderTypes?.length) document.getElementById("strategy-field-order-types").value = orderTypes.join(",");
+    const priority = editSpec.governance?.strategy_priority;
+    if (priority != null) document.getElementById("strategy-field-priority").value = priority;
+  } else {
+    document.getElementById("strategy-field-code").readOnly = false;
+  }
+  setDialogStep(1);
+  strategyDialog.errorEl.style.display = "none";
+  strategyDialog.el.showModal();
+}
+
+function setDialogStep(step) {
+  strategyDialog.currentStep = step;
+  document.querySelectorAll(".strategy-dialog-step").forEach((fs) => {
+    fs.classList.toggle("hidden", Number(fs.dataset.step) !== step);
+  });
+  strategyDialog.stepsIndicator.querySelectorAll(".step-dot").forEach((dot) => {
+    dot.classList.toggle("is-active", Number(dot.dataset.step) === step);
+    dot.classList.toggle("is-done", Number(dot.dataset.step) < step);
+  });
+  strategyDialog.prevBtn.disabled = step === 1;
+  strategyDialog.nextBtn.classList.toggle("hidden", step === strategyDialog.totalSteps);
+  strategyDialog.submitBtn.classList.toggle("hidden", step !== strategyDialog.totalSteps);
+  if (step === strategyDialog.totalSteps) renderStrategyConfirmation();
+}
+
+function renderStrategyConfirmation() {
+  const f = strategyDialog.form;
+  const categoryLabel = f.category.value === "avoid" ? "Avoid（规避型）" : "Income（获利型）";
+  const eventLabel = f.event_type_code.selectedOptions?.[0]?.textContent || f.event_type_code.value;
+  const policyLabel = f.policy_hint.selectedOptions?.[0]?.textContent || f.policy_hint.value;
+  const items = [
+    { label: "策略名称", value: f.name.value },
+    { label: "策略编码", value: f.code.value },
+    { label: "策略类型", value: categoryLabel },
+    { label: "事件类型", value: eventLabel },
+    { label: "策略动作", value: policyLabel },
+    { label: "策略族", value: f.strategy_family.value },
+    { label: "策略模板", value: f.strategy_template.value },
+    { label: "最大仓位", value: f.max_target_position_pct.value || "-" },
+    { label: "入场延迟", value: f.delay_minutes.value ? `${f.delay_minutes.value} 分钟` : "-" },
+    { label: "策略优先级", value: f.strategy_priority.value },
+  ];
+  strategyDialog.confirmDetails.innerHTML = items
+    .map((i) => `<div class="orchestration-kv-row"><span>${escapeHtml(i.label)}</span><strong>${escapeHtml(i.value)}</strong></div>`)
+    .join("");
+}
+
+function validateDialogStep(step) {
+  const fieldset = document.querySelector(`.strategy-dialog-step[data-step="${step}"]`);
+  if (!fieldset) return true;
+  const inputs = fieldset.querySelectorAll("input[required], select[required], textarea[required]");
+  for (const input of inputs) {
+    if (!input.value.trim()) {
+      input.focus();
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildStrategyPayload() {
+  const f = strategyDialog.form;
+  const orderTypesRaw = f.allowed_order_types.value.trim();
+  const orderTypes = orderTypesRaw ? orderTypesRaw.split(",").map((s) => s.trim()).filter(Boolean) : ["limit"];
+  const maxPos = f.max_target_position_pct.value ? parseFloat(f.max_target_position_pct.value) : 0.1;
+  const delay = f.delay_minutes.value ? parseInt(f.delay_minutes.value, 10) : 0;
+  const priority = f.strategy_priority.value ? parseInt(f.strategy_priority.value, 10) : 100;
+  return {
+    code: f.code.value.trim(),
+    name: f.name.value.trim(),
+    category: f.category.value,
+    event_type_code: f.event_type_code.value,
+    policy_hint: f.policy_hint.value,
+    strategy_family: f.strategy_family.value.trim(),
+    strategy_template: f.strategy_template.value.trim(),
+    description: f.description.value.trim() || null,
+    enabled: true,
+    is_builtin: false,
+    capabilities: {
+      trading_constraints: { max_target_position_pct: maxPos },
+      allowed_order_types: orderTypes,
+      entry_style_constraints: { delay_minutes: delay },
+      symbol_trading_restrictions: {},
+      execution_mode_override: {},
+    },
+    governance: {
+      strategy_priority: priority,
+      guard_priority: 100,
+      conflict_resolution_policy: "highest_priority_wins",
+    },
+    environment: {
+      runtime_readiness: "ready",
+      market_regime_tags: [],
+      preferred_environment: [],
+      forbidden_environment: [],
+    },
+  };
+}
+
+async function submitStrategyDialog() {
+  strategyDialog.submitBtn.disabled = true;
+  strategyDialog.submitBtn.textContent = "提交中…";
+  strategyDialog.errorEl.style.display = "none";
+  try {
+    const payload = buildStrategyPayload();
+    const response = await fetch("/api/strategy/specs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${response.status}`);
+    }
+    strategyDialog.el.close();
+    await loadStrategiesPage();
+  } catch (error) {
+    strategyDialog.errorEl.textContent = `提交失败：${error.message}`;
+    strategyDialog.errorEl.style.display = "";
+  } finally {
+    strategyDialog.submitBtn.disabled = false;
+    strategyDialog.submitBtn.textContent = "提交策略";
+  }
+}
+
+if (strategyDialog.el) {
+  strategyDialog.closeBtn?.addEventListener("click", () => strategyDialog.el.close());
+  strategyDialog.prevBtn?.addEventListener("click", () => {
+    if (strategyDialog.currentStep > 1) setDialogStep(strategyDialog.currentStep - 1);
+  });
+  strategyDialog.nextBtn?.addEventListener("click", () => {
+    if (validateDialogStep(strategyDialog.currentStep) && strategyDialog.currentStep < strategyDialog.totalSteps) {
+      setDialogStep(strategyDialog.currentStep + 1);
+    }
+  });
+  strategyDialog.form?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    submitStrategyDialog();
+  });
+  strategyDialog.el.addEventListener("click", (e) => {
+    if (e.target === strategyDialog.el) strategyDialog.el.close();
+  });
+}
+
+/* ═══ Strategy card edit button binding ═══ */
+document.addEventListener("click", async (e) => {
+  const editBtn = e.target.closest("[data-strategy-edit]");
+  if (!editBtn) return;
+  const code = editBtn.dataset.strategyEdit;
+  if (!code) return;
+  try {
+    const resp = await fetch(`/api/strategy/specs/${encodeURIComponent(code)}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const detail = await resp.json();
+    openStrategyDialog(detail.spec);
+  } catch (err) {
+    if (window._toast) window._toast.show(`加载策略详情失败：${err.message}`, "error");
+  }
+});
+
+/* ═══ Strategy card trigger-trade button binding ═══ */
+document.addEventListener("click", async (e) => {
+  const triggerBtn = e.target.closest("[data-strategy-trigger-trade]");
+  if (!triggerBtn) return;
+  const code = triggerBtn.dataset.strategyTriggerTrade;
+  if (!code) return;
+  triggerBtn.disabled = true;
+  triggerBtn.textContent = "提交中…";
+  try {
+    const resp = await fetch(`/api/strategy/specs/${encodeURIComponent(code)}/trigger-trade`, { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const detail = data.detail || data;
+      const msg = typeof detail === "object" ? (detail.message || JSON.stringify(detail)) : String(detail);
+      throw new Error(msg);
+    }
+    if (window._toast) window._toast.show(data.message || "模拟交易已触发", "success");
+    if (data.route === "manual") {
+      // 跳转到模拟交易控制台
+      if (typeof activatePage === "function") activatePage("simulator-console");
+    }
+  } catch (err) {
+    if (window._toast) window._toast.show(`触发模拟交易失败：${err.message}`, "error");
+  } finally {
+    triggerBtn.disabled = false;
+    triggerBtn.textContent = "触发模拟交易";
+  }
+});
+
+/* ═══ Historical Eval: populate strategy selector ═══ */
+async function populateHistoricalEvalStrategySelect() {
+  const select = document.getElementById("historical-eval-strategy-select");
+  if (!select) return;
+  try {
+    const resp = await fetch("/api/strategy/specs");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const items = data.items || [];
+    items.forEach((spec) => {
+      const opt = document.createElement("option");
+      opt.value = spec.code;
+      opt.textContent = `${spec.name}（${spec.category === "avoid" ? "Avoid" : "Income"}）`;
+      select.appendChild(opt);
+    });
+  } catch (_) { /* silent */ }
+}
+
+/* ═══ Hash-based routing for browser refresh state restore ═══ */
+function syncHashToPage() {
+  const hash = window.location.hash.replace(/^#\/?/, "");
+  if (hash && hash !== state.currentPage) {
+    activatePage(hash).catch(() => {});
+  }
+}
+function updateHash(pageName) {
+  if (pageName && window.location.hash !== `#${pageName}`) {
+    history.replaceState(null, "", `#${pageName}`);
+  }
+}
+const _origActivatePage = activatePage;
+activatePage = async function(pageName) {
+  updateHash(pageName);
+  return _origActivatePage(pageName);
+};
+window.addEventListener("hashchange", syncHashToPage);
+
 ensureRouteVisibility();
-activatePage(state.currentPage).catch(() => {});
+const _initialHash = window.location.hash.replace(/^#\/?/, "");
+activatePage(_initialHash || state.currentPage).catch(() => {});
 
 function escapeHtml(value) {
   return String(value)

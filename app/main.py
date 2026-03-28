@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.router import api_router
 from app.db.base import Base, engine, ensure_runtime_schema
 from app.db.models import EventInstance
+from app.services.event_source_adapters import init_default_event_sources
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -17,6 +18,7 @@ async def lifespan(_: FastAPI):
     _ = EventInstance
     Base.metadata.create_all(bind=engine)
     ensure_runtime_schema()
+    init_default_event_sources()
     yield
 
 
