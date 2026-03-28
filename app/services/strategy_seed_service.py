@@ -30,6 +30,9 @@ _SUPPORTED_EVENT_TYPES = (
 )
 _SUPPORTED_POLICY_HINTS = ("ALLOW", "DEFER", "THROTTLE", "BLOCK")
 
+# Old cartesian-product code prefix for migration detection
+_OLD_BUILTIN_CODE_PREFIX = "builtin."
+
 
 @dataclass(frozen=True)
 class _BuiltinSpecBlueprint:
@@ -44,6 +47,7 @@ class _BuiltinSpecBlueprint:
     description: str
     strategy_priority: int
     guard_priority: int
+    core_factor: str | None
     compiler_payload: dict
     trading_constraints: dict
     allowed_order_types: list[str]
@@ -61,6 +65,9 @@ class StrategySeedService:
         extension_bindings_created = 0
 
         with SessionLocal() as session:
+            # Migrate: disable old cartesian-product seeds
+            _deprecate_old_seeds(session)
+
             blueprints = _build_builtin_blueprints()
             for blueprint in blueprints:
                 spec, spec_is_created = _upsert_spec(session, blueprint)
@@ -92,64 +99,205 @@ class StrategySeedService:
         )
 
 
-def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
-    blueprints: list[_BuiltinSpecBlueprint] = []
-    for event_type in _SUPPORTED_EVENT_TYPES:
-        for policy_hint in _SUPPORTED_POLICY_HINTS:
-            operation_profile = resolve_operation_profile(event_type)
-            strategy_family = resolve_strategy_family(event_type, policy_hint)
-            strategy_template = resolve_strategy_template(operation_profile, policy_hint)
-            category = "avoid" if policy_hint == "BLOCK" else "income"
-            avoid_role = "hard_blocker" if policy_hint == "BLOCK" else None
-            strategy_priority = 10 if category == "avoid" else 100
-            guard_priority = 10 if category == "avoid" else 100
-            code = f"builtin.{event_type}.{policy_hint.lower()}"
+_NEW_BUILTIN_CODES = {
+    "hf_cancel_avoid",
+    "book_flicker_avoid",
+    "ofi_rebound_income",
+    "vpin_momentum_income",
+    "breakout_follow_income",
+    "reversal_rebound_income",
+}
 
-            compiler_payload = {
-                "action_map": {policy_hint: _resolve_action(policy_hint)},
-                "entry_delay_minutes": _resolve_entry_delay_minutes(policy_hint),
-                "planned_holding_minutes": _resolve_holding_minutes(event_type),
-                "base_edge_bps": _resolve_base_edge_bps(event_type),
-                "max_target_position_pct": 0.3 if policy_hint != "BLOCK" else 0.0,
-            }
-            trading_constraints = {
-                "max_target_position_pct": 0.3 if policy_hint != "BLOCK" else 0.0,
-                "requires_manual_review": policy_hint == "BLOCK",
-            }
-            allowed_order_types = [] if policy_hint == "BLOCK" else ["LIMIT", "MARKET"]
-            entry_style_constraints = {
-                "delay_minutes": _resolve_entry_delay_minutes(policy_hint)
-            }
-            symbol_trading_restrictions = {
-                "allow_all_symbols": True,
-                "blocked_symbols": [],
-            }
-            execution_mode_override = {
-                "mode": "paper",
-                "block_execution": policy_hint == "BLOCK",
-            }
-            blueprints.append(
-                _BuiltinSpecBlueprint(
-                    code=code,
-                    name=operation_profile,
-                    category=category,
-                    avoid_role=avoid_role,
-                    event_type_code=event_type,
-                    policy_hint=policy_hint,
-                    strategy_family=strategy_family,
-                    strategy_template=strategy_template,
-                    description=f"内置策略：{event_type} + {policy_hint}",
-                    strategy_priority=strategy_priority,
-                    guard_priority=guard_priority,
-                    compiler_payload=compiler_payload,
-                    trading_constraints=trading_constraints,
-                    allowed_order_types=allowed_order_types,
-                    entry_style_constraints=entry_style_constraints,
-                    symbol_trading_restrictions=symbol_trading_restrictions,
-                    execution_mode_override=execution_mode_override,
-                )
-            )
-    return blueprints
+
+def _deprecate_old_seeds(session) -> int:
+    """Disable old cartesian-product builtin seeds that are not in the new set."""
+    old_specs = session.execute(
+        select(StrategySpec).where(
+            StrategySpec.is_builtin.is_(True),
+            StrategySpec.code.notin_(_NEW_BUILTIN_CODES),
+        )
+    ).scalars().all()
+    count = 0
+    for spec in old_specs:
+        if spec.enabled:
+            spec.enabled = False
+            count += 1
+    if count:
+        session.flush()
+    return count
+
+
+def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
+    return [
+        _BuiltinSpecBlueprint(
+            code="hf_cancel_avoid",
+            name="高频报撤规避策略",
+            category="avoid",
+            avoid_role="hard_blocker",
+            event_type_code="book_flicker",
+            policy_hint="BLOCK",
+            strategy_family="hf_microstructure",
+            strategy_template="cancel_rate_guard",
+            description="检测高频报撤行为（CancelRate 异常 + OrderFlowToxicity 升高），触发交易阻断。",
+            core_factor="CancelRate, OrderFlowToxicity",
+            strategy_priority=10,
+            guard_priority=10,
+            compiler_payload={
+                "action_map": {"BLOCK": "block_order"},
+                "entry_delay_minutes": 0,
+                "planned_holding_minutes": 30,
+                "base_edge_bps": 0.0,
+                "max_target_position_pct": 0.0,
+                "factors": ["CancelRate", "OrderFlowToxicity"],
+                "thresholds": {"cancel_rate_pct": 0.6, "toxicity_z": 2.0},
+            },
+            trading_constraints={"max_target_position_pct": 0.0, "requires_manual_review": True},
+            allowed_order_types=[],
+            entry_style_constraints={"delay_minutes": 0},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": True},
+        ),
+        _BuiltinSpecBlueprint(
+            code="book_flicker_avoid",
+            name="盘口闪烁规避策略",
+            category="avoid",
+            avoid_role="hard_blocker",
+            event_type_code="book_flicker",
+            policy_hint="BLOCK",
+            strategy_family="hf_microstructure",
+            strategy_template="flicker_guard",
+            description="检测盘口闪烁（BookFlickerScore 异常 + SpreadVolatility 升高），触发交易阻断。",
+            core_factor="BookFlickerScore, SpreadVolatility",
+            strategy_priority=10,
+            guard_priority=10,
+            compiler_payload={
+                "action_map": {"BLOCK": "block_order"},
+                "entry_delay_minutes": 0,
+                "planned_holding_minutes": 30,
+                "base_edge_bps": 0.0,
+                "max_target_position_pct": 0.0,
+                "factors": ["BookFlickerScore", "SpreadVolatility"],
+                "thresholds": {"flicker_score": 0.7, "spread_vol_z": 2.5},
+            },
+            trading_constraints={"max_target_position_pct": 0.0, "requires_manual_review": True},
+            allowed_order_types=[],
+            entry_style_constraints={"delay_minutes": 0},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": True},
+        ),
+        _BuiltinSpecBlueprint(
+            code="ofi_rebound_income",
+            name="OFI 回补获利策略",
+            category="income",
+            avoid_role=None,
+            event_type_code="imbalance_spike",
+            policy_hint="ALLOW",
+            strategy_family="order_flow",
+            strategy_template="ofi_rebound",
+            description="利用 OFI（Order Flow Imbalance）极端偏离后的均值回归特征，在失衡修复阶段入场获利。",
+            core_factor="OFI",
+            strategy_priority=100,
+            guard_priority=100,
+            compiler_payload={
+                "action_map": {"ALLOW": "submit_order"},
+                "entry_delay_minutes": 5,
+                "planned_holding_minutes": 60,
+                "base_edge_bps": 18.0,
+                "max_target_position_pct": 0.3,
+                "factors": ["OFI"],
+                "thresholds": {"ofi_z": -2.0},
+            },
+            trading_constraints={"max_target_position_pct": 0.3, "requires_manual_review": False},
+            allowed_order_types=["LIMIT", "MARKET"],
+            entry_style_constraints={"delay_minutes": 5},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": False},
+        ),
+        _BuiltinSpecBlueprint(
+            code="vpin_momentum_income",
+            name="VPIN 动量跟随策略",
+            category="income",
+            avoid_role=None,
+            event_type_code="trade_intensity_spike",
+            policy_hint="ALLOW",
+            strategy_family="order_flow",
+            strategy_template="vpin_momentum",
+            description="利用 VPIN 和 TradeIntensity 信号捕捉知情交易驱动的动量行情。",
+            core_factor="VPIN, TradeIntensity",
+            strategy_priority=100,
+            guard_priority=100,
+            compiler_payload={
+                "action_map": {"ALLOW": "submit_order"},
+                "entry_delay_minutes": 3,
+                "planned_holding_minutes": 45,
+                "base_edge_bps": 26.0,
+                "max_target_position_pct": 0.3,
+                "factors": ["VPIN", "TradeIntensity"],
+                "thresholds": {"vpin": 0.7, "intensity_z": 2.0},
+            },
+            trading_constraints={"max_target_position_pct": 0.3, "requires_manual_review": False},
+            allowed_order_types=["LIMIT", "MARKET"],
+            entry_style_constraints={"delay_minutes": 3},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": False},
+        ),
+        _BuiltinSpecBlueprint(
+            code="breakout_follow_income",
+            name="日K突破跟随策略",
+            category="income",
+            avoid_role=None,
+            event_type_code="daily_kline",
+            policy_hint="ALLOW",
+            strategy_family="technical_daily",
+            strategy_template="breakout_follow",
+            description="基于日K线突破百分比和成交量比率，跟随突破方向入场。",
+            core_factor="BreakoutPct, VolumeRatio",
+            strategy_priority=100,
+            guard_priority=100,
+            compiler_payload={
+                "action_map": {"ALLOW": "submit_order"},
+                "entry_delay_minutes": 0,
+                "planned_holding_minutes": 240,
+                "base_edge_bps": 15.0,
+                "max_target_position_pct": 0.2,
+                "factors": ["BreakoutPct", "VolumeRatio"],
+                "thresholds": {"breakout_pct": 0.03, "volume_ratio": 1.5},
+            },
+            trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
+            allowed_order_types=["LIMIT"],
+            entry_style_constraints={"delay_minutes": 0},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": False},
+        ),
+        _BuiltinSpecBlueprint(
+            code="reversal_rebound_income",
+            name="日K反转回补策略",
+            category="income",
+            avoid_role=None,
+            event_type_code="daily_kline",
+            policy_hint="ALLOW",
+            strategy_family="technical_daily",
+            strategy_template="reversal_rebound",
+            description="基于日K线回撤幅度和反转实体比率，在超跌反弹阶段入场。",
+            core_factor="DrawdownPct, ReversalBodyPct",
+            strategy_priority=100,
+            guard_priority=100,
+            compiler_payload={
+                "action_map": {"ALLOW": "submit_order"},
+                "entry_delay_minutes": 0,
+                "planned_holding_minutes": 240,
+                "base_edge_bps": 12.0,
+                "max_target_position_pct": 0.2,
+                "factors": ["DrawdownPct", "ReversalBodyPct"],
+                "thresholds": {"drawdown_pct": -0.05, "reversal_body_pct": 0.6},
+            },
+            trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
+            allowed_order_types=["LIMIT"],
+            entry_style_constraints={"delay_minutes": 0},
+            symbol_trading_restrictions={"allow_all_symbols": True, "blocked_symbols": []},
+            execution_mode_override={"mode": "paper", "block_execution": False},
+        ),
+    ]
 
 
 def _upsert_spec(
@@ -187,6 +335,7 @@ def _upsert_spec(
     spec.execution_mode_override = blueprint.execution_mode_override
     spec.strategy_priority = blueprint.strategy_priority
     spec.guard_priority = blueprint.guard_priority
+    spec.core_factor = blueprint.core_factor
     spec.conflict_resolution_policy = "highest_priority_wins"
     session.flush()
     return spec, created

@@ -336,8 +336,14 @@ class StrategySpec(Base):
         nullable=False,
         default=STRATEGY_CONFLICT_RESOLUTION_HIGHEST_PRIORITY_WINS,
     )
+    core_factor: Mapped[str | None] = mapped_column(
+        String(256), nullable=True, doc="核心因子名称，如 CancelRate, OrderFlowToxicity"
+    )
     expected_return_bps: Mapped[float | None] = mapped_column(
         Float, nullable=True, default=None, doc="预期边际收益（bp）"
+    )
+    dismissed_suggestions: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -1353,6 +1359,7 @@ class PaperTrade(Base):
     gross_return_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
     net_return_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_drawdown_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
+    data_source: Mapped[str] = mapped_column(String(32), nullable=False, default="paper")
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
@@ -1810,6 +1817,7 @@ class BrokerSimulatorOrder(Base):
     strategy_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     trigger_event_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    data_source: Mapped[str] = mapped_column(String(32), nullable=False, default="simulator")
     raw_request: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     raw_response: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
 
@@ -1835,6 +1843,7 @@ class BacktestRun(Base):
     max_drawdown_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     avg_net_return_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     symbols_evaluated: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    version_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     run_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

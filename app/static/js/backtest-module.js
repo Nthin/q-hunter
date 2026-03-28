@@ -12,6 +12,7 @@
     tabContentBacktest: document.getElementById("he-tab-backtest"),
     // Backtest config
     strategySelect: document.getElementById("bt-strategy-select"),
+    versionSelect: document.getElementById("bt-version-select"),
     startDate: document.getElementById("bt-start-date"),
     endDate: document.getElementById("bt-end-date"),
     symbolsInput: document.getElementById("bt-symbols-input"),
@@ -21,6 +22,7 @@
     loadingArea: document.getElementById("bt-loading"),
     resultContent: document.getElementById("bt-result-content"),
     resultTitle: document.getElementById("bt-result-title"),
+    resultVersion: document.getElementById("bt-result-version"),
     kpiGrid: document.getElementById("bt-kpi-grid"),
     curveCanvas: document.getElementById("bt-curve-canvas"),
     tradesBody: document.getElementById("bt-trades-body"),
@@ -30,6 +32,7 @@
   };
 
   let curveChart = null;
+  let lastResults = []; // for comparison (S4-F3)
 
   /* ── Helpers ── */
   function esc(v) { return typeof escapeHtml === "function" ? escapeHtml(v) : String(v ?? ""); }
@@ -72,6 +75,26 @@
     } catch { /* silent */ }
   }
 
+  async function loadVersionOptions(strategyKey) {
+    if (!dom.versionSelect) return;
+    dom.versionSelect.innerHTML = '<option value="">最新活跃版本</option>';
+    dom.versionSelect.disabled = true;
+    if (!strategyKey) return;
+    try {
+      const detail = await requestJson(`/api/strategy/specs/${encodeURIComponent(strategyKey)}`);
+      const versions = detail.versions || [];
+      if (versions.length > 0) {
+        versions.forEach((v) => {
+          const opt = document.createElement("option");
+          opt.value = v.id;
+          opt.textContent = `v${v.version_no}${v.is_active ? " (活跃)" : ""}`;
+          dom.versionSelect.appendChild(opt);
+        });
+        dom.versionSelect.disabled = false;
+      }
+    } catch { /* silent */ }
+  }
+
   function setDefaultDates() {
     if (!dom.startDate || !dom.endDate) return;
     if (dom.endDate.value) return; // already set
@@ -93,6 +116,8 @@
       start_date: dom.startDate?.value || "",
       end_date: dom.endDate?.value || "",
     };
+    const versionId = dom.versionSelect?.value;
+    if (versionId) payload.version_id = parseInt(versionId, 10);
     const symbolsRaw = dom.symbolsInput?.value?.trim();
     if (symbolsRaw) {
       payload.symbols = symbolsRaw.split(",").map((s) => s.trim()).filter(Boolean);
@@ -105,7 +130,10 @@
         body: JSON.stringify(payload),
       });
       showLoading(false);
-      renderResult(result);
+      renderResult(result, versionId);
+      lastResults.push(result);
+      if (lastResults.length > 2) lastResults.shift();
+      if (lastResults.length >= 2) renderComparison();
       renderBacktestJumpLink(result.strategy_key);
       if (window._toast) window._toast.success(`回测完成 — ${result.completed_trades} 笔交易`);
     } catch (err) {
@@ -128,9 +156,12 @@
   }
 
   /* ── Render result ── */
-  function renderResult(result) {
+  function renderResult(result, versionId) {
     if (dom.resultTitle) {
       dom.resultTitle.textContent = `${result.strategy_name} · ${result.start_date} → ${result.end_date}`;
+    }
+    if (dom.resultVersion) {
+      dom.resultVersion.textContent = versionId ? `策略版本 ID: ${versionId}` : "使用最新活跃版本";
     }
 
     // KPIs
@@ -254,6 +285,32 @@
     dom.resultContent.appendChild(link);
   }
 
+  /* ── Comparison (S4-F3) ── */
+  function renderComparison() {
+    const existing = dom.resultContent?.querySelector(".backtest-compare-section");
+    if (existing) existing.remove();
+    if (lastResults.length < 2 || !dom.resultContent) return;
+    const a = lastResults[0];
+    const b = lastResults[1];
+    const rows = [
+      ["总净收益", fmtCurrency(a.total_net_pnl), fmtCurrency(b.total_net_pnl)],
+      ["胜率", fmtPercent(a.win_rate), fmtPercent(b.win_rate)],
+      ["最大回撤", fmtBps(a.max_drawdown_bps), fmtBps(b.max_drawdown_bps)],
+      ["夏普比率", fmtNum(a.sharpe_ratio), fmtNum(b.sharpe_ratio)],
+      ["成交交易", `${a.completed_trades}`, `${b.completed_trades}`],
+    ];
+    const section = document.createElement("section");
+    section.className = "panel backtest-compare-section";
+    section.innerHTML = `
+      <div class="detail-section-header"><div><p class="section-kicker">回测对比</p><h4>最近两次回测结果对比</h4></div></div>
+      <div class="table-wrap"><table class="events-table"><thead><tr>
+        <th>指标</th><th>${esc(a.strategy_name)}<br><small>${a.start_date}→${a.end_date}</small></th><th>${esc(b.strategy_name)}<br><small>${b.start_date}→${b.end_date}</small></th>
+      </tr></thead><tbody>
+        ${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("")}
+      </tbody></table></div>`;
+    dom.resultContent.appendChild(section);
+  }
+
   /* ── Event binding ── */
   function bindEvents() {
     if (dom.topTabs) {
@@ -266,6 +323,11 @@
       dom.runBtn.addEventListener("click", (e) => {
         e.preventDefault();
         runBacktest();
+      });
+    }
+    if (dom.strategySelect) {
+      dom.strategySelect.addEventListener("change", () => {
+        loadVersionOptions(dom.strategySelect.value);
       });
     }
   }

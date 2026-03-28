@@ -116,6 +116,53 @@ def _build_attributions(
             description=f"近30天均PnL {recent_avg:.2f} vs 更早 {older_avg:.2f}",
         ))
 
+    # Slippage attribution (S6-B2)
+    slippage_bps_list: list[float] = []
+    for t in completed:
+        if t.entry_price is not None and t.entry_price > 0:
+            ctx = {}
+            if hasattr(t, "note") and t.note:
+                try:
+                    import json
+                    ctx = json.loads(t.note) if t.note.startswith("{") else {}
+                except Exception:
+                    ctx = {}
+            expected_entry = ctx.get("expected_entry_price")
+            if expected_entry is not None and float(expected_entry) > 0:
+                slip = (float(t.entry_price) - float(expected_entry)) / float(expected_entry) * 10_000
+                slippage_bps_list.append(slip)
+    if slippage_bps_list:
+        avg_slip = sum(slippage_bps_list) / len(slippage_bps_list)
+        attributions.append(DeviationAttributionItem(
+            factor_name="滑点归因",
+            contribution_pct=round(avg_slip, 2),
+            description=f"平均入场滑点 {avg_slip:.2f} bp（基于 {len(slippage_bps_list)} 笔有预期入场价的交易）",
+        ))
+
+    # Turnover attribution (S6-B3)
+    turnover_pnls: dict[str, list[float]] = {"high": [], "low": []}
+    for t in completed:
+        ctx = {}
+        if hasattr(t, "note") and t.note:
+            try:
+                import json
+                ctx = json.loads(t.note) if t.note.startswith("{") else {}
+            except Exception:
+                ctx = {}
+        tr = ctx.get("turnover_rate")
+        if tr is not None:
+            bucket = "high" if float(tr) > 0.05 else "low"
+            turnover_pnls[bucket].append(float(t.net_pnl or 0))
+    if turnover_pnls["high"] and turnover_pnls["low"]:
+        avg_high = sum(turnover_pnls["high"]) / len(turnover_pnls["high"])
+        avg_low = sum(turnover_pnls["low"]) / len(turnover_pnls["low"])
+        diff = avg_high - avg_low
+        attributions.append(DeviationAttributionItem(
+            factor_name="换手率归因",
+            contribution_pct=round(diff, 2),
+            description=f"高换手率组均PnL {avg_high:.2f} vs 低换手率组 {avg_low:.2f}（差异 {diff:.2f}）",
+        ))
+
     return attributions
 
 

@@ -31,6 +31,12 @@ class Settings(BaseSettings):
     strategy_platform_console_enabled: bool = False
     strategy_platform_legacy_read_enabled: bool = True
 
+    market_data_source: str = "local"
+    akshare_cache_to_local: bool = True
+
+    myquant_status_poll_enabled: bool = False
+    myquant_status_poll_interval_seconds: int = 30
+
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",

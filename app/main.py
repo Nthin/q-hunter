@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
+from app.core.config import settings
 from app.db.base import Base, engine, ensure_runtime_schema
 from app.db.models import EventInstance
 from app.services.event_source_adapters import init_default_event_sources
@@ -19,7 +21,18 @@ async def lifespan(_: FastAPI):
     Base.metadata.create_all(bind=engine)
     ensure_runtime_schema()
     init_default_event_sources()
+
+    poll_task = None
+    if settings.myquant_status_poll_enabled:
+        from app.services.myquant_status_poller import start_polling
+        poll_task = asyncio.create_task(
+            start_polling(interval=settings.myquant_status_poll_interval_seconds)
+        )
+
     yield
+
+    if poll_task is not None:
+        poll_task.cancel()
 
 
 app = FastAPI(title="Quan Omission Seeker", lifespan=lifespan)

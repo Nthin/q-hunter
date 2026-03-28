@@ -9,6 +9,7 @@ from app.schemas.strategy_definition import (
     StrategySpecDetailResponse,
     StrategySpecListResponse,
     StrategySpecRead,
+    StrategySpecUpdate,
     StrategySpecWrite,
     StrategyVersionRead,
     StrategyVersionWrite,
@@ -33,6 +34,7 @@ from app.schemas.strategy_optimizer import (
 )
 from app.services.auto_trade_dispatcher import AutoTradeDispatcher
 from app.services.deviation_analysis_service import DeviationAnalysisService
+from app.services.position_summary_service import PositionSummaryService
 from app.services.strategy_optimizer_service import StrategyOptimizerService
 from app.services.strategy_performance_service import StrategyPerformanceService
 from app.services.strategy_registry_service import (
@@ -47,9 +49,31 @@ router = APIRouter(prefix="/strategy", tags=["strategy"])
 _registry_service = StrategyRegistryService()
 _seed_service = StrategySeedService()
 _performance_service = StrategyPerformanceService()
+_position_service = PositionSummaryService()
 _dispatcher = AutoTradeDispatcher()
 _deviation_service = DeviationAnalysisService()
 _optimizer_service = StrategyOptimizerService()
+
+
+@router.get("/positions")
+def list_active_positions() -> dict:
+    items = _position_service.get_active_positions()
+    return {
+        "items": [
+            {
+                "symbol": p.symbol,
+                "strategy_name": p.strategy_name,
+                "strategy_key": p.strategy_key,
+                "quantity": p.quantity,
+                "avg_cost": p.avg_cost,
+                "current_price": p.current_price,
+                "unrealized_pnl": p.unrealized_pnl,
+                "holding_since": p.holding_since,
+                "data_source": p.data_source,
+            }
+            for p in items
+        ]
+    }
 
 
 @router.get("/specs", response_model=StrategySpecListResponse)
@@ -83,6 +107,48 @@ def create_strategy_spec(payload: StrategySpecWrite) -> StrategySpecRead:
         ) from exc
     except StrategyRegistryValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.put("/specs/{strategy_key}", response_model=StrategySpecRead)
+def update_strategy_spec(
+    strategy_key: str, payload: StrategySpecUpdate
+) -> StrategySpecRead:
+    try:
+        return _registry_service.update_strategy(strategy_key, payload)
+    except StrategyRegistryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except StrategyRegistryConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except StrategyRegistryValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.delete(
+    "/specs/{strategy_key}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_strategy_spec(strategy_key: str):
+    try:
+        _registry_service.delete_strategy(strategy_key)
+    except StrategyRegistryNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except StrategyRegistryValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
 
 
 @router.post(

@@ -880,6 +880,16 @@ textarea {
   color: var(--md-secondary);
 }
 
+.table-badge[data-tone="info"] {
+  background: var(--md-primary-container);
+  color: var(--md-primary);
+}
+
+.table-badge[data-tone="muted"] {
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface-variant);
+}
+
 .empty-row,
 .empty-state {
   padding: var(--space-card-gap) 0;
@@ -1440,6 +1450,26 @@ button:disabled {
   margin-top: 0;
 }
 
+/* Breadcrumb navigation */
+.breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-caption);
+  color: var(--md-on-surface-variant);
+  padding: 8px 0 4px;
+}
+.breadcrumb a {
+  color: var(--md-primary);
+  text-decoration: none;
+}
+.breadcrumb a:hover {
+  text-decoration: underline;
+}
+.breadcrumb-sep {
+  color: var(--md-outline);
+}
+
 .overview-card--wide {
   grid-column: 1 / -1;
 }
@@ -1991,9 +2021,62 @@ button:disabled {
   word-break: break-all;
 }
 
+.strategy-core-factor-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.strategy-core-factor-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--type-meta);
+  font-weight: 600;
+  background: var(--md-primary-container);
+  color: var(--md-primary);
+}
+
+.strategy-card-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.strategy-card-actions .secondary-button {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--type-meta);
+  padding: 6px 8px;
+}
+
+.strategy-delete-btn {
+  color: var(--md-error) !important;
+  border-color: var(--md-error) !important;
+}
+
+.strategy-delete-btn:hover {
+  background: var(--md-error-container) !important;
+}
+
 .strategy-edit-btn {
   margin-top: 8px;
   width: 100%;
+}
+
+/* Strategy Detail Drawer sections */
+.drawer-section {
+  margin-bottom: 16px;
+}
+
+.drawer-section h4 {
+  font-size: var(--type-body);
+  font-weight: 700;
+  color: var(--md-primary);
+  margin: 0 0 8px;
+  padding-bottom: 4px;
+  border-bottom: var(--ghost-border);
 }
 
 /* ═══ Strategy Dialog ═══ */

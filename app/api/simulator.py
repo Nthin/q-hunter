@@ -10,6 +10,7 @@ from app.schemas.simulator import (
     SimulatorStateResponse,
     TradingModeRequest,
 )
+from app.services.myquant_status_poller import poll_once
 from app.services.simulator_integration_service import SimulatorIntegrationService
 
 router = APIRouter(prefix="/simulator", tags=["simulator"])
@@ -80,4 +81,10 @@ def set_trading_mode(payload: TradingModeRequest) -> SimulatorActionResponse:
 def get_pending_orders() -> SimulatorPendingOrderListResponse:
     """Return paper trades eligible for manual confirmation."""
     return _service.get_pending_orders()
+
+
+@router.post("/sync-status")
+def sync_order_status() -> dict:
+    """Manually trigger one round of order status sync from gmtrade bridge."""
+    return poll_once()
 

@@ -6,6 +6,7 @@ class BacktestRunRequest(BaseModel):
     start_date: str
     end_date: str
     symbols: list[str] | None = None
+    version_id: int | None = None
 
 
 class BacktestTradeRecord(BaseModel):

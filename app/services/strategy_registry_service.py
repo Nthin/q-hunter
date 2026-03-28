@@ -26,6 +26,7 @@ from app.schemas.strategy_definition import (
     StrategySpecDetailResponse,
     StrategySpecListResponse,
     StrategySpecRead,
+    StrategySpecUpdate,
     StrategySpecWrite,
     StrategyVersionRead,
     StrategyVersionWrite,
@@ -102,6 +103,7 @@ class StrategyRegistryService:
                 strategy_family=payload.strategy_family,
                 strategy_template=payload.strategy_template,
                 description=payload.description,
+                core_factor=payload.core_factor,
                 enabled=payload.enabled,
                 is_builtin=payload.is_builtin,
                 runtime_readiness=payload.environment.runtime_readiness,
@@ -130,6 +132,80 @@ class StrategyRegistryService:
             session.refresh(spec)
             session.expunge(spec)
         return _to_strategy_spec_read(spec)
+
+    def update_strategy(
+        self, strategy_key: str, payload: StrategySpecUpdate
+    ) -> StrategySpecRead:
+        with SessionLocal() as session:
+            spec = session.execute(
+                select(StrategySpec).where(StrategySpec.code == strategy_key)
+            ).scalar_one_or_none()
+            if spec is None:
+                raise StrategyRegistryNotFoundError("策略不存在")
+
+            updates = payload.model_dump(exclude_unset=True)
+            if spec.is_builtin:
+                # Builtin strategies: only allow enabled and expected_return_bps
+                updates = {
+                    k: v
+                    for k, v in updates.items()
+                    if k in ("enabled", "expected_return_bps")
+                }
+
+            if "trading_constraints" in updates:
+                spec.trading_constraints = updates.pop("trading_constraints")
+            for field, value in updates.items():
+                setattr(spec, field, value)
+
+            try:
+                session.commit()
+            except IntegrityError as exc:
+                session.rollback()
+                raise StrategyRegistryConflictError(
+                    "策略更新失败：唯一键或约束冲突。"
+                ) from exc
+            session.refresh(spec)
+            session.expunge(spec)
+        return _to_strategy_spec_read(spec)
+
+    def delete_strategy(self, strategy_key: str) -> bool:
+        with SessionLocal() as session:
+            spec = session.execute(
+                select(StrategySpec).where(StrategySpec.code == strategy_key)
+            ).scalar_one_or_none()
+            if spec is None:
+                raise StrategyRegistryNotFoundError("策略不存在")
+            if spec.is_builtin:
+                raise StrategyRegistryValidationError("内置策略不可删除")
+
+            # Cascade delete related records
+            for model in (
+                StrategyExtensionBinding,
+                StrategyDataRequirement,
+                StrategyParameterSet,
+            ):
+                version_ids = [
+                    vid
+                    for (vid,) in session.execute(
+                        select(StrategyVersion.id).where(
+                            StrategyVersion.spec_id == spec.id
+                        )
+                    ).all()
+                ]
+                if version_ids:
+                    session.execute(
+                        model.__table__.delete().where(
+                            model.strategy_version_id.in_(version_ids)
+                        )
+                    )
+            session.execute(
+                StrategyVersion.__table__.delete().where(
+                    StrategyVersion.spec_id == spec.id
+                )
+            )
+            session.delete(spec)
+            session.commit()
+        return True
 
     def create_version(
         self,
@@ -467,6 +543,7 @@ def _to_strategy_spec_read(spec: StrategySpec) -> StrategySpecRead:
         description=spec.description,
         enabled=spec.enabled,
         is_builtin=spec.is_builtin,
+        core_factor=spec.core_factor,
         capabilities=StrategyDefinitionCapabilities(
             trading_constraints=dict(spec.trading_constraints or {}),
             allowed_order_types=list(spec.allowed_order_types or []),

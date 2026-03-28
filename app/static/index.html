@@ -321,23 +321,28 @@
                   进入设置与接入
                 </button>
               </article>
-              <article class="subpanel quick-entry-card">
-                <p class="section-kicker">人工审核入口</p>
-                <h4>人工审核列表页</h4>
-                <p class="detail-copy compact">处理待审核任务与审批动作。</p>
-                <button type="button" class="secondary-button" data-page-target="manual-review">
-                  进入人工审核列表页
-                </button>
-              </article>
-              <article class="subpanel quick-entry-card">
-                <p class="section-kicker">次级监控入口</p>
-                <h4>执行监控</h4>
-                <p class="detail-copy compact">查看执行明细、路由状态与失败原因摘要。</p>
-                <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                  进入执行监控页
-                </button>
-              </article>
             </div>
+            <details class="quick-entry-more">
+              <summary>展开更多入口</summary>
+              <div class="quick-entry-grid" style="margin-top:12px">
+                <article class="subpanel quick-entry-card">
+                  <p class="section-kicker">人工审核入口</p>
+                  <h4>人工审核列表页</h4>
+                  <p class="detail-copy compact">处理待审核任务与审批动作。</p>
+                  <button type="button" class="secondary-button" data-page-target="manual-review">
+                    进入人工审核列表页
+                  </button>
+                </article>
+                <article class="subpanel quick-entry-card">
+                  <p class="section-kicker">次级监控入口</p>
+                  <h4>执行监控</h4>
+                  <p class="detail-copy compact">查看执行明细、路由状态与失败原因摘要。</p>
+                  <button type="button" class="secondary-button" data-page-target="execution-monitor">
+                    进入执行监控页
+                  </button>
+                </article>
+              </div>
+            </details>
           </section>
 
         </section>
@@ -521,6 +526,10 @@
                     <span>策略描述</span>
                     <textarea id="strategy-field-description" name="description" rows="3" placeholder="策略的简要说明"></textarea>
                   </label>
+                  <label class="field">
+                    <span>核心因子</span>
+                    <input type="text" id="strategy-field-core-factor" name="core_factor" placeholder="如 CancelRate, OFI, VPIN（逗号分隔）">
+                  </label>
                 </fieldset>
 
                 <!-- Step 2: 触发条件 -->
@@ -642,6 +651,10 @@
               <span class="indicator-dot"></span>
               <span id="sc-connection-text">MyQuant: 状态未知</span>
             </div>
+            <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
+              <button type="button" class="secondary-button" id="sc-sync-status-btn">🔄 刷新 MyQuant 状态</button>
+              <small id="sc-last-sync-time" class="detail-copy compact"></small>
+            </div>
           </section>
 
           <section class="panel overview-status-summary">
@@ -676,6 +689,31 @@
             </div>
           </section>
 
+          <section class="panel" id="sc-positions-panel">
+            <div class="detail-section-header">
+              <div>
+                <p class="section-kicker">持仓汇总</p>
+                <h4>活跃持仓列表</h4>
+              </div>
+              <span class="section-tag">Positions</span>
+            </div>
+            <div class="table-wrap">
+              <table class="events-table">
+                <thead>
+                  <tr>
+                    <th>标的</th><th>策略</th><th>数量</th><th>成本均价</th><th>当前价</th><th>浮动盈亏</th><th>来源</th>
+                  </tr>
+                </thead>
+                <tbody id="sc-positions-body">
+                  <tr><td colspan="7" class="empty-row">暂无活跃持仓</td></tr>
+                </tbody>
+                <tfoot id="sc-positions-footer" style="display:none">
+                  <tr><td colspan="5" style="text-align:right"><strong>总浮动 P&L</strong></td><td id="sc-positions-total-pnl" colspan="2"><strong>-</strong></td></tr>
+                </tfoot>
+              </table>
+            </div>
+          </section>
+
           <section class="panel">
             <div class="detail-section-header">
               <div>
@@ -703,11 +741,11 @@
                   <table class="events-table">
                     <thead>
                       <tr>
-                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>外部单号</th>
+                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>来源</th><th>外部单号</th>
                       </tr>
                     </thead>
                     <tbody id="sc-filled-body">
-                      <tr><td colspan="7" class="empty-row">暂无已成交订单</td></tr>
+                      <tr><td colspan="8" class="empty-row">暂无已成交订单</td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -718,11 +756,11 @@
                   <table class="events-table">
                     <thead>
                       <tr>
-                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>外部单号</th>
+                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>来源</th><th>外部单号</th>
                       </tr>
                     </thead>
                     <tbody id="sc-failed-body">
-                      <tr><td colspan="7" class="empty-row">暂无取消/失败订单</td></tr>
+                      <tr><td colspan="8" class="empty-row">暂无取消/失败订单</td></tr>
                     </tbody>
                   </table>
                 </div>
@@ -778,14 +816,16 @@
               <div id="orchestration-basic-list" class="orchestration-kv-list"></div>
             </article>
             <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">参数配置</p>
-              <h4>核心参数区</h4>
-              <div id="orchestration-params-list" class="orchestration-kv-list"></div>
+              <details>
+                <summary>参数配置 — 核心参数区</summary>
+                <div id="orchestration-params-list" class="orchestration-kv-list" style="margin-top:12px"></div>
+              </details>
             </article>
             <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">数据范围</p>
-              <h4>来源与适用边界</h4>
-              <div id="orchestration-range-list" class="orchestration-kv-list"></div>
+              <details>
+                <summary>数据范围 — 来源与适用边界</summary>
+                <div id="orchestration-range-list" class="orchestration-kv-list" style="margin-top:12px"></div>
+              </details>
             </article>
             <article class="panel orchestration-skeleton-card">
               <p class="section-kicker">工作流编排</p>
@@ -793,9 +833,10 @@
               <div id="orchestration-workflow-list" class="orchestration-kv-list"></div>
             </article>
             <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">校验与预执行检查</p>
-              <h4>预执行检查</h4>
-              <div id="orchestration-validation-list" class="orchestration-kv-list"></div>
+              <details>
+                <summary>校验与预执行检查</summary>
+                <div id="orchestration-validation-list" class="orchestration-kv-list" style="margin-top:12px"></div>
+              </details>
             </article>
             <article class="panel orchestration-skeleton-card">
               <p class="section-kicker">最近变更 / 历史记录</p>
@@ -1380,6 +1421,27 @@
             <article class="panel settings-card settings-control-card">
               <div class="detail-section-header">
                 <div>
+                  <p class="section-kicker">行情数据</p>
+                  <h4>数据源配置</h4>
+                </div>
+                <span class="section-tag">Data Source</span>
+              </div>
+              <p class="detail-copy compact">行情数据来源模式（通过 <code>.env</code> 配置切换）。</p>
+              <dl class="info-list">
+                <div>
+                  <dt>数据源模式</dt>
+                  <dd id="settings-market-data-source">-</dd>
+                </div>
+                <div>
+                  <dt>AkShare 缓存到本地</dt>
+                  <dd id="settings-akshare-cache">-</dd>
+                </div>
+              </dl>
+            </article>
+
+            <article class="panel settings-card settings-control-card">
+              <div class="detail-section-header">
+                <div>
                   <p class="section-kicker">账户 / 权限摘要</p>
                   <h4>账户绑定与授权状态</h4>
                 </div>
@@ -1406,13 +1468,8 @@
             </article>
 
             <article class="panel settings-card settings-control-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">桥接健康</p>
-                  <h4>连接状态与会话摘要</h4>
-                </div>
-                <span class="section-tag">Bridge Health</span>
-              </div>
+              <details>
+                <summary>桥接健康 — 连接状态与会话摘要</summary>
               <div class="status-summary">
                 <strong id="settings-v2-connection-status">未开启</strong>
                 <p id="settings-v2-connection-detail" class="detail-copy">请先开启仿真交易接入并保存配置。</p>
@@ -1443,6 +1500,7 @@
                   <dd id="settings-v2-connection-error">无</dd>
                 </div>
               </dl>
+              </details>
             </article>
 
             <article class="panel settings-card settings-control-card settings-control-card--wide">
@@ -1832,6 +1890,12 @@
                   </select>
                 </label>
                 <label class="field">
+                  <span>策略版本</span>
+                  <select id="bt-version-select" disabled>
+                    <option value="">最新活跃版本</option>
+                  </select>
+                </label>
+                <label class="field">
                   <span>开始日期</span>
                   <input type="date" id="bt-start-date" />
                 </label>
@@ -1860,6 +1924,7 @@
                     <div>
                       <p class="section-kicker">回测结果</p>
                       <h4 id="bt-result-title">-</h4>
+                      <p id="bt-result-version" class="detail-copy compact" style="margin-top:4px"></p>
                     </div>
                     <span class="section-tag">Result</span>
                   </div>
@@ -1906,6 +1971,13 @@
         </section>
 
         <section id="page-manual-review" class="page-view hidden" data-page-name="manual-review">
+          <nav class="breadcrumb" aria-label="导航">
+            <a href="#" data-page-target="overview">总览</a>
+            <span class="breadcrumb-sep">/</span>
+            <a href="#" data-page-target="orchestration">编排详情</a>
+            <span class="breadcrumb-sep">/</span>
+            <span>人工审核</span>
+          </nav>
           <section class="page-header page-header--main">
             <div>
               <p class="section-kicker">人工审核</p>
@@ -1959,6 +2031,13 @@
           class="page-view hidden"
           data-page-name="execution-monitor"
         >
+          <nav class="breadcrumb" aria-label="导航">
+            <a href="#" data-page-target="overview">总览</a>
+            <span class="breadcrumb-sep">/</span>
+            <a href="#" data-page-target="orchestration">编排详情</a>
+            <span class="breadcrumb-sep">/</span>
+            <span>执行监控</span>
+          </nav>
           <section class="page-header page-header--main">
             <div>
               <p class="section-kicker">执行监控</p>

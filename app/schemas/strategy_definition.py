@@ -84,6 +84,7 @@ class StrategySpecWrite(BaseModel):
     strategy_family: str
     strategy_template: str
     description: str | None = None
+    core_factor: str | None = None
     enabled: bool = True
     is_builtin: bool = False
     capabilities: StrategyDefinitionCapabilities = Field(
@@ -95,6 +96,26 @@ class StrategySpecWrite(BaseModel):
     environment: StrategyEnvironmentProfile = Field(
         default_factory=StrategyEnvironmentProfile
     )
+
+
+class StrategySpecUpdate(BaseModel):
+    """Partial update payload for a strategy spec.
+
+    For builtin strategies, only ``enabled`` and ``expected_return_bps`` are
+    honoured; all other fields are silently ignored.
+    """
+
+    name: str | None = None
+    description: str | None = None
+    category: StrategyCategory | None = None
+    event_type_code: str | None = None
+    policy_hint: str | None = None
+    strategy_family: str | None = None
+    strategy_template: str | None = None
+    enabled: bool | None = None
+    core_factor: str | None = None
+    trading_constraints: dict[str, Any] | None = None
+    expected_return_bps: float | None = None
 
 
 class StrategyVersionWrite(BaseModel):
@@ -133,6 +154,7 @@ class StrategySpecRead(BaseModel):
     description: str | None = None
     enabled: bool
     is_builtin: bool
+    core_factor: str | None = None
     capabilities: StrategyDefinitionCapabilities
     governance: StrategyExecutionGovernance
     environment: StrategyEnvironmentProfile

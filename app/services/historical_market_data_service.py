@@ -615,6 +615,19 @@ def _load_symbol_bars(
 
 
 def load_bars_by_symbol_for_scope(scope: HistoricalQueryScope) -> dict[str, list[HistoricalBar]]:
+    if settings.market_data_source == "akshare" and scope.symbols:
+        from app.services.market_data_router import market_data_router
+
+        result: dict[str, list[HistoricalBar]] = {}
+        for sym in scope.symbols:
+            bars = market_data_router.load_bars(
+                sym, scope.start_date, scope.end_date, board=scope.board
+            )
+            if bars:
+                result[sym] = bars
+        if result:
+            return result
+
     load_start_subquery = _build_load_start_subquery(scope)
     table = _get_daily_kline_table()
 

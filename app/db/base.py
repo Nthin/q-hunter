@@ -262,6 +262,17 @@ def _ensure_simulator_trading_mode_schema(connection) -> None:
     )
 
 
+def _ensure_strategy_core_factor_schema(connection) -> None:
+    if not _sqlite_table_exists(connection, "strategy_specs"):
+        return
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="strategy_specs",
+        column_name="core_factor",
+        ddl="ALTER TABLE strategy_specs ADD COLUMN core_factor VARCHAR(256)",
+    )
+
+
 def ensure_runtime_schema() -> None:
     if engine.url.get_backend_name() != "sqlite":
         return
@@ -273,3 +284,4 @@ def ensure_runtime_schema() -> None:
         _ensure_manual_review_schema(connection)
         _ensure_execution_schema(connection)
         _ensure_simulator_trading_mode_schema(connection)
+        _ensure_strategy_core_factor_schema(connection)

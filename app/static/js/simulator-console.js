@@ -22,6 +22,11 @@
     pendingBody: document.getElementById("sc-pending-body"),
     filledBody: document.getElementById("sc-filled-body"),
     failedBody: document.getElementById("sc-failed-body"),
+    positionsBody: document.getElementById("sc-positions-body"),
+    positionsFooter: document.getElementById("sc-positions-footer"),
+    positionsTotalPnl: document.getElementById("sc-positions-total-pnl"),
+    syncStatusBtn: document.getElementById("sc-sync-status-btn"),
+    lastSyncTime: document.getElementById("sc-last-sync-time"),
     thresholdsForm: document.getElementById("sc-thresholds-form"),
     confirmDialog: document.getElementById("sc-mode-confirm-dialog"),
     confirmDialogTitle: document.getElementById("sc-confirm-title"),
@@ -37,6 +42,10 @@
 
   let currentMode = "manual";
   let pendingSwitchMode = null;
+  let positionsRefreshTimer = null;
+
+  const DATA_SOURCE_LABELS = { paper: "纸面", backtest: "回测", simulator: "模拟器" };
+  const DATA_SOURCE_TONES = { paper: "neutral", backtest: "info", simulator: "positive" };
 
   /* ── Helpers (use globals from app.js) ── */
   function fmtCurrency(v) {
@@ -150,10 +159,16 @@
     if (dom.connectionText) dom.connectionText.textContent = `MyQuant: ${text}`;
   }
 
+  function dataSourceBadge(ds) {
+    const label = DATA_SOURCE_LABELS[ds] || ds || "-";
+    const tone = DATA_SOURCE_TONES[ds] || "neutral";
+    return `<span class="table-badge" data-tone="${tone}">${esc(label)}</span>`;
+  }
+
   function renderOrderTable(tbody, orders, emptyMsg) {
     if (!tbody) return;
     if (!orders || !orders.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-row">${esc(emptyMsg)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-row">${esc(emptyMsg)}</td></tr>`;
       return;
     }
     tbody.innerHTML = orders.map((o) => {
@@ -166,9 +181,64 @@
         <td>${side}</td>
         <td>${o.requested_quantity}</td>
         <td><span class="table-badge" data-tone="${statusTone}">${esc(o.order_status)}</span></td>
+        <td>${dataSourceBadge(o.data_source)}</td>
         <td>${esc(o.provider_order_id || "-")}</td>
       </tr>`;
     }).join("");
+  }
+
+  function renderPositions(items) {
+    if (!dom.positionsBody) return;
+    if (!items || !items.length) {
+      dom.positionsBody.innerHTML = `<tr><td colspan="7" class="empty-row">暂无活跃持仓</td></tr>`;
+      if (dom.positionsFooter) dom.positionsFooter.style.display = "none";
+      return;
+    }
+    let totalPnl = 0;
+    dom.positionsBody.innerHTML = items.map((p) => {
+      const pnl = p.unrealized_pnl;
+      if (pnl != null) totalPnl += pnl;
+      const pnlTone = pnl > 0 ? "positive" : pnl < 0 ? "negative" : "neutral";
+      return `<tr>
+        <td>${esc(p.symbol)}</td>
+        <td>${esc(p.strategy_name || "-")}</td>
+        <td>${p.quantity}</td>
+        <td>${p.avg_cost != null ? Number(p.avg_cost).toFixed(2) : "-"}</td>
+        <td>${p.current_price != null ? Number(p.current_price).toFixed(2) : "-"}</td>
+        <td><span data-tone="${pnlTone}">${pnl != null ? fmtCurrency(pnl) : "-"}</span></td>
+        <td>${dataSourceBadge(p.data_source)}</td>
+      </tr>`;
+    }).join("");
+    if (dom.positionsFooter && dom.positionsTotalPnl) {
+      dom.positionsFooter.style.display = "";
+      const tone = totalPnl > 0 ? "positive" : totalPnl < 0 ? "negative" : "neutral";
+      dom.positionsTotalPnl.innerHTML = `<strong data-tone="${tone}">${fmtCurrency(totalPnl)}</strong>`;
+    }
+  }
+
+  async function loadPositions() {
+    try {
+      const res = await requestJson("/api/strategy/positions");
+      renderPositions(res.items || []);
+    } catch {
+      renderPositions([]);
+    }
+  }
+
+  async function handleSyncStatus() {
+    if (dom.syncStatusBtn) dom.syncStatusBtn.disabled = true;
+    try {
+      const res = await requestJson("/api/simulator/sync-status", { method: "POST" });
+      const msg = `同步完成：检查 ${res.checked || 0} 条，更新 ${res.updated || 0} 条`;
+      if (window._toast) window._toast.success(msg);
+      if (dom.lastSyncTime) dom.lastSyncTime.textContent = `上次同步：${new Date().toLocaleTimeString()}`;
+      await loadConsoleData();
+      await loadPositions();
+    } catch (err) {
+      if (window._toast) window._toast.error("同步失败：" + (err.message || err));
+    } finally {
+      if (dom.syncStatusBtn) dom.syncStatusBtn.disabled = false;
+    }
   }
 
   function renderPendingOrders(orders) {
@@ -213,6 +283,9 @@
 
       renderOrderTable(dom.filledBody, filled, "暂无已成交订单");
       renderOrderTable(dom.failedBody, failed, "暂无取消/失败订单");
+
+      // Load positions
+      await loadPositions();
 
       // Load pending orders (manual mode only)
       if (currentMode === "manual") {
@@ -274,6 +347,13 @@
         return;
       }
 
+      // Sync status button
+      if (e.target.closest("#sc-sync-status-btn")) {
+        e.preventDefault();
+        handleSyncStatus();
+        return;
+      }
+
       // Page navigation
       const pageTarget = e.target.closest("[data-page-target]");
       if (pageTarget) {
@@ -308,9 +388,18 @@
     }
   }
 
+  function startPositionsAutoRefresh() {
+    if (positionsRefreshTimer) clearInterval(positionsRefreshTimer);
+    positionsRefreshTimer = setInterval(() => { loadPositions(); }, 60000);
+  }
+  function stopPositionsAutoRefresh() {
+    if (positionsRefreshTimer) { clearInterval(positionsRefreshTimer); positionsRefreshTimer = null; }
+  }
+
   /* ── Public API (exposed on window for app.js integration) ── */
   window._simulatorConsoleModule = {
-    load: loadConsoleData,
+    load: function() { loadConsoleData(); startPositionsAutoRefresh(); },
+    unload: stopPositionsAutoRefresh,
     init: function() {
       bindEvents();
       switchTradeTab("filled");

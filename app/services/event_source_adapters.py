@@ -27,54 +27,11 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 
-class BaostockKlineSource:
-    """baostock 日K/分K行情数据源（Stub）
-
-    后续接入 baostock SDK 后，可实时查询 A 股日K、周K、分K数据。
-    数据不做本地存储，策略需要时实时查询。
-    """
-
-    @property
-    def source_type(self) -> str:
-        return EventSourceType.DAILY_KLINE
-
-    @property
-    def source_name(self) -> str:
-        return "baostock 日K行情"
-
-    def detect_events(self, params: DetectionParams) -> list[DetectedEvent]:
-        logger.info(
-            "[baostock stub] detect_events called: symbol=%s, range=%s~%s",
-            params.symbol,
-            params.start_date,
-            params.end_date,
-        )
-        return []
-
-    def get_historical_data(
-        self, symbol: str, start: date, end: date
-    ) -> Any:
-        logger.info(
-            "[baostock stub] get_historical_data: symbol=%s, range=%s~%s",
-            symbol,
-            start,
-            end,
-        )
-        if pd is not None:
-            return pd.DataFrame(
-                columns=["date", "open", "high", "low", "close", "volume", "amount", "turn"]
-            )
-        return []
-
-    def supports_realtime(self) -> bool:
-        return False
-
-
 class AkshareKlineSource:
-    """akshare 日K/分K行情数据源（Stub）
+    """akshare 日K/分K行情数据源
 
-    后续接入 akshare SDK 后，可实时查询 A 股行情、指数、ETF 等数据。
-    数据不做本地存储，策略需要时实时查询。
+    通过 akshare SDK 实时查询 A 股行情、指数、ETF 等数据。
+    查询结果可选缓存到本地 SQLite（由 ``akshare_cache_to_local`` 控制）。
     """
 
     @property
@@ -87,7 +44,7 @@ class AkshareKlineSource:
 
     def detect_events(self, params: DetectionParams) -> list[DetectedEvent]:
         logger.info(
-            "[akshare stub] detect_events called: symbol=%s, range=%s~%s",
+            "[akshare] detect_events called: symbol=%s, range=%s~%s",
             params.symbol,
             params.start_date,
             params.end_date,
@@ -97,17 +54,31 @@ class AkshareKlineSource:
     def get_historical_data(
         self, symbol: str, start: date, end: date
     ) -> Any:
-        logger.info(
-            "[akshare stub] get_historical_data: symbol=%s, range=%s~%s",
-            symbol,
-            start,
-            end,
+        from app.services import akshare_market_data_provider as akp
+
+        bars = akp.fetch_daily_bars(
+            symbol, start.isoformat(), end.isoformat()
         )
+        if pd is not None and bars:
+            return pd.DataFrame(
+                [
+                    {
+                        "date": b.trade_date,
+                        "open": b.open,
+                        "high": b.high,
+                        "low": b.low,
+                        "close": b.close,
+                        "volume": b.volume,
+                        "amount": b.amount,
+                    }
+                    for b in bars
+                ]
+            )
         if pd is not None:
             return pd.DataFrame(
                 columns=["date", "open", "high", "low", "close", "volume", "amount"]
             )
-        return []
+        return bars
 
     def supports_realtime(self) -> bool:
         return False
@@ -252,7 +223,6 @@ def list_event_sources() -> list[dict[str, str]]:
 
 def init_default_event_sources() -> None:
     """初始化默认事件源（所有 stub adapter）"""
-    register_event_source(BaostockKlineSource())
     register_event_source(AkshareKlineSource())
     register_event_source(NorthboundFlowSource())
     register_event_source(AnnouncementEventSource())

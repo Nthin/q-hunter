@@ -18,6 +18,7 @@ from app.services.historical_market_data_service import (
     HistoricalBar,
     HistoricalEvalValidationError,
 )
+from app.services.strategy_formula_engine import FormulaEngine, OpenPosition
 
 
 REPLAY_VERSION = "v1_fixed_holding_close_exit"
@@ -695,6 +696,7 @@ def replay_event(
     event: HistoricalEventCandidate,
     symbol_bars: Sequence[HistoricalBar],
     strategy_plan: HistoricalStrategyPlan,
+    formula_engine: FormulaEngine | None = None,
 ) -> HistoricalReplayResult:
     signal_context = event.signal_context
     observed_last_date = signal_context.get("observed_last_date")
@@ -765,6 +767,22 @@ def replay_event(
             context=base_context,
         )
 
+    # --- v2 formula engine path: dynamic entry/exit ---
+    if formula_engine is not None and not formula_engine.legacy_mode:
+        return _replay_with_formula_engine(
+            event=event,
+            strategy_plan=strategy_plan,
+            formula_engine=formula_engine,
+            entry_bar=entry_bar,
+            entry_date=entry_date,
+            quantity=quantity,
+            trade_dates=trade_dates,
+            bar_map=bar_map,
+            trade_date=trade_date,
+            observed_last_date=observed_last_date_str,
+        )
+
+    # --- legacy fixed-holding path ---
     if resolved_context.hold_dates is None or resolved_context.exit_date is None:
         raise HistoricalEvalValidationError("missing resolved replay window for completed-state evaluation")
 
@@ -845,4 +863,187 @@ def replay_event(
         paper_trade=paper_trade,
         portfolio_snapshot=portfolio_snapshot,
         replay_path=replay_path,
+    )
+
+
+def _replay_with_formula_engine(
+    *,
+    event: HistoricalEventCandidate,
+    strategy_plan: HistoricalStrategyPlan,
+    formula_engine: FormulaEngine,
+    entry_bar: HistoricalBar,
+    entry_date: str,
+    quantity: int,
+    trade_dates: list[str],
+    bar_map: dict[str, HistoricalBar],
+    trade_date: str,
+    observed_last_date: str | None,
+) -> HistoricalReplayResult:
+    """Formula-engine driven replay with dynamic exit evaluation."""
+    entry_price = _validate_price(entry_bar.open, field_name="entry_bar.open")
+
+    entry_index = _trade_date_index(trade_dates, entry_date)
+    if entry_index is None:
+        raise HistoricalEvalValidationError("entry_date not found in trade_dates for formula replay")
+
+    position = OpenPosition(
+        symbol=event.symbol,
+        entry_price=entry_price,
+        entry_bar_index=entry_index,
+        entry_date=entry_date,
+        quantity=quantity,
+        highest_price=entry_price,
+        lowest_price=entry_price,
+    )
+
+    max_bars = formula_engine.max_holding_days + 5
+    exit_price: float | None = None
+    exit_date: str | None = None
+    actual_holding_days = 0
+    hold_dates_list: list[str] = []
+
+    for offset in range(1, max_bars + 1):
+        bar_idx = entry_index + offset
+        if bar_idx >= len(trade_dates):
+            break
+        hold_date = trade_dates[bar_idx]
+        bar = bar_map.get(hold_date)
+        if bar is None or bar.close is None:
+            break
+
+        actual_holding_days = offset
+        hold_dates_list.append(hold_date)
+
+        exit_signal = formula_engine.evaluate_exit(
+            bar=bar,
+            position=position,
+            bars_held=offset,
+        )
+        if exit_signal is not None:
+            exit_price = exit_signal.exit_price
+            exit_date = hold_date
+            break
+
+    if exit_date is None:
+        if hold_dates_list:
+            exit_date = hold_dates_list[-1]
+            last_bar = bar_map.get(exit_date)
+            if last_bar is not None and last_bar.close is not None:
+                exit_price = float(last_bar.close)
+
+    if exit_price is None or exit_date is None:
+        base_context = ResolvedReplayContext(
+            trade_date=trade_date,
+            observed_last_date=observed_last_date,
+            entry_date=entry_date,
+            hold_dates=None,
+            exit_date=None,
+            bar_map=bar_map,
+            trade_dates=trade_dates,
+            entry_bar=entry_bar,
+            exit_bar=None,
+            failed_hold_index=None,
+        )
+        return _build_insufficient_future_bars_result(
+            event=event,
+            strategy_plan=strategy_plan,
+            context=base_context,
+        )
+
+    buy_fee = _calculate_buy_fee(entry_price, quantity)
+    buy_cost = entry_price * quantity + buy_fee
+    sell_fee = _calculate_sell_fee(exit_price, quantity)
+    stamp_tax = _calculate_stamp_tax(exit_price, quantity)
+    sell_net = exit_price * quantity - sell_fee - stamp_tax
+    gross_pnl = (exit_price - entry_price) * quantity
+    net_pnl = sell_net - buy_cost
+    gross_return_bps = gross_pnl / (entry_price * quantity) * 10_000
+    net_return_bps = net_pnl / buy_cost * 10_000
+
+    hold_lows: list[float] = [entry_price]
+    for hd in hold_dates_list:
+        hbar = bar_map.get(hd)
+        if hbar is not None and hbar.low is not None:
+            hold_lows.append(float(hbar.low))
+    lowest_low = min(hold_lows)
+    max_drawdown_bps = min(0.0, round(((lowest_low / entry_price) - 1) * 10_000, 2))
+
+    paper_trade = _build_paper_trade_snapshot(
+        event=event,
+        strategy_plan=strategy_plan,
+        entry_date=entry_date,
+        exit_date=exit_date,
+        entry_price=round(entry_price, 2),
+        exit_price=round(exit_price, 2),
+        quantity=quantity,
+        gross_pnl=round(gross_pnl, 2),
+        net_pnl=round(net_pnl, 2),
+        gross_return_bps=round(gross_return_bps, 2),
+        net_return_bps=round(net_return_bps, 2),
+        max_drawdown_bps=max_drawdown_bps,
+    )
+    portfolio_snapshot = _build_portfolio_snapshot(
+        event=event,
+        allocated_cash=round(buy_cost, 2),
+        sell_net=round(sell_net, 2),
+        net_pnl=round(net_pnl, 2),
+    )
+
+    holding_days = actual_holding_days
+    replay_path: list[HistoricalReplayPointSnapshot] = []
+    seq = 0
+    if observed_last_date is not None:
+        obs_bar = bar_map.get(observed_last_date)
+        replay_path.append(HistoricalReplayPointSnapshot(
+            seq_no=seq,
+            phase="observe",
+            ts=observed_last_date,
+            reference_price=float(obs_bar.close) if obs_bar and obs_bar.close else None,
+        ))
+        seq += 1
+    replay_path.append(HistoricalReplayPointSnapshot(
+        seq_no=seq,
+        phase="entry",
+        ts=entry_date,
+        reference_price=round(entry_price, 2),
+    ))
+    seq += 1
+    for hd in hold_dates_list[:-1] if len(hold_dates_list) > 1 else []:
+        hbar = bar_map.get(hd)
+        replay_path.append(HistoricalReplayPointSnapshot(
+            seq_no=seq,
+            phase="hold",
+            ts=hd,
+            reference_price=float(hbar.close) if hbar and hbar.close else None,
+            low_price=float(hbar.low) if hbar and hbar.low else None,
+            high_price=float(hbar.high) if hbar and hbar.high else None,
+        ))
+        seq += 1
+    replay_path.append(HistoricalReplayPointSnapshot(
+        seq_no=seq,
+        phase="exit",
+        ts=exit_date,
+        reference_price=round(exit_price, 2),
+    ))
+
+    return HistoricalReplayResult(
+        event_key=event.event_key,
+        symbol=event.symbol,
+        strategy_plan=strategy_plan,
+        paper_trade=paper_trade,
+        replay_version="v2_formula_engine",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        entry_price=round(entry_price, 2),
+        exit_price=round(exit_price, 2),
+        quantity=quantity,
+        holding_days=holding_days,
+        trade_status="completed",
+        gross_pnl=round(gross_pnl, 2),
+        net_pnl=round(net_pnl, 2),
+        gross_return_bps=round(gross_return_bps, 2),
+        net_return_bps=round(net_return_bps, 2),
+        max_drawdown_bps=max_drawdown_bps,
+        replay_path=replay_path,
+        portfolio_snapshot=portfolio_snapshot,
     )

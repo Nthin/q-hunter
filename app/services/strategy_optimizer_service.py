@@ -220,6 +220,10 @@ class StrategyOptimizerService:
             health = _compute_health_score(win_rate, sharpe, trade_count, consec_loss, trend)
             suggestions = _generate_suggestions(spec, family_trades, win_rate, sharpe, trend, consec_loss)
 
+            dismissed = set(spec.dismissed_suggestions) if hasattr(spec, "dismissed_suggestions") and spec.dismissed_suggestions else set()
+            if dismissed:
+                suggestions = [s for s in suggestions if s.title not in dismissed]
+
             alerts = sum(1 for s in suggestions if s.severity in ("warning", "critical"))
             total_alerts += alerts
 
@@ -271,4 +275,19 @@ class StrategyOptimizerService:
         return True
 
     def dismiss_suggestion(self, strategy_key: str, suggestion_index: int) -> bool:
+        report = self.get_report(strategy_key)
+        if report is None or suggestion_index >= len(report.suggestions):
+            return False
+        title = report.suggestions[suggestion_index].title
+        with SessionLocal() as session:
+            spec = session.execute(
+                select(StrategySpec).where(StrategySpec.code == strategy_key)
+            ).scalar_one_or_none()
+            if spec is None:
+                return False
+            dismissed = list(spec.dismissed_suggestions) if spec.dismissed_suggestions else []
+            if title not in dismissed:
+                dismissed.append(title)
+                spec.dismissed_suggestions = dismissed
+                session.commit()
         return True

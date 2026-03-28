@@ -11,4 +11,5 @@ dependencies = [
     "psycopg[binary]",
     "pydantic",
     "pydantic-settings",
+    "akshare",
 ]

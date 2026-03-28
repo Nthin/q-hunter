@@ -1775,6 +1775,19 @@ async function loadSettingsPage() {
   await refreshSimulatorModule({ preserveInputs: true, surfaceStatus: false });
   updateSettingsPageConnectionLogSelection();
   loadEventSourcesList();
+  loadSystemConfig();
+}
+
+async function loadSystemConfig() {
+  try {
+    const cfg = await requestJson("/api/system/config");
+    const srcEl = document.getElementById("settings-market-data-source");
+    const cacheEl = document.getElementById("settings-akshare-cache");
+    if (srcEl) srcEl.textContent = cfg.market_data_source === "akshare" ? "AkShare（实时查询）" : "本地 SQLite";
+    if (cacheEl) cacheEl.textContent = cfg.akshare_cache_to_local ? "已启用" : "未启用";
+  } catch (_) {
+    /* ignore */
+  }
 }
 
 async function loadEventSourcesList() {
@@ -5268,6 +5281,7 @@ function renderStrategyCards(specs) {
           </div>
         </div>
         <h4 class="strategy-card-title">${escapeHtml(spec.name)}</h4>
+        ${spec.core_factor ? `<div class="strategy-core-factor-badges">${spec.core_factor.split(",").map(f => `<span class="strategy-core-factor-pill">${escapeHtml(f.trim())}</span>`).join("")}</div>` : ""}
         <p class="strategy-card-desc">${escapeHtml(spec.description || "")}</p>
         <div class="strategy-card-meta">
           <span>事件类型：<strong>${escapeHtml(eventTypeLabel)}</strong></span>
@@ -5286,7 +5300,11 @@ function renderStrategyCards(specs) {
             <div class="strategy-kv"><span>策略优先级</span><span>${priority}</span></div>
             <div class="strategy-kv"><span>运行就绪</span><span>${escapeHtml(readinessLabel)}</span></div>
             <div class="strategy-kv"><span>创建时间</span><span>${spec.created_at ? formatDateTime(spec.created_at) : "-"}</span></div>
-            ${!spec.is_builtin ? `<button type="button" class="secondary-button strategy-edit-btn" data-strategy-edit="${escapeHtml(spec.code)}">编辑策略</button>` : ""}
+            <div class="strategy-card-actions">
+              <button type="button" class="secondary-button" data-strategy-detail="${escapeHtml(spec.code)}">查看详情</button>
+              ${!spec.is_builtin ? `<button type="button" class="secondary-button strategy-edit-btn" data-strategy-edit="${escapeHtml(spec.code)}">编辑</button>` : ""}
+              ${!spec.is_builtin ? `<button type="button" class="secondary-button strategy-delete-btn" data-strategy-delete="${escapeHtml(spec.code)}">删除</button>` : ""}
+            </div>
           </div>
         </details>
         <button type="button" class="primary-button strategy-trigger-trade-btn" data-strategy-trigger-trade="${escapeHtml(spec.code)}">触发模拟交易</button>
@@ -5370,6 +5388,7 @@ function openStrategyDialog(editSpec) {
     document.getElementById("strategy-field-policy").value = editSpec.policy_hint || "";
     document.getElementById("strategy-field-family").value = editSpec.strategy_family || "";
     document.getElementById("strategy-field-template").value = editSpec.strategy_template || "";
+    document.getElementById("strategy-field-core-factor").value = editSpec.core_factor || "";
     const maxPos = editSpec.capabilities?.trading_constraints?.max_target_position_pct;
     if (maxPos != null) document.getElementById("strategy-field-max-position").value = maxPos;
     const delay = editSpec.capabilities?.entry_style_constraints?.delay_minutes;
@@ -5414,6 +5433,7 @@ function renderStrategyConfirmation() {
     { label: "策略动作", value: policyLabel },
     { label: "策略族", value: f.strategy_family.value },
     { label: "策略模板", value: f.strategy_template.value },
+    { label: "核心因子", value: f.core_factor.value || "-" },
     { label: "最大仓位", value: f.max_target_position_pct.value || "-" },
     { label: "入场延迟", value: f.delay_minutes.value ? `${f.delay_minutes.value} 分钟` : "-" },
     { label: "策略优先级", value: f.strategy_priority.value },
@@ -5452,6 +5472,7 @@ function buildStrategyPayload() {
     strategy_family: f.strategy_family.value.trim(),
     strategy_template: f.strategy_template.value.trim(),
     description: f.description.value.trim() || null,
+    core_factor: f.core_factor.value.trim() || null,
     enabled: true,
     is_builtin: false,
     capabilities: {
@@ -5480,15 +5501,28 @@ async function submitStrategyDialog() {
   strategyDialog.submitBtn.textContent = "提交中…";
   strategyDialog.errorEl.style.display = "none";
   try {
-    const payload = buildStrategyPayload();
-    const response = await fetch("/api/strategy/specs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) {
-      const err = await response.json().catch(() => ({}));
-      throw new Error(err.detail || `HTTP ${response.status}`);
+    if (strategyDialog.editMode && strategyDialog.editKey) {
+      const payload = buildStrategyUpdatePayload();
+      const response = await fetch(`/api/strategy/specs/${encodeURIComponent(strategyDialog.editKey)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${response.status}`);
+      }
+    } else {
+      const payload = buildStrategyPayload();
+      const response = await fetch("/api/strategy/specs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const err = await response.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${response.status}`);
+      }
     }
     strategyDialog.el.close();
     await loadStrategiesPage();
@@ -5498,6 +5532,37 @@ async function submitStrategyDialog() {
   } finally {
     strategyDialog.submitBtn.disabled = false;
     strategyDialog.submitBtn.textContent = "提交策略";
+  }
+}
+
+function buildStrategyUpdatePayload() {
+  const f = strategyDialog.form;
+  const maxPos = f.max_target_position_pct.value ? parseFloat(f.max_target_position_pct.value) : undefined;
+  return {
+    name: f.name.value.trim() || undefined,
+    description: f.description.value.trim() || undefined,
+    category: f.category.value || undefined,
+    event_type_code: f.event_type_code.value || undefined,
+    policy_hint: f.policy_hint.value || undefined,
+    strategy_family: f.strategy_family.value.trim() || undefined,
+    strategy_template: f.strategy_template.value.trim() || undefined,
+    enabled: true,
+    trading_constraints: maxPos != null ? { max_target_position_pct: maxPos } : undefined,
+  };
+}
+
+async function deleteStrategy(code) {
+  if (!confirm(`确定要删除策略「${code}」吗？此操作不可撤销。`)) return;
+  try {
+    const resp = await fetch(`/api/strategy/specs/${encodeURIComponent(code)}`, { method: "DELETE" });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${resp.status}`);
+    }
+    if (window._toast) window._toast.show("策略已删除", "success");
+    await loadStrategiesPage();
+  } catch (error) {
+    if (window._toast) window._toast.show(`删除失败：${error.message}`, "error");
   }
 }
 
@@ -5520,21 +5585,121 @@ if (strategyDialog.el) {
   });
 }
 
-/* ═══ Strategy card edit button binding ═══ */
+/* ═══ Strategy card edit / delete / detail button binding ═══ */
 document.addEventListener("click", async (e) => {
   const editBtn = e.target.closest("[data-strategy-edit]");
-  if (!editBtn) return;
-  const code = editBtn.dataset.strategyEdit;
-  if (!code) return;
+  if (editBtn) {
+    const code = editBtn.dataset.strategyEdit;
+    if (!code) return;
+    try {
+      const resp = await fetch(`/api/strategy/specs/${encodeURIComponent(code)}`);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const detail = await resp.json();
+      openStrategyDialog(detail.spec);
+    } catch (err) {
+      if (window._toast) window._toast.show(`加载策略详情失败：${err.message}`, "error");
+    }
+    return;
+  }
+
+  const deleteBtn = e.target.closest("[data-strategy-delete]");
+  if (deleteBtn) {
+    const code = deleteBtn.dataset.strategyDelete;
+    if (code) deleteStrategy(code);
+    return;
+  }
+
+  const detailBtn = e.target.closest("[data-strategy-detail]");
+  if (detailBtn) {
+    const code = detailBtn.dataset.strategyDetail;
+    if (code) openStrategyDetailDrawer(code);
+    return;
+  }
+});
+
+/* ═══ Strategy Detail Drawer ═══ */
+async function openStrategyDetailDrawer(code) {
+  let drawer = document.getElementById("strategy-detail-drawer");
+  if (!drawer) {
+    drawer = document.createElement("aside");
+    drawer.id = "strategy-detail-drawer";
+    drawer.className = "drawer";
+    drawer.innerHTML = `
+      <div class="drawer-header">
+        <h3 class="drawer-title">策略详情</h3>
+        <button type="button" class="drawer-close-btn" id="strategy-detail-drawer-close">&times;</button>
+      </div>
+      <div class="drawer-body" id="strategy-detail-drawer-body">
+        <div class="empty-state">加载中…</div>
+      </div>`;
+    document.body.appendChild(drawer);
+    drawer.querySelector("#strategy-detail-drawer-close").addEventListener("click", () => {
+      drawer.classList.remove("is-open");
+    });
+  }
+  const body = drawer.querySelector("#strategy-detail-drawer-body");
+  body.innerHTML = `<div class="empty-state">加载中…</div>`;
+  drawer.classList.add("is-open");
+
   try {
     const resp = await fetch(`/api/strategy/specs/${encodeURIComponent(code)}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const detail = await resp.json();
-    openStrategyDialog(detail.spec);
+    const spec = detail.spec;
+    const versions = detail.versions || [];
+
+    const coreFactor = spec.core_factor
+      ? spec.core_factor.split(",").map(f => `<span class="strategy-core-factor-pill">${escapeHtml(f.trim())}</span>`).join("")
+      : "<span class='text-secondary'>—</span>";
+
+    const versionRows = versions.length
+      ? versions.map(v => `
+          <div class="strategy-kv">
+            <span>v${v.version_no} (${escapeHtml(v.version_code)})</span>
+            <span>${v.is_active ? "✅ 活跃" : v.enabled ? "启用" : "停用"} · ${v.created_at ? formatDateTime(v.created_at) : "-"}</span>
+          </div>`).join("")
+      : "<div class='text-secondary'>暂无版本</div>";
+
+    const activeVersion = versions.find(v => v.is_active);
+    const compilerPayload = activeVersion?.compiler_payload;
+    const paramSection = compilerPayload && Object.keys(compilerPayload).length
+      ? Object.entries(compilerPayload).map(([k, v]) => `
+          <div class="strategy-kv"><span>${escapeHtml(k)}</span><code>${escapeHtml(JSON.stringify(v))}</code></div>`).join("")
+      : "<div class='text-secondary'>暂无参数配置</div>";
+
+    const dataReqs = detail.data_requirements || [];
+    const dataReqSection = dataReqs.length
+      ? dataReqs.map(r => `<div class="strategy-kv"><span>${escapeHtml(r.requirement_key)}</span><span>${escapeHtml(r.scope_level || "-")}</span></div>`).join("")
+      : "<div class='text-secondary'>暂无数据需求</div>";
+
+    body.innerHTML = `
+      <section class="drawer-section">
+        <h4>基本信息</h4>
+        <div class="strategy-kv"><span>策略编码</span><code>${escapeHtml(spec.code)}</code></div>
+        <div class="strategy-kv"><span>策略名称</span><span>${escapeHtml(spec.name)}</span></div>
+        <div class="strategy-kv"><span>类型</span><span>${spec.category === "avoid" ? "Avoid（规避型）" : "Income（获利型）"}</span></div>
+        <div class="strategy-kv"><span>核心因子</span><div class="strategy-core-factor-badges">${coreFactor}</div></div>
+        <div class="strategy-kv"><span>状态</span><span>${spec.enabled ? "启用中" : "已停用"}</span></div>
+        <div class="strategy-kv"><span>内置</span><span>${spec.is_builtin ? "是" : "否"}</span></div>
+        <div class="strategy-kv"><span>创建时间</span><span>${spec.created_at ? formatDateTime(spec.created_at) : "-"}</span></div>
+        <div class="strategy-kv"><span>更新时间</span><span>${spec.updated_at ? formatDateTime(spec.updated_at) : "-"}</span></div>
+      </section>
+      <section class="drawer-section">
+        <h4>参数配置</h4>
+        ${paramSection}
+      </section>
+      <section class="drawer-section">
+        <h4>版本历史</h4>
+        ${versionRows}
+      </section>
+      <section class="drawer-section">
+        <h4>数据需求</h4>
+        ${dataReqSection}
+      </section>`;
   } catch (err) {
-    if (window._toast) window._toast.show(`加载策略详情失败：${err.message}`, "error");
+    body.innerHTML = `<div class="empty-state" style="color:var(--md-error)">加载失败：${escapeHtml(err.message)}</div>`;
   }
-});
+}
 
 /* ═══ Strategy card trigger-trade button binding ═══ */
 document.addEventListener("click", async (e) => {

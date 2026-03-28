@@ -3,10 +3,13 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
+import json
+import logging
+
 from sqlalchemy import select
 
 from app.db.base import SessionLocal
-from app.db.models import BacktestRun, StrategySpec
+from app.db.models import BacktestRun, StrategySpec, StrategyVersion
 from app.schemas.backtest import (
     BacktestEquityCurvePoint,
     BacktestHistoryItem,
@@ -22,6 +25,9 @@ from app.services.historical_market_data_service import (
 )
 from app.services.historical_replay_service import replay_event
 from app.services.historical_strategy_adapter import build_strategy_plan
+from app.services.strategy_formula_engine import FormulaEngine
+
+logger = logging.getLogger(__name__)
 
 
 class StrategyBacktestService:
@@ -32,8 +38,48 @@ class StrategyBacktestService:
                 select(StrategySpec).where(StrategySpec.code == payload.strategy_key)
             ).scalar_one_or_none()
 
+            # Load strategy version for formula engine
+            version_id: int | None = None
+            compiler_payload: dict | None = None
+            if spec is not None:
+                if payload.version_id is not None:
+                    version = session.execute(
+                        select(StrategyVersion).where(
+                            StrategyVersion.id == payload.version_id,
+                            StrategyVersion.strategy_spec_id == spec.id,
+                        )
+                    ).scalar_one_or_none()
+                else:
+                    version = session.execute(
+                        select(StrategyVersion)
+                        .where(
+                            StrategyVersion.strategy_spec_id == spec.id,
+                            StrategyVersion.is_active == True,  # noqa: E712
+                        )
+                        .order_by(StrategyVersion.version_no.desc())
+                        .limit(1)
+                    ).scalar_one_or_none()
+                if version is not None:
+                    version_id = version.id
+                    raw = version.compiler_payload
+                    if isinstance(raw, dict):
+                        compiler_payload = raw
+                    elif isinstance(raw, str):
+                        try:
+                            compiler_payload = json.loads(raw)
+                        except (json.JSONDecodeError, TypeError):
+                            compiler_payload = None
+
         if spec is None:
             raise ValueError(f"策略 {payload.strategy_key} 不存在。")
+
+        formula_engine: FormulaEngine | None = None
+        if compiler_payload is not None:
+            formula_engine = FormulaEngine(compiler_payload)
+            if formula_engine.legacy_mode:
+                logger.info("策略 %s 使用 legacy 回测模式（无 formula_version v2）", payload.strategy_key)
+            else:
+                logger.info("策略 %s 使用 v2 公式引擎回测", payload.strategy_key)
 
         scope = build_query_scope(
             start_date=payload.start_date,
@@ -53,9 +99,9 @@ class StrategyBacktestService:
         completed_pnls: list[float] = []
 
         for candidate in candidates:
-            strategy_plan = build_strategy_plan(candidate)
+            strategy_plan = build_strategy_plan(candidate, formula_engine=formula_engine)
             symbol_bars = bars_by_symbol.get(candidate.symbol, [])
-            replay_result = replay_event(candidate, symbol_bars, strategy_plan)
+            replay_result = replay_event(candidate, symbol_bars, strategy_plan, formula_engine=formula_engine)
 
             if replay_result.trade_status == "completed":
                 pnl = float(replay_result.net_pnl or 0.0)
@@ -146,6 +192,7 @@ class StrategyBacktestService:
                 max_drawdown_bps=max_dd,
                 avg_net_return_bps=avg_return,
                 symbols_evaluated=symbols_evaluated,
+                version_id=version_id,
                 result_json={
                     "trades": [t.model_dump() for t in trades],
                     "equity_curve": [e.model_dump() for e in equity_curve],

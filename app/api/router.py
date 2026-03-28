@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.core.config import settings
 from app.api.backtest import router as backtest_router
 from app.api.dashboard import router as dashboard_router
 from app.api.execution import router as execution_router
@@ -28,3 +29,11 @@ api_router.include_router(historical_eval_router)
 api_router.include_router(realtime_router)
 api_router.include_router(backtest_router)
 api_router.include_router(event_sources_router)
+
+
+@api_router.get("/system/config")
+def get_system_config():
+    return {
+        "market_data_source": settings.market_data_source,
+        "akshare_cache_to_local": settings.akshare_cache_to_local,
+    }

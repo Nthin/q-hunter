@@ -5,6 +5,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from app.schemas.historical_eval import HistoricalStrategyPlan
 from app.services.historical_event_detector import HistoricalEventCandidate
 from app.services.historical_market_data_service import HistoricalEvalValidationError
+from app.services.strategy_formula_engine import FormulaEngine
+
+_DEFAULT_HOLDING_DAYS = 5
 
 
 _STRATEGY_TEMPLATE_BY_EVENT_TYPE = {
@@ -31,7 +34,10 @@ def _feature_value_by_name(event: HistoricalEventCandidate, name: str) -> str:
     raise HistoricalEvalValidationError(f"missing top feature: {name!r}")
 
 
-def build_strategy_plan(event: HistoricalEventCandidate) -> HistoricalStrategyPlan:
+def build_strategy_plan(
+    event: HistoricalEventCandidate,
+    formula_engine: FormulaEngine | None = None,
+) -> HistoricalStrategyPlan:
     strategy_template = _STRATEGY_TEMPLATE_BY_EVENT_TYPE.get(event.event_type)
     if strategy_template is None:
         raise HistoricalEvalValidationError(f"unsupported event_type: {event.event_type!r}")
@@ -64,6 +70,10 @@ def build_strategy_plan(event: HistoricalEventCandidate) -> HistoricalStrategyPl
             + _feature_value_by_name(event, "abs_change_pct")
         )
 
+    holding_days = _DEFAULT_HOLDING_DAYS
+    if formula_engine is not None:
+        holding_days = formula_engine.max_holding_days
+
     confidence = round(min(max(event.severity, 0.05), 0.95), 4)
     return HistoricalStrategyPlan(
         event_key=event.event_key,
@@ -76,8 +86,8 @@ def build_strategy_plan(event: HistoricalEventCandidate) -> HistoricalStrategyPl
         policy_hint="historical_fixed_holding_v1",
         target_position_pct=1.0,
         entry_delay_minutes=0,
-        planned_holding_minutes=7200,
-        planned_holding_trading_days=5,
+        planned_holding_minutes=holding_days * 24 * 60,
+        planned_holding_trading_days=holding_days,
         expected_edge_bps=round(event.severity * 1000, 2),
         confidence=confidence,
         rationale=rationale,
