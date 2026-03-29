@@ -440,7 +440,11 @@ class StrategyRegistryService:
                     StrategyVersion.enabled.is_(True),
                     StrategyVersion.is_active.is_(True),
                 )
-                .order_by(StrategyVersion.version_no.desc())
+                .order_by(
+                    StrategySpec.strategy_priority.desc(),
+                    StrategyVersion.version_no.desc(),
+                    StrategySpec.id.asc(),
+                )
                 .limit(1)
             ).first()
 

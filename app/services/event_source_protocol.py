@@ -53,7 +53,7 @@ class DetectedEvent:
     symbol: str
     detected_at: datetime
     event_type_code: str
-    severity: str = "medium"
+    severity: float = 0.5
     confidence: float = 0.0
     payload: dict[str, Any] = field(default_factory=dict)
     description: str = ""

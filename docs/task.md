@@ -1,283 +1,191 @@
-# 后续实施任务清单 (Sprint 7-12)
+# 修复任务清单 — Code Review 整改
 
-> [!NOTE]
-> 以下任务清单供编码阶段逐项推进使用。每项任务标注了前置依赖（`⬅` 标记），无依赖项可并行执行。
-
----
-
-## Sprint 7：种子策略 `compiler_payload` v2 Schema 升级 ⚠️ 最高优先级
-
-> **目标**: 让公式引擎对 6 个内置策略真正生效，脱离 legacy fallback
-
-### 后端任务
-
-- [ ] **S7-B1** 为 `hf_cancel_avoid` 设计 v2 `compiler_payload`
-  - 添加 `formula_version: "v2"` 标记
-  - 添加 `entry_rules`: CancelRate >= 0.6 AND OrderFlowToxicity (toxicity_z >= 2.0)，logic=AND
-  - 添加 `exit_rules`: mode=fixed, max_holding_days=1 (Avoid 类策略不持仓)
-  - 添加 `position_sizing`: mode=fixed_pct, target_pct=0.0, max_pct=0.0 (阻断策略不开仓)
-  - 添加 `risk_control`: max_daily_trades=10, max_concurrent_positions=0, cooldown_bars=5
-  - **保留**旧字段 (`action_map`, `entry_delay_minutes` 等) 做向后兼容
-
-- [ ] **S7-B2** 为 `book_flicker_avoid` 设计 v2 `compiler_payload`
-  - `entry_rules`: BookFlickerScore (flicker_score >= 0.7) AND SpreadVolatility (spread_vol_z >= 2.5)
-  - `exit_rules`: mode=fixed, max_holding_days=1
-  - `position_sizing`: target_pct=0.0, max_pct=0.0
-
-- [ ] **S7-B3** 为 `ofi_rebound_income` 设计 v2 `compiler_payload`
-  - `entry_rules`: OFI 极端偏离 (ofi_z <= -2.0)
-  - `exit_rules`: mode=dynamic, max_holding_days=5, trailing_stop_pct=0.04, take_profit_pct=0.06, stop_loss_pct=0.02
-  - `position_sizing`: target_pct=0.15, max_pct=0.3
-  - `risk_control`: max_daily_trades=5, max_concurrent_positions=3, cooldown_bars=3
-
-- [ ] **S7-B4** 为 `vpin_momentum_income` 设计 v2 `compiler_payload`
-  - `entry_rules`: VPIN >= 0.7 AND TradeIntensity (intensity_z >= 2.0)
-  - `exit_rules`: mode=dynamic, max_holding_days=5, take_profit_pct=0.08, stop_loss_pct=0.03
-  - `position_sizing`: target_pct=0.15, max_pct=0.3
-
-- [ ] **S7-B5** 为 `breakout_follow_income` 设计 v2 `compiler_payload`
-  - `entry_rules`: change_pct >= 3.0 AND volume_ratio >= 1.5 (使用 HistoricalBar 可直接获取的字段)
-  - `exit_rules`: mode=dynamic, max_holding_days=10, trailing_stop_pct=0.05, take_profit_pct=0.08, stop_loss_pct=0.03
-  - `position_sizing`: target_pct=0.1, max_pct=0.15
-  - `risk_control`: max_daily_trades=5, max_concurrent_positions=3, cooldown_bars=2
-
-- [ ] **S7-B6** 为 `reversal_rebound_income` 设计 v2 `compiler_payload`
-  - `entry_rules`: change_pct <= -5.0（大跌日）, 需额外上下文字段 `reversal_body_pct >= 0.6`
-  - `exit_rules`: mode=dynamic, max_holding_days=8, take_profit_pct=0.06, stop_loss_pct=0.04
-  - `position_sizing`: target_pct=0.1, max_pct=0.15
-
-- [ ] **S7-B7** 修改 `_build_builtin_blueprints()` 中 6 个蓝图的 `compiler_payload` ⬅ S7-B1 ~ S7-B6
-  - 将设计好的 v2 payload 写入各蓝图
-
-- [ ] **S7-B8** 修改 `_upsert_version()` 实现种子版本升级逻辑 ⬅ S7-B7
-  - 检测现有版本 `version_code == "builtin-v1"` → 标记 `is_active=False`
-  - 创建新版本 `version_code = "builtin-v2"`, `version_no = 2`, `is_active=True`
-  - 新版本使用 v2 `compiler_payload`
-
-### 验证任务
-
-- [ ] **S7-V1** 系统启动后，6 个内置策略的活跃版本 `compiler_payload` 包含 `formula_version: "v2"`
-- [ ] **S7-V2** `FormulaEngine` 初始化时 `legacy_mode = False`
-- [ ] **S7-V3** 回测 `breakout_follow_income` → 入场仅在公式条件满足时触发
-- [ ] **S7-V4** 修改 `exit_rules.stop_loss_pct` → 回测中亏损交易在止损线平仓
-- [ ] **S7-V5** Avoid 类策略 (`hf_cancel_avoid`) → `position_sizing.max_pct = 0` → 不产生交易
+> [!IMPORTANT]
+> 以下任务基于 [Code Review Report](file:///Users/xxf/.gemini/antigravity/brain/bbc64ee3-c4ee-4446-91fd-aa24715cca84/code_review_report.md) 和 [Implementation Plan v3.1](file:///Users/xxf/.gemini/antigravity/brain/bbc64ee3-c4ee-4446-91fd-aa24715cca84/implementation_plan.md)  
+> 前置依赖用 `⬅` 标记。策略总数确认为 **13 个**，非 daily_kline 回测采用**方案 B（桥接层）**。
 
 ---
 
-## Sprint 8：日K事件检测器
+## P0-A：策略参数覆盖修复（Fix-1）
 
-> **目标**: 让 `daily_kline` 事件类型在历史回测中能正确产生候选事件
+> **目标**: 让策略特定的 exit_rules/risk_control/position_sizing 真正生效
 
-### 后端任务
+- [ ] **FX-01** 重构 `_build_v2_compiler_payload()` 函数签名
+  - 新增参数: `exit_rules`, `position_sizing`, `risk_control`, `entry_logic`（均 `dict | None = None`）
+  - 当外部传入时**优先使用外部值**，否则使用当前默认值
+  - Finding: CR-01
+  - 文件: `app/services/strategy_seed_service.py` L833-875
 
-- [ ] **S8-B1** 分析 `historical_event_detector.py` 现有事件检测逻辑结构
-  - 理解 `detect_events(scope, bars_by_symbol)` 的调用模式
-  - 理解 `HistoricalEventCandidate` 的必需字段
-  - 特别关注 `signal_context` 中的 `entry_date`, `planned_exit_date`, `observed_last_date`
+- [ ] **FX-02** 为 `hf_cancel_avoid` 蓝图传入 Avoid 专属参数 ⬅ FX-01
+  - `exit_rules`: `{"mode": "fixed", "max_holding_days": 1, "trailing_stop_pct": 0, "take_profit_pct": 0, "stop_loss_pct": 0}`
+  - `position_sizing`: `{"mode": "fixed_pct", "target_pct": 0.0, "max_pct": 0.0}`
+  - `risk_control`: `{"max_daily_trades": 10, "max_concurrent_positions": 0, "cooldown_bars": 5}`
 
-- [ ] **S8-B2** 在 `historical_event_detector.py` 新增 `daily_kline` 事件检测逻辑 ⬅ S8-B1
-  - 突破事件: `change_pct >= 阈值 AND volume_ratio >= 阈值`
-  - 反转事件: `change_pct <= -阈值 AND 满足反转形态`
-  - 阈值从策略的 `compiler_payload.thresholds` 或默认值获取
+- [ ] **FX-03** 为 `book_flicker_avoid` 蓝图传入 Avoid 专属参数 ⬅ FX-01
+  - 同 FX-02 结构
 
-- [ ] **S8-B3** 在 `historical_market_data_service.py` 增加 `volume_ratio` 派生字段计算 ⬅ S8-B2
-  - 定义滚动窗口（如 20 日）
-  - `volume_ratio = 当日成交量 / 过去 N 日平均成交量`
-  - 将 `volume_ratio` 附加到 `HistoricalBar` 的上下文中（或新增字段）
+- [ ] **FX-04** 为 `ofi_rebound_income` 蓝图传入 Income 动态出场参数 ⬅ FX-01
+  - `exit_rules`: `{"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.04, "take_profit_pct": 0.06, "stop_loss_pct": 0.02}`
+  - `position_sizing`: `{"mode": "fixed_pct", "target_pct": 0.15, "max_pct": 0.3}`
+  - `risk_control`: `{"max_daily_trades": 5, "max_concurrent_positions": 3, "cooldown_bars": 3}`
 
-- [ ] **S8-B4** 确保 `signal_context` 正确填充 ⬅ S8-B2
-  - `entry_date`: 事件检测日的下一个交易日
-  - `planned_exit_date`: 基于 `max_holding_days` 计算
-  - `observed_last_date`: 事件检测日
+- [ ] **FX-05** 为 `vpin_momentum_income` 蓝图传入 Income 动态出场参数 ⬅ FX-01
+  - `exit_rules`: `{"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.0, "take_profit_pct": 0.08, "stop_loss_pct": 0.03}`
+  - `position_sizing`: `{"mode": "fixed_pct", "target_pct": 0.15, "max_pct": 0.3}`
 
-### 验证任务
+- [ ] **FX-06** 为 `breakout_follow_income` 蓝图传入 Income 动态出场参数 ⬅ FX-01
+  - `exit_rules`: `{"mode": "dynamic", "max_holding_days": 10, "trailing_stop_pct": 0.05, "take_profit_pct": 0.08, "stop_loss_pct": 0.03}`
+  - `position_sizing`: `{"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15}`
 
-- [ ] **S8-V1** 回测 `breakout_follow_income` 策略 → 正确生成 `daily_kline` 类型候选事件
-- [ ] **S8-V2** 回测 `reversal_rebound_income` → 正确生成反转类型候选
-- [ ] **S8-V3** 候选事件的 `signal_context` 含有效的 `entry_date` / `planned_exit_date`
-- [ ] **S8-V4** 事件候选数量合理（不为 0，也不是每根 K 线都触发）
+- [ ] **FX-07** 为 `reversal_rebound_income` 蓝图传入 Income 动态出场参数 ⬅ FX-01
+  - `exit_rules`: `{"mode": "dynamic", "max_holding_days": 8, "trailing_stop_pct": 0.0, "take_profit_pct": 0.06, "stop_loss_pct": 0.04}`
+  - `position_sizing`: `{"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15}`
 
----
-
-## Sprint 9：AkShare 事件源真实接入
-
-> **目标**: 将 3 个 AkShare 可覆盖的事件源从 Stub 升级为真实实现
-
-### 后端任务
-
-- [ ] **S9-B1** 调研 AkShare 北向资金 API
-  - 确认可用函数：`ak.stock_hsgt_north_net_flow_in_em()` 等
-  - 确认返回 DataFrame 字段和格式
-  - 确认调用限制和频率
-
-- [ ] **S9-B2** 实现 `NorthboundFlowSource.get_historical_data()` ⬅ S9-B1
-  - 调用 AkShare 北向资金函数
-  - DataFrame 字段映射到标准输出
-  - 错误处理：网络异常 → 返回空 DataFrame + 日志
-
-- [ ] **S9-B3** 实现 `NorthboundFlowSource.detect_events()` ⬅ S9-B2
-  - 基于净流入变化异常检测（如 Z-score > 2 或 净流入 > 历史 N 日均值 × 2）
-  - 生成 `DetectedEvent` 列表
-
-- [ ] **S9-B4** 调研 AkShare 龙虎榜 API
-  - 确认可用函数：`ak.stock_lhb_detail_em()` 等
-  - 确认返回字段
-
-- [ ] **S9-B5** 实现 `DragonTigerSource.get_historical_data()` ⬅ S9-B4
-  - 调用 AkShare 龙虎榜函数
-  - 返回结构化的机构买卖数据
-
-- [ ] **S9-B6** 实现 `DragonTigerSource.detect_events()` ⬅ S9-B5
-  - 基于机构净买入金额阈值生成事件
-
-- [ ] **S9-B7** 调研 AkShare 公告/新闻 API
-  - 确认可用函数：`ak.stock_notice_report()` 等
-  - 确认公告类型字段
-
-- [ ] **S9-B8** 实现 `AnnouncementEventSource.get_historical_data()` ⬅ S9-B7
-  - 调用 AkShare 公告函数
-  - 返回公告列表 DataFrame
-
-- [ ] **S9-B9** 实现 `AnnouncementEventSource.detect_events()` ⬅ S9-B8
-  - 基于公告类型（业绩预告/增减持/重大合同等）生成事件
-  - 简单关键词情感判断（正面/负面/中性）
-
-### 验证任务
-
-- [ ] **S9-V1** 北向资金事件源 `test-connection` 正常返回 ok
-- [ ] **S9-V2** 龙虎榜事件源返回真实历史数据（非空 DataFrame）
-- [ ] **S9-V3** 公告事件源返回按类型分类的公告列表
-- [ ] **S9-V4** 3 个事件源在 AkShare 网络异常时 graceful 降级
+- [ ] **FX-08** 为 Sprint 10 新增 7 个策略批量补充参数 ⬅ FX-01
+  - `volume_surge_follow_income`: dynamic, max_holding=5, tp=0.06, sl=0.03, target=0.1, max=0.15
+  - `panic_oversold_income`: dynamic, max_holding=5, tp=0.08, sl=0.04, target=0.1, max=0.2
+  - `stat_arb_lag_income`: dynamic, max_holding=10, tp=0.06, sl=0.03, target=0.1, max=0.15
+  - `northbound_track_income`: dynamic, max_holding=10, tp=0.08, sl=0.04, target=0.1, max=0.2
+  - `announcement_event_income`: dynamic, max_holding=15, tp=0.10, sl=0.05, target=0.1, max=0.15
+  - `dragon_tiger_track_income`: dynamic, max_holding=8, tp=0.08, sl=0.04, target=0.1, max=0.2
+  - `index_rebalance_income`: dynamic, max_holding=20, tp=0.10, sl=0.05, target=0.08, max=0.15
 
 ---
 
-## Sprint 10：策略 #7-#12 种子添加
+## P0-B：Avoid 策略 replay 阻断（Fix-2）
 
-> **目标**: 将剩余 6 个策略种子化，完成 12 策略全集
-
-### 后端任务
-
-- [ ] **S10-B1** 定义策略 #9 `stat_arb_lag_income` 蓝图（仅依赖日K，可独立于 Sprint 9）
-  - code: `stat_arb_lag_income`
-  - event_type_code: `daily_kline`
-  - core_factor: `Z-score`
-  - `compiler_payload` v2: 基于配对价差 Z-score 的均值回归策略
-
-- [ ] **S10-B2** 定义策略 #7 `panic_oversold_income` 蓝图
-  - event_type_code: `daily_kline`（日K 部分）
-  - core_factor: `RSI, NLP`（NLP 部分在 `compiler_payload` 中预留为可选条件）
-
-- [ ] **S10-B3** 定义策略 #10 `northbound_track_income` 蓝图 ⬅ S9-B3
-  - event_type_code: `northbound_flow`
-  - core_factor: `NorthFlow`
-
-- [ ] **S10-B4** 定义策略 #11 `announcement_event_income` 蓝图 ⬅ S9-B9
-  - event_type_code: `announcement_event`
-  - core_factor: `SentScore`
-
-- [ ] **S10-B5** 定义策略 #12 `dragon_tiger_track_income` 蓝图 ⬅ S9-B6
-  - event_type_code: `dragon_tiger`
-  - core_factor: `InstitScore`
-
-- [ ] **S10-B6** 定义策略 #8 `index_rebalance_income` 蓝图 ⬅ S9-B9
-  - event_type_code: `announcement_event`
-  - core_factor: `PE, ROE, PB`
-
-- [ ] **S10-B7** 将 6 个蓝图添加到 `_build_builtin_blueprints()` ⬅ S10-B1 ~ S10-B6
-
-- [ ] **S10-B8** 更新 `_NEW_BUILTIN_CODES` 集合，添加 6 个新 code ⬅ S10-B7
-
-### 前端任务
-
-- [ ] **S10-F1** 确认策略列表正确展示 12 个策略及其因子标签
-- [ ] **S10-F2** 确认策略筛选（Avoid/Income）正确分组
-
-### 验证任务
-
-- [ ] **S10-V1** 系统启动 → 自动种子化 12 个策略
-- [ ] **S10-V2** 每个新策略的 `core_factor`, `compiler_payload` 字段非空
-- [ ] **S10-V3** 所有 12 个 `formula_version` 均为 `"v2"`
-- [ ] **S10-V4** `daily_kline` 类策略 (#5, #6, #7, #9) 可通过 AkShare 回测
+- [ ] **FX-09** 在 `replay_event()` 中使用 `formula_engine.compute_position_size()` 校验 quantity ⬅ FX-02
+  - 在 v2 formula engine 路径入口增加 `compute_position_size()` 调用
+  - 返回值 <= 0 时 → 返回 `skipped_risk_control` 结果
+  - 文件: `app/services/historical_replay_service.py` L832 附近
 
 ---
 
-## Sprint 11：回测质量硬化
+## P0-B 验证
 
-> **目标**: 提升回测引擎的数据质量和结果可信度
-
-### 后端任务
-
-- [ ] **S11-B1** `FormulaEngine.evaluate_entry()` 增加 `risk_control` 校验
-  - 新增参数 `trade_count_today: int = 0`, `active_positions: int = 0`, `bars_since_last_trade: int = 999`
-  - 若 `trade_count_today >= risk_control.max_daily_trades` → 返回 False
-  - 若 `active_positions >= risk_control.max_concurrent_positions` → 返回 False
-  - 若 `bars_since_last_trade < risk_control.cooldown_bars` → 返回 False
-
-- [ ] **S11-B2** `_replay_with_formula_engine()` 传递 risk_control 上下文 ⬅ S11-B1
-  - 跟踪当日交易计数
-  - 传递给 `evaluate_entry()` 作为上下文
-
-- [ ] **S11-B3** 在 `strategy_backtest_service.py` 新增交易滑点模拟
-  - `BacktestRunRequest` 新增 `slippage_bps: float = 2.0` 可选字段
-  - `entry_price = open * (1 + slippage_bps / 10000)`
-  - `exit_price = close * (1 - slippage_bps / 10000)`
-
-- [ ] **S11-B4** 新增回测对比 API ⬅ Sprint 4 完成
-  - `BacktestCompareRequest` Schema: `run_id_a: int, run_id_b: int`
-  - `BacktestCompareResponse` Schema: 两组 KPI + 差异值
-  - `POST /api/backtest/compare` 端点
-
-- [ ] **S11-B5** `BacktestRun` 增加滑点元数据字段
-  - `slippage_bps: Mapped[float | None]` — 回测使用的滑点参数
-
-### 前端任务
-
-- [ ] **S11-F1** 回测参数表单增加"滑点 (bp)" 输入
-- [ ] **S11-F2** 回测历史列表增加"对比"操作按钮
-- [ ] **S11-F3** 回测对比结果并排展示 KPI + 差异高亮
-
-### 验证任务
-
-- [ ] **S11-V1** `risk_control` 约束生效：超过 `max_daily_trades` 后不再入场
-- [ ] **S11-V2** 滑点参数影响实际入场/出场价
-- [ ] **S11-V3** 回测对比 API 正确返回两组结果及差异
+- [ ] **FX-V1** `breakout_follow_income` 的 `compiler_payload.exit_rules.mode` == `"dynamic"` ⬅ FX-06
+- [ ] **FX-V2** `breakout_follow_income` 的 `exit_rules.max_holding_days` == 10 ⬅ FX-06
+- [ ] **FX-V3** `hf_cancel_avoid` 的 `risk_control.max_concurrent_positions` == 0 ⬅ FX-02
+- [ ] **FX-V4** 回测 `breakout_follow_income` → 出现 take_profit/stop_loss 类型出场 ⬅ FX-06, FX-09
+- [ ] **FX-V5** 系统启动 → 自动种子化 13 个策略 ⬅ FX-08
+- [ ] **FX-V6** Avoid 策略通过 replay → 0 笔交易（如 event_type 被支持） ⬅ FX-09
 
 ---
 
-## Sprint 12：端到端集成验证
+## P1：非 daily_kline 回测桥接层（Fix-3 方案 B）
 
-> **目标**: 全系统端到端烟雾测试 + 操作文档
+> **目标**: 使 northbound/announcement/dragon_tiger 策略可进行历史回测
 
-### 验证任务
+### 类型系统扩展
 
-- [ ] **S12-V1** 启动系统 → 12 个策略自动种子化
-- [ ] **S12-V2** 策略管理 → 创建/编辑/删除用户自建策略
-- [ ] **S12-V3** 回测（v2 公式） → `breakout_follow_income` 30 天回测正常
-- [ ] **S12-V4** 回测（legacy） → 旧 payload 固定 5 日逻辑一致
-- [ ] **S12-V5** AkShare 数据 → `MARKET_DATA_SOURCE=akshare` 拉取成功
-- [ ] **S12-V6** AkShare 缓存 → 数据写入 `daily_kline` 表
-- [ ] **S12-V7** 偏差分析 → 散点图 + 归因（含滑点/换手率）
-- [ ] **S12-V8** 优化建议 → 低胜率策略显示禁用建议
-- [ ] **S12-V9** 模拟交易 → 手动模式触发 + 持仓面板更新
-- [ ] **S12-V10** 事件源面板 → 北向/龙虎/公告源状态正确
-- [ ] **S12-V11** 全页面导航 → 无 JS 报错、无死链
+- [ ] **FX-10** 扩展 `HistoricalEventType` 联合类型
+  - 新增: `"northbound_flow"`, `"announcement_event"`, `"dragon_tiger"`
+  - 文件: `app/schemas/historical_eval.py` L13
 
-### 文档任务
+- [ ] **FX-11** 扩展 `HistoricalEventSubtype` 联合类型 ⬅ FX-10
+  - 新增: `"northbound_surge"`, `"northbound_reversal"`, `"announcement_positive"`, `"index_rebalance"`, `"institution_net_buy"`
+  - 文件: `app/schemas/historical_eval.py` L14-20
 
-- [ ] **S12-D1** 创建 `docs/operational_guide.md` — 部署配置项说明
-- [ ] **S12-D2** 创建 AkShare 数据源使用指南（限流说明、常见问题）
-- [ ] **S12-D3** 创建策略创建最佳实践文档（v2 payload 模板）
+### 桥接层实现
+
+- [ ] **FX-12** 创建 `event_backtest_bridge.py` ⬅ FX-10, FX-11
+  - **[NEW FILE]**: `app/services/event_backtest_bridge.py`
+  - 核心函数: `convert_detected_event_to_candidate(DetectedEvent, bars_map) → HistoricalEventCandidate`
+  - 辅助函数: `_infer_subtype()`, `_extract_top_features()`, `_next_trading_date()`
+
+### 策略适配器扩展
+
+- [ ] **FX-13** 扩展 `build_strategy_plan()` 支持新事件子类型 ⬅ FX-11
+  - 补充 `_STRATEGY_TEMPLATE_BY_EVENT_SUBTYPE` 和 `_STRATEGY_NAME_BY_EVENT_SUBTYPE` 映射
+  - 为每个新 subtype 生成对应的 rationale 文本
+  - 文件: `app/services/historical_strategy_adapter.py`
+
+### 回测服务路由
+
+- [ ] **FX-14** 重构 `StrategyBacktestService.run()` 事件类型路由 ⬅ FX-12, FX-13
+  - 移除 `event_type_code != "daily_kline"` 硬编码拒绝
+  - 新增 `_BACKTESTABLE_EVENT_TYPES` 和 `_NON_BACKTESTABLE_TYPES` 常量
+  - 分支路由: daily_kline → 现有 detect_events，others → `_detect_event_source_candidates()`
+  - 新增辅助函数 `_detect_event_source_candidates()`
+  - 文件: `app/services/strategy_backtest_service.py`
+
+### 事件源适配器
+
+- [ ] **FX-15** 在 `event_source_adapters.py` 新增 `get_event_source_by_type()` 查找函数 ⬅ FX-14
+  - 根据 event_type_code 返回对应的 EventSource 实例
+  - 注册: `northbound_flow`, `announcement_event`, `dragon_tiger`
+  - 文件: `app/services/event_source_adapters.py`
+
+### 策略蓝图补充
+
+- [ ] **FX-16** 为 4 个非 daily_kline 策略补充 `event_binding` ⬅ FX-01
+  - `northbound_track_income`: `{"event_type": "northbound_flow", "event_subtype": "northbound_surge"}`
+  - `announcement_event_income`: `{"event_type": "announcement_event", "event_subtype": "announcement_positive"}`
+  - `dragon_tiger_track_income`: `{"event_type": "dragon_tiger", "event_subtype": "institution_net_buy"}`
+  - `index_rebalance_income`: `{"event_type": "announcement_event", "event_subtype": "index_rebalance"}`
+  - 文件: `app/services/strategy_seed_service.py`
+
+### P1 验证
+
+- [ ] **FX-V7** 回测 `northbound_track_income` → 正常返回结果（200 + trades） ⬅ FX-14
+- [ ] **FX-V8** 回测盘口微观策略 → 400 + 明确错误提示 ⬅ FX-14
+
+---
+
+## P2：数据质量与对齐修复
+
+- [ ] **FX-17** 公告 API 逐日查询增加 `time.sleep(0.3)` rate limit
+  - 文件: `app/services/akshare_market_data_provider.py` L442-481
+
+- [ ] **FX-18** 确认 entry_conditions 字段语义一致性
+  - `breakout_pct >= 0.03`（比率）与检测器 `feature_context.breakout_pct`（比率）对齐 ✅
+  - 更新 task.md S7-B5 描述为 `breakout_pct >= 0.03`
+
+---
+
+## P3：文档和代码质量
+
+- [ ] **FX-19** 更新 `event_source_adapters.py` 文件头 docstring — 移除 "Stub"
+- [ ] **FX-20** 全部文档中 "12 个策略" → "13 个策略"
+- [ ] **FX-21** `operational_guide.md` 补全 MyQuant 桥接 + 回测参数调优章节
 
 ---
 
 ## 任务统计
 
-| Sprint | 后端 | 前端 | 验证 | 文档 | 总计 |
-|--------|------|------|------|------|------|
-| Sprint 7 | 8 | 0 | 5 | 0 | **13** |
-| Sprint 8 | 4 | 0 | 4 | 0 | **8** |
-| Sprint 9 | 9 | 0 | 4 | 0 | **13** |
-| Sprint 10 | 8 | 2 | 4 | 0 | **14** |
-| Sprint 11 | 5 | 3 | 3 | 0 | **11** |
-| Sprint 12 | 0 | 0 | 11 | 3 | **14** |
-| **总计** | **34** | **5** | **31** | **3** | **73** |
+| 优先级 | 后端 | 验证 | 文档 | 总计 |
+|--------|------|------|------|------|
+| P0-A（参数覆盖）| 8 | 0 | 0 | **8** |
+| P0-B（Avoid阻断）| 1 | 6 | 0 | **7** |
+| P1（桥接层）| 7 | 2 | 0 | **9** |
+| P2（数据质量）| 2 | 0 | 0 | **2** |
+| P3（文档）| 0 | 0 | 3 | **3** |
+| **总计** | **18** | **8** | **3** | **29** |
+
+---
+
+## 依赖关系图
+
+```
+FX-01（重构 payload builder）
+  ├── FX-02（hf_cancel_avoid） ── FX-09（replay 阻断）
+  ├── FX-03（book_flicker_avoid）
+  ├── FX-04（ofi_rebound）
+  ├── FX-05（vpin_momentum）
+  ├── FX-06（breakout_follow）
+  ├── FX-07（reversal_rebound）
+  ├── FX-08（Sprint 10 x7）
+  └── FX-16（event_binding x4）
+
+FX-10（扩展 EventType） ── FX-11（扩展 Subtype）
+  ├── FX-12（桥接层新文件）
+  └── FX-13（strategy adapter）
+       └── FX-14（backtest 路由）
+            └── FX-15（adapter 查找）
+
+FX-17, FX-18（独立）
+FX-19 ~ FX-21（独立文档）
+```
+
+**关键路径 A**: FX-01 → FX-02~08 → FX-09 → FX-V1~V6  
+**关键路径 B**: FX-10 → FX-11 → FX-12 → FX-13 → FX-14 → FX-15 → FX-V7~V8

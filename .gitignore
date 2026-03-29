@@ -31,3 +31,6 @@ dist/
 *.egg-info/
 data/
 .junie/
+.air/
+.jbeval/
+.idea/

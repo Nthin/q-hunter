@@ -482,10 +482,16 @@ class OrchestrationService:
                 StrategyVersion.is_active.is_(True),
                 StrategySpec.event_type_code == event_type_code,
             )
-            .order_by(StrategySpec.id.asc(), StrategyVersion.version_no.desc())
+            .order_by(
+                StrategySpec.category.asc(),
+                StrategySpec.strategy_priority.desc(),
+                StrategyVersion.version_no.desc(),
+                StrategySpec.id.asc(),
+            )
         ).all()
 
-        compiled = []
+        compiled_avoids = []
+        compiled_income = None
         for spec, version in rows:
             if spec.event_type_code != event_type_code:
                 continue
@@ -493,16 +499,23 @@ class OrchestrationService:
                 continue
             compile_inputs = self._registry_service.get_compile_inputs(version_id=version.id)
             parameter_set, data_requirements, extension_bindings = compile_inputs
-            compiled.append(
-                self._compiler_service.compile_strategy(
-                    spec=spec,
-                    version=version,
-                    parameter_set=parameter_set,
-                    data_requirements=data_requirements,
-                    extension_bindings=extension_bindings,
-                )
+            compiled_strategy = self._compiler_service.compile_strategy(
+                spec=spec,
+                version=version,
+                parameter_set=parameter_set,
+                data_requirements=data_requirements,
+                extension_bindings=extension_bindings,
             )
-        return compiled
+            if spec.category == "avoid":
+                compiled_avoids.append(compiled_strategy)
+                continue
+            if compiled_income is None:
+                compiled_income = compiled_strategy
+
+        result = list(compiled_avoids)
+        if compiled_income is not None:
+            result.append(compiled_income)
+        return result
 
 
 def _resolve_runtime_context_from_run(run: OrchestrationRun) -> RuntimeContext:

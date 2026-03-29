@@ -233,9 +233,23 @@ class FormulaEngine:
 
         return False
 
-    def evaluate_entry(self, bar: Any, context: dict[str, Any] | None = None) -> bool:
+    def evaluate_entry(
+        self,
+        bar: Any,
+        context: dict[str, Any] | None = None,
+        trade_count_today: int = 0,
+        active_positions: int = 0,
+        bars_since_last_trade: int = 999,
+    ) -> bool:
         if self.legacy_mode:
             return True
+
+        if trade_count_today >= self.risk_control.max_daily_trades:
+            return False
+        if active_positions >= self.risk_control.max_concurrent_positions:
+            return False
+        if bars_since_last_trade < self.risk_control.cooldown_bars:
+            return False
 
         ctx = context or {}
         conditions = self.entry_rules.conditions

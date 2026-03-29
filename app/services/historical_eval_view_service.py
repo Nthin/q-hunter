@@ -1,7 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from typing import Any, Sequence, cast
+
+from sqlalchemy import select
+
+from app.db.base import SessionLocal
+from app.db.models import StrategySpec, StrategyVersion
 
 from app.schemas.historical_eval import (
     HistoricalDashboardSummaryResponse,
@@ -11,6 +17,7 @@ from app.schemas.historical_eval import (
     HistoricalEventListResponse,
     HistoricalEventQueryParams,
     HistoricalBoard,
+    HistoricalEventSubtype,
     HistoricalEventType,
     HistoricalStrategyPlan,
     HistoricalSummaryQueryParams,
@@ -18,6 +25,7 @@ from app.schemas.historical_eval import (
 )
 from app.services.historical_event_detector import (
     HistoricalEventCandidate,
+    ParsedEventKey,
     detect_events,
     build_source_fingerprint,
     parse_event_key,
@@ -33,6 +41,24 @@ from app.services.historical_market_data_service import (
 )
 from app.services.historical_replay_service import HistoricalReplayResult, replay_event
 from app.services.historical_strategy_adapter import build_strategy_plan
+from app.services.strategy_formula_engine import FormulaEngine
+
+
+_BUILTIN_STRATEGY_KEY_BY_SUBTYPE = {
+    "breakout": "breakout_follow_income",
+    "reversal": "reversal_rebound_income",
+    "volume_surge": "volume_surge_follow_income",
+    "panic_oversold": "panic_oversold_income",
+    "stat_arb_lag": "stat_arb_lag_income",
+}
+
+_LEGACY_EVENT_TYPE_TO_SUBTYPE = {
+    "daily_breakout": "breakout",
+    "daily_reversal": "reversal",
+    "daily_volume_surge": "volume_surge",
+}
+
+_CACHED_FORMULA_ENGINE = tuple[FormulaEngine, str]
 
 
 class HistoricalEvalNotFoundError(RuntimeError):
@@ -73,12 +99,14 @@ class HistoricalEvalViewService:
         scope = self._build_summary_scope(params)
         bars_by_symbol = load_bars_by_symbol_for_scope(scope)
         candidates = self._sort_candidates(detect_events(scope, bars_by_symbol))
+        formula_engine_cache: dict[str, _CACHED_FORMULA_ENGINE] = {}
 
         completed_results: list[HistoricalReplayResult] = []
         for candidate in candidates:
             _, replay_result = self._evaluate_candidate(
                 candidate,
                 cast(dict[str, Sequence[HistoricalBar]], bars_by_symbol),
+                formula_engine_cache=formula_engine_cache,
             )
             if replay_result.trade_status == "completed":
                 completed_results.append(replay_result)
@@ -103,6 +131,7 @@ class HistoricalEvalViewService:
             as_of_date=scope.as_of_date,
             symbols=scope.symbols or [],
             event_type=cast(HistoricalEventType | None, scope.event_type),
+            event_subtype=cast(HistoricalEventSubtype | None, scope.event_subtype),
             board=cast(HistoricalBoard | None, scope.board),
         )
 
@@ -127,6 +156,7 @@ class HistoricalEvalViewService:
             as_of_date=params.as_of_date,
             symbols=params.symbols,
             event_type=params.event_type,
+            event_subtype=params.event_subtype,
             board=params.board,
             limit=params.limit,
             offset=params.offset,
@@ -139,6 +169,7 @@ class HistoricalEvalViewService:
             as_of_date=params.as_of_date,
             symbols=params.symbols,
             event_type=params.event_type,
+            event_subtype=params.event_subtype,
             board=params.board,
             limit=1,
             offset=0,
@@ -162,16 +193,19 @@ class HistoricalEvalViewService:
             scope = self._build_scope_from_event_key(
                 parsed.symbol,
                 parsed.event_type,
+                parsed.event_subtype,
                 parsed.trade_date,
                 parsed.as_of_date,
             )
 
             candidates = self._sort_candidates(detect_events(scope, {parsed.symbol: symbol_bars}))
-            exact_candidate = self._find_candidate_for_event_key(candidates, event_key)
+            exact_candidate = self._find_candidate_for_event_key(candidates, event_key, parsed)
             if exact_candidate is not None:
+                formula_engine_cache: dict[str, _CACHED_FORMULA_ENGINE] = {}
                 strategy_plan, replay_result = self._evaluate_candidate(
                     exact_candidate,
                     cast(dict[str, Sequence[HistoricalBar]], {parsed.symbol: symbol_bars}),
+                    formula_engine_cache=formula_engine_cache,
                 )
                 return _EvaluatedCandidate(
                     candidate=exact_candidate,
@@ -189,6 +223,7 @@ class HistoricalEvalViewService:
             for candidate in candidates
             if candidate.symbol == parsed.symbol
             and candidate.event_type == parsed.event_type
+            and candidate.event_subtype == parsed.event_subtype
             and candidate.trade_date == parsed.trade_date
         ]
         if same_core_candidates:
@@ -202,6 +237,7 @@ class HistoricalEvalViewService:
         self,
         symbol: str,
         event_type: HistoricalEventType,
+        event_subtype: HistoricalEventSubtype,
         trade_date: str,
         as_of_date: str,
     ) -> HistoricalQueryScope:
@@ -211,18 +247,145 @@ class HistoricalEvalViewService:
             as_of_date=as_of_date,
             symbols=symbol,
             event_type=event_type,
+            event_subtype=event_subtype,
             board=None,
             limit=1,
             offset=0,
         )
 
     @staticmethod
+    def _resolve_builtin_strategy_key(event_subtype: str) -> str:
+        strategy_key = _BUILTIN_STRATEGY_KEY_BY_SUBTYPE.get(event_subtype)
+        if strategy_key is None:
+            raise HistoricalEvalValidationError(f"invalid event_subtype: {event_subtype!r}")
+        return strategy_key
+
+    @staticmethod
+    def _parse_compiler_payload(raw_payload: Any, *, strategy_key: str) -> dict[str, Any]:
+        if isinstance(raw_payload, dict):
+            return raw_payload
+
+        if isinstance(raw_payload, str):
+            try:
+                parsed = json.loads(raw_payload)
+            except (json.JSONDecodeError, TypeError) as exc:
+                raise HistoricalEvalConfigError(
+                    f"historical_eval strategy {strategy_key} has invalid compiler_payload json"
+                ) from exc
+            if isinstance(parsed, dict):
+                return parsed
+
+        raise HistoricalEvalConfigError(
+            f"historical_eval strategy {strategy_key} missing valid compiler_payload"
+        )
+
+    @staticmethod
+    def _resolve_binding_subtype(compiler_payload: dict[str, Any], *, strategy_key: str) -> str:
+        event_binding = compiler_payload.get("event_binding")
+        if not isinstance(event_binding, dict):
+            raise HistoricalEvalConfigError(
+                f"historical_eval strategy {strategy_key} missing valid compiler_payload.event_binding"
+            )
+
+        binding_event_type = event_binding.get("event_type")
+        binding_event_subtype = event_binding.get("event_subtype")
+
+        if binding_event_subtype is not None:
+            if not isinstance(binding_event_type, str) or binding_event_type != "daily_kline":
+                raise HistoricalEvalConfigError(
+                    f"historical_eval strategy {strategy_key} has invalid canonical event_binding.event_type"
+                )
+            if not isinstance(binding_event_subtype, str) or binding_event_subtype not in _BUILTIN_STRATEGY_KEY_BY_SUBTYPE:
+                raise HistoricalEvalConfigError(
+                    f"historical_eval strategy {strategy_key} has invalid canonical event_binding.event_subtype"
+                )
+            return binding_event_subtype
+
+        if isinstance(binding_event_type, str):
+            legacy_subtype = _LEGACY_EVENT_TYPE_TO_SUBTYPE.get(binding_event_type)
+            if legacy_subtype is not None:
+                return legacy_subtype
+
+        raise HistoricalEvalConfigError(
+            f"historical_eval strategy {strategy_key} has invalid compiler_payload.event_binding"
+        )
+
+    @staticmethod
+    def _load_formula_engine_for_candidate(
+        candidate: HistoricalEventCandidate,
+        *,
+        formula_engine_cache: dict[str, _CACHED_FORMULA_ENGINE] | None = None,
+    ) -> FormulaEngine:
+        strategy_key = HistoricalEvalViewService._resolve_builtin_strategy_key(candidate.event_subtype)
+        if formula_engine_cache is not None:
+            cached = formula_engine_cache.get(strategy_key)
+            if cached is not None:
+                cached_formula_engine, cached_binding_subtype = cached
+                if cached_binding_subtype != candidate.event_subtype:
+                    raise HistoricalEvalConfigError(
+                        "historical_eval cached strategy version event_binding subtype mismatch "
+                        f"for strategy {strategy_key}: expected {candidate.event_subtype}, got {cached_binding_subtype}"
+                    )
+                return cached_formula_engine
+
+        with SessionLocal() as session:
+            spec = session.execute(select(StrategySpec).where(StrategySpec.code == strategy_key)).scalar_one_or_none()
+            if spec is None:
+                raise HistoricalEvalConfigError(
+                    f"historical_eval strategy spec not found for subtype {candidate.event_subtype!r}"
+                )
+
+            active_version = session.execute(
+                select(StrategyVersion)
+                .where(
+                    StrategyVersion.spec_id == spec.id,
+                    StrategyVersion.is_active == True,  # noqa: E712
+                )
+                .order_by(StrategyVersion.version_no.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if active_version is None:
+                raise HistoricalEvalConfigError(
+                    f"historical_eval active strategy version not found for strategy {strategy_key}"
+                )
+
+            compiler_payload = HistoricalEvalViewService._parse_compiler_payload(
+                active_version.compiler_payload,
+                strategy_key=strategy_key,
+            )
+            binding_subtype = HistoricalEvalViewService._resolve_binding_subtype(
+                compiler_payload,
+                strategy_key=strategy_key,
+            )
+            if binding_subtype != candidate.event_subtype:
+                raise HistoricalEvalConfigError(
+                    "historical_eval active strategy version event_binding subtype mismatch "
+                    f"for strategy {strategy_key}: expected {candidate.event_subtype}, got {binding_subtype}"
+                )
+
+        formula_engine = FormulaEngine(compiler_payload)
+        if formula_engine_cache is not None:
+            formula_engine_cache[strategy_key] = (formula_engine, binding_subtype)
+        return formula_engine
+
+    @staticmethod
     def _evaluate_candidate(
         candidate: HistoricalEventCandidate,
         bars_by_symbol: dict[str, Sequence[HistoricalBar]],
+        *,
+        formula_engine_cache: dict[str, _CACHED_FORMULA_ENGINE] | None = None,
     ) -> tuple[HistoricalStrategyPlan, HistoricalReplayResult]:
-        strategy_plan = build_strategy_plan(candidate)
-        replay_result = replay_event(candidate, bars_by_symbol.get(candidate.symbol, []), strategy_plan)
+        formula_engine = HistoricalEvalViewService._load_formula_engine_for_candidate(
+            candidate,
+            formula_engine_cache=formula_engine_cache,
+        )
+        strategy_plan = build_strategy_plan(candidate, formula_engine=formula_engine)
+        replay_result = replay_event(
+            candidate,
+            bars_by_symbol.get(candidate.symbol, []),
+            strategy_plan,
+            formula_engine=formula_engine,
+        )
         return strategy_plan, replay_result
 
     @staticmethod
@@ -231,6 +394,7 @@ class HistoricalEvalViewService:
             "event_key": candidate.event_key,
             "symbol": candidate.symbol,
             "event_type": candidate.event_type,
+            "event_subtype": candidate.event_subtype,
             "sector": None,
             "start_ts": candidate.start_ts,
             "end_ts": candidate.end_ts,
@@ -260,9 +424,31 @@ class HistoricalEvalViewService:
     def _find_candidate_for_event_key(
         candidates: Sequence[HistoricalEventCandidate],
         event_key: str,
+        parsed_event_key: ParsedEventKey | None = None,
     ) -> HistoricalEventCandidate | None:
         for candidate in candidates:
             if candidate.event_key == event_key:
+                return candidate
+
+        if parsed_event_key is None:
+            return None
+
+        for candidate in candidates:
+            try:
+                candidate_key = parse_event_key(candidate.event_key)
+            except HistoricalEvalValidationError:
+                continue
+            if (
+                candidate_key.symbol == parsed_event_key.symbol
+                and candidate_key.event_type == parsed_event_key.event_type
+                and candidate_key.event_subtype == parsed_event_key.event_subtype
+                and candidate_key.trade_date == parsed_event_key.trade_date
+                and candidate_key.detector_version == parsed_event_key.detector_version
+                and candidate_key.parameter_hash == parsed_event_key.parameter_hash
+                and candidate_key.replay_version == parsed_event_key.replay_version
+                and candidate_key.as_of_date == parsed_event_key.as_of_date
+                and candidate_key.source_fingerprint == parsed_event_key.source_fingerprint
+            ):
                 return candidate
         return None
 

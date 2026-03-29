@@ -16,6 +16,7 @@
     startDate: document.getElementById("bt-start-date"),
     endDate: document.getElementById("bt-end-date"),
     symbolsInput: document.getElementById("bt-symbols-input"),
+    slippageInput: document.getElementById("bt-slippage-input"),
     runBtn: document.getElementById("bt-run-btn"),
     // Result area
     resultSection: document.getElementById("bt-result-section"),
@@ -32,7 +33,7 @@
   };
 
   let curveChart = null;
-  let lastResults = []; // for comparison (S4-F3)
+  let compareBaseRunId = null;
 
   /* ── Helpers ── */
   function esc(v) { return typeof escapeHtml === "function" ? escapeHtml(v) : String(v ?? ""); }
@@ -122,6 +123,20 @@
     if (symbolsRaw) {
       payload.symbols = symbolsRaw.split(",").map((s) => s.trim()).filter(Boolean);
     }
+    let slippage = 2.0;
+    if (dom.slippageInput) {
+      const val = dom.slippageInput.value.trim();
+      if (val === "") {
+        dom.slippageInput.value = "2.0";
+      } else {
+        slippage = parseFloat(val);
+        if (isNaN(slippage) || slippage < 0) {
+          if (window._toast) window._toast.warning("滑点必须是大于等于0的数字");
+          return;
+        }
+      }
+    }
+    payload.slippage_bps = slippage;
 
     showLoading(true);
     try {
@@ -131,9 +146,6 @@
       });
       showLoading(false);
       renderResult(result, versionId);
-      lastResults.push(result);
-      if (lastResults.length > 2) lastResults.shift();
-      if (lastResults.length >= 2) renderComparison();
       renderBacktestJumpLink(result.strategy_key);
       if (window._toast) window._toast.success(`回测完成 — ${result.completed_trades} 笔交易`);
     } catch (err) {
@@ -175,6 +187,7 @@
         { label: "总事件数", value: result.total_events },
         { label: "成交交易", value: `${result.winning_trades}/${result.completed_trades}` },
         { label: "平均收益率", value: fmtBps(result.avg_net_return_bps) },
+        { label: "滑点", value: fmtBps(result.slippage_bps) },
         { label: "评估标的", value: result.symbols_evaluated?.length || 0 },
       ];
       dom.kpiGrid.innerHTML = kpis.map((k) =>
@@ -249,11 +262,13 @@
       const res = await requestJson("/api/backtest/history?limit=10");
       const items = res.items || [];
       if (!items.length) {
-        dom.historyBody.innerHTML = `<tr><td colspan="7" class="empty-row">暂无回测历史</td></tr>`;
+        dom.historyBody.innerHTML = `<tr><td colspan="8" class="empty-row">暂无回测历史</td></tr>`;
         return;
       }
       dom.historyBody.innerHTML = items.map((h) => {
         const pnlTone = h.total_net_pnl > 0 ? "positive" : h.total_net_pnl < 0 ? "negative" : "neutral";
+        const runId = String(h.id);
+        const btnText = compareBaseRunId === runId ? "取消基准" : (compareBaseRunId ? "与此对比" : "设为对比");
         return `<tr>
           <td>${esc(h.strategy_name)}</td>
           <td>${esc(h.start_date)} → ${esc(h.end_date)}</td>
@@ -262,10 +277,16 @@
           <td>${fmtPercent(h.win_rate)}</td>
           <td><span data-tone="${pnlTone}">${fmtCurrency(h.total_net_pnl)}</span></td>
           <td>${esc(fmtDt(h.run_at))}</td>
+          <td>
+            <button type="button" class="secondary-button bt-compare-btn" data-run-id="${esc(runId)}">
+              ${btnText}
+            </button>
+          </td>
         </tr>`;
       }).join("");
+      renderHistoryButtons();
     } catch {
-      dom.historyBody.innerHTML = `<tr><td colspan="7" class="empty-row">加载失败</td></tr>`;
+      dom.historyBody.innerHTML = `<tr><td colspan="8" class="empty-row">加载失败</td></tr>`;
     }
   }
 
@@ -285,30 +306,102 @@
     dom.resultContent.appendChild(link);
   }
 
-  /* ── Comparison (S4-F3) ── */
-  function renderComparison() {
-    const existing = dom.resultContent?.querySelector(".backtest-compare-section");
-    if (existing) existing.remove();
-    if (lastResults.length < 2 || !dom.resultContent) return;
-    const a = lastResults[0];
-    const b = lastResults[1];
+  /* ── Comparison (S11-F2, S11-F3) ── */
+  function renderHistoryButtons() {
+    if (!dom.historyBody) return;
+    const btns = dom.historyBody.querySelectorAll(".bt-compare-btn");
+    btns.forEach((btn) => {
+      const runId = btn.dataset.runId;
+      if (compareBaseRunId === runId) {
+        btn.textContent = "取消基准";
+      } else if (compareBaseRunId) {
+        btn.textContent = "与此对比";
+      } else {
+        btn.textContent = "设为对比";
+      }
+    });
+  }
+
+  async function doCompare(runIdA, runIdB) {
+    showLoading(true);
+    try {
+      const res = await requestJson("/api/backtest/compare", {
+        method: "POST",
+        body: JSON.stringify({ run_id_a: runIdA, run_id_b: runIdB })
+      });
+      showLoading(false);
+      renderCompareResult(res);
+      if (dom.resultSection) dom.resultSection.style.display = "";
+      if (dom.resultContent) dom.resultContent.style.display = "";
+    } catch (err) {
+      showLoading(false);
+      if (window._toast) window._toast.error("对比请求失败：" + (err.message || err));
+    }
+  }
+
+  function renderCompareResult(res) {
+    let container = dom.resultContent?.querySelector(".backtest-compare-section");
+    if (!container) {
+      container = document.createElement("section");
+      container.className = "panel backtest-compare-section";
+      container.style.marginBottom = "20px";
+      if (dom.resultContent) dom.resultContent.insertBefore(container, dom.resultContent.firstChild);
+    }
+    const { run_a, run_b, diff } = res;
+
+    function fmtDiff(val, isBps = false, isPercent = false, isCurrency = false, isInt = false) {
+      if (val == null) return { text: "-", tone: "neutral" };
+      let tone = val > 0 ? "positive" : val < 0 ? "negative" : "neutral";
+      let text = val > 0 ? "+" : "";
+      if (isBps) text += fmtBps(val);
+      else if (isPercent) text += fmtPercent(val);
+      else if (isCurrency) text += fmtCurrency(val);
+      else if (isInt) text += val;
+      else text += fmtNum(val, 2);
+      return { text, tone };
+    }
+
     const rows = [
-      ["总净收益", fmtCurrency(a.total_net_pnl), fmtCurrency(b.total_net_pnl)],
-      ["胜率", fmtPercent(a.win_rate), fmtPercent(b.win_rate)],
-      ["最大回撤", fmtBps(a.max_drawdown_bps), fmtBps(b.max_drawdown_bps)],
-      ["夏普比率", fmtNum(a.sharpe_ratio), fmtNum(b.sharpe_ratio)],
-      ["成交交易", `${a.completed_trades}`, `${b.completed_trades}`],
+      { label: "总净收益", a: fmtCurrency(run_a.total_net_pnl), b: fmtCurrency(run_b.total_net_pnl), d: fmtDiff(diff.total_net_pnl, false, false, true, false) },
+      { label: "胜率", a: fmtPercent(run_a.win_rate), b: fmtPercent(run_b.win_rate), d: fmtDiff(diff.win_rate, false, true, false, false) },
+      { label: "最大回撤", a: fmtBps(run_a.max_drawdown_bps), b: fmtBps(run_b.max_drawdown_bps), d: fmtDiff(diff.max_drawdown_bps, true, false, false, false) },
+      { label: "夏普比率", a: fmtNum(run_a.sharpe_ratio), b: fmtNum(run_b.sharpe_ratio), d: fmtDiff(diff.sharpe_ratio) },
+      { label: "成交交易数", a: run_a.completed_trades, b: run_b.completed_trades, d: fmtDiff(diff.completed_trades, false, false, false, true) },
+      { label: "平均收益率", a: fmtBps(run_a.avg_net_return_bps), b: fmtBps(run_b.avg_net_return_bps), d: fmtDiff(diff.avg_net_return_bps, true, false, false, false) },
+      { label: "滑点", a: fmtBps(run_a.slippage_bps), b: fmtBps(run_b.slippage_bps), d: fmtDiff(diff.slippage_bps, true, false, false, false) }
     ];
-    const section = document.createElement("section");
-    section.className = "panel backtest-compare-section";
-    section.innerHTML = `
-      <div class="detail-section-header"><div><p class="section-kicker">回测对比</p><h4>最近两次回测结果对比</h4></div></div>
-      <div class="table-wrap"><table class="events-table"><thead><tr>
-        <th>指标</th><th>${esc(a.strategy_name)}<br><small>${a.start_date}→${a.end_date}</small></th><th>${esc(b.strategy_name)}<br><small>${b.start_date}→${b.end_date}</small></th>
-      </tr></thead><tbody>
-        ${rows.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td></tr>`).join("")}
-      </tbody></table></div>`;
-    dom.resultContent.appendChild(section);
+
+    container.innerHTML = `
+      <div class="detail-section-header">
+        <div>
+          <p class="section-kicker">回测对比</p>
+          <h4>正式比对结果</h4>
+        </div>
+        <button type="button" class="secondary-button" onclick="this.closest('.backtest-compare-section').remove()">关闭对比</button>
+      </div>
+      <div class="table-wrap">
+        <table class="events-table">
+          <thead>
+            <tr>
+              <th>指标</th>
+              <th>基准 (A)<br><small>${esc(run_a.strategy_name)} | ${esc(run_a.start_date)}→${esc(run_a.end_date)}</small></th>
+              <th>对比 (B)<br><small>${esc(run_b.strategy_name)} | ${esc(run_b.start_date)}→${esc(run_b.end_date)}</small></th>
+              <th>差异 (B - A)</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(r => `
+              <tr>
+                <td>${r.label}</td>
+                <td>${r.a}</td>
+                <td>${r.b}</td>
+                <td><span data-tone="${r.d.tone}">${r.d.text}</span></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
   }
 
   /* ── Event binding ── */
@@ -328,6 +421,24 @@
     if (dom.strategySelect) {
       dom.strategySelect.addEventListener("change", () => {
         loadVersionOptions(dom.strategySelect.value);
+      });
+    }
+    if (dom.historyBody) {
+      dom.historyBody.addEventListener("click", async (e) => {
+        const btn = e.target.closest(".bt-compare-btn");
+        if (!btn) return;
+        const runId = btn.dataset.runId;
+        if (compareBaseRunId === runId) {
+          compareBaseRunId = null;
+          renderHistoryButtons();
+          return;
+        }
+        if (!compareBaseRunId) {
+          compareBaseRunId = runId;
+          renderHistoryButtons();
+          return;
+        }
+        await doCompare(compareBaseRunId, runId);
       });
     }
   }

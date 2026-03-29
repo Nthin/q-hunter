@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import logging
-from datetime import date
+import importlib
+import math
+from datetime import date, datetime, timedelta
+from typing import Any
 
 from app.core.config import settings
 from app.services.historical_market_data_service import HistoricalBar
@@ -11,12 +14,18 @@ logger = logging.getLogger(__name__)
 
 def _ensure_akshare():
     try:
-        import akshare  # noqa: F811
-        return akshare
+        return importlib.import_module("akshare")
     except ImportError as exc:
         raise RuntimeError(
             "akshare is not installed. Run: pip install akshare"
         ) from exc
+
+
+def _get_pandas_module():
+    try:
+        return importlib.import_module("pandas")
+    except ImportError:
+        return None
 
 
 def _strip_symbol_prefix(symbol: str) -> str:
@@ -167,9 +176,319 @@ def _safe_float(val) -> float | None:
     if val is None:
         return None
     try:
-        return float(val)
+        parsed = float(val)
+        if math.isnan(parsed) or math.isinf(parsed):
+            return None
+        return parsed
     except (TypeError, ValueError):
         return None
+
+
+def _safe_text(val: Any) -> str:
+    if val is None:
+        return ""
+    text = str(val).strip()
+    if not text or text.lower() in {"nan", "none", "null"}:
+        return ""
+    return text
+
+
+def _pick_first_present(*values: Any) -> Any:
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            continue
+        if isinstance(value, str) and not _safe_text(value):
+            continue
+        return value
+    return None
+
+
+def _normalize_date_key(value: Any) -> str:
+    if value is None:
+        return ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if " " in s:
+        s = s.split(" ", 1)[0]
+    if len(s) >= 10 and "-" in s:
+        return s[:10].replace("-", "")
+    s = s.replace("/", "").replace("-", "")
+    return s[:8]
+
+
+def _to_iso_date(value: Any) -> str:
+    key = _normalize_date_key(value)
+    if len(key) == 8 and key.isdigit():
+        return f"{key[:4]}-{key[4:6]}-{key[6:8]}"
+    return str(value)[:10] if value is not None else ""
+
+
+def _empty_tabular(columns: list[str]) -> Any:
+    pd_module = _get_pandas_module()
+    if pd_module is not None:
+        return pd_module.DataFrame(columns=columns)
+    return []
+
+
+def _records_to_tabular(records: list[dict[str, Any]], columns: list[str]) -> Any:
+    pd_module = _get_pandas_module()
+    if pd_module is not None:
+        if not records:
+            return pd_module.DataFrame(columns=columns)
+        return pd_module.DataFrame(records, columns=columns)
+    return records
+
+
+def _date_in_range(value: Any, start_date: str, end_date: str) -> bool:
+    d = _normalize_date_key(value)
+    sd = _normalize_date_key(start_date)
+    ed = _normalize_date_key(end_date)
+    if not d or not sd or not ed:
+        return False
+    return sd <= d <= ed
+
+
+def fetch_northbound_flow(start_date: str, end_date: str) -> Any:
+    """获取北向资金历史流向（最小实现）"""
+    columns = ["date", "net_buy_amount", "buy_amount", "sell_amount"]
+    try:
+        ak = _ensure_akshare()
+        df = ak.stock_hsgt_hist_em(symbol="北向资金")
+        if df is None or df.empty:
+            return _empty_tabular(columns)
+
+        records: list[dict[str, Any]] = []
+        for _, row in df.iterrows():
+            raw_date = row.get("日期") or row.get("date")
+            if not _date_in_range(raw_date, start_date, end_date):
+                continue
+            records.append(
+                {
+                    "date": _to_iso_date(raw_date),
+                    "net_buy_amount": _safe_float(
+                        _pick_first_present(
+                            row.get("当日成交净买额"), row.get("net_buy_amount")
+                        )
+                    ),
+                    "buy_amount": _safe_float(
+                        _pick_first_present(
+                            row.get("买入成交额"), row.get("buy_amount")
+                        )
+                    ),
+                    "sell_amount": _safe_float(
+                        _pick_first_present(
+                            row.get("卖出成交额"), row.get("sell_amount")
+                        )
+                    ),
+                }
+            )
+        return _records_to_tabular(records, columns)
+    except Exception:
+        logger.exception("AkShare fetch_northbound_flow failed")
+        return _empty_tabular(columns)
+
+
+def fetch_dragon_tiger_details(
+    symbol: str, start_date: str, end_date: str
+) -> Any:
+    """获取龙虎榜机构明细（最小实现）"""
+    columns = [
+        "date",
+        "symbol",
+        "institution_name",
+        "institution_type",
+        "buy_amount",
+        "sell_amount",
+        "net_amount",
+    ]
+    try:
+        ak = _ensure_akshare()
+        target_symbol = _strip_symbol_prefix(symbol)
+        sd = _normalize_date_key(start_date)
+        ed = _normalize_date_key(end_date)
+
+        records: list[dict[str, Any]] = []
+        try:
+            date_df = ak.stock_lhb_stock_detail_date_em(symbol=target_symbol)
+        except Exception:
+            logger.exception(
+                "AkShare stock_lhb_stock_detail_date_em failed: %s", target_symbol
+            )
+            return _empty_tabular(columns)
+
+        if date_df is None or date_df.empty:
+            return _empty_tabular(columns)
+
+        for _, item in date_df.iterrows():
+            raw_date = item.get("交易日") or item.get("日期") or item.get("date")
+            date_key = _normalize_date_key(raw_date)
+            if not date_key or not (sd <= date_key <= ed):
+                continue
+
+            detail_frames = []
+            for flag in ("买入", "卖出"):
+                try:
+                    detail_df = ak.stock_lhb_stock_detail_em(
+                        symbol=target_symbol,
+                        date=date_key,
+                        flag=flag,
+                    )
+                except Exception:
+                    logger.exception(
+                        "AkShare stock_lhb_stock_detail_em failed: %s %s %s",
+                        target_symbol,
+                        date_key,
+                        flag,
+                    )
+                    continue
+                if detail_df is None or detail_df.empty:
+                    continue
+                detail_frames.append(detail_df)
+
+            if not detail_frames:
+                continue
+
+            merged_rows: dict[str, dict[str, Any]] = {}
+            for detail_df in detail_frames:
+                for _, row in detail_df.iterrows():
+                    institution_type = _safe_text(
+                        _pick_first_present(
+                            row.get("类型"), row.get("institution_type")
+                        )
+                    )
+                    institution_name = _safe_text(
+                        _pick_first_present(
+                            row.get("交易营业部名称"),
+                            row.get("营业部名称"),
+                            row.get("机构名称"),
+                            row.get("institution_name"),
+                        )
+                    )
+                    if not institution_name:
+                        continue
+                    if "机构" not in institution_type and "机构" not in institution_name:
+                        continue
+
+                    current = {
+                        "date": _to_iso_date(
+                            _pick_first_present(
+                                row.get("交易日期"), row.get("日期"), date_key
+                            )
+                        ),
+                        "symbol": target_symbol,
+                        "institution_name": institution_name,
+                        "institution_type": institution_type,
+                        "buy_amount": _safe_float(
+                            _pick_first_present(
+                                row.get("买入金额"), row.get("buy_amount")
+                            )
+                        ) or 0.0,
+                        "sell_amount": _safe_float(
+                            _pick_first_present(
+                                row.get("卖出金额"), row.get("sell_amount")
+                            )
+                        ) or 0.0,
+                        "net_amount": _safe_float(
+                            _pick_first_present(
+                                row.get("净额"), row.get("净买额"), row.get("net_amount")
+                            )
+                        ) or 0.0,
+                    }
+
+                    existing = merged_rows.get(institution_name)
+                    if existing is None:
+                        merged_rows[institution_name] = current
+                        continue
+
+                    if not existing.get("institution_type") and current["institution_type"]:
+                        existing["institution_type"] = current["institution_type"]
+                    if not existing.get("buy_amount") and current["buy_amount"]:
+                        existing["buy_amount"] = current["buy_amount"]
+                    if not existing.get("sell_amount") and current["sell_amount"]:
+                        existing["sell_amount"] = current["sell_amount"]
+                    if not existing.get("net_amount") and current["net_amount"]:
+                        existing["net_amount"] = current["net_amount"]
+
+            records.extend(merged_rows.values())
+
+        return _records_to_tabular(records, columns)
+    except Exception:
+        logger.exception("AkShare fetch_dragon_tiger_details failed: %s", symbol)
+        return _empty_tabular(columns)
+
+
+def fetch_announcement_items(symbol: str, start_date: str, end_date: str) -> Any:
+    """获取公告列表（最小实现）"""
+    columns = [
+        "date",
+        "title",
+        "content",
+        "source",
+        "sentiment_score",
+        "notice_code",
+        "short_name",
+        "notice_type",
+    ]
+    try:
+        ak = _ensure_akshare()
+        target_symbol = _strip_symbol_prefix(symbol)
+        sd = datetime.strptime(_normalize_date_key(start_date), "%Y%m%d").date()
+        ed = datetime.strptime(_normalize_date_key(end_date), "%Y%m%d").date()
+
+        records: list[dict[str, Any]] = []
+        current = sd
+        while current <= ed:
+            date_key = current.strftime("%Y%m%d")
+            try:
+                df = ak.stock_notice_report(symbol="全部", date=date_key)
+            except Exception:
+                logger.exception("AkShare stock_notice_report failed: %s", date_key)
+                current += timedelta(days=1)
+                continue
+
+            if df is None or df.empty:
+                current += timedelta(days=1)
+                continue
+
+            for _, row in df.iterrows():
+                notice_code = _safe_text(
+                    row.get("代码")
+                    or row.get("公告代码")
+                    or row.get("notice_code")
+                )
+                normalized_notice_code = _strip_symbol_prefix(notice_code)
+                if target_symbol and normalized_notice_code and normalized_notice_code != target_symbol:
+                    continue
+                records.append(
+                    {
+                        "date": _to_iso_date(row.get("公告日期") or row.get("日期") or date_key),
+                        "title": _safe_text(
+                            row.get("公告标题")
+                            or row.get("标题")
+                            or row.get("title")
+                        ),
+                        "content": "",
+                        "source": "东方财富公告",
+                        "sentiment_score": None,
+                        "notice_code": notice_code or None,
+                        "short_name": _safe_text(row.get("简称") or row.get("short_name")) or None,
+                        "notice_type": _safe_text(row.get("公告类型") or row.get("notice_type")) or None,
+                    }
+                )
+            current += timedelta(days=1)
+
+        pd_module = _get_pandas_module()
+        if pd_module is not None:
+            if not records:
+                return pd_module.DataFrame(columns=columns)
+            return pd_module.DataFrame(records)
+        return records
+    except Exception:
+        logger.exception("AkShare fetch_announcement_items failed")
+        return _empty_tabular(columns)
 
 
 def _cache_bars_to_local(bars: list[HistoricalBar]) -> None:

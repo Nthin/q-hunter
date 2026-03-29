@@ -45,6 +45,7 @@ class HistoricalQueryScope:
     as_of_date: str
     symbols: list[str] | None
     event_type: str | None
+    event_subtype: str | None
     board: int | None
     limit: int
     offset: int
@@ -63,9 +64,19 @@ _HISTORICAL_ENGINE: Engine | None = None
 _DAILY_KLINE_TABLE: Table | None = None
 
 _ALLOWED_EVENT_TYPES = {
-    "daily_breakout",
-    "daily_reversal",
-    "daily_volume_surge",
+    "daily_kline",
+}
+_LEGACY_EVENT_TYPE_TO_SUBTYPE = {
+    "daily_breakout": "breakout",
+    "daily_reversal": "reversal",
+    "daily_volume_surge": "volume_surge",
+}
+_ALLOWED_EVENT_SUBTYPES = {
+    "breakout",
+    "reversal",
+    "volume_surge",
+    "panic_oversold",
+    "stat_arb_lag",
 }
 
 _ALLOWED_BOARDS = {0, 1, 2}
@@ -274,6 +285,29 @@ def parse_symbols_csv(raw: str | None) -> list[str] | None:
     return sorted(normalized)
 
 
+def _normalize_event_scope(
+    *,
+    event_type: str | None,
+    event_subtype: str | None,
+) -> tuple[str | None, str | None]:
+    mapped_subtype = _LEGACY_EVENT_TYPE_TO_SUBTYPE.get(event_type) if event_type is not None else None
+    if mapped_subtype is not None:
+        if event_subtype is not None and event_subtype != mapped_subtype:
+            raise HistoricalEvalValidationError("event_subtype does not match legacy event_type")
+        return "daily_kline", mapped_subtype
+
+    if event_type is None:
+        if event_subtype is not None:
+            raise HistoricalEvalValidationError("event_subtype requires event_type='daily_kline'")
+        return None, None
+
+    if event_type not in _ALLOWED_EVENT_TYPES:
+        raise HistoricalEvalValidationError(f"invalid event_type: {event_type!r}")
+    if event_subtype is not None and event_subtype not in _ALLOWED_EVENT_SUBTYPES:
+        raise HistoricalEvalValidationError(f"invalid event_subtype: {event_subtype!r}")
+    return event_type, event_subtype
+
+
 def build_query_scope(
     *,
     start_date: str,
@@ -281,6 +315,7 @@ def build_query_scope(
     as_of_date: str | None = None,
     symbols: str | None = None,
     event_type: str | None = None,
+    event_subtype: str | None = None,
     board: int | None = None,
     limit: int,
     offset: int,
@@ -306,8 +341,10 @@ def build_query_scope(
     if parsed_symbols is not None and len(parsed_symbols) > settings.historical_eval_max_symbols_per_request:
         raise HistoricalEvalValidationError("symbols exceed historical_eval_max_symbols_per_request")
 
-    if event_type is not None and event_type not in _ALLOWED_EVENT_TYPES:
-        raise HistoricalEvalValidationError(f"invalid event_type: {event_type!r}")
+    normalized_event_type, normalized_event_subtype = _normalize_event_scope(
+        event_type=event_type,
+        event_subtype=event_subtype,
+    )
 
     if board is not None and board not in _ALLOWED_BOARDS:
         raise HistoricalEvalValidationError(f"invalid board: {board!r}")
@@ -317,7 +354,8 @@ def build_query_scope(
         end_date=_format_iso_date(end),
         as_of_date=_format_iso_date(as_of),
         symbols=parsed_symbols,
-        event_type=event_type,
+        event_type=normalized_event_type,
+        event_subtype=normalized_event_subtype,
         board=board,
         limit=limit,
         offset=offset,

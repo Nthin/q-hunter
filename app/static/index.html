@@ -1907,6 +1907,10 @@
                   <span>标的筛选（可选）</span>
                   <input type="text" id="bt-symbols-input" placeholder="逗号分隔，如 sh.600519,sz.000858" />
                 </label>
+                <label class="field">
+                  <span>滑点 (bp)</span>
+                  <input type="number" id="bt-slippage-input" step="0.1" min="0" placeholder="默认 2.0" value="2.0" />
+                </label>
                 <div style="display:flex;align-items:end">
                   <button type="button" class="primary-button" id="bt-run-btn">🚀 开始回测</button>
                 </div>
@@ -1956,11 +1960,11 @@
                   <table class="events-table">
                     <thead>
                       <tr>
-                        <th>策略</th><th>时间范围</th><th>事件数</th><th>交易数</th><th>胜率</th><th>净收益</th><th>执行时间</th>
+                        <th>策略</th><th>时间范围</th><th>事件数</th><th>交易数</th><th>胜率</th><th>净收益</th><th>执行时间</th><th>操作</th>
                       </tr>
                     </thead>
                     <tbody id="bt-history-body">
-                      <tr><td colspan="7" class="empty-row">暂无回测历史</td></tr>
+                      <tr><td colspan="8" class="empty-row">暂无回测历史</td></tr>
                     </tbody>
                   </table>
                 </div>

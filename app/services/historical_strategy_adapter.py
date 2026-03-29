@@ -10,10 +10,20 @@ from app.services.strategy_formula_engine import FormulaEngine
 _DEFAULT_HOLDING_DAYS = 5
 
 
-_STRATEGY_TEMPLATE_BY_EVENT_TYPE = {
-    "daily_breakout": "breakout_follow",
-    "daily_reversal": "reversal_rebound",
-    "daily_volume_surge": "abnormal_activity_follow",
+_STRATEGY_TEMPLATE_BY_EVENT_SUBTYPE = {
+    "breakout": "breakout_follow",
+    "reversal": "reversal_rebound",
+    "volume_surge": "abnormal_activity_follow",
+    "panic_oversold": "panic_reversal",
+    "stat_arb_lag": "zscore_reversion",
+}
+
+_STRATEGY_NAME_BY_EVENT_SUBTYPE = {
+    "breakout": "daily_kline_breakout_v1",
+    "reversal": "daily_kline_reversal_v1",
+    "volume_surge": "daily_kline_volume_surge_v1",
+    "panic_oversold": "daily_kline_panic_oversold_v1",
+    "stat_arb_lag": "daily_kline_stat_arb_lag_v1",
 }
 
 
@@ -34,15 +44,26 @@ def _feature_value_by_name(event: HistoricalEventCandidate, name: str) -> str:
     raise HistoricalEvalValidationError(f"missing top feature: {name!r}")
 
 
+def _optional_feature_value_by_name(event: HistoricalEventCandidate, name: str) -> str | None:
+    for feature in event.top_features:
+        if feature.name == name:
+            return _format_rationale_value(feature.value)
+    return None
+
+
 def build_strategy_plan(
     event: HistoricalEventCandidate,
     formula_engine: FormulaEngine | None = None,
 ) -> HistoricalStrategyPlan:
-    strategy_template = _STRATEGY_TEMPLATE_BY_EVENT_TYPE.get(event.event_type)
+    strategy_template = _STRATEGY_TEMPLATE_BY_EVENT_SUBTYPE.get(event.event_subtype)
     if strategy_template is None:
-        raise HistoricalEvalValidationError(f"unsupported event_type: {event.event_type!r}")
+        raise HistoricalEvalValidationError(f"unsupported event_subtype: {event.event_subtype!r}")
 
-    if event.event_type == "daily_breakout":
+    strategy_name = _STRATEGY_NAME_BY_EVENT_SUBTYPE.get(event.event_subtype)
+    if strategy_name is None:
+        raise HistoricalEvalValidationError(f"unsupported event_subtype: {event.event_subtype!r}")
+
+    if event.event_subtype == "breakout":
         rationale = (
             "检测到突破事件：breakout_pct="
             + _feature_value_by_name(event, "breakout_pct")
@@ -51,7 +72,7 @@ def build_strategy_plan(
             + ", change_pct="
             + _feature_value_by_name(event, "change_pct")
         )
-    elif event.event_type == "daily_reversal":
+    elif event.event_subtype == "reversal":
         rationale = (
             "检测到反转事件：drawdown_pct="
             + _feature_value_by_name(event, "drawdown_pct")
@@ -60,7 +81,7 @@ def build_strategy_plan(
             + ", volume_ratio="
             + _feature_value_by_name(event, "volume_ratio")
         )
-    else:
+    elif event.event_subtype == "volume_surge":
         rationale = (
             "检测到异动事件：volume_ratio="
             + _feature_value_by_name(event, "volume_ratio")
@@ -68,6 +89,21 @@ def build_strategy_plan(
             + _feature_value_by_name(event, "amplitude")
             + ", abs_change_pct="
             + _feature_value_by_name(event, "abs_change_pct")
+        )
+    elif event.event_subtype == "panic_oversold":
+        change_pct_text = _optional_feature_value_by_name(event, "change_pct")
+        rationale = (
+            "检测到恐慌超跌事件：rsi="
+            + _feature_value_by_name(event, "rsi")
+        )
+        if change_pct_text is not None:
+            rationale += ", change_pct=" + change_pct_text
+    else:
+        rationale = (
+            "检测到统计滞后偏离事件：zscore="
+            + _feature_value_by_name(event, "zscore")
+            + ", abs_zscore="
+            + _feature_value_by_name(event, "abs_zscore")
         )
 
     holding_days = _DEFAULT_HOLDING_DAYS
@@ -81,7 +117,7 @@ def build_strategy_plan(
         operation_profile="historical_swing",
         strategy_family="historical_bar_followup",
         strategy_template=strategy_template,
-        strategy_name=f"{event.event_type}_v1",
+        strategy_name=strategy_name,
         action="buy",
         policy_hint="historical_fixed_holding_v1",
         target_position_pct=1.0,

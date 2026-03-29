@@ -33,6 +33,7 @@ FIXED_HOLDING_TRADING_DAYS = 5
 REPLAY_STATUS_ORDER: tuple[HistoricalPaperTradeStatus, ...] = (
     "insufficient_future_bars",
     "invalid_entry_bar",
+    "skipped_risk_control",
     "skipped_insufficient_cash",
     "invalid_hold_bar",
     "invalid_exit_bar",
@@ -348,6 +349,21 @@ def _build_replay_path(
 ) -> list[HistoricalReplayPointSnapshot]:
     observe_bar = _read_bar(bar_map, trade_date)
 
+    if trade_status == "skipped_risk_control":
+        if entry_date is None:
+            raise HistoricalEvalValidationError("missing entry_date for skipped_risk_control replay path")
+        entry_bar = _read_bar(bar_map, entry_date)
+        return [
+            _build_replay_point(seq_no=1, phase="observe", trade_date=trade_date, bar=observe_bar),
+            _build_replay_point(
+                seq_no=2,
+                phase="entry",
+                trade_date=entry_date,
+                bar=entry_bar,
+                note="回放跳过：risk_control",
+            ),
+        ]
+
     if trade_status == "skipped_insufficient_cash":
         if entry_date is None:
             raise HistoricalEvalValidationError("missing entry_date for skipped_insufficient_cash replay path")
@@ -598,6 +614,44 @@ def _build_skipped_insufficient_cash_result(
     )
 
 
+def _build_skipped_risk_control_result(
+    *,
+    event: HistoricalEventCandidate,
+    strategy_plan: HistoricalStrategyPlan,
+    context: ResolvedReplayContext,
+) -> HistoricalReplayResult:
+    replay_path = _build_replay_path(
+        bar_map=context.bar_map,
+        trade_status="skipped_risk_control",
+        trade_date=context.trade_date,
+        entry_date=context.entry_date,
+        hold_dates=None,
+        exit_date=None,
+        observed_last_date=context.observed_last_date,
+    )
+    return HistoricalReplayResult(
+        event_key=event.event_key,
+        symbol=event.symbol,
+        strategy_plan=strategy_plan,
+        paper_trade=None,
+        replay_version=REPLAY_VERSION,
+        entry_date=context.entry_date,
+        exit_date=None,
+        entry_price=None,
+        exit_price=None,
+        quantity=None,
+        holding_days=None,
+        trade_status="skipped_risk_control",
+        gross_pnl=None,
+        net_pnl=None,
+        gross_return_bps=None,
+        net_return_bps=None,
+        max_drawdown_bps=None,
+        replay_path=replay_path,
+        portfolio_snapshot=None,
+    )
+
+
 def _build_invalid_hold_result(
     *,
     event: HistoricalEventCandidate,
@@ -692,11 +746,32 @@ def _has_complete_future_bars(
     return exit_index - entry_index == FIXED_HOLDING_TRADING_DAYS - 1
 
 
+def _build_formula_entry_context(
+    event: HistoricalEventCandidate,
+    entry_context: dict[str, int] | None,
+) -> dict[str, object]:
+    signal_context = event.signal_context if isinstance(event.signal_context, dict) else {}
+    top_features_context = signal_context.get("top_features_context")
+
+    merged: dict[str, object] = {}
+    if isinstance(top_features_context, dict):
+        for key, value in top_features_context.items():
+            merged[str(key)] = value
+    for key, value in signal_context.items():
+        merged[str(key)] = value
+    if isinstance(entry_context, dict):
+        for key, value in entry_context.items():
+            merged[str(key)] = value
+    return merged
+
+
 def replay_event(
     event: HistoricalEventCandidate,
     symbol_bars: Sequence[HistoricalBar],
     strategy_plan: HistoricalStrategyPlan,
     formula_engine: FormulaEngine | None = None,
+    entry_context: dict[str, int] | None = None,
+    slippage_bps: float = 2.0,
 ) -> HistoricalReplayResult:
     signal_context = event.signal_context
     observed_last_date = signal_context.get("observed_last_date")
@@ -725,30 +800,15 @@ def replay_event(
         strict_window=False,
     )
 
-    if not _has_complete_future_bars(
-        trade_dates=trade_dates,
-        entry_date=entry_date,
-        planned_exit_date=planned_exit_date,
-    ):
+    observed_last_date_str = observed_last_date if isinstance(observed_last_date, str) else None
+    if not isinstance(entry_date, str):
         return _build_insufficient_future_bars_result(
             event=event,
             strategy_plan=strategy_plan,
             context=base_context,
         )
 
-    assert isinstance(entry_date, str)
-    assert isinstance(planned_exit_date, str)
-    observed_last_date_str = observed_last_date if isinstance(observed_last_date, str) else None
-    resolved_context = _build_replay_context(
-        trade_date=trade_date,
-        observed_last_date=observed_last_date_str,
-        entry_date=entry_date,
-        trade_dates=trade_dates,
-        bar_map=bar_map,
-        strict_window=True,
-    )
-
-    entry_bar = resolved_context.entry_bar
+    entry_bar = base_context.entry_bar
     if entry_bar is None or not _bar_has_prices_for_phase(entry_bar, "entry"):
         return _build_invalid_entry_bar_result(
             event=event,
@@ -757,9 +817,10 @@ def replay_event(
         )
 
     budget_cash = INITIAL_CASH * TARGET_POSITION_PCT
-    entry_open = entry_bar.open
-    assert entry_open is not None
-    quantity = _calculate_max_lot_quantity(entry_open, budget_cash)
+    entry_open = _validate_price(entry_bar.open, field_name="entry_bar.open")
+    slippage_factor = max(0.0, 1 + (float(slippage_bps) / 10_000))
+    entry_price_for_sizing = entry_open * slippage_factor
+    quantity = _calculate_max_lot_quantity(entry_price_for_sizing, budget_cash)
     if quantity < LOT_SIZE:
         return _build_skipped_insufficient_cash_result(
             event=event,
@@ -780,9 +841,38 @@ def replay_event(
             bar_map=bar_map,
             trade_date=trade_date,
             observed_last_date=observed_last_date_str,
+            entry_context=entry_context,
+            slippage_bps=slippage_bps,
         )
 
     # --- legacy fixed-holding path ---
+    if not isinstance(planned_exit_date, str):
+        return _build_insufficient_future_bars_result(
+            event=event,
+            strategy_plan=strategy_plan,
+            context=base_context,
+        )
+
+    if not _has_complete_future_bars(
+        trade_dates=trade_dates,
+        entry_date=entry_date,
+        planned_exit_date=planned_exit_date,
+    ):
+        return _build_insufficient_future_bars_result(
+            event=event,
+            strategy_plan=strategy_plan,
+            context=base_context,
+        )
+
+    resolved_context = _build_replay_context(
+        trade_date=trade_date,
+        observed_last_date=observed_last_date_str,
+        entry_date=entry_date,
+        trade_dates=trade_dates,
+        bar_map=bar_map,
+        strict_window=True,
+    )
+
     if resolved_context.hold_dates is None or resolved_context.exit_date is None:
         raise HistoricalEvalValidationError("missing resolved replay window for completed-state evaluation")
 
@@ -806,8 +896,10 @@ def replay_event(
             context=resolved_context,
         )
 
-    entry_price = _validate_price(entry_bar.open, field_name="entry_bar.open")
-    exit_price = _validate_price(exit_bar.close, field_name="exit_bar.close")
+    entry_price = _validate_price(entry_bar.open, field_name="entry_bar.open") * slippage_factor
+    raw_exit_price = _validate_price(exit_bar.close, field_name="exit_bar.close")
+    exit_slippage_factor = max(0.0, 1 - (float(slippage_bps) / 10_000))
+    exit_price = raw_exit_price * exit_slippage_factor
 
     buy_fee = _calculate_buy_fee(entry_price, quantity)
     buy_cost = entry_price * quantity + buy_fee
@@ -878,9 +970,40 @@ def _replay_with_formula_engine(
     bar_map: dict[str, HistoricalBar],
     trade_date: str,
     observed_last_date: str | None,
+    entry_context: dict[str, int] | None = None,
+    slippage_bps: float = 2.0,
 ) -> HistoricalReplayResult:
     """Formula-engine driven replay with dynamic exit evaluation."""
-    entry_price = _validate_price(entry_bar.open, field_name="entry_bar.open")
+    base_context = ResolvedReplayContext(
+        trade_date=trade_date,
+        observed_last_date=observed_last_date,
+        entry_date=entry_date,
+        hold_dates=None,
+        exit_date=None,
+        bar_map=bar_map,
+        trade_dates=trade_dates,
+        entry_bar=entry_bar,
+        exit_bar=None,
+        failed_hold_index=None,
+    )
+
+    entry_ctx = entry_context or {}
+    formula_entry_context = _build_formula_entry_context(event, entry_ctx)
+    allow_entry = formula_engine.evaluate_entry(
+        entry_bar,
+        context=formula_entry_context,
+        trade_count_today=int(entry_ctx.get("trade_count_today", 0)),
+        active_positions=int(entry_ctx.get("active_positions", 0)),
+        bars_since_last_trade=int(entry_ctx.get("bars_since_last_trade", 999)),
+    )
+    if not allow_entry:
+        return _build_skipped_risk_control_result(
+            event=event,
+            strategy_plan=strategy_plan,
+            context=base_context,
+        )
+
+    entry_price = _validate_price(entry_bar.open, field_name="entry_bar.open") * max(0.0, 1 + (float(slippage_bps) / 10_000))
 
     entry_index = _trade_date_index(trade_dates, entry_date)
     if entry_index is None:
@@ -920,30 +1043,11 @@ def _replay_with_formula_engine(
             bars_held=offset,
         )
         if exit_signal is not None:
-            exit_price = exit_signal.exit_price
+            exit_price = exit_signal.exit_price * max(0.0, 1 - (float(slippage_bps) / 10_000))
             exit_date = hold_date
             break
 
-    if exit_date is None:
-        if hold_dates_list:
-            exit_date = hold_dates_list[-1]
-            last_bar = bar_map.get(exit_date)
-            if last_bar is not None and last_bar.close is not None:
-                exit_price = float(last_bar.close)
-
     if exit_price is None or exit_date is None:
-        base_context = ResolvedReplayContext(
-            trade_date=trade_date,
-            observed_last_date=observed_last_date,
-            entry_date=entry_date,
-            hold_dates=None,
-            exit_date=None,
-            bar_map=bar_map,
-            trade_dates=trade_dates,
-            entry_bar=entry_bar,
-            exit_bar=None,
-            failed_hold_index=None,
-        )
         return _build_insufficient_future_bars_result(
             event=event,
             strategy_plan=strategy_plan,

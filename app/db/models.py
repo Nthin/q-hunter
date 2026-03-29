@@ -1842,6 +1842,7 @@ class BacktestRun(Base):
     sharpe_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_drawdown_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     avg_net_return_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    slippage_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
     symbols_evaluated: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
     version_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)

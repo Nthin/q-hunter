@@ -6,10 +6,10 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha1
 from json import dumps
-from math import isfinite
+from math import isfinite, sqrt
 from re import Pattern, compile as re_compile
 from app.schemas.events import TopFeature
-from app.schemas.historical_eval import HistoricalDataQualityStatus, HistoricalEventType
+from app.schemas.historical_eval import HistoricalDataQualityStatus, HistoricalEventSubtype, HistoricalEventType
 from app.services.historical_market_data_service import (
     HistoricalBar,
     HistoricalEvalValidationError,
@@ -45,6 +45,12 @@ VOLUME_SURGE_MIN_VOLUME_RATIO = 2.5
 VOLUME_SURGE_MIN_AMPLITUDE_PCT = 4.0
 VOLUME_SURGE_MIN_ABS_CHANGE_PCT = 1.5
 
+PANIC_OVERSOLD_RSI_PERIOD = 14
+PANIC_OVERSOLD_MAX_RSI = 30.0
+
+STAT_ARB_LAG_ZSCORE_WINDOW = 20
+STAT_ARB_LAG_MIN_ABS_ZSCORE = 2.0
+
 BREAKOUT_SEVERITY_DRAWDOWN_CAP = 0.08
 BREAKOUT_SEVERITY_VOLUME_DIVISOR = 2.0
 BREAKOUT_SEVERITY_CHANGE_DIVISOR = 8.0
@@ -58,13 +64,14 @@ VOLUME_SURGE_SEVERITY_AMPLITUDE_DIVISOR = 10.0
 VOLUME_SURGE_SEVERITY_CHANGE_DIVISOR = 6.0
 
 EVENT_KEY_REGEX: Pattern[str] = re_compile(
-    r"^hist::(?P<symbol>[0-9]{6})::(?P<event_type>daily_breakout|daily_reversal|daily_volume_surge)::(?P<trade_date>\d{4}-\d{2}-\d{2})::(?P<detector_version>[a-z0-9_]+)::(?P<parameter_hash>[0-9a-f]{12})::(?P<replay_version>[a-z0-9_]+)::(?P<as_of_date>\d{4}-\d{2}-\d{2})::(?P<source_fingerprint>[0-9a-f]{16})$"
+    r"^hist::(?P<symbol>[0-9]{6})::(?P<event_type>daily_kline|daily_breakout|daily_reversal|daily_volume_surge)::(?:(?P<event_subtype>breakout|reversal|volume_surge|panic_oversold|stat_arb_lag)::)?(?P<trade_date>\d{4}-\d{2}-\d{2})::(?P<detector_version>[a-z0-9_]+)::(?P<parameter_hash>[0-9a-f]{12})::(?P<replay_version>[a-z0-9_]+)::(?P<as_of_date>\d{4}-\d{2}-\d{2})::(?P<source_fingerprint>[0-9a-f]{16})$"
 )
 
 @dataclass(frozen=True, slots=True)
 class ParsedEventKey:
     symbol: str
     event_type: HistoricalEventType
+    event_subtype: HistoricalEventSubtype
     trade_date: str
     detector_version: str
     parameter_hash: str
@@ -78,6 +85,7 @@ class HistoricalEventCandidate:
     event_key: str
     symbol: str
     event_type: HistoricalEventType
+    event_subtype: HistoricalEventSubtype
     trade_date: str
     start_ts: str
     end_ts: str
@@ -114,7 +122,7 @@ def _decimal_to_plain_string(value: object, *, max_places: int | None = None) ->
     return text
 
 
-def _build_parameter_hash_input() -> dict[str, str]:
+def _build_legacy_parameter_hash_input() -> dict[str, str]:
     return {
         "breakout_lookback_days": _decimal_to_plain_string(BREAKOUT_LOOKBACK_DAYS),
         "breakout_min_change_pct": _decimal_to_plain_string(BREAKOUT_MIN_CHANGE_PCT),
@@ -209,17 +217,50 @@ def _window_average(values: Sequence[float]) -> float | None:
     return average
 
 
+def _calculate_rsi_from_closes(closes: Sequence[float], *, period: int) -> float | None:
+    if period <= 0 or len(closes) < period + 1:
+        return None
+    deltas = [closes[idx] - closes[idx - 1] for idx in range(1, len(closes))]
+    gains = [max(delta, 0.0) for delta in deltas]
+    losses = [max(-delta, 0.0) for delta in deltas]
+    avg_gain = sum(gains) / period
+    avg_loss = sum(losses) / period
+    if avg_loss == 0 and avg_gain == 0:
+        return 50.0
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def _calculate_window_zscore(values: Sequence[float]) -> tuple[float, float, float] | None:
+    if not values:
+        return None
+    mean_value = sum(values) / len(values)
+    variance = sum((item - mean_value) ** 2 for item in values) / len(values)
+    if variance <= 0:
+        return None
+    std_dev = sqrt(variance)
+    if not isfinite(std_dev) or std_dev <= 0:
+        return None
+    current_value = values[-1]
+    zscore = (current_value - mean_value) / std_dev
+    if not isfinite(zscore):
+        return None
+    return zscore, mean_value, std_dev
+
+
 def _build_event_key(
     *,
     symbol: str,
-    event_type: HistoricalEventType,
+    event_subtype: HistoricalEventSubtype,
     trade_date: str,
     parameter_hash: str,
     as_of_date: str,
     source_fingerprint: str,
 ) -> str:
     return (
-        f"hist::{symbol}::{event_type}::{trade_date}::{DETECTOR_VERSION}::"
+        f"hist::{symbol}::daily_kline::{event_subtype}::{trade_date}::{DETECTOR_VERSION}::"
         f"{parameter_hash}::{REPLAY_VERSION}::{as_of_date}::{source_fingerprint}"
     )
 
@@ -237,17 +278,37 @@ def parse_event_key(event_key: str) -> ParsedEventKey:
     if match is None:
         raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
     event_type = match.group("event_type")
-    if event_type == "daily_breakout":
-        parsed_event_type: HistoricalEventType = "daily_breakout"
-    elif event_type == "daily_reversal":
-        parsed_event_type = "daily_reversal"
-    elif event_type == "daily_volume_surge":
-        parsed_event_type = "daily_volume_surge"
+    event_subtype = match.group("event_subtype")
+    if event_type == "daily_kline":
+        if event_subtype is None:
+            raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
+        if event_subtype == "breakout":
+            parsed_event_subtype: HistoricalEventSubtype = "breakout"
+        elif event_subtype == "reversal":
+            parsed_event_subtype = "reversal"
+        elif event_subtype == "volume_surge":
+            parsed_event_subtype = "volume_surge"
+        elif event_subtype == "panic_oversold":
+            parsed_event_subtype = "panic_oversold"
+        elif event_subtype == "stat_arb_lag":
+            parsed_event_subtype = "stat_arb_lag"
+        else:
+            raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
     else:
-        raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
+        if event_subtype is not None:
+            raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
+        if event_type == "daily_breakout":
+            parsed_event_subtype = "breakout"
+        elif event_type == "daily_reversal":
+            parsed_event_subtype = "reversal"
+        elif event_type == "daily_volume_surge":
+            parsed_event_subtype = "volume_surge"
+        else:
+            raise HistoricalEvalValidationError(f"invalid event_key: {event_key!r}")
     return ParsedEventKey(
         symbol=match.group("symbol"),
-        event_type=parsed_event_type,
+        event_type="daily_kline",
+        event_subtype=parsed_event_subtype,
         trade_date=match.group("trade_date"),
         detector_version=match.group("detector_version"),
         parameter_hash=match.group("parameter_hash"),
@@ -257,8 +318,32 @@ def parse_event_key(event_key: str) -> ParsedEventKey:
     )
 
 
-def build_parameter_hash() -> str:
-    canonical_json = dumps(_build_parameter_hash_input(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+def _build_parameter_hash_input(event_subtype: HistoricalEventSubtype) -> dict[str, str]:
+    payload = _build_legacy_parameter_hash_input()
+    if event_subtype == "panic_oversold":
+        payload.update(
+            {
+                "panic_oversold_rsi_period": _decimal_to_plain_string(PANIC_OVERSOLD_RSI_PERIOD),
+                "panic_oversold_max_rsi": _decimal_to_plain_string(PANIC_OVERSOLD_MAX_RSI),
+            }
+        )
+    elif event_subtype == "stat_arb_lag":
+        payload.update(
+            {
+                "stat_arb_lag_zscore_window": _decimal_to_plain_string(STAT_ARB_LAG_ZSCORE_WINDOW),
+                "stat_arb_lag_min_abs_zscore": _decimal_to_plain_string(STAT_ARB_LAG_MIN_ABS_ZSCORE),
+            }
+        )
+    return payload
+
+
+def build_parameter_hash(event_subtype: HistoricalEventSubtype) -> str:
+    canonical_json = dumps(
+        _build_parameter_hash_input(event_subtype),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return sha1(canonical_json.encode("utf-8")).hexdigest()[:12]
 
 
@@ -293,7 +378,7 @@ def _build_signal_context(
 def _build_candidate(
     *,
     symbol: str,
-    event_type: HistoricalEventType,
+    event_subtype: HistoricalEventSubtype,
     bar: HistoricalBar,
     visible_bars: Sequence[HistoricalBar],
     visible_trading_dates: Sequence[str],
@@ -334,10 +419,10 @@ def _build_candidate(
             if lookback_start_date <= item.trade_date <= fingerprint_end_date
         ]
         source_fingerprint = build_source_fingerprint(fingerprint_bars)
-        parameter_hash = build_parameter_hash()
+        parameter_hash = build_parameter_hash(event_subtype)
         event_key = _build_event_key(
             symbol=symbol,
-            event_type=event_type,
+            event_subtype=event_subtype,
             trade_date=trade_date,
             parameter_hash=parameter_hash,
             as_of_date=as_of_date,
@@ -346,7 +431,8 @@ def _build_candidate(
         return HistoricalEventCandidate(
             event_key=event_key,
             symbol=symbol,
-            event_type=event_type,
+            event_type="daily_kline",
+            event_subtype=event_subtype,
             trade_date=trade_date,
             start_ts=f"{trade_date} 09:30:00",
             end_ts=f"{trade_date} 15:00:00",
@@ -424,7 +510,7 @@ def _detect_breakout_candidate(
     ]
     return _build_candidate(
         symbol=symbol,
-        event_type="daily_breakout",
+        event_subtype="breakout",
         bar=bar,
         visible_bars=visible_bars,
         visible_trading_dates=visible_trading_dates,
@@ -515,7 +601,7 @@ def _detect_reversal_candidate(
     ]
     return _build_candidate(
         symbol=symbol,
-        event_type="daily_reversal",
+        event_subtype="reversal",
         bar=bar,
         visible_bars=visible_bars,
         visible_trading_dates=visible_trading_dates,
@@ -590,7 +676,7 @@ def _detect_volume_surge_candidate(
     ]
     return _build_candidate(
         symbol=symbol,
-        event_type="daily_volume_surge",
+        event_subtype="volume_surge",
         bar=bar,
         visible_bars=visible_bars,
         visible_trading_dates=visible_trading_dates,
@@ -613,6 +699,101 @@ def _detect_volume_surge_candidate(
     )
 
 
+def _detect_panic_oversold_candidate(
+    *,
+        symbol: str,
+        bar: HistoricalBar,
+        visible_bars: Sequence[HistoricalBar],
+        visible_trading_dates: Sequence[str],
+        index: int,
+        as_of_date: str,
+) -> HistoricalEventCandidate | None:
+    rsi_window = visible_bars[index - PANIC_OVERSOLD_RSI_PERIOD : index + 1]
+    close_values = _require_series_positive_floats([item.close for item in rsi_window])
+    if close_values is None or len(close_values) != PANIC_OVERSOLD_RSI_PERIOD + 1:
+        return None
+
+    rsi = _calculate_rsi_from_closes(close_values, period=PANIC_OVERSOLD_RSI_PERIOD)
+    if rsi is None or rsi > PANIC_OVERSOLD_MAX_RSI:
+        return None
+
+    change_pct = _require_finite_float(bar.change_pct)
+    severity_base = min((PANIC_OVERSOLD_MAX_RSI - rsi) / PANIC_OVERSOLD_MAX_RSI, 1.0)
+    change_boost = min(abs(change_pct) / 10.0, 1.0) if change_pct is not None else 0.0
+    severity = _clip01(0.8 * severity_base + 0.2 * change_boost)
+
+    top_features = [TopFeature(name="rsi", value=rsi)]
+    if change_pct is not None:
+        top_features.append(TopFeature(name="change_pct", value=change_pct))
+
+    feature_context: dict[str, object] = {
+        "rsi": rsi,
+        "rsi_period": PANIC_OVERSOLD_RSI_PERIOD,
+    }
+    if change_pct is not None:
+        feature_context["change_pct"] = change_pct
+
+    return _build_candidate(
+        symbol=symbol,
+        event_subtype="panic_oversold",
+        bar=bar,
+        visible_bars=visible_bars,
+        visible_trading_dates=visible_trading_dates,
+        index=index,
+        as_of_date=as_of_date,
+        top_features=top_features,
+        severity=severity,
+        feature_context=feature_context,
+    )
+
+
+def _detect_stat_arb_lag_candidate(
+    *,
+        symbol: str,
+        bar: HistoricalBar,
+        visible_bars: Sequence[HistoricalBar],
+        visible_trading_dates: Sequence[str],
+        index: int,
+        as_of_date: str,
+) -> HistoricalEventCandidate | None:
+    zscore_window = visible_bars[index - STAT_ARB_LAG_ZSCORE_WINDOW + 1 : index + 1]
+    close_values = _require_series_positive_floats([item.close for item in zscore_window])
+    if close_values is None or len(close_values) != STAT_ARB_LAG_ZSCORE_WINDOW:
+        return None
+
+    zscore_result = _calculate_window_zscore(close_values)
+    if zscore_result is None:
+        return None
+    zscore, mean_close, std_close = zscore_result
+    abs_zscore = abs(zscore)
+    if abs_zscore < STAT_ARB_LAG_MIN_ABS_ZSCORE:
+        return None
+
+    severity = _clip01(min(abs_zscore / 3.0, 1.0))
+    top_features = [
+        TopFeature(name="zscore", value=zscore),
+        TopFeature(name="abs_zscore", value=abs_zscore),
+    ]
+    return _build_candidate(
+        symbol=symbol,
+        event_subtype="stat_arb_lag",
+        bar=bar,
+        visible_bars=visible_bars,
+        visible_trading_dates=visible_trading_dates,
+        index=index,
+        as_of_date=as_of_date,
+        top_features=top_features,
+        severity=severity,
+        feature_context={
+            "zscore": zscore,
+            "abs_zscore": abs_zscore,
+            "zscore_window": STAT_ARB_LAG_ZSCORE_WINDOW,
+            "mean_close": mean_close,
+            "std_close": std_close,
+        },
+    )
+
+
 def detect_events(
     scope: HistoricalQueryScope,
     bars_by_symbol: Mapping[str, Sequence[HistoricalBar]],
@@ -625,14 +806,27 @@ def detect_events(
             continue
         visible_trading_dates = [bar.trade_date for bar in visible_bars]
 
-        if scope.event_type is None:
-            detector_types: Sequence[HistoricalEventType] = (
-                "daily_breakout",
-                "daily_reversal",
-                "daily_volume_surge",
+        if scope.event_subtype is None:
+            detector_types: Sequence[HistoricalEventSubtype] = (
+                "breakout",
+                "reversal",
+                "volume_surge",
+                "panic_oversold",
+                "stat_arb_lag",
             )
         else:
-            detector_types = (scope.event_type,)
+            if scope.event_subtype == "breakout":
+                detector_types = ("breakout",)
+            elif scope.event_subtype == "reversal":
+                detector_types = ("reversal",)
+            elif scope.event_subtype == "volume_surge":
+                detector_types = ("volume_surge",)
+            elif scope.event_subtype == "panic_oversold":
+                detector_types = ("panic_oversold",)
+            elif scope.event_subtype == "stat_arb_lag":
+                detector_types = ("stat_arb_lag",)
+            else:
+                raise HistoricalEvalValidationError(f"invalid event_subtype: {scope.event_subtype!r}")
 
         for index, bar in enumerate(visible_bars):
             if bar.trade_date < scope.start_date or bar.trade_date > scope.end_date:
@@ -643,7 +837,7 @@ def detect_events(
                 continue
 
             for detector_type in detector_types:
-                if detector_type == "daily_breakout":
+                if detector_type == "breakout":
                     breakout_candidate = _detect_breakout_candidate(
                         symbol=symbol,
                         bar=bar,
@@ -654,7 +848,7 @@ def detect_events(
                     )
                     if breakout_candidate is not None:
                         candidates.append(breakout_candidate)
-                elif detector_type == "daily_reversal":
+                elif detector_type == "reversal":
                     reversal_candidate = _detect_reversal_candidate(
                         symbol=symbol,
                         bar=bar,
@@ -665,7 +859,7 @@ def detect_events(
                     )
                     if reversal_candidate is not None:
                         candidates.append(reversal_candidate)
-                else:
+                elif detector_type == "volume_surge":
                     volume_surge_candidate = _detect_volume_surge_candidate(
                         symbol=symbol,
                         bar=bar,
@@ -676,5 +870,27 @@ def detect_events(
                     )
                     if volume_surge_candidate is not None:
                         candidates.append(volume_surge_candidate)
+                elif detector_type == "panic_oversold":
+                    panic_oversold_candidate = _detect_panic_oversold_candidate(
+                        symbol=symbol,
+                        bar=bar,
+                        visible_bars=visible_bars,
+                        visible_trading_dates=visible_trading_dates,
+                        index=index,
+                        as_of_date=scope.as_of_date,
+                    )
+                    if panic_oversold_candidate is not None:
+                        candidates.append(panic_oversold_candidate)
+                else:
+                    stat_arb_lag_candidate = _detect_stat_arb_lag_candidate(
+                        symbol=symbol,
+                        bar=bar,
+                        visible_bars=visible_bars,
+                        visible_trading_dates=visible_trading_dates,
+                        index=index,
+                        as_of_date=scope.as_of_date,
+                    )
+                    if stat_arb_lag_candidate is not None:
+                        candidates.append(stat_arb_lag_candidate)
 
     return candidates

@@ -12,6 +12,9 @@ EVENT_TYPE_LABELS: dict[str, str] = {
     "book_flicker": "Book Flicker",
     "imbalance_spike": "Imbalance Spike",
     "trade_intensity_spike": "Trade Intensity Spike",
+    "northbound_flow": "Northbound Flow",
+    "announcement_event": "Announcement Event",
+    "dragon_tiger": "Dragon Tiger",
 }
 
 SUPPORTED_EVENT_TYPES: frozenset[str] = frozenset(EVENT_TYPE_LABELS)

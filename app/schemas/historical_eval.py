@@ -1,15 +1,24 @@
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.events import TopFeature
 
 
-HistoricalEventType = Literal[
+HistoricalLegacyEventType = Literal[
     "daily_breakout",
     "daily_reversal",
     "daily_volume_surge",
 ]
+HistoricalEventType = Literal["daily_kline"]
+HistoricalEventSubtype = Literal[
+    "breakout",
+    "reversal",
+    "volume_surge",
+    "panic_oversold",
+    "stat_arb_lag",
+]
+HistoricalEventTypeInput = HistoricalEventType | HistoricalLegacyEventType
 HistoricalBoard = Literal[0, 1, 2]
 HistoricalDataSource = Literal["historical_eval"]
 HistoricalEvaluationMode = Literal["historical"]
@@ -17,6 +26,7 @@ HistoricalDataQualityStatus = Literal["ok"]
 HistoricalPaperTradeStatus = Literal[
     "completed",
     "insufficient_future_bars",
+    "skipped_risk_control",
     "skipped_insufficient_cash",
     "invalid_entry_bar",
     "invalid_exit_bar",
@@ -25,15 +35,47 @@ HistoricalPaperTradeStatus = Literal[
 HistoricalReplayPhase = Literal["observe", "entry", "hold", "exit"]
 
 
+_LEGACY_EVENT_TYPE_TO_SUBTYPE: dict[str, HistoricalEventSubtype] = {
+    "daily_breakout": "breakout",
+    "daily_reversal": "reversal",
+    "daily_volume_surge": "volume_surge",
+}
+
+
+def _normalize_event_semantics_payload(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return raw
+
+    event_type = raw.get("event_type")
+    event_subtype = raw.get("event_subtype")
+    mapped_subtype = _LEGACY_EVENT_TYPE_TO_SUBTYPE.get(event_type)
+    if mapped_subtype is None:
+        return raw
+
+    if event_subtype is not None and event_subtype != mapped_subtype:
+        raise ValueError("event_subtype does not match legacy event_type")
+
+    normalized = dict(raw)
+    normalized["event_type"] = "daily_kline"
+    normalized["event_subtype"] = mapped_subtype
+    return normalized
+
+
 class HistoricalEventQueryParams(BaseModel):
     start_date: str
     end_date: str
     as_of_date: str | None = None
     symbols: str | None = None
-    event_type: HistoricalEventType | None = None
+    event_type: HistoricalEventTypeInput | None = None
+    event_subtype: HistoricalEventSubtype | None = None
     board: HistoricalBoard | None = None
     limit: int = Field(default=100, ge=1)
     offset: int = Field(default=0, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_event_semantics(cls, data: Any) -> Any:
+        return _normalize_event_semantics_payload(data)
 
 
 class HistoricalSummaryQueryParams(BaseModel):
@@ -41,14 +83,21 @@ class HistoricalSummaryQueryParams(BaseModel):
     end_date: str
     as_of_date: str | None = None
     symbols: str | None = None
-    event_type: HistoricalEventType | None = None
+    event_type: HistoricalEventTypeInput | None = None
+    event_subtype: HistoricalEventSubtype | None = None
     board: HistoricalBoard | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_event_semantics(cls, data: Any) -> Any:
+        return _normalize_event_semantics_payload(data)
 
 
 class HistoricalEventListItem(BaseModel):
     event_key: str
     symbol: str
     event_type: HistoricalEventType
+    event_subtype: HistoricalEventSubtype
     sector: str | None = None
     start_ts: str
     end_ts: str
@@ -65,6 +114,11 @@ class HistoricalEventListItem(BaseModel):
     as_of_date: str
     detector_version: str
     parameter_hash: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_event_semantics(cls, data: Any) -> Any:
+        return _normalize_event_semantics_payload(data)
 
 
 class HistoricalEventListResponse(BaseModel):
@@ -171,7 +225,13 @@ class HistoricalSummaryScope(BaseModel):
     as_of_date: str
     symbols: list[str] = Field(default_factory=list)
     event_type: HistoricalEventType | None = None
+    event_subtype: HistoricalEventSubtype | None = None
     board: HistoricalBoard | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_event_semantics(cls, data: Any) -> Any:
+        return _normalize_event_semantics_payload(data)
 
 
 class HistoricalDashboardSummaryResponse(BaseModel):

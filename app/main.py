@@ -6,21 +6,22 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+import app.db.models as _db_models  # noqa: F401
 from app.api.router import api_router
 from app.core.config import settings
 from app.db.base import Base, engine, ensure_runtime_schema
-from app.db.models import EventInstance
 from app.services.event_source_adapters import init_default_event_sources
+from app.services.strategy_seed_service import StrategySeedService
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    _ = EventInstance
+async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     ensure_runtime_schema()
     init_default_event_sources()
+    StrategySeedService().seed_builtin_registry()
 
     poll_task = None
     if settings.myquant_status_poll_enabled:

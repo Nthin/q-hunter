@@ -260,6 +260,27 @@ def _ensure_simulator_trading_mode_schema(connection) -> None:
         column_name="trigger_event_type",
         ddl="ALTER TABLE broker_simulator_orders ADD COLUMN trigger_event_type VARCHAR(64)",
     )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_orders",
+        column_name="data_source",
+        ddl=(
+            "ALTER TABLE broker_simulator_orders "
+            "ADD COLUMN data_source VARCHAR(32) NOT NULL DEFAULT 'simulator'"
+        ),
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_orders",
+        column_name="raw_request",
+        ddl="ALTER TABLE broker_simulator_orders ADD COLUMN raw_request JSON",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="broker_simulator_orders",
+        column_name="raw_response",
+        ddl="ALTER TABLE broker_simulator_orders ADD COLUMN raw_response JSON",
+    )
 
 
 def _ensure_strategy_core_factor_schema(connection) -> None:
@@ -270,6 +291,35 @@ def _ensure_strategy_core_factor_schema(connection) -> None:
         table_name="strategy_specs",
         column_name="core_factor",
         ddl="ALTER TABLE strategy_specs ADD COLUMN core_factor VARCHAR(256)",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="strategy_specs",
+        column_name="expected_return_bps",
+        ddl="ALTER TABLE strategy_specs ADD COLUMN expected_return_bps FLOAT",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="strategy_specs",
+        column_name="dismissed_suggestions",
+        ddl="ALTER TABLE strategy_specs ADD COLUMN dismissed_suggestions JSON",
+    )
+
+
+def _ensure_backtest_run_schema(connection) -> None:
+    if not _sqlite_table_exists(connection, "backtest_runs"):
+        return
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="backtest_runs",
+        column_name="slippage_bps",
+        ddl="ALTER TABLE backtest_runs ADD COLUMN slippage_bps FLOAT",
+    )
+    _sqlite_add_column_if_missing(
+        connection,
+        table_name="backtest_runs",
+        column_name="version_id",
+        ddl="ALTER TABLE backtest_runs ADD COLUMN version_id INTEGER",
     )
 
 
@@ -285,3 +335,4 @@ def ensure_runtime_schema() -> None:
         _ensure_execution_schema(connection)
         _ensure_simulator_trading_mode_schema(connection)
         _ensure_strategy_core_factor_schema(connection)
+        _ensure_backtest_run_schema(connection)
