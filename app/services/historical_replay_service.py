@@ -830,6 +830,15 @@ def replay_event(
 
     # --- v2 formula engine path: dynamic entry/exit ---
     if formula_engine is not None and not formula_engine.legacy_mode:
+        formula_quantity = formula_engine.compute_position_size(budget_cash, entry_bar)
+        if formula_quantity <= 0:
+            return _build_skipped_risk_control_result(
+                event=event,
+                strategy_plan=strategy_plan,
+                context=base_context,
+            )
+        quantity = min(quantity, formula_quantity)
+
         return _replay_with_formula_engine(
             event=event,
             strategy_plan=strategy_plan,

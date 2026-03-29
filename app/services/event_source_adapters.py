@@ -1,9 +1,9 @@
-"""事件源适配器 Stub 实现
+"""事件源适配器
 
-提供 baostock 和 akshare 两个日K行情数据源的 stub 适配器，
+提供 baostock 和 akshare 两个日K行情数据源的适配器，
 以及北向资金、公告事件、龙虎榜、社交情绪等接口预留。
 
-这些 adapter 实现了 EventSource 协议，当前为 stub 状态，
+这些 adapter 实现了 EventSource 协议，
 后续接入真实 SDK 时只需替换内部实现即可。
 """
 
@@ -587,6 +587,25 @@ def get_event_source(source_type: str) -> Any | None:
     return _REGISTRY.get(source_type)
 
 
+# Mapping from strategy event_type_code to EventSourceType registry keys
+_EVENT_TYPE_TO_SOURCE_KEY: dict[str, str] = {
+    "daily_kline": EventSourceType.DAILY_KLINE,
+    "northbound_flow": EventSourceType.NORTHBOUND_FLOW,
+    "announcement_event": EventSourceType.ANNOUNCEMENT,
+    "dragon_tiger": EventSourceType.DRAGON_TIGER,
+}
+
+
+def get_event_source_by_type(event_type_code: str) -> Any | None:
+    """根据策略的 event_type_code 查找对应的事件源适配器。
+
+    处理 event_type_code 与 EventSourceType 之间的映射差异，
+    例如策略使用 'announcement_event' 但适配器注册为 'announcement'。
+    """
+    source_key = _EVENT_TYPE_TO_SOURCE_KEY.get(event_type_code, event_type_code)
+    return _REGISTRY.get(source_key)
+
+
 def list_event_sources() -> list[dict[str, str]]:
     """列出所有已注册的事件源"""
     return [
@@ -605,5 +624,6 @@ def init_default_event_sources() -> None:
     register_event_source(NorthboundFlowSource())
     register_event_source(AnnouncementEventSource())
     register_event_source(DragonTigerSource())
-    register_event_source(SocialSentimentSource())
+    # SocialSentimentSource 尚未实现，暂不注册以避免误用
+    # register_event_source(SocialSentimentSource())
     logger.info("Default event sources initialized: %s", list(_REGISTRY.keys()))

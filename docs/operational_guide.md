@@ -103,14 +103,15 @@
 
 ### 历史回测约束
 
-- 当前通用历史回测服务仅支持 `daily_kline` 策略
-- `daily_kline` 策略必须提供合法 `compiler_payload.event_binding.event_subtype`
-- 当前支持的 `daily_kline` subtype：
-  - `breakout`
-  - `reversal`
-  - `volume_surge`
-  - `panic_oversold`
-  - `stat_arb_lag`
+- 支持回测的事件类型：`daily_kline`、`northbound_flow`、`announcement_event`、`dragon_tiger`
+- 不支持回测的事件类型（盘口微观结构）：`book_flicker`、`imbalance_spike`、`trade_intensity_spike`
+- `daily_kline` 策略使用内建 detector 检测事件
+- 非 `daily_kline` 策略通过事件源适配器 + 桥接层 (`event_backtest_bridge.py`) 转换事件
+- 支持的 subtype：
+  - `daily_kline`: `breakout`, `reversal`, `volume_surge`, `panic_oversold`, `stat_arb_lag`
+  - `northbound_flow`: `northbound_surge`, `northbound_reversal`
+  - `announcement_event`: `announcement_positive`, `index_rebalance`
+  - `dragon_tiger`: `institution_net_buy`
 
 ### 自动种子化约束
 
@@ -142,9 +143,9 @@
 - 启动时是否成功执行 `lifespan()`
 - `strategy_specs` / `strategy_versions` 表是否可写
 
-### 回测报“当前仅支持 daily_kline 历史回测”
+### 回测报“策略不支持历史回测”
 
-说明当前所选策略是事件驱动型（例如 `announcement_event` / `northbound_flow` / `dragon_tiger`），尚未接入通用历史回测服务。
+说明当前所选策略绑定了盘口微观结构类事件（`book_flicker` / `imbalance_spike` / `trade_intensity_spike`），这类事件需要 tick 级数据，暂不支持历史回测。
 
 ### 历史评估报 subtype / event_binding 错误
 
@@ -158,3 +159,69 @@
 - 网络是否可访问对应数据源
 - 当前 symbol / date 是否在 AkShare 接口支持范围内
 - 若 `MARKET_DATA_SOURCE=akshare`，系统会优先尝试 AkShare，失败后部分链路会回退本地数据
+
+## 8. MyQuant 桥接配置与使用说明
+
+### 概述
+
+MyQuant 桥接允许将策略信号推送到外部量化平台执行。系统通过实时链路的 bridge 组件与 MyQuant 通信。
+
+### 必要配置
+
+```env
+REALTIME_BRIDGE_BASE_URL=http://localhost:8080    # MyQuant 桥接服务地址
+REALTIME_BRIDGE_BEARER_TOKEN=your_token_here      # 鉴权 Token
+MYQUANT_STATUS_POLL_ENABLED=true                  # 开启状态轮询
+MYQUANT_STATUS_POLL_INTERVAL_SECONDS=30           # 轮询间隔（秒）
+```
+
+### 工作流程
+
+1. 策略引擎产生交易信号
+2. 信号通过 `execution_submission` 扩展点提交
+3. bridge 将信号格式化为 MyQuant API 格式并推送
+4. 状态轮询任务定期检查订单状态并回写
+
+### 注意事项
+
+- 确保 MyQuant 服务可访问且 Token 有效
+- 首次使用建议先用 `paper` 执行模式验证链路连通性
+- 策略的 `execution_mode_override` 控制是否真实下单：`{"mode": "paper"}` 为模拟，`{"mode": "live"}` 为实盘
+- 多个策略可共享同一个 bridge 实例
+
+## 9. 回测参数调优指南
+
+### daily_kline 策略回测
+
+| 参数 | 建议值 | 说明 |
+|------|--------|------|
+| 日期跨度 | 60-120 天 | 足够覆盖多个市场周期 |
+| 标的数量 | 5-20 只 | 过多会显著增加计算时间 |
+| slippage_bps | 5-10 | 日K级别 5-10 bps 较合理 |
+
+### 非 daily_kline 策略回测
+
+非 daily_kline 策略（`northbound_flow`、`announcement_event`、`dragon_tiger`）通过事件源适配器 + 桥接层路径回测，有以下特殊限制：
+
+| 参数 | 建议值 | 说明 |
+|------|--------|------|
+| 日期跨度 | 30-90 天 | 事件源 API 有频率限制，跨度过大可能超时 |
+| 标的数量 | 1-10 只 | 事件源按标的逐个查询，数量与耗时线性相关 |
+| slippage_bps | 10-20 | 非日K策略通常交易时效性更强，滑点更高 |
+
+### 策略类型特定建议
+
+#### Avoid 策略（`hf_cancel_avoid`、`book_flicker_avoid`）
+
+- **不支持历史回测**：绑定盘口微观结构事件，需要 tick 级数据
+- `position_sizing.target_pct = 0.0`，回测中会被 `compute_position_size()` 拦截
+
+#### Income 策略（11 个）
+
+- `exit_rules.mode = "dynamic"`：支持动态止盈止损
+- `trailing_stop_pct > 0` 的策略（如 `ofi_rebound_income`、`breakout_follow_income`）在趋势行情中表现更好
+- 建议对比开启/关闭 trailing stop 的回测结果
+
+### 公告类策略的 API 限速
+
+AkShare 公告接口已内置 `time.sleep(0.3)` 限速。如果回测 `announcement_event` 策略时跨度较大（>60 天），预计耗时较长属正常现象。

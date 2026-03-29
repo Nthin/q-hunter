@@ -16,6 +16,11 @@ _STRATEGY_TEMPLATE_BY_EVENT_SUBTYPE = {
     "volume_surge": "abnormal_activity_follow",
     "panic_oversold": "panic_reversal",
     "stat_arb_lag": "zscore_reversion",
+    "northbound_surge": "northbound_track",
+    "northbound_reversal": "northbound_track",
+    "announcement_positive": "announcement_sentiment",
+    "index_rebalance": "index_rebalance_follow",
+    "institution_net_buy": "dragon_tiger_track",
 }
 
 _STRATEGY_NAME_BY_EVENT_SUBTYPE = {
@@ -24,6 +29,11 @@ _STRATEGY_NAME_BY_EVENT_SUBTYPE = {
     "volume_surge": "daily_kline_volume_surge_v1",
     "panic_oversold": "daily_kline_panic_oversold_v1",
     "stat_arb_lag": "daily_kline_stat_arb_lag_v1",
+    "northbound_surge": "northbound_track_income",
+    "northbound_reversal": "northbound_track_income",
+    "announcement_positive": "announcement_event_income",
+    "index_rebalance": "index_rebalance_income",
+    "institution_net_buy": "dragon_tiger_track_income",
 }
 
 
@@ -98,6 +108,39 @@ def build_strategy_plan(
         )
         if change_pct_text is not None:
             rationale += ", change_pct=" + change_pct_text
+    elif event.event_subtype == "northbound_surge":
+        rationale = (
+            "检测到北向资金异动事件：net_buy_amount="
+            + _feature_value_by_name(event, "net_buy_amount")
+        )
+        zscore_text = _optional_feature_value_by_name(event, "zscore")
+        if zscore_text is not None:
+            rationale += ", zscore=" + zscore_text
+    elif event.event_subtype == "northbound_reversal":
+        rationale = "检测到北向资金反转事件"
+        net_buy_text = _optional_feature_value_by_name(event, "net_buy_amount")
+        if net_buy_text is not None:
+            rationale += "：net_buy_amount=" + net_buy_text
+        zscore_text = _optional_feature_value_by_name(event, "zscore")
+        if zscore_text is not None:
+            rationale += ", zscore=" + zscore_text
+    elif event.event_subtype == "announcement_positive":
+        rationale = "检测到公告利好事件"
+        title_feature = _optional_feature_value_by_name(event, "sentiment_score")
+        if title_feature is not None:
+            rationale += "：sentiment_score=" + title_feature
+    elif event.event_subtype == "institution_net_buy":
+        rationale = (
+            "检测到龙虎榜机构净买入事件"
+        )
+        net_buy_text = _optional_feature_value_by_name(event, "net_buy_amount")
+        if net_buy_text is not None:
+            rationale += "：net_buy_amount=" + net_buy_text
+    elif event.event_subtype == "index_rebalance":
+        rationale = "检测到指数调仓事件"
+        weight_text = _optional_feature_value_by_name(event, "weight_change")
+        if weight_text is not None:
+            rationale += "：weight_change=" + weight_text
     else:
         rationale = (
             "检测到统计滞后偏离事件：zscore="

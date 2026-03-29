@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import importlib
 import math
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -441,6 +442,7 @@ def fetch_announcement_items(symbol: str, start_date: str, end_date: str) -> Any
         records: list[dict[str, Any]] = []
         current = sd
         while current <= ed:
+            time.sleep(0.3)
             date_key = current.strftime("%Y%m%d")
             try:
                 df = ak.stock_notice_report(symbol="全部", date=date_key)

@@ -169,6 +169,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "cancel_rate_pct", "op": ">=", "value": 0.6},
                     {"field": "toxicity_z", "op": ">=", "value": 2.0},
                 ],
+                exit_rules={"mode": "fixed", "max_holding_days": 1, "trailing_stop_pct": 0.0, "take_profit_pct": 0.0, "stop_loss_pct": 0.0},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.0, "max_pct": 0.0},
+                risk_control={"max_daily_trades": 10, "max_concurrent_positions": 0, "cooldown_bars": 5},
             ),
             trading_constraints={"max_target_position_pct": 0.0, "requires_manual_review": True},
             allowed_order_types=[],
@@ -203,6 +206,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "flicker_score", "op": ">=", "value": 0.7},
                     {"field": "spread_vol_z", "op": ">=", "value": 2.5},
                 ],
+                exit_rules={"mode": "fixed", "max_holding_days": 1, "trailing_stop_pct": 0.0, "take_profit_pct": 0.0, "stop_loss_pct": 0.0},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.0, "max_pct": 0.0},
+                risk_control={"max_daily_trades": 10, "max_concurrent_positions": 0, "cooldown_bars": 5},
             ),
             trading_constraints={"max_target_position_pct": 0.0, "requires_manual_review": True},
             allowed_order_types=[],
@@ -234,6 +240,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"ofi_z": -2.0},
                 },
                 entry_conditions=[{"field": "ofi_z", "op": "<=", "value": -2.0}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.04, "take_profit_pct": 0.06, "stop_loss_pct": 0.02},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.15, "max_pct": 0.3},
             ),
             trading_constraints={"max_target_position_pct": 0.3, "requires_manual_review": False},
             allowed_order_types=["LIMIT", "MARKET"],
@@ -268,6 +276,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "vpin", "op": ">=", "value": 0.7},
                     {"field": "intensity_z", "op": ">=", "value": 2.0},
                 ],
+                exit_rules={"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.0, "take_profit_pct": 0.08, "stop_loss_pct": 0.03},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.15, "max_pct": 0.3},
             ),
             trading_constraints={"max_target_position_pct": 0.3, "requires_manual_review": False},
             allowed_order_types=["LIMIT", "MARKET"],
@@ -302,6 +312,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "breakout_pct", "op": ">=", "value": 0.03},
                     {"field": "volume_ratio", "op": ">=", "value": 1.5},
                 ],
+                exit_rules={"mode": "dynamic", "max_holding_days": 10, "trailing_stop_pct": 0.05, "take_profit_pct": 0.08, "stop_loss_pct": 0.03},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15},
                 event_binding={"event_type": "daily_kline", "event_subtype": "breakout"},
             ),
             trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
@@ -337,6 +349,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "drawdown_pct", "op": "<=", "value": -0.05},
                     {"field": "reversal_body_pct", "op": ">=", "value": 0.06},
                 ],
+                exit_rules={"mode": "dynamic", "max_holding_days": 8, "trailing_stop_pct": 0.0, "take_profit_pct": 0.06, "stop_loss_pct": 0.04},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15},
                 event_binding={"event_type": "daily_kline", "event_subtype": "reversal"},
             ),
             trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
@@ -377,6 +391,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "amplitude", "op": ">=", "value": 4.0},
                     {"field": "abs_change_pct", "op": ">=", "value": 1.5},
                 ],
+                exit_rules={"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.0, "take_profit_pct": 0.06, "stop_loss_pct": 0.03},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15},
                 event_binding={"event_type": "daily_kline", "event_subtype": "volume_surge"},
             ),
             trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
@@ -409,6 +425,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"rsi": 30.0, "sent_score": 0.55},
                 },
                 entry_conditions=[{"field": "rsi", "op": "<=", "value": 30.0}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 5, "trailing_stop_pct": 0.0, "take_profit_pct": 0.08, "stop_loss_pct": 0.04},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.2},
                 event_binding={"event_type": "daily_kline", "event_subtype": "panic_oversold"},
             ),
             trading_constraints={"max_target_position_pct": 0.15, "requires_manual_review": False},
@@ -449,6 +467,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     {"field": "roe_pct_rank", "op": ">=", "value": 0.6},
                     {"field": "pb_pct_rank", "op": "<=", "value": 0.4},
                 ],
+                exit_rules={"mode": "dynamic", "max_holding_days": 20, "trailing_stop_pct": 0.0, "take_profit_pct": 0.10, "stop_loss_pct": 0.05},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.08, "max_pct": 0.15},
+                event_binding={"event_type": "announcement_event", "event_subtype": "index_rebalance"},
             ),
             trading_constraints={"max_target_position_pct": 0.15, "requires_manual_review": False},
             allowed_order_types=["LIMIT"],
@@ -480,6 +501,8 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"abs_zscore": 2.0},
                 },
                 entry_conditions=[{"field": "abs_zscore", "op": ">=", "value": 2.0}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 10, "trailing_stop_pct": 0.0, "take_profit_pct": 0.06, "stop_loss_pct": 0.03},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15},
                 event_binding={"event_type": "daily_kline", "event_subtype": "stat_arb_lag"},
             ),
             trading_constraints={"max_target_position_pct": 0.12, "requires_manual_review": False},
@@ -512,6 +535,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"net_inflow_z": 2.0},
                 },
                 entry_conditions=[{"field": "net_inflow_z", "op": ">=", "value": 2.0}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 10, "trailing_stop_pct": 0.0, "take_profit_pct": 0.08, "stop_loss_pct": 0.04},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.2},
+                event_binding={"event_type": "northbound_flow", "event_subtype": "northbound_surge"},
             ),
             trading_constraints={"max_target_position_pct": 0.2, "requires_manual_review": False},
             allowed_order_types=["LIMIT"],
@@ -543,6 +569,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"sent_score": 0.6},
                 },
                 entry_conditions=[{"field": "sent_score", "op": ">=", "value": 0.6}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 15, "trailing_stop_pct": 0.0, "take_profit_pct": 0.10, "stop_loss_pct": 0.05},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.15},
+                event_binding={"event_type": "announcement_event", "event_subtype": "announcement_positive"},
             ),
             trading_constraints={"max_target_position_pct": 0.15, "requires_manual_review": False},
             allowed_order_types=["LIMIT"],
@@ -574,6 +603,9 @@ def _build_builtin_blueprints() -> list[_BuiltinSpecBlueprint]:
                     "thresholds": {"instit_score": 0.7},
                 },
                 entry_conditions=[{"field": "instit_score", "op": ">=", "value": 0.7}],
+                exit_rules={"mode": "dynamic", "max_holding_days": 8, "trailing_stop_pct": 0.0, "take_profit_pct": 0.08, "stop_loss_pct": 0.04},
+                position_sizing={"mode": "fixed_pct", "target_pct": 0.1, "max_pct": 0.2},
+                event_binding={"event_type": "dragon_tiger", "event_subtype": "institution_net_buy"},
             ),
             trading_constraints={"max_target_position_pct": 0.18, "requires_manual_review": False},
             allowed_order_types=["LIMIT"],
@@ -834,37 +866,45 @@ def _build_v2_compiler_payload(
     base_payload: dict,
     *,
     entry_conditions: list[dict],
+    entry_logic: str = "AND",
+    exit_rules: dict | None = None,
+    position_sizing: dict | None = None,
+    risk_control: dict | None = None,
     event_binding: dict | None = None,
 ) -> dict:
     payload = dict(base_payload)
     max_target_position_pct = float(payload.get("max_target_position_pct", 0.0) or 0.0)
+
+    default_exit_rules = {
+        "mode": "fixed",
+        "max_holding_days": _minutes_to_holding_days(
+            payload.get("planned_holding_minutes")
+        ),
+        "trailing_stop_pct": 0.0,
+        "take_profit_pct": 0.0,
+        "stop_loss_pct": 0.0,
+    }
+    default_position_sizing = {
+        "mode": "fixed_pct",
+        "target_pct": max_target_position_pct,
+        "max_pct": max_target_position_pct,
+    }
+    default_risk_control = {
+        "max_daily_trades": 5,
+        "max_concurrent_positions": 3,
+        "cooldown_bars": 2,
+    }
 
     payload.update(
         {
             "formula_version": "v2",
             "entry_rules": {
                 "conditions": entry_conditions,
-                "logic": "AND",
+                "logic": entry_logic,
             },
-            "exit_rules": {
-                "mode": "fixed",
-                "max_holding_days": _minutes_to_holding_days(
-                    payload.get("planned_holding_minutes")
-                ),
-                "trailing_stop_pct": 0.0,
-                "take_profit_pct": 0.0,
-                "stop_loss_pct": 0.0,
-            },
-            "position_sizing": {
-                "mode": "fixed_pct",
-                "target_pct": max_target_position_pct,
-                "max_pct": max_target_position_pct,
-            },
-            "risk_control": {
-                "max_daily_trades": 5,
-                "max_concurrent_positions": 3,
-                "cooldown_bars": 2,
-            },
+            "exit_rules": exit_rules if exit_rules is not None else default_exit_rules,
+            "position_sizing": position_sizing if position_sizing is not None else default_position_sizing,
+            "risk_control": risk_control if risk_control is not None else default_risk_control,
         }
     )
 

@@ -5,6 +5,7 @@ from collections import defaultdict
 
 import json
 import logging
+from typing import Any
 
 from sqlalchemy import select
 
@@ -30,6 +31,9 @@ from app.services.historical_market_data_service import (
 from app.services.historical_replay_service import replay_event
 from app.services.historical_strategy_adapter import build_strategy_plan
 from app.services.strategy_formula_engine import FormulaEngine
+from app.services.event_backtest_bridge import convert_detected_event_to_candidate
+from app.services.event_source_adapters import get_event_source_by_type
+from app.services.event_source_protocol import DetectionParams
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +48,19 @@ _ALLOWED_EVENT_SUBTYPES = {
     "volume_surge",
     "panic_oversold",
     "stat_arb_lag",
+}
+
+_BACKTESTABLE_EVENT_TYPES = {
+    "daily_kline",
+    "northbound_flow",
+    "announcement_event",
+    "dragon_tiger",
+}
+
+_NON_BACKTESTABLE_TYPES = {
+    "book_flicker",
+    "imbalance_spike",
+    "trade_intensity_spike",
 }
 
 
@@ -142,8 +159,15 @@ class StrategyBacktestService:
         if spec is None:
             raise ValueError(f"策略 {payload.strategy_key} 不存在。")
 
-        if spec.event_type_code != "daily_kline":
-            raise ValueError(f"策略 {payload.strategy_key} 当前仅支持 daily_kline 历史回测。")
+        if spec.event_type_code in _NON_BACKTESTABLE_TYPES:
+            raise ValueError(
+                f"策略 {payload.strategy_key} 绑定的事件类型 {spec.event_type_code!r} "
+                "属于盘口微观结构事件，不支持历史回测。"
+            )
+        if spec.event_type_code not in _BACKTESTABLE_EVENT_TYPES:
+            raise ValueError(
+                f"策略 {payload.strategy_key} 绑定的事件类型 {spec.event_type_code!r} 暂不支持历史回测。"
+            )
 
         formula_engine: FormulaEngine | None = None
         if compiler_payload is not None:
@@ -153,25 +177,72 @@ class StrategyBacktestService:
             else:
                 logger.info("策略 %s 使用 v2 公式引擎回测", payload.strategy_key)
 
-        event_subtype = _resolve_bound_event_subtype(
-            event_type_code=spec.event_type_code,
-            compiler_payload=compiler_payload,
-        )
+        if spec.event_type_code == "daily_kline":
+            event_subtype = _resolve_bound_event_subtype(
+                event_type_code=spec.event_type_code,
+                compiler_payload=compiler_payload,
+            )
 
-        scope = build_query_scope(
-            start_date=payload.start_date,
-            end_date=payload.end_date,
-            as_of_date=None,
-            symbols=",".join(payload.symbols) if payload.symbols else None,
-            event_type=spec.event_type_code,
-            event_subtype=event_subtype,
-            board=None,
-            limit=settings.historical_eval_max_limit,
-            offset=0,
-        )
+            scope = build_query_scope(
+                start_date=payload.start_date,
+                end_date=payload.end_date,
+                as_of_date=None,
+                symbols=",".join(payload.symbols) if payload.symbols else None,
+                event_type=spec.event_type_code,
+                event_subtype=event_subtype,
+                board=None,
+                limit=settings.historical_eval_max_limit,
+                offset=0,
+            )
 
-        bars_by_symbol = load_bars_by_symbol_for_scope(scope)
-        candidates = detect_events(scope, bars_by_symbol)
+            bars_by_symbol = load_bars_by_symbol_for_scope(scope)
+            candidates = detect_events(scope, bars_by_symbol)
+        else:
+            # --- non-daily_kline event source path ---
+            event_source = get_event_source_by_type(spec.event_type_code)
+            if event_source is None:
+                raise ValueError(
+                    f"策略 {payload.strategy_key} 对应的事件源 {spec.event_type_code!r} 未注册。"
+                )
+
+            from datetime import date as _date_type
+
+            thresholds: dict[str, Any] = {}
+            if compiler_payload is not None:
+                thresholds = compiler_payload.get("thresholds", {})
+                # Also extract threshold-like values from entry conditions
+                for cond in (compiler_payload.get("entry_rules") or {}).get("conditions", []):
+                    if isinstance(cond, dict) and "field" in cond and "value" in cond:
+                        thresholds.setdefault(cond["field"], cond["value"])
+
+            detection_params = DetectionParams(
+                symbol=",".join(payload.symbols) if payload.symbols else "",
+                start_date=_date_type.fromisoformat(payload.start_date),
+                end_date=_date_type.fromisoformat(payload.end_date),
+                strategy_code=payload.strategy_key,
+                thresholds=thresholds,
+            )
+            detected_events = event_source.detect_events(detection_params)
+
+            # Still need daily bars for trade date / bar lookup
+            scope = build_query_scope(
+                start_date=payload.start_date,
+                end_date=payload.end_date,
+                as_of_date=None,
+                symbols=",".join(payload.symbols) if payload.symbols else None,
+                event_type="daily_kline",
+                event_subtype=None,
+                board=None,
+                limit=settings.historical_eval_max_limit,
+                offset=0,
+            )
+            bars_by_symbol = load_bars_by_symbol_for_scope(scope)
+
+            candidates = []
+            for ev in detected_events:
+                symbol_bars = bars_by_symbol.get(ev.symbol, [])
+                symbol_bar_map = {b.trade_date: b for b in symbol_bars}
+                candidates.append(convert_detected_event_to_candidate(ev, symbol_bar_map))
         candidates.sort(
             key=lambda candidate: (
                 str(candidate.signal_context.get("entry_date") or candidate.trade_date),
@@ -462,11 +533,11 @@ class StrategyBacktestService:
             slippage_diff = run_b.slippage_bps - run_a.slippage_bps
 
         diff = BacktestCompareDiff(
-            completed_trades=run_b.completed_trades - run_a.completed_trades,
-            win_rate=run_b.win_rate - run_a.win_rate,
-            total_net_pnl=run_b.total_net_pnl - run_a.total_net_pnl,
-            avg_net_return_bps=run_b.avg_net_return_bps - run_a.avg_net_return_bps,
-            max_drawdown_bps=run_b.max_drawdown_bps - run_a.max_drawdown_bps,
+            completed_trades=(run_b.completed_trades or 0) - (run_a.completed_trades or 0),
+            win_rate=(run_b.win_rate or 0.0) - (run_a.win_rate or 0.0),
+            total_net_pnl=(run_b.total_net_pnl or 0.0) - (run_a.total_net_pnl or 0.0),
+            avg_net_return_bps=(run_b.avg_net_return_bps or 0.0) - (run_a.avg_net_return_bps or 0.0),
+            max_drawdown_bps=(run_b.max_drawdown_bps or 0.0) - (run_a.max_drawdown_bps or 0.0),
             sharpe_ratio=sharpe_diff,
             slippage_bps=slippage_diff,
         )

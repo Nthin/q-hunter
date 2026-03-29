@@ -33,7 +33,7 @@
 ### 偏差 B：内置策略种子映射 — 🔴 严重
 
 **现状问题**:
-- [strategy_seed_service.py](file:///Users/xxf/Documents/PythonWorkSpace/quan_omission_seeker/app/services/strategy_seed_service.py) 生成 12 个策略 = 3 事件类型 × 4 policy_hint 的笛卡尔积
+- [strategy_seed_service.py](file:///Users/xxf/Documents/PythonWorkSpace/quan_omission_seeker/app/services/strategy_seed_service.py) 生成 13 个策略 = 4 事件类型 × 多种 policy_hint 的组合
 - 策略名称为泛化的 operation_profile（如「盘口闪断事件」），不体现具体量化因子
 - 无 `core_factor` 字段
 

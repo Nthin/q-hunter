@@ -10,13 +10,27 @@ HistoricalLegacyEventType = Literal[
     "daily_reversal",
     "daily_volume_surge",
 ]
-HistoricalEventType = Literal["daily_kline"]
+HistoricalEventType = Literal[
+    "daily_kline",
+    "northbound_flow",
+    "announcement_event",
+    "dragon_tiger",
+]
 HistoricalEventSubtype = Literal[
+    # daily_kline subtypes
     "breakout",
     "reversal",
     "volume_surge",
     "panic_oversold",
     "stat_arb_lag",
+    # northbound_flow subtypes
+    "northbound_surge",
+    "northbound_reversal",
+    # announcement_event subtypes
+    "announcement_positive",
+    "index_rebalance",
+    # dragon_tiger subtypes
+    "institution_net_buy",
 ]
 HistoricalEventTypeInput = HistoricalEventType | HistoricalLegacyEventType
 HistoricalBoard = Literal[0, 1, 2]
