@@ -1,107 +1,98 @@
+"""回测相关 DTO（新系统）。"""
+from __future__ import annotations
+
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
-from app.schemas.historical_eval import HistoricalEventSubtype, HistoricalEventType
+
+class BacktestRunDTO(BaseModel):
+    id: int
+    group_id: int
+    status: str
+    start_date: str | None = None
+    end_date: str | None = None
+    total_return: float | None = None
+    annualized_return: float | None = None
+    max_drawdown: float | None = None
+    sharpe_ratio: float | None = None
+    win_rate: float | None = None
+    trade_count: int | None = None
+    error_message: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
-class BacktestRunRequest(BaseModel):
-    strategy_key: str
-    start_date: str
-    end_date: str
-    symbols: list[str] | None = None
-    version_id: int | None = None
-    slippage_bps: float = Field(default=2.0, ge=0.0)
+class BacktestRunListResponse(BaseModel):
+    items: list[BacktestRunDTO]
+    total: int
 
 
-class BacktestTradeRecord(BaseModel):
+class BacktestTradeDTO(BaseModel):
+    id: int
+    run_id: int
     symbol: str
-    event_type: HistoricalEventType
-    event_subtype: HistoricalEventSubtype | None = None
-    trade_date: str
+    direction: str
+    entry_time: datetime | None = None
+    exit_time: datetime | None = None
     entry_price: float | None = None
     exit_price: float | None = None
     quantity: int = 0
+    gross_pnl: float | None = None
     net_pnl: float | None = None
-    net_return_bps: float | None = None
-    holding_days: int | None = None
-    trade_status: str = "completed"
-    source: str = "backtest"
+    commission: float | None = None
+    slippage_bps: float | None = None
+    trigger_strategy_code: str | None = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
-class BacktestEquityCurvePoint(BaseModel):
-    date: str
-    cumulative_pnl: float
-
-
-class BacktestRunResult(BaseModel):
-    strategy_key: str
-    strategy_name: str
-    start_date: str
-    end_date: str
-    symbols_evaluated: list[str] = Field(default_factory=list)
-    total_events: int = 0
-    completed_trades: int = 0
-    winning_trades: int = 0
-    win_rate: float = 0.0
-    total_net_pnl: float = 0.0
-    avg_net_return_bps: float = 0.0
-    max_drawdown_bps: float = 0.0
-    sharpe_ratio: float | None = None
-    slippage_bps: float = 2.0
-    trades: list[BacktestTradeRecord] = Field(default_factory=list)
-    equity_curve: list[BacktestEquityCurvePoint] = Field(default_factory=list)
-
-
-class BacktestHistoryItem(BaseModel):
+class BacktestDailySnapshotDTO(BaseModel):
     id: int
-    strategy_key: str
-    strategy_name: str
-    start_date: str
-    end_date: str
-    total_events: int = 0
-    completed_trades: int = 0
-    win_rate: float = 0.0
-    total_net_pnl: float = 0.0
-    slippage_bps: float | None = None
-    run_at: str | None = None
-
-
-class BacktestHistoryResponse(BaseModel):
-    items: list[BacktestHistoryItem] = Field(default_factory=list)
-
-
-class BacktestCompareRequest(BaseModel):
-    run_id_a: int
-    run_id_b: int
-
-
-class BacktestCompareSnapshot(BaseModel):
     run_id: int
-    strategy_key: str
-    strategy_name: str
-    start_date: str
-    end_date: str
-    total_events: int = 0
-    completed_trades: int = 0
-    win_rate: float = 0.0
-    total_net_pnl: float = 0.0
-    avg_net_return_bps: float = 0.0
-    max_drawdown_bps: float = 0.0
-    sharpe_ratio: float | None = None
-    slippage_bps: float | None = None
-    run_at: str | None = None
+    trade_date: str
+    portfolio_value: float
+    cash: float
+    daily_return: float | None = None
+    drawdown: float | None = None
+    position_snapshot: dict = Field(default_factory=dict)
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
-class BacktestCompareDiff(BaseModel):
-    completed_trades: int = 0
-    win_rate: float = 0.0
-    total_net_pnl: float = 0.0
-    avg_net_return_bps: float = 0.0
-    max_drawdown_bps: float = 0.0
-    sharpe_ratio: float | None = None
-    slippage_bps: float | None = None
+# ---------------------------------------------------------------------------
+# T8-B 新增 DTO
+# ---------------------------------------------------------------------------
 
 
-class BacktestCompareResponse(BaseModel):
-    run_a: BacktestCompareSnapshot
-    run_b: BacktestCompareSnapshot
-    diff: BacktestCompareDiff
+class BacktestCreatePayload(BaseModel):
+    """发起回测的请求体。"""
+    group_id: int
+    start_date: str   # "2024-01-01"
+    end_date: str     # "2024-12-31"
+    initial_cash: float = 1_000_000.0
+
+
+class BacktestRunDetailDTO(BacktestRunDTO):
+    """回测详情（含运行快照字段）。"""
+    group_snapshot: dict = Field(default_factory=dict)
+    strategy_fingerprints: dict = Field(default_factory=dict)
+    provider_manifest: dict = Field(default_factory=dict)
+    action_policy_snapshot: dict = Field(default_factory=dict)
+    input_manifest: dict = Field(default_factory=dict)
+
+
+class BacktestTradeListResponse(BaseModel):
+    items: list[BacktestTradeDTO]
+    total: int
+
+
+class BacktestDailySnapshotListResponse(BaseModel):
+    items: list[BacktestDailySnapshotDTO]
+    total: int

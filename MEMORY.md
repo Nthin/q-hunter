@@ -238,6 +238,29 @@
 
 - Task 4《总览首页落地》已完成，并通过规范审阅与代码质量审阅。
 - 本轮仅改动：`app/static/index.html`、`app/static/app.js`、`app/static/styles.css`；未改后端。
+
+## 2026-03-30 strategy-group runtime refactor current code baseline
+
+- 当前工作分支：`refactor-strategy-group-runtime`，已脱离 `master` 直接开发。
+- 文档实施基线仍以 `docs/refactoring/architecture.md`、`docs/refactoring/implementation-plan.md`、`docs/refactoring/task-breakdown.md` 为准；不再沿用旧 q_hunter runtime/orchestration 体系。
+- 代码侧已完成 T2~T5 主骨架：
+  - `app/main.py` / `app/api/router.py` 已切到新入口，只挂 `strategies / strategy_groups / backtests / paper_trading / system/config`。
+  - `app/db/models.py` 已切到新核心表与审计表；`StrategyGroup` 已显式建模 runtime contract；`DecisionSnapshot` 已有唯一约束 `(context_type, context_id, symbol, decision_time)`。
+  - `app/services/data/*` 已建立 provider contract；`AkshareProvider` / `EventDataProvider` / `ITickProvider` 仍以占位返回为主，真实接入待 T6。
+  - `app/domain/factors/*` 已建立 19 个因子注册入口；`app/domain/strategies/registry.py` 已冻结 17 个内置策略元数据（12 enabled + 5 experimental）。
+- 运行边界继续固定：Phase 1 仅允许 enabled 策略入组；不开放 `params_override`；`gmtrade_bridge` 仍是执行与账户状态唯一事实源，本仓库只做 tracking projection / audit。
+- 当前刚做过两处关键手工收口：
+  1. `app/domain/factors/__init__.py` 已把 `_REGISTRY` 收紧为 `Callable[[FactorContext], FactorResult]`；若 `lsp_diagnostics` 仍报 `call-non-callable`，优先视为 ty/LSP 滞留诊断，先以源码和导入验证为准。
+  2. `app/domain/strategies/signal_aggregator.py` 已从旧的 `BUY / SKIP / BLOCK / DEGRADE` 骨架动作改向冻结文档动作契约：`block_new_entry / open / add / reduce / exit / hold`；继续实现前先读取并校验该文件，再在 T7 完整聚合逻辑中彻底收口。
+- 当前真实待做主线：T6（12 个 enabled 策略真实 `evaluate()` 逻辑 + 占位因子/Provider 补全）→ T7（完整聚合与策略组）→ T8（回测）→ T9（模拟交易）→ T10（旧文件清理）。
+
+## 2026-03-30 strategy-group refactor implementation baseline
+
+- `docs/refactoring/architecture.md`、`docs/refactoring/implementation-plan.md`、`docs/refactoring/task-breakdown.md` 已完成多轮收口，可直接作为当前后端重构实施基线。
+- 当前新系统故事线已锁定为：`内置策略库 -> 策略组组合 -> 历史回测 -> 模拟交易追踪`；旧系统的策略编译/运行编排/人工审核/实时常驻同步都不再是目标能力。
+- Phase 1 冻结范围：**17 个策略全量注册，其中 12 个 enabled、5 个 experimental**；只允许 enabled 策略入组；**不开放策略级 `params_override`**。
+- 回测内核已锁定为：**调度点驱动的 1m bar-by-bar 回放**；候选池采用基础过滤 + 策略类型粗筛 + `strategy_coarse_score` 排序截断；单次调度候选上限 `300`。
+- 模拟交易边界已锁定：`gmtrade_bridge` 是执行与账户状态唯一事实源；本仓库只保存 tracking projection 与分析审计。运行快照字段固定为 `group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`；审计对象固定为 `decision_snapshot`、`run_query_record`、`event_score_snapshot`。
 - 首页已固定为：顶部状态摘要、KPI 概览、最近运行、最近事件、风险队列、人工审核待办、快捷入口卡。
 - Task 4 明确采用“前端组合现有接口、不补后端”的边界：复用 `/api/dashboard/summary`、`/api/orchestration/runs`、`/api/orchestration/manual-review-tasks`、`/api/execution/intents`、`/api/execution/orders`、`/api/execution/control-rules`。
 - Task 4 质量修复中关闭的关键问题：控制规则状态判断不再把 `inactive` 误判为 `active`。

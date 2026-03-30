@@ -8,34 +8,32 @@ DEFAULT_SQLITE_PATH = PROJECT_ROOT / "data" / "mvp.sqlite3"
 
 
 class Settings(BaseSettings):
-    database_url: str = f"sqlite+pysqlite:///{DEFAULT_SQLITE_PATH}"
-    historical_eval_enabled: bool = False
-    historical_eval_database_url: str | None = None
-    historical_eval_max_limit: int = 200
-    historical_eval_max_date_span_days: int = 120
-    historical_eval_max_symbols_per_request: int = 20
-    historical_eval_cache_ttl_seconds: int = 300
-    realtime_loop_enabled: bool = False
-    realtime_source_type: str = "bridge_quote"
-    realtime_symbols: str | None = None
-    realtime_bridge_base_url: str | None = None
-    realtime_bridge_bearer_token: str | None = None
-    realtime_poll_interval_seconds: int = 5
-    realtime_quote_staleness_seconds: int = 8
-    realtime_auto_orchestration_enabled: bool = True
-    realtime_autostart_on_boot: bool = False
-    strategy_platform_definition_enabled: bool = False
-    strategy_platform_runtime_enabled: bool = False
-    strategy_platform_execution_enabled: bool = False
-    strategy_platform_projection_enabled: bool = False
-    strategy_platform_console_enabled: bool = False
-    strategy_platform_legacy_read_enabled: bool = True
+    # ---------- 基础 ----------
+    app_name: str = "Quan Omission Seeker"
+    app_version: str = "2.0.0"
 
-    market_data_source: str = "local"
+    # ---------- 数据库 ----------
+    database_url: str = f"sqlite+pysqlite:///{DEFAULT_SQLITE_PATH}"
+
+    # ---------- AkShare ----------
     akshare_cache_to_local: bool = True
 
-    myquant_status_poll_enabled: bool = False
-    myquant_status_poll_interval_seconds: int = 30
+    # ---------- 事件 provider ----------
+    event_provider_type: str = "akshare"  # akshare | itick | mock
+
+    # ---------- LLM provider ----------
+    llm_provider_type: str = "disabled"  # openai | disabled
+    llm_api_key: str | None = None
+    llm_base_url: str | None = None
+    llm_model: str = "gpt-4o-mini"
+
+    # ---------- Scheduler ----------
+    scheduler_enabled: bool = False
+    scheduler_timezone: str = "Asia/Shanghai"
+
+    # ---------- gmtrade_bridge ----------
+    gmtrade_bridge_base_url: str = "http://localhost:8001"
+    gmtrade_bridge_bearer_token: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",

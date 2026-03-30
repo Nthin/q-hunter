@@ -1,0 +1,71 @@
+"""北向资金跟踪策略：northbound_flow。"""
+from __future__ import annotations
+
+from app.domain.strategies.base import (
+    StrategyContext,
+    StrategyMeta,
+    StrategyResult,
+    StrategyResultStatus,
+)
+
+
+class NorthboundFlowStrategy:
+    """跟踪北向资金净买入流向，对持续净流入且动量配合的标的发出信号。"""
+
+    def __init__(self, meta: StrategyMeta) -> None:
+        self.meta = meta
+
+    def evaluate(self, ctx: StrategyContext, symbol: str) -> StrategyResult:
+        params = {**self.meta.default_params, **ctx.params}
+        flow_threshold_m = float(params.get("flow_threshold_m", 500))  # 万元
+        trade_date = ctx.factor_ctx.trade_date
+
+        nb_r = ctx.get_factor("northbound_flow")
+        ret_r = ctx.get_factor("ret_20")
+        ma20_r = ctx.get_factor("ma_20")
+
+        if not nb_r.available:
+            return StrategyResult(
+                strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+                status=StrategyResultStatus.MISSING_DATA,
+                reason=f"northbound_flow 不可用：{nb_r.reason}",
+            )
+
+        nb_flow = float(nb_r.value)
+        ret20 = float(ret_r.value) if ret_r.available and ret_r.value is not None else None
+        ma20 = float(ma20_r.value) if ma20_r.available and ma20_r.value is not None else None
+
+        # 趋势检查
+        trend_ok = True
+        if ma20 is not None and ctx.factor_ctx.daily_bars is not None:
+            try:
+                last_close = float(ctx.factor_ctx.daily_bars.iloc[-1]["close"])
+                trend_ok = last_close >= ma20 * 0.97
+            except Exception:
+                pass
+
+        # 北向净流入且趋势不弱
+        if nb_flow >= flow_threshold_m and trend_ok:
+            score = min(1.0, nb_flow / (flow_threshold_m * 10))
+            if ret20 is not None and ret20 > 0:
+                score = min(1.0, score + 0.1)
+            return StrategyResult(
+                strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+                status=StrategyResultStatus.TRIGGERED,
+                score=round(score, 4),
+                reason=f"北向净流入 {nb_flow:.0f}万 >= {flow_threshold_m}万，趋势配合",
+                detail={"northbound_flow": nb_flow, "ret_20": ret20, "ma_20": ma20},
+            )
+
+        reason_parts = []
+        if nb_flow < flow_threshold_m:
+            reason_parts.append(f"北向流入不足 {nb_flow:.0f}万/{flow_threshold_m}万")
+        if not trend_ok:
+            reason_parts.append("趋势偏弱")
+        return StrategyResult(
+            strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+            status=StrategyResultStatus.NOT_TRIGGERED,
+            score=0.0,
+            reason="；".join(reason_parts),
+            detail={"northbound_flow": nb_flow, "ret_20": ret20, "ma_20": ma20},
+        )

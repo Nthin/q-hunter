@@ -1,0 +1,881 @@
+# quan_omission_seeker 系统重构 - 架构设计
+
+> 本文档定义重构后系统的整体架构、核心概念和数据模型。
+
+## 1. 系统定位
+
+一句话描述：**基于 A 股量化交易微观特征的反向策略评估与模拟交易系统**。
+
+系统不是一个通用量化交易平台，而是围绕以下核心故事线运行：
+
+```
+内置策略库 → 策略组合编排 → 历史回测评估 → 模拟交易实测 → 收益追踪
+```
+
+- **不支持**用户自定义策略（初期），仅提供内置策略
+- **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
+- **不依赖**本地存储交易数据，回测时按需从外部 API 实时查询
+
+---
+
+## 2. 术语对照表
+
+| 系统术语 | 量化专业术语 | 说明 |
+|---------|-----------|------|
+| **因子 (Factor)** | Alpha Factor / Risk Factor | 可复用的量化计算单元，如量比(VR)、VWAP偏离度、主动买卖比(ABR)等 |
+| **策略 (Strategy)** | Trading Strategy / Signal Model | 基于一组因子的触发条件，产生买入/卖出信号的完整规则集 |
+| **Hunt 策略** | Alpha-seeking Strategy | 追踪获利型策略，识别市场机会并产生交易信号 |
+| **Avoid 策略** | Risk Filter / Guard | 风险规避型策略，作为硬过滤器阻止在危险条件下开仓 |
+| **策略组 (Strategy Group)** | Strategy Portfolio / Ensemble | 多个策略的组合，avoid 作为前置过滤，hunt 加权评分后决策 |
+| **信号 (Signal)** | Trading Signal | 因子达到阈值后策略产生的买/卖/持有建议 |
+| **回测 (Backtest)** | Historical Backtesting | 用历史数据模拟策略组的表现，评估收益和风险 |
+| **模拟交易 (Paper Trading)** | Paper Trading / Simulated Trading | 在模拟环境中实时运行策略组，追踪虚拟持仓和盈亏 |
+| **标的池 (Universe)** | Stock Universe | 策略扫描的股票范围，默认沪深主板（排除创业板等） |
+| **持仓周期 (Horizon)** | Holding Period | 策略预期的持仓时间范围 |
+
+---
+
+## 3. 核心架构
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                        REST API Layer                        │
+│  策略查询 │ 策略组管理 │ 回测运行/查询 │ 模拟交易管理        │
+└─────────┬───────────┬──────────────┬──────────────────┬──────┘
+          │           │              │                  │
+┌─────────▼───────────▼──────────────▼──────────────────▼──────┐
+│                      Service Layer                            │
+│  StrategyGroupService │ BacktestService │ PaperTradingService │
+└─────────┬─────────────┬────────────────┬─────────────────────┘
+          │             │                │
+┌─────────▼─────────────▼────────────────▼─────────────────────┐
+│                      Domain Layer                             │
+│  ┌──────────────┐  ┌──────────────┐  ┌─────────────────┐     │
+│  │ Strategy     │  │ Factor       │  │ Signal           │     │
+│  │ Registry     │  │ Engine       │  │ Aggregator       │     │
+│  │ (17 built-in)│  │ (计算因子值) │  │ (avoid过滤+hunt │     │
+│  │              │  │              │  │  加权评分)       │     │
+│  └──────────────┘  └──────┬───────┘  └─────────────────┘     │
+│                           │                                   │
+└───────────────────────────┼───────────────────────────────────┘
+                            │
+┌───────────────────────────▼───────────────────────────────────┐
+│                      Data Layer                                │
+│  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
+│  │ AkShare        │  │ iTick          │  │ Event          │   │
+│  │ Provider       │  │ Provider       │  │ Provider       │   │
+│  │ (L1行情+历史)  │  │ (L2盘口,预留)  │  │ (新闻+公告+LLM)│   │
+│  └────────────────┘  └────────────────┘  └────────────────┘   │
+│                                                                │
+│  ┌──────────────────────────────────────────────────────────┐  │
+│  │              Abstract DataProvider Interface              │  │
+│  └──────────────────────────────────────────────────────────┘  │
+└────────────────────────────────────────────────────────────────┘
+                            │
+                    ┌───────▼───────┐
+                    │ gmtrade_bridge │  (模拟交易执行，保留现有实现)
+                    └───────────────┘
+```
+
+---
+
+## 4. 目录结构
+
+```
+app/
+├── __init__.py
+├── main.py                              # FastAPI 应用入口
+├── core/
+│   ├── __init__.py
+│   ├── config.py                        # 精简配置
+│   └── dependencies.py                  # FastAPI 依赖注入
+├── db/
+│   ├── __init__.py
+│   ├── engine.py                        # 数据库连接
+│   └── models.py                        # 精简数据模型
+├── schemas/
+│   ├── __init__.py
+│   ├── strategy.py                      # 策略/策略组 请求/响应模型
+│   ├── backtest.py                      # 回测 请求/响应模型
+│   └── paper_trading.py                 # 模拟交易 请求/响应模型
+├── domain/
+│   ├── __init__.py
+│   ├── strategies/
+│   │   ├── __init__.py
+│   │   ├── base.py                      # 策略基类、类型定义
+│   │   ├── registry.py                  # 内置策略注册表
+│   │   ├── signal_aggregator.py         # 信号聚合器(avoid过滤 + hunt评分)
+│   │   ├── hunt/                        # Hunt 策略实现 (11个)
+│   │   │   ├── __init__.py
+│   │   │   ├── tail_execution.py        # 尾盘执行残留延续
+│   │   │   ├── impact_sweep_recovery.py # 冲击扫单后回补
+│   │   │   ├── liquidity_crash.py       # 流动性踩踏恢复
+│   │   │   ├── hidden_accumulation.py   # 隐性吸筹波段
+│   │   │   ├── index_rebalance.py       # 指数/ETF调仓流跟随
+│   │   │   ├── announcement_event.py    # 公告事件驱动
+│   │   │   ├── northbound_flow.py       # 北向资金追踪
+│   │   │   ├── dragon_tiger.py          # 龙虎榜机构席位追踪
+│   │   │   ├── opening_auction.py       # 开盘竞价承接延续
+│   │   │   ├── intraday_execution.py    # 盘中未完成执行跟随
+│   │   │   └── sector_leader.py         # 龙头带动板块扩散
+│   │   └── avoid/                       # Avoid 策略实现 (6个)
+│   │       ├── __init__.py
+│   │       ├── false_breakout.py        # 假突破陷阱
+│   │       ├── high_distribution.py     # 高位派发/量价背离
+│   │       ├── crowded_momentum.py      # 拥挤动量末端
+│   │       ├── machine_oscillation.py   # 机器震荡收割日
+│   │       ├── regulatory_risk.py       # 监管/问询/风险提示压制
+│   │       └── liquidity_toxicity.py    # 流动性毒性升高
+│   └── factors/
+│       ├── __init__.py
+│       ├── base.py                      # 因子基类
+│       ├── price_volume.py              # 量价因子: VR, VWAP, CP, UR, LR, Gap, DevVWAP
+│       ├── order_flow.py                # 订单流因子: ABR, OFI, VPIN, DepthImb, Spread
+│       ├── momentum.py                  # 动量因子: RSI, Ret_x, FactorCrowding, Turnover
+│       ├── technical.py                 # 技术因子: MA, VOLMA, Amp, HHV, LLV
+│       └── event.py                     # 事件因子: EventScore, SentimentScore, RiskFlag
+├── services/
+│   ├── __init__.py
+│   ├── data/
+│   │   ├── __init__.py
+│   │   ├── provider_base.py             # 数据提供者抽象接口
+│   │   ├── akshare_provider.py          # AkShare 实现 (L1 + 历史数据)
+│   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
+│   │   └── event_provider.py            # 事件数据采集 + LLM 分析
+│   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
+│   ├── backtest_service.py              # 回测引擎
+│   └── paper_trading_service.py         # 模拟交易管理
+└── api/
+    ├── __init__.py
+    ├── router.py                        # 路由聚合
+    ├── strategies.py                    # 内置策略查询 API
+    ├── strategy_groups.py               # 策略组 CRUD API
+    ├── backtest.py                      # 回测 API
+    └── paper_trading.py                 # 模拟交易 API
+```
+
+---
+
+## 5. 数据模型
+
+### 5.1 内置策略（代码定义，非数据库）
+
+内置策略以 Python 类的形式定义在 `domain/strategies/` 下，每个策略包含以下元信息：
+
+```python
+@dataclass
+class StrategyMeta:
+    id: str                    # 唯一标识，如 "tail_execution_continuation"
+    name: str                  # 显示名称，如 "尾盘执行残留延续"
+    category: StrategyCategory # hunt | avoid
+    horizon: str               # 持仓周期描述，如 "T+1 到 T+5"
+    description: str           # 策略逻辑说明
+    data_requirements: list[str]  # 所需数据类型，如 ["1m_kline", "vwap", "tick"]
+    factor_dependencies: list[str] # 依赖的因子ID列表
+    default_params: dict       # 默认参数（阈值等）
+```
+
+### 5.2 数据库模型
+
+仅存储用户创建的策略组、回测记录和模拟交易数据：
+
+```
+┌──────────────────┐      ┌───────────────────────┐
+│  strategy_group   │──1:N─│ strategy_group_member  │
+│──────────────────│      │───────────────────────│
+│ id (PK)          │      │ id (PK)               │
+│ name (UNIQUE)    │      │ group_id (FK)          │
+│ description      │      │ strategy_id            │ ← 引用内置策略 code
+│ created_at       │      │ weight                 │
+│ updated_at       │      │ enabled                │
+└──────┬───────────┘      │ role / notes(optional) │
+       │                  └───────────────────────┘
+       │
+       ├──1:N─┐
+       │      │
+┌──────▼──────┐        ┌─────────────────────┐
+│ backtest_run │──1:N──│ backtest_trade       │
+│─────────────│       │─────────────────────│
+│ id (PK)     │       │ id (PK)             │
+│ group_id(FK)│       │ run_id (FK)         │
+│ start_date  │       │ strategy_id         │
+│ end_date    │       │ stock_code          │
+│ initial_cap │       │ trade_date          │
+│ status      │       │ direction           │
+│ config(JSON)│       │ price, quantity, amt│
+│ result(JSON)│       │ signal_reason       │
+│ created_at  │       └─────────────────────┘
+│ completed_at│
+└──────┬──────┘        ┌──────────────────────────┐
+       ├──1:N─────────│ backtest_daily_snapshot    │
+       │              │──────────────────────────│
+       │              │ id (PK)                   │
+       │              │ run_id (FK)               │
+       │              │ date (UNIQUE w/ run_id)   │
+       │              │ total_value, cash         │
+       │              │ positions (JSON)          │
+       │              │ daily_return              │
+       │              │ cumulative_return         │
+       │              └──────────────────────────┘
+       │
+       ├──1:N─┐
+       │      │
+┌──────▼──────────────┐    ┌───────────────────┐
+│paper_trading_session │─N─│ paper_position     │
+│─────────────────────│   │───────────────────│
+│ id (PK)             │   │ id (PK)           │
+│ group_id (FK)       │   │ session_id (FK)   │
+│ name                │   │ stock_code        │
+│ initial_capital     │   │ quantity          │
+│ status              │   │ avg_cost          │
+│ config (JSON)       │   │ current_price     │
+│ created_at          │   │ unrealized_pnl    │
+│ stopped_at          │   └───────────────────┘
+└──────┬──────────────┘
+       │
+       ├──1:N──┐
+       │       │
+┌──────▼───────┐       ┌──────────────────────────┐
+│ paper_trade   │      │ paper_daily_snapshot       │
+│──────────────│      │──────────────────────────│
+│ id (PK)      │      │ id (PK)                   │
+│ session_id   │      │ session_id (FK)           │
+│ strategy_id  │      │ date                      │
+│ stock_code   │      │ total_value, cash         │
+│ trade_date   │      │ positions (JSON)          │
+│ direction    │      │ daily_return              │
+│ price, qty   │      │ cumulative_return         │
+│ amount       │      └──────────────────────────┘
+│ commission   │
+│ signal_reason│
+│ gm_order_id  │ ← 掘金模拟盘订单ID(可选)
+└──────────────┘
+```
+
+> 上图只展示主干关系，未展开运行期约束字段与运行快照字段，详见下一节。
+
+### 5.3 策略组运行契约（Runtime Contract）
+
+为了避免“策略组定义变了，历史回测/模拟交易结果随之漂移”，策略组不能只保存名称与成员关系，还必须显式保存**可运行契约**。
+
+#### 组级运行参数
+
+`strategy_group` 至少需要以下运行字段（可以是显式列，也可以是结构化 JSON，但必须是稳定 schema）：
+
+- `universe_scope`：标的池范围，例如 `main_board_a_share`
+- `selection_filters`：板块/市场过滤条件，例如排除创业板、ST、停牌
+- `rebalance_schedule`：运行频率，例如 `open_5m` / `intraday_5m` / `close_10m`
+- `signal_threshold`：hunt 聚合后的触发阈值
+- `risk_budget`：组级风险预算
+- `max_positions`：最大持仓数
+- `max_position_pct`：单票最大仓位占比
+- `cooldown_bars` / `cooldown_days`：重复信号冷却期
+- `avoid_policy`：avoid 对持仓的影响策略，见第 8.3 节
+- `execution_constraints`：A 股交易约束，如 `t_plus_one=true`、涨跌停不可成交
+
+#### Phase 1 参数边界
+
+Phase 1 **不开放策略级 `params_override`**，避免“不能新建策略，但可以通过覆盖参数造出半自定义策略”的范围漂移。
+
+Phase 1 允许用户调整的仅有：
+
+- 组成员是否启用
+- 组成员权重
+- 组级阈值
+- 组级风险预算
+- 最大持仓数 / 单票仓位上限 / 调度频率
+
+如果 Phase 2 需要开放白名单参数覆盖，则必须：
+
+1. 有明确白名单
+2. 写入 `strategy_fingerprint`
+3. 能在回测/模拟盘结果中追溯
+
+#### 运行快照字段
+
+`backtest_run` 与 `paper_trading_session` 必须冻结当次运行上下文，而不是运行时动态读取“当前策略组配置”。
+
+至少要持久化：
+
+- `group_snapshot`：运行时的完整策略组快照
+- `strategy_fingerprints`：内置策略版本指纹（例如策略 ID + code hash + 参数版本）
+- `provider_manifest`：运行时绑定的数据源清单
+- `action_policy_snapshot`：动作优先级与成交约束快照
+- `input_manifest`：本次运行的查询窗口、失败处理策略、事件评分冻结配置
+
+这样可以保证：
+
+1. 回测结果可追溯
+2. 模拟交易行为可解释
+3. 策略代码后续迭代不会污染历史结果
+
+### 5.4 决策快照与运行审计模型
+
+仅靠 `backtest_trade.strategy_id` / `paper_trade.strategy_id` 无法表达“多策略聚合后为什么买/为什么没买”。
+
+因此需要引入两类审计对象，并把它们视为 **Phase 1 必选持久化对象**。
+
+#### Decision Snapshot
+
+新增 `decision_snapshot` 表，按“**每个运行上下文 + 每只股票 + 每个调度点一条**”保存聚合决策：
+
+- `context_type`：`backtest` / `paper_trading`
+- `context_id`：`run_id` 或 `session_id`
+- `symbol`
+- `decision_time`
+- `hunt_signals`：命中的 hunt 列表、各自得分、权重、动作建议
+- `avoid_hits`：命中的 avoid 列表、阻断原因、是否触发 `force_exit`
+- `final_action`：最终动作
+- `final_score`：最终聚合分数
+- `reason_summary`：面向 UI/日志的摘要
+- `linked_trade_id`：若产生交易，则关联 `backtest_trade` / `paper_trade`
+
+约束：
+
+- 唯一键建议：`(context_type, context_id, symbol, decision_time)`
+- `hunt_signals`、`avoid_hits` Phase 1 采用结构化 JSON 字段存储
+- `linked_trade_id` 允许为空，因为“被阻断/被跳过”的决策也必须保留
+
+#### 运行审计对象
+
+新增两个明细表：
+
+- `run_query_record`：记录关键外部查询
+- `event_score_snapshot`：冻结事件类评分结果
+
+#### 存储落位
+
+- `backtest_run` / `paper_trading_session`：保存 `group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`
+- `decision_snapshot`：保存单次决策的多策略聚合上下文
+- `run_query_record`：保存 provider 查询明细
+- `event_score_snapshot`：保存 run 内冻结后的事件评分
+
+这样系统才能稳定回答以下问题：
+
+- 为什么开仓
+- 为什么没有开仓
+- 是哪个 avoid 阻断了开仓
+- 是哪些 hunt 联合推高了最终得分
+- 这次结论用了哪些事件与哪些外部查询结果
+
+---
+
+## 6. 内置策略清单
+
+### 6.1 Hunt 策略（追踪获利，11 个）
+
+| ID | 名称 | 持仓周期 | 核心因子 | 来源文档 |
+|----|------|---------|---------|---------|
+| `tail_execution_continuation` | 尾盘执行残留延续 | T+1~T+5 | TailVolRatio, DevVWAP, ABR_30m | claude-3, gemini-5.1, gpt-3 |
+| `impact_sweep_recovery` | 冲击扫单后回补 | T+1~T+3 | OFI, DevVWAP, V_5min | claude-2, gemini-5.2, gpt-4(部分) |
+| `liquidity_crash_recovery` | 流动性踩踏恢复 | T+1~T+10 | MaxDrawdown_30m, LR, VR, Spread | claude-6, gemini-5.4, gpt-4 |
+| `hidden_accumulation` | 隐性吸筹/派发波段 | 5~20日 | BSR/ABR, CP, MA均线族, Drawdown | claude-5, grok-5, gpt-5 |
+| `index_rebalance` | 指数/ETF调仓流跟随 | 生效日前后1~10日 | IndexAddProb, TailVolRatio, RelRet | claude-7, gemini-5.6, gpt-7, grok-3 |
+| `announcement_event` | 公告事件驱动 | T~T+10 | EventScore, SentimentScore, Gap, ABR | claude-11, gemini-5.5(部分), gpt-6 |
+| `northbound_flow` | 北向资金实时追踪 | 日内~5日 | NorthFlow累计, 时段流入速率 | claude-10 |
+| `dragon_tiger` | 龙虎榜机构席位追踪 | 3~10日 | InstitScore, Turnover | claude-12 |
+| `opening_auction_continuation` | 开盘竞价承接延续 | T~T+2 | Gap, OpenVolRatio, ABR_5m, DevVWAP | gpt-1 |
+| `intraday_execution_follow` | 盘中未完成执行跟随 | 当日尾盘~T+3 | ABR_5m连续, DevVWAP, VR | gpt-2 |
+| `sector_leader_diffusion` | 龙头带动板块扩散 | T~T+7 | LeaderStrength, Breadth, Ret差异 | gpt-8 |
+
+### 6.2 Avoid 策略（风险规避，6 个）
+
+| ID | 名称 | 生效周期 | 核心因子 | 来源文档 |
+|----|------|---------|---------|---------|
+| `false_breakout_trap` | 假突破陷阱 | 短期 | HHV20, CP, UR, VR | gpt-9 |
+| `high_distribution_divergence` | 高位派发/量价背离 | 中期 | Ret20, VR, CP, UR | gpt-10 |
+| `crowded_momentum_terminal` | 拥挤动量末端 | 中长期 | Ret20, Turnover比, RSI, Amp比 | claude-4+9, gpt-11 |
+| `machine_oscillation_harvest` | 机器震荡收割日 | 短期 | Amp, 实体比, DevVWAP, VR | gpt-12 |
+| `regulatory_risk_suppression` | 监管/问询/风险提示压制 | 短中期 | RiskFlag, Ret_3, ABR | gpt-13 |
+| `liquidity_toxicity_alert` | 流动性毒性升高 | 短中期 | Spread比, 波动率, OFI反转频率 | claude-1+9, gemini-5.3, gpt-14 |
+
+---
+
+## 7. 因子体系
+
+因子是策略的原子计算单元，所有策略共享因子池。
+
+### 7.1 量价因子 (price_volume)
+
+| 因子ID | 名称 | 公式 | 所需数据 |
+|--------|------|------|---------|
+| `VR` | 量比 | `V / VOLMA_20` | 日线 |
+| `VWAP` | 成交量加权均价 | `Amt(开盘→t) / V(开盘→t)` | 分钟线 |
+| `DevVWAP` | VWAP偏离度 | `(C - VWAP) / VWAP` | 分钟线 |
+| `CP` | 收盘相对位置 | `(C-L) / (H-L+ε)` | K线 |
+| `UR` | 上影线占比 | `(H-max(O,C)) / (H-L+ε)` | K线 |
+| `LR` | 下影线占比 | `(min(O,C)-L) / (H-L+ε)` | K线 |
+| `Gap` | 缺口幅度 | `O / REF(C,1) - 1` | 日线 |
+| `TailVolRatio` | 尾盘量比 | `V(14:30→15:00) / AVG[V(14:30→15:00), 5日]` | 分钟线 |
+
+### 7.2 订单流因子 (order_flow)
+
+| 因子ID | 名称 | 公式 | 所需数据 |
+|--------|------|------|---------|
+| `ABR` | 主动买卖比 | `主动买入额 / (主动买入额 + 主动卖出额)` | 逐笔成交/分钟线 |
+| `OFI` | 订单流失衡 | `(V_buy - V_sell) / (V_buy + V_sell)` | 逐笔成交 |
+| `VPIN` | 订单流毒性 | `Σ|V_buy_i - V_sell_i| / (n * V_avg)` | 逐笔成交 |
+| `DepthImb` | 盘口深度失衡 | `(Σ买1-5量 - Σ卖1-5量) / (Σ买1-5量 + Σ卖1-5量)` | L2盘口 |
+| `Spread` | 买卖价差 | `(卖一 - 买一) / 中间价` | L2盘口 |
+| `BSR` | 主动买卖笔数比 | `Σ主动买笔 / Σ主动卖笔` | 逐笔成交 |
+
+### 7.3 动量因子 (momentum)
+
+| 因子ID | 名称 | 公式 | 所需数据 |
+|--------|------|------|---------|
+| `RSI` | 相对强弱指标 | 标准RSI公式，默认14周期 | 日线 |
+| `Ret_x` | x日收益率 | `P_t / P_{t-x} - 1` | 日线 |
+| `FactorCrowding` | 因子拥挤度 | `同向涨跌股数 / N_sector` | 板块数据 |
+| `Turnover` | 换手率 | 来自数据源 | 日线 |
+
+### 7.4 技术因子 (technical)
+
+| 因子ID | 名称 | 公式 | 所需数据 |
+|--------|------|------|---------|
+| `MA_n` | n日均线 | 简单移动平均 | 日线 |
+| `VOLMA_n` | n日均量 | 成交量简单移动平均 | 日线 |
+| `Amp` | 振幅 | `(H-L) / REF(C,1)` | 日线 |
+| `HHV_n` | n日最高价 | `MAX(H, n)` | 日线 |
+| `LLV_n` | n日最低价 | `MIN(L, n)` | 日线 |
+| `Drawdown_n` | n日回撤 | `(HHV_n - C) / HHV_n` | 日线 |
+
+### 7.5 事件因子 (event)
+
+| 因子ID | 名称 | 说明 | 数据来源 |
+|--------|------|------|---------|
+| `EventScore` | 事件评分 | LLM 对公告/新闻的综合评分 | 巨潮/东财公告 + LLM |
+| `SentimentScore` | 情绪评分 | NLP 正负面词频比 | 新闻/股吧 + LLM |
+| `RiskFlag` | 风险标记 | 监管函/问询/ST/减持等 | 公告解析 |
+| `IndexAddProb` | 指数调入概率 | 基于财务因子的预测 | 中证指数公告 |
+| `NorthFlow` | 北向资金累计 | 沪深港通当日累计净买入 | AkShare实时 |
+| `InstitScore` | 机构席位评分 | 龙虎榜机构净买入占比 | AkShare龙虎榜 |
+| `LeaderStrength` | 龙头强度 | 板块龙头涨幅与量能 | 板块数据 |
+| `Breadth` | 板块扩散度 | 板块内上涨股票占比 | 板块数据 |
+
+---
+
+## 8. 信号聚合逻辑
+
+策略组运行时，信号聚合分两阶段：
+
+### 第一阶段：Avoid 硬过滤
+
+```
+对每只候选股票:
+  for avoid_strategy in group.avoid_strategies:
+    if avoid_strategy.check(stock, market_data) == TRIGGERED:
+      → 标记该股票为"禁止交易"，跳过后续 hunt 评估
+```
+
+### 第二阶段：Hunt 加权评分
+
+```
+对通过 avoid 过滤的股票:
+  total_score = 0
+  for hunt_strategy in group.hunt_strategies:
+    signal = hunt_strategy.evaluate(stock, market_data)
+    if signal.triggered:
+      total_score += signal.score * strategy.weight
+
+  if total_score >= group.threshold:
+    → 生成交易信号 (buy/sell)
+    → 仓位大小 = f(total_score, risk_budget)
+```
+
+### 8.3 动作契约（Action Contract）
+
+策略组不能只定义“是否触发买入”，还必须定义统一的交易动作语义，否则回测与模拟盘会各自实现一套逻辑。
+
+统一动作枚举：
+
+- `block_new_entry`：禁止新开仓
+- `open`：开仓
+- `add`：加仓
+- `reduce`：减仓
+- `exit`：平仓
+- `hold`：保持不动
+
+#### 优先级规则
+
+```
+avoid.force_exit        > hunt.exit
+avoid.block_new_entry   > hunt.open / hunt.add
+hunt.exit               > hunt.add
+hunt.open               > hold
+```
+
+#### A 股交易约束
+
+动作契约还需要统一封装以下市场规则：
+
+- `T+1`：当日买入的仓位不能当日卖出
+- 涨跌停：涨停难以买入，跌停难以卖出，回测与模拟盘都需要统一撮合降级规则
+- 成交失败：保留未成交/部分成交状态，不能假设所有信号都能成交
+- 重复信号冷却：同一策略、同一标的、同一方向在冷却期内不重复下单
+
+#### Avoid 对已持仓的影响
+
+`avoid_policy` 至少支持以下两种模式：
+
+- `block_only`：仅禁止新开仓，不影响已持仓
+- `force_exit`：avoid 触发时允许对已持仓升级为减仓/平仓动作
+
+Phase 1 推荐默认使用 `block_only`，仅对明确的监管/风险类信号开放 `force_exit`。
+
+---
+
+## 9. 数据流
+
+### 9.0 回测内核与查询预算
+
+Phase 1 锁定采用 **调度点驱动的 bar-by-bar 回放内核**，而不是“只按日收盘做一次决策”。
+
+#### 回放内核
+
+- 基础时间粒度：`1m`
+- 组级调度点：`open_5m`、`intraday_5m`、`close_10m`、`daily_close`
+- 日线策略：只在 `daily_close` 调度点执行
+- 分钟级策略：仅在分钟调度点执行
+
+#### 缺数处理
+
+- 某策略依赖分钟线但对应股票/日期无分钟数据：该 **策略-股票-调度点** 标记为 `skipped_missing_intraday_data`
+- 某策略依赖逐笔/L2 但 provider 不可用：该策略保持 `experimental`，不允许进入正式回测组
+- 如果某次 run 的 enabled 策略全部无法执行，则 run 直接失败并给出原因
+
+#### Phase 1 查询预算
+
+为了在“不做全量同步”的前提下支撑主板扫描，Phase 1 采用**候选池两段式查询**：
+
+1. **粗筛阶段**：基于低成本日线/基础列表数据，对主板 universe 做预筛选
+2. **细筛阶段**：仅对候选池拉取分钟线、事件、北向、龙虎榜等高成本数据
+
+Phase 1 默认预算：
+
+- 单次调度最大候选股票数：`300`
+- 单只股票分钟线最大回看窗口：`20` 个交易日
+- 单次 run 内允许轻量内存缓存，run 结束即释放
+
+当粗筛结果超过预算时，按“最近成交额、换手、策略粗触发分”排序截断到上限。
+
+#### 候选池粗筛 Contract（Phase 1 冻结）
+
+为了避免实现时各自发明“先筛谁、怎么入池”，Phase 1 固定采用以下粗筛规则：
+
+1. **基础可交易过滤（全策略共享）**
+   - 仅保留 `main_board_a_share`
+   - 排除：创业板、科创板、北交所、ST、停牌、退市整理
+2. **策略驱动入池（按 enabled 策略类型补充候选）**
+   - `tail_execution_continuation` / `opening_auction_continuation` / `machine_oscillation_harvest`：基于分钟线量价快速指标入池
+   - `hidden_accumulation` / `false_breakout_trap` / `high_distribution_divergence` / `crowded_momentum_terminal`：基于日线与板块热度粗筛入池
+   - `announcement_event` / `regulatory_risk_suppression`：基于当日公告/新闻事件命中入池
+   - `northbound_flow`：基于北向资金相关标的或 ETF/成分映射入池
+   - `dragon_tiger`：基于最新龙虎榜披露标的入池
+   - `index_rebalance`：基于指数调整公告候选名单入池
+3. **合并去重后计算 `strategy_coarse_score`**
+
+`strategy_coarse_score` 定义为：
+
+- 每个 enabled 策略命中粗筛条件记 `1` 分
+- 若该策略在组内权重高于默认中位权重，则额外加 `0.5` 分
+- 事件类粗筛（公告/龙虎榜/指数调整）命中时额外加 `0.5` 分，用于避免被纯流动性排序淹没
+
+最终截断排序固定为：
+
+1. `strategy_coarse_score` 降序
+2. 最近成交额降序
+3. 最近换手率降序
+
+这样可以保证事件类、资金类、量价类 enabled 策略在粗筛阶段都有稳定入池路径。
+
+#### Phase 1 Provider Contract 补充
+
+Phase 1 provider contract 必须显式覆盖以下数据类型：
+
+- 股票基础列表 / 交易日历
+- 日线 / 分钟线
+- 北向资金
+- 龙虎榜
+- 公告 / 新闻事件
+- **板块/行业归属与板块热度基础数据**（至少满足 `crowded_momentum_terminal` 的输入需求）
+
+### 9.1 回测数据流
+
+```
+用户指定: 策略组 + 日期范围
+    ↓
+按调度点逐步回放:
+    ↓
+  ┌─ AkShare API → 获取当日行情数据(日线/分钟线) ─┐
+  │  EventProvider → 获取当日事件数据(若有缓存)     │
+  └────────────────────┬───────────────────────────┘
+                       ↓
+              Factor Engine 计算因子值
+                       ↓
+              Strategy 逐个评估信号
+                       ↓
+              Signal Aggregator 聚合决策
+                       ↓
+              模拟交易执行(买入/卖出/持有)
+                       ↓
+              记录交易 + 更新持仓 + 日快照
+                       ↓
+              → BacktestRun.result_summary (收益率、夏普、最大回撤等)
+```
+
+### 9.2 模拟交易数据流
+
+```
+定时任务触发 (每个交易日按策略需要的时间点执行)
+    ↓
+  ┌─ AkShare API → 实时行情 ─────────────────────┐
+  │  EventProvider → 实时事件(新闻/公告/北向资金)  │
+  └────────────────────┬─────────────────────────┘
+                       ↓
+              Factor Engine 计算因子值
+                       ↓
+              Strategy 评估信号
+                       ↓
+              Signal Aggregator 聚合决策
+                       ↓
+              ┌─ 有交易信号? ─┐
+              │ Yes           │ No
+              ↓               ↓
+     gmtrade_bridge      记录快照
+     发送模拟订单         继续等待
+               ↓
+     记录本地交易投影
+     通过 bridge 账户状态回填持仓投影
+```
+
+### 9.3 Run Input Manifest / Query Manifest
+
+系统不做全量本地行情同步，但每次运行必须记录“这次回测/模拟盘到底用了什么输入”。
+
+#### Input Manifest
+
+每个 `backtest_run` / `paper_trading_session` 至少记录：
+
+- 数据源：AkShare / iTick / event provider / LLM provider
+- 查询窗口：日期区间、K 线粒度、事件窗口
+- 运行时刻：发起时间、时区、交易日历版本
+- 标的池过滤条件：是否排除创业板、ST、停牌等
+- 降级策略：缺 1m 数据时是否降级日线、缺事件时是否跳过策略
+- LLM 配置：模型名、提示词版本、评分阈值
+
+#### Query Manifest
+
+对每一次关键外部查询记录：
+
+- 请求的 provider / endpoint
+- 请求参数
+- 请求时间
+- 返回状态（成功 / 限流 / 空数据 / 异常）
+- 是否命中缓存（如果后续引入轻量缓存）
+- 是否触发降级路径
+
+#### 事件评分冻结
+
+同一 `run` 内，事件类因子（如 `EventScore`、`SentimentScore`、`RiskFlag`）必须在第一次生成后冻结到运行快照中，避免因 LLM 模型更新或外部文本变化导致同一回测重复运行得到不同结论。
+
+#### 稳定存储规则
+
+Phase 1 统一采用以下落位：
+
+- `backtest_run` / `paper_trading_session`：存放聚合级 JSON 快照（`group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`）
+- `run_query_record`：一条关键查询一条记录
+- `event_score_snapshot`：一条事件评分结果一条记录
+
+不允许在实现阶段再把这批对象改成“有的放 JSON、有的放日志文件、有的根本不持久化”的混合方案。
+
+### 9.4 `gmtrade_bridge` 边界与账务真相源
+
+本阶段 `gmtrade_bridge` **不是可选适配器，而是模拟交易执行与账户状态的唯一事实源**。
+
+因此：
+
+- 本系统负责：策略评估、信号生成、交易意图、分析快照、收益归因
+- `gmtrade_bridge` 负责：订单提交、成交状态、账户资产、真实模拟持仓
+- `paper_trade` / `paper_position` / `paper_daily_snapshot` 在本系统中是 **tracking projection（分析投影）**，不是事实账本
+
+统一对账点：
+
+1. 下单后：记录请求与 bridge 返回的订单 ID
+2. 成交后：以 bridge 回报更新本地交易投影
+3. 收盘后：以 bridge 资产/持仓快照更新本地 `paper_position` / `paper_daily_snapshot`
+
+禁止在本系统中脱离 bridge 独立维护另一套“更权威”的现金/持仓账本。
+
+### 9.5 Bridge Adapter Contract
+
+为了让 `gmtrade_bridge` 真正成为可对接边界，而不是口头上的“事实源”，本系统侧必须冻结桥接契约。
+
+#### 写接口
+
+- `place_order(intent)`：提交订单
+  - 必须包含 `idempotency_key`
+  - `intent` 最少包含：`session_id`、`symbol`、`side`、`quantity`、`price_mode`、`limit_price(optional)`、`source_decision_id`
+  - 返回 `bridge_order_id`、接单状态、错误信息
+
+#### 读接口
+
+- `get_order(bridge_order_id)`：查询订单状态
+- `list_positions(session/account)`：查询持仓
+- `get_account_snapshot(session/account)`：查询现金与总资产
+
+#### 订单状态归一化
+
+bridge 返回状态统一映射为：
+
+- `pending`
+- `partially_filled`
+- `filled`
+- `cancelled`
+- `rejected`
+- `expired`
+
+#### 重试与幂等规则
+
+- 读接口允许自动重试
+- 写接口默认**不自动重放**
+- 只有当 `idempotency_key` 相同且 bridge 明确确认“上一笔未受理”时，才允许安全重试
+- session 失效导致的写失败，默认在本地记为 **submission result = `submission_unknown`**，进入人工/后续对账，而不是自动再次发单
+
+> `submission_unknown` 不是订单终态，而是本地桥接层的提交结果状态；订单终态仍只允许 `pending` / `partially_filled` / `filled` / `cancelled` / `rejected` / `expired`。
+
+#### 对账节奏
+
+至少在以下节点进行对账：
+
+1. 下单后立即记录 ack
+2. 当日盘中按固定轮询频率查询未终态订单
+3. 收盘后执行账户与持仓快照对账
+
+---
+
+## 10. 技术栈
+
+| 层级 | 技术选型 | 说明 |
+|------|---------|------|
+| Web框架 | FastAPI | 保持不变 |
+| ORM | SQLAlchemy 2.0 | 保持不变，使用 Mapped 风格 |
+| 数据库 | SQLite | 保持不变，轻量足够 |
+| 行情数据 | AkShare | L1 + 历史数据，免费 |
+| L2数据 | iTick API | 预留接口，初期可选 |
+| 事件数据 | AkShare + 爬虫 | 公告、新闻、北向资金、龙虎榜 |
+| LLM集成 | OpenAI API / 本地模型 | 事件分析、情绪评分 |
+| 数值计算 | pandas + numpy | 因子计算 |
+| 定时任务 | APScheduler | 模拟交易定时执行 |
+| 模拟交易执行 | gmtrade_bridge | 保持现有实现，通过 HTTP 接口对接 |
+
+---
+
+## 11. 与旧系统的对比
+
+| 维度 | 旧系统 | 新系统 |
+|------|--------|--------|
+| 数据模型 | 1400+ 行，20+ 表 | 精简核心表 + 审计/快照表 |
+| 策略定义 | JSON配置 + 编译器 + 版本控制 | Python类 + 注册表 |
+| 服务层 | 18个服务文件 | 5个服务文件 |
+| API | 8个路由模块 | 4个路由模块 |
+| 执行流 | 状态机 + 编排器 + 人工审核 | 简单的信号聚合 + 直接执行 |
+| 数据存储 | 本地缓存所有交易数据 | 按需API查询，不缓存行情 |
+| 策略创建 | 用户可自定义 | 仅内置策略组合 |
+
+---
+
+## 12. Delete List（必须删除，不做兼容）
+
+以下能力与本次重构目标不符，Phase 1 直接删除，不保留兼容层：
+
+### 12.1 旧 API 面
+
+- `app/api/event_sources.py`
+- `app/api/events.py`
+- `app/api/execution.py`
+- `app/api/orchestration.py`
+- `app/api/realtime.py`
+- `app/api/historical_eval.py`
+- `app/api/signals.py`
+- `app/api/dashboard.py`
+- `app/api/mvp.py`
+- `app/api/simulator.py`
+- 旧 `app/api/strategy.py`（以新的内置策略查询 API 替代）
+
+### 12.2 旧服务面
+
+以下类型整体退出：
+
+- 策略编译与版本控制：`strategy_compiler_service.py`、`strategy_registry_service.py`、`strategy_service.py`、`strategy_seed_service.py`
+- 编排/状态机/人工审核：`orchestration_service.py`、`execution_orchestrator_service.py`、`manual_review_service.py`、`guard_engine_service.py`、`income_engine_service.py`、`decision_engine_service.py`
+- 本地实时循环与同步：`realtime_loop_service.py`、`data_ingest.py`、`pipeline_runner.py`、`myquant_status_poller.py`
+- 旧执行控制：`execution_intent_service.py`、`execution_sync_service.py`、`execution_control_service.py`、`order_plan_service.py`、`auto_trade_dispatcher.py`
+- 历史评估桥接层：`historical_strategy_adapter.py`、`event_backtest_bridge.py`、`historical_replay_service.py`、`historical_eval_view_service.py`
+
+### 12.3 旧数据模型
+
+以下模型类型整体退出：
+
+- StrategySpec / StrategyVersion / StrategyParameterSet / StrategyDataRequirement / StrategyExtensionBinding
+- OrchestrationRun / StrategyRunInstance / StrategyStateTransition
+- GuardDecision / GuardEnvelope / IncomeDecision / FinalDecision
+- ManualReviewTask / ManualReviewTaskAction
+- 与旧纸面交易体系强耦合、且无法与新策略组语义对齐的表结构
+
+### 12.4 暂不删除但不重构
+
+- `gmtrade_bridge/`：保留现状，仅作为 Phase 1 的外部边界
+- `docs/q_hunter/`：作为策略来源参考，不参与运行
+
+---
+
+## 13. Phase 1 Enable Matrix（冻结基线）
+
+为同时满足“覆盖文档中的策略实现思路”和“Phase 1 可落地”，Phase 1 冻结采用 **17 个全量注册，其中 12 个 enabled、5 个 experimental** 的方案。
+
+### 13.1 全量注册（17 个都在注册表中可见）
+
+- 所有 11 个 hunt + 6 个 avoid 都有元信息、依赖因子和启用状态
+- API 可查询完整策略目录
+- Phase 1 仅允许 `enabled=true` 的策略加入任何可保存的策略组；`experimental` 只在策略目录中可见，不允许入组
+
+### 13.2 Phase 1 首批启用（固定为 12 个）
+
+| 策略ID | 类别 | 主要依赖 | Phase 1 状态 |
+|--------|------|---------|--------------|
+| `tail_execution_continuation` | hunt | AkShare 分钟线 | enabled |
+| `opening_auction_continuation` | hunt | AkShare 日线+分钟线 | enabled |
+| `hidden_accumulation` | hunt | 日线/分钟线近似 ABR | enabled |
+| `index_rebalance` | hunt | 指数公告 + 日线/分钟线 | enabled |
+| `announcement_event` | hunt | 公告 + LLM | enabled |
+| `northbound_flow` | hunt | 北向资金 | enabled |
+| `dragon_tiger` | hunt | 龙虎榜 | enabled |
+| `false_breakout_trap` | avoid | 日线 | enabled |
+| `high_distribution_divergence` | avoid | 日线 | enabled |
+| `crowded_momentum_terminal` | avoid | 日线/板块热度 | enabled |
+| `machine_oscillation_harvest` | avoid | 分钟线 | enabled |
+| `regulatory_risk_suppression` | avoid | 公告 + LLM/规则 | enabled |
+| `impact_sweep_recovery` | hunt | 逐笔 / OFI | experimental |
+| `liquidity_crash_recovery` | hunt | 盘口/分钟线/事件 | experimental |
+| `intraday_execution_follow` | hunt | 连续 ABR / 分钟线 | experimental |
+| `sector_leader_diffusion` | hunt | 板块联动/广度 | experimental |
+| `liquidity_toxicity_alert` | avoid | L2 / VPIN / Spread | experimental |
+
+> `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表，待 L2 / 逐笔 / 板块联动数据链路稳定后开启。
+
+### 13.3 Phase 2 进入条件
+
+以下任一条件满足后，再推进 experimental 策略转正：
+
+- 免费或低成本逐笔/L2 数据源接入稳定（如 iTick）
+- 板块级广度/龙头强度数据可稳定获取
+- 事件与 LLM 评分的冻结机制已在回测中跑通
+
+---
+
+## 14. 实施原则
+
+- **大重写，不做兼容层**：除 `gmtrade_bridge` 外，不保留双系统并行运行路径
+- **先定义契约，再写实现**：先落 Strategy / Factor / Action / Provider / Runtime Contract，再落服务与 API
+- **先做可运行闭环，再扩展高依赖策略**：优先完成可用的回测 + 模拟交易闭环
+- **所有历史结果必须可解释**：哪怕不做全量本地存储，也必须保留运行输入与降级痕迹

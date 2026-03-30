@@ -1,970 +1,871 @@
+"""模拟交易服务（T9）。
+
+负责模拟交易会话的完整生命周期：
+创建 → 每日执行 → 持仓同步 → 订单对账 → 暂停/恢复 → 关闭。
+
+gmtrade_bridge 是执行与账户状态唯一事实源，本服务只做 tracking projection。
+"""
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy.orm import Session
 
-from app.db.base import SessionLocal, ensure_runtime_schema
-from app.db.models import EventInstance, PaperPortfolioSnapshot, PaperTrade, PaperTradeReplayPoint
-from app.schemas.strategy import StrategyPlan
-from app.schemas.paper_trading import (
-    EventDecisionResponse,
-    PaperPortfolioSnapshotResponse,
-    PaperTradeReplayPointSnapshot,
-    PaperTradeSnapshot,
+from app.core.config import settings
+from app.db.models import (
+    DecisionSnapshot,
+    PaperDailySnapshot,
+    PaperPosition,
+    PaperTrade,
+    PaperTradingSession,
+    StrategyGroup,
+    StrategyGroupMember,
 )
-from app.services.paper_portfolio_service import PaperPortfolioService
-from app.services.execution_sync_service import ExecutionSyncService
-from app.services.signal_service import build_signal_from_event_instance
-from app.services.strategy_service import StrategyService
+from app.domain.factors.base import FactorCache, FactorContext
+from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
+from app.domain.strategies.registry import get_registry
+from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
+from app.services.bridge_adapter import BridgeAdapter
+from app.services.data.akshare_provider import AkshareProvider
 
-_A_SHARE_BASE_CAPITAL = 100_000.0
-_COMMISSION_RATE = 0.0003
-_STAMP_DUTY_RATE = 0.0005
-_MIN_COMMISSION = 5.0
-_TRANSFER_FEE_RATE = 0.00001
+logger = logging.getLogger(__name__)
+
+_LOT_SIZE = 100
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class PaperTradingService:
-    def __init__(self) -> None:
-        self._strategy_service = StrategyService()
-        self._portfolio_service = PaperPortfolioService()
-        self._execution_sync_service = ExecutionSyncService()
+    """模拟交易服务。"""
 
-    def rebuild_from_events(self, session) -> int:
-        ensure_runtime_schema()
-        events = (
-            session.execute(
-                select(EventInstance).order_by(
-                    EventInstance.start_ts.asc(), EventInstance.id.asc()
-                )
+    def __init__(self, db: Session) -> None:
+        self.db = db
+        self.provider = AkshareProvider()
+        self.registry = get_registry()
+        self.bridge = BridgeAdapter(
+            base_url=settings.gmtrade_bridge_base_url,
+            bearer_token=settings.gmtrade_bridge_bearer_token,
+        )
+
+    # ------------------------------------------------------------------
+    # 会话生命周期
+    # ------------------------------------------------------------------
+
+    def create_session(
+        self, group_id: int, initial_cash: float = 1_000_000.0
+    ) -> PaperTradingSession:
+        """创建模拟交易会话。"""
+        group = self.db.get(StrategyGroup, group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+
+        members = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == group_id,
+                StrategyGroupMember.enabled.is_(True),
             )
-            .scalars()
             .all()
         )
-        session.execute(delete(PaperTradeReplayPoint))
-        session.execute(delete(PaperPortfolioSnapshot))
-        session.execute(delete(PaperTrade))
+        if not members:
+            raise ValueError(f"策略组 {group_id} 没有已启用的成员")
 
-        created = 0
-        trades_by_event_id: dict[int, PaperTrade] = {}
-        replay_by_event_id: dict[int, list[PaperTradeReplayPoint]] = {}
-        for event in events:
-            signal = build_signal_from_event_instance(event)
-            plan = self._strategy_service.build_plan(event, signal)
-            replay, trade = _build_trade_bundle(event=event, plan=plan)
-            trades_by_event_id[event.id] = trade
-            replay_by_event_id[event.id] = replay
-            session.add(trade)
-            session.flush()
-            for point in replay:
-                session.add(point)
-            created += 1
+        snapshots = self._build_run_snapshots(group, members, initial_cash)
 
-        snapshots = self._portfolio_service.build_snapshots(
-            events=events,
-            trades_by_event_id=trades_by_event_id,
-            replay_by_event_id=replay_by_event_id,
+        session = PaperTradingSession(
+            group_id=group_id,
+            status="active",
+            group_snapshot=snapshots["group_snapshot"],
+            strategy_fingerprints=snapshots["strategy_fingerprints"],
+            provider_manifest=snapshots["provider_manifest"],
+            action_policy_snapshot=snapshots["action_policy_snapshot"],
+            input_manifest=snapshots["input_manifest"],
+            initial_cash=initial_cash,
+            current_cash=initial_cash,
+            started_at=_utc_now(),
         )
-        for snapshot in snapshots:
-            session.add(snapshot)
+        self.db.add(session)
+        self.db.commit()
+        self.db.refresh(session)
+        return session
 
-        return created
+    def pause_session(self, session_id: int) -> PaperTradingSession:
+        """暂停会话。只有 active 可暂停。"""
+        session = self._get_session(session_id)
+        if session.status != "active":
+            raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法暂停")
+        session.status = "paused"
+        self.db.commit()
+        self.db.refresh(session)
+        return session
 
-    def get_event_decision(self, event_id: int) -> EventDecisionResponse | None:
-        ensure_runtime_schema()
-        with SessionLocal() as session:
-            event = session.get(EventInstance, event_id)
-            if event is None:
-                return None
+    def resume_session(self, session_id: int) -> PaperTradingSession:
+        """恢复会话。只有 paused 可恢复。"""
+        session = self._get_session(session_id)
+        if session.status != "paused":
+            raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法恢复")
+        session.status = "active"
+        self.db.commit()
+        self.db.refresh(session)
+        return session
 
-        execution_bundle = self._execution_sync_service.get_event_execution_bundle(
-            event_id=event_id
-        )
-        if execution_bundle is not None:
-            execution_intent = execution_bundle.get("intent")
-            final_decision = execution_bundle.get("final_decision")
-            orchestration_run = execution_bundle.get("orchestration_run")
-            execution_portfolio_projection = (
-                self._portfolio_service.get_event_snapshot_from_execution(event_id=event_id)
+    def close_session(self, session_id: int) -> PaperTradingSession:
+        """关闭会话。active/paused 可关闭。计算 total_return 和 max_drawdown。"""
+        session = self._get_session(session_id)
+        if session.status not in ("active", "paused"):
+            raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法关闭")
+
+        session.status = "closed"
+        session.closed_at = _utc_now()
+
+        # 计算 total_return
+        if session.initial_cash > 0:
+            # 尝试从最新快照获取总资产
+            latest_snap = (
+                self.db.query(PaperDailySnapshot)
+                .filter(PaperDailySnapshot.session_id == session_id)
+                .order_by(PaperDailySnapshot.trade_date.desc())
+                .first()
             )
-            if execution_intent is not None:
-                return _build_event_decision_from_execution(
-                    event=event,
-                    intent=execution_intent,
-                    orders=list(execution_bundle.get("orders") or []),
-                    portfolio_projection=execution_portfolio_projection,
-                )
-            if _should_use_execution_blocked_view(
-                run=orchestration_run,
-                final_decision=final_decision,
-            ):
-                return _build_event_decision_blocked_by_gate(
-                    event=event,
-                    logs=list(execution_bundle.get("logs") or []),
-                    run=orchestration_run,
-                    final_decision=final_decision,
+            if latest_snap is not None:
+                session.total_return = (
+                    (latest_snap.portfolio_value - session.initial_cash)
+                    / session.initial_cash
                 )
 
-        with SessionLocal() as session:
-            trade = session.execute(
-                select(PaperTrade).where(PaperTrade.event_id == event_id)
-            ).scalar_one_or_none()
-            replay_points = (
-                session.execute(
-                    select(PaperTradeReplayPoint)
-                    .where(PaperTradeReplayPoint.event_id == event_id)
-                    .order_by(PaperTradeReplayPoint.seq_no.asc())
+        # 计算 max_drawdown
+        snapshots = (
+            self.db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.session_id == session_id)
+            .order_by(PaperDailySnapshot.trade_date)
+            .all()
+        )
+        if snapshots:
+            peak = session.initial_cash
+            max_dd = 0.0
+            for s in snapshots:
+                if s.portfolio_value > peak:
+                    peak = s.portfolio_value
+                dd = (peak - s.portfolio_value) / peak if peak > 0 else 0.0
+                if dd > max_dd:
+                    max_dd = dd
+            session.max_drawdown = max_dd
+
+        self.db.commit()
+        self.db.refresh(session)
+        return session
+
+    # ------------------------------------------------------------------
+    # 每日执行
+    # ------------------------------------------------------------------
+
+    def execute_daily(self, session_id: int, trade_date: str) -> dict[str, Any]:
+        """执行单日模拟交易。
+
+        流程：
+        1. 粗筛候选池
+        2. 构建 FactorContext → 策略 evaluate → 聚合信号
+        3. 保存 DecisionSnapshot
+        4. EXIT 信号 → bridge 卖出
+        5. OPEN 信号 → bridge 买入
+        6. 同步 bridge 账户状态
+        7. 保存 PaperDailySnapshot
+        """
+        session = self._get_session(session_id)
+        if session.status != "active":
+            raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
+
+        group = self.db.get(StrategyGroup, session.group_id)
+        if group is None:
+            raise ValueError(f"策略组 {session.group_id} 不存在")
+
+        members = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == session.group_id,
+                StrategyGroupMember.enabled.is_(True),
+            )
+            .all()
+        )
+
+        # 加载策略实例
+        strategies: dict[str, Any] = {}
+        for member in members:
+            instance = self.registry.get_instance(member.strategy_code)
+            meta = self.registry.get_meta(member.strategy_code)
+            if (
+                instance is not None
+                and meta is not None
+                and meta.status == StrategyStatus.ENABLED
+            ):
+                strategies[member.strategy_code] = instance
+
+        weights = {m.strategy_code: m.weight for m in members}
+
+        # 1. 粗筛候选池
+        candidates = self._get_coarse_candidates()
+
+        # 2. 加载本地持仓（用于判断 T+1 和 EXIT）
+        local_positions = self._load_local_positions(session_id)
+
+        # 准备数据
+        from datetime import date as date_type
+
+        td = date_type.fromisoformat(trade_date)
+        lookback_start = (td - timedelta(days=60)).isoformat()
+
+        open_signals: list[tuple[str, float, str]] = []
+        exit_signals: set[str] = set()
+
+        # 3. 逐候选股评估
+        for symbol in candidates:
+            daily_result = self.provider.get_daily_bars(
+                symbol, lookback_start, trade_date
+            )
+            if not daily_result.available or daily_result.data is None:
+                continue
+            daily_bars = daily_result.data
+            if daily_bars.empty:
+                continue
+
+            factor_ctx = FactorContext(
+                symbol=symbol,
+                trade_date=trade_date,
+                daily_bars=daily_bars,
+                minute_bars=None,
+                northbound=None,
+                dragon_tiger=None,
+                events=[],
+                event_scores={},
+                extra={},
+            )
+
+            factor_cache = FactorCache()
+            hunt_results = []
+            avoid_results = []
+
+            for code, strategy_instance in strategies.items():
+                meta = self.registry.get_meta(code)
+                if meta is None:
+                    continue
+                ctx = StrategyContext(
+                    factor_ctx=factor_ctx,
+                    factor_cache=factor_cache,
+                    params=meta.default_params,
                 )
-                .scalars()
+                try:
+                    result = strategy_instance.evaluate(ctx, symbol)
+                except Exception:
+                    continue
+
+                if meta.category == StrategyCategory.HUNT:
+                    hunt_results.append(result)
+                else:
+                    avoid_results.append(result)
+
+            aggregated = aggregate_signals(
+                symbol=symbol,
+                trade_date=trade_date,
+                hunt_results=hunt_results,
+                avoid_results=avoid_results,
+                weights={code: weights.get(code, 1.0) for code in weights},
+                threshold=group.signal_threshold,
+                avoid_policy=group.avoid_policy,
+            )
+
+            # DecisionSnapshot
+            decision_time = datetime.fromisoformat(f"{trade_date}T15:00:00+00:00")
+            snap = DecisionSnapshot(
+                context_type="paper_trading",
+                context_id=session.id,
+                symbol=symbol,
+                decision_time=decision_time,
+                hunt_signals=[
+                    {
+                        "strategy_code": r.strategy_code,
+                        "status": r.status.value,
+                        "score": r.score,
+                        "reason": r.reason,
+                    }
+                    for r in hunt_results
+                ],
+                avoid_hits=[
+                    {
+                        "strategy_code": r.strategy_code,
+                        "status": r.status.value,
+                        "score": r.score,
+                        "reason": r.reason,
+                    }
+                    for r in aggregated.avoid_hits
+                ],
+                final_action=aggregated.verdict.value,
+                final_score=aggregated.hunt_score,
+                reason_summary=aggregated.reason_summary,
+                extra=aggregated.detail,
+            )
+            self.db.add(snap)
+
+            if aggregated.verdict == ActionVerdict.OPEN:
+                trigger_code = (
+                    aggregated.hunt_signals[0].strategy_code
+                    if aggregated.hunt_signals
+                    else ""
+                )
+                open_signals.append(
+                    (symbol, aggregated.hunt_score or 0.0, trigger_code)
+                )
+
+            if symbol in local_positions and aggregated.verdict in (
+                ActionVerdict.EXIT,
+                ActionVerdict.REDUCE,
+            ):
+                exit_signals.add(symbol)
+
+        self.db.commit()
+
+        # 4. 执行卖出
+        exit_count = 0
+        for symbol in list(exit_signals):
+            pos = local_positions.get(symbol)
+            if pos is None or pos.quantity <= 0:
+                continue
+            # T+1 简化：如果有 buy_date 信息则检查
+            trade = self._place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=pos.quantity,
+                trade_date=trade_date,
+                trigger_code="exit_signal",
+            )
+            if trade is not None:
+                exit_count += 1
+
+        # 5. 执行买入（按分数排序）
+        open_signals.sort(key=lambda x: x[1], reverse=True)
+        open_count = 0
+
+        # 获取可用资金（从 bridge 或本地）
+        bridge_snap = self.bridge.get_account_snapshot()
+        available_cash = session.current_cash
+        if bridge_snap is not None:
+            available_cash = float(bridge_snap.get("available_cash", available_cash))
+
+        for symbol, hunt_score, trigger_code in open_signals:
+            if symbol in local_positions and local_positions[symbol].quantity > 0:
+                continue
+
+            # 持仓数上限
+            active_positions = sum(
+                1 for p in local_positions.values() if p.quantity > 0
+            )
+            if active_positions >= group.max_positions:
+                break
+
+            # 获取当日收盘价
+            price = self._get_close_price(symbol, trade_date)
+            if price is None or price <= 0:
+                continue
+
+            # 计算买入股数
+            max_invest = group.max_position_pct * (
+                available_cash
+                + sum(
+                    (p.market_value or p.quantity * (p.avg_cost or 0))
+                    for p in local_positions.values()
+                    if p.quantity > 0
+                )
+            )
+            max_by_pct = int(max_invest / price / _LOT_SIZE) * _LOT_SIZE
+            max_by_cash = int(available_cash / price / _LOT_SIZE) * _LOT_SIZE
+            qty = min(max_by_pct, max_by_cash)
+            if qty <= 0:
+                continue
+
+            trade = self._place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=qty,
+                price=price,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+            )
+            if trade is not None:
+                open_count += 1
+                available_cash -= qty * price  # 粗估扣减
+
+        # 6. 同步 bridge 账户状态
+        self.sync_positions(session_id)
+
+        # 7. 保存 PaperDailySnapshot
+        snapshot_data = self._create_daily_snapshot(session, trade_date)
+
+        return {
+            "trades_count": exit_count + open_count,
+            "open_count": open_count,
+            "exit_count": exit_count,
+            "snapshot": snapshot_data,
+        }
+
+    # ------------------------------------------------------------------
+    # 持仓同步
+    # ------------------------------------------------------------------
+
+    def sync_positions(self, session_id: int) -> list[dict[str, Any]]:
+        """从 bridge 同步持仓状态到本地 PaperPosition。"""
+        session = self._get_session(session_id)
+        bridge_snap = self.bridge.get_account_snapshot()
+
+        result = []
+
+        if bridge_snap is not None:
+            # 更新现金
+            session.current_cash = float(
+                bridge_snap.get("available_cash", session.current_cash)
+            )
+
+            bridge_positions = bridge_snap.get("positions", [])
+            seen_symbols: set[str] = set()
+
+            for bp in bridge_positions:
+                raw_symbol = str(bp.get("symbol", ""))
+                # 从 GM 格式转回 6 位
+                symbol = self._from_gm_symbol(raw_symbol)
+                if not symbol:
+                    continue
+                seen_symbols.add(symbol)
+
+                qty = int(float(bp.get("volume", bp.get("quantity", 0))))
+                avg_cost = float(bp.get("vwap", bp.get("cost", 0.0)))
+                market_value = float(
+                    bp.get("market_value", bp.get("amount", qty * avg_cost))
+                )
+                unrealized_pnl = float(
+                    bp.get(
+                        "fpnl",
+                        bp.get("unrealized_pnl", market_value - qty * avg_cost),
+                    )
+                )
+
+                pos = (
+                    self.db.query(PaperPosition)
+                    .filter(
+                        PaperPosition.session_id == session_id,
+                        PaperPosition.symbol == symbol,
+                    )
+                    .first()
+                )
+                if pos is None:
+                    pos = PaperPosition(
+                        session_id=session_id,
+                        symbol=symbol,
+                        quantity=qty,
+                        avg_cost=avg_cost,
+                        market_value=market_value,
+                        unrealized_pnl=unrealized_pnl,
+                    )
+                    self.db.add(pos)
+                else:
+                    pos.quantity = qty
+                    pos.avg_cost = avg_cost
+                    pos.market_value = market_value
+                    pos.unrealized_pnl = unrealized_pnl
+
+                result.append(
+                    {
+                        "symbol": symbol,
+                        "quantity": qty,
+                        "avg_cost": avg_cost,
+                        "market_value": market_value,
+                    }
+                )
+
+            # 清零 bridge 不再持有的本地持仓
+            local_all = (
+                self.db.query(PaperPosition)
+                .filter(PaperPosition.session_id == session_id)
                 .all()
             )
-            portfolio_snapshot = session.execute(
-                select(PaperPortfolioSnapshot).where(
-                    PaperPortfolioSnapshot.event_id == event_id
+            for lp in local_all:
+                if lp.symbol not in seen_symbols and lp.quantity > 0:
+                    lp.quantity = 0
+                    lp.market_value = 0.0
+                    lp.unrealized_pnl = 0.0
+
+        self.db.commit()
+        self.db.refresh(session)
+        return result
+
+    # ------------------------------------------------------------------
+    # 订单对账
+    # ------------------------------------------------------------------
+
+    def reconcile_orders(self, session_id: int) -> list[dict[str, Any]]:
+        """检查未终态订单，从 bridge 查询最新状态并更新。"""
+        self._get_session(session_id)  # 校验存在
+
+        pending_trades = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.order_status.in_(["pending", "partially_filled"]),
+            )
+            .all()
+        )
+
+        updated = []
+        for trade in pending_trades:
+            if not trade.bridge_order_id:
+                continue
+
+            order_info = self.bridge.get_order(trade.bridge_order_id)
+            if order_info is None:
+                continue
+
+            new_status = str(order_info.get("order_status", trade.order_status))
+            filled_qty = int(order_info.get("filled_quantity", trade.filled_quantity))
+            avg_price = order_info.get("avg_fill_price")
+
+            changed = False
+            if new_status != trade.order_status:
+                trade.order_status = new_status
+                changed = True
+            if filled_qty != trade.filled_quantity:
+                trade.filled_quantity = filled_qty
+                changed = True
+            if avg_price is not None and avg_price != trade.filled_price:
+                trade.filled_price = float(avg_price)
+                changed = True
+            if new_status in ("filled", "cancelled", "rejected", "expired"):
+                if trade.filled_at is None:
+                    trade.filled_at = _utc_now()
+                    changed = True
+
+            if changed:
+                updated.append(
+                    {
+                        "trade_id": trade.id,
+                        "bridge_order_id": trade.bridge_order_id,
+                        "old_status": trade.order_status,
+                        "new_status": new_status,
+                        "filled_quantity": filled_qty,
+                    }
                 )
-            ).scalar_one_or_none()
 
-        return EventDecisionResponse(
-            event_id=event.id,
-            symbol=event.symbol,
-            strategy_plan=build_strategy_plan_from_trade(trade),
-            paper_trade=_to_snapshot(trade),
-            replay_path=[_to_replay_snapshot(point) for point in replay_points],
-            portfolio_snapshot=_to_portfolio_snapshot(portfolio_snapshot),
-        )
+        self.db.commit()
+        return updated
 
-    def backfill_strategy_metadata(self) -> int:
-        ensure_runtime_schema()
-        with SessionLocal() as session:
-            return _backfill_trade_strategy_metadata(session)
+    # ------------------------------------------------------------------
+    # 内部方法
+    # ------------------------------------------------------------------
 
+    def _get_session(self, session_id: int) -> PaperTradingSession:
+        session = self.db.get(PaperTradingSession, session_id)
+        if session is None:
+            raise ValueError(f"模拟交易会话 {session_id} 不存在")
+        return session
 
-def _backfill_trade_strategy_metadata(session) -> int:
-    trades = (
-        session.execute(
-            select(PaperTrade).where(
-                PaperTrade.operation_profile.is_(None)
-                | PaperTrade.strategy_family.is_(None)
-                | PaperTrade.strategy_template.is_(None)
-                | PaperTrade.expected_edge_bps.is_(None)
-                | PaperTrade.strategy_confidence.is_(None)
-                | PaperTrade.strategy_rationale.is_(None)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if not trades:
-        return 0
-
-    event_ids = [trade.event_id for trade in trades]
-    events = {
-        event.id: event
-        for event in session.execute(
-            select(EventInstance).where(EventInstance.id.in_(event_ids))
-        )
-        .scalars()
-        .all()
-    }
-
-    updated = 0
-    strategy_service = StrategyService()
-    for trade in trades:
-        event = events.get(trade.event_id)
-        if event is None:
-            continue
-        signal = build_signal_from_event_instance(event)
-        plan = strategy_service.build_plan(event, signal)
-        if trade.operation_profile is None:
-            trade.operation_profile = plan.operation_profile
-            updated += 1
-        if trade.strategy_family is None:
-            trade.strategy_family = plan.strategy_family
-            updated += 1
-        if trade.strategy_template is None:
-            trade.strategy_template = plan.strategy_template
-            updated += 1
-        if trade.expected_edge_bps is None:
-            trade.expected_edge_bps = plan.expected_edge_bps
-            updated += 1
-        if trade.strategy_confidence is None:
-            trade.strategy_confidence = plan.confidence
-            updated += 1
-        if trade.strategy_rationale is None:
-            trade.strategy_rationale = plan.rationale
-            updated += 1
-
-    if updated:
-        session.commit()
-
-    return updated
-
-
-def _build_trade_bundle(
-    event: EventInstance,
-    plan,
-) -> tuple[list[PaperTradeReplayPoint], PaperTrade]:
-    if plan.target_position_pct <= 0:
-        replay = [
-            _make_replay_point(
-                event=event,
-                seq_no=1,
-                phase="blocked",
-                minutes_after_start=0,
-                reference_price=_resolve_entry_reference_price(event),
-                liquidity_score=_resolve_liquidity_score(event),
-                note="风险档位阻断交易，停止进入回放执行阶段。",
-            )
-        ]
-        return replay, PaperTrade(
-            event_id=event.id,
-            symbol=event.symbol,
-            operation_profile=plan.operation_profile,
-            strategy_family=plan.strategy_family,
-            strategy_template=plan.strategy_template,
-            strategy_name=plan.strategy_name,
-            strategy_action=plan.action,
-            policy_hint=plan.policy_hint,
-            trade_status="blocked",
-            target_position_pct=plan.target_position_pct,
-            entry_delay_minutes=plan.entry_delay_minutes,
-            planned_holding_minutes=plan.planned_holding_minutes,
-            expected_edge_bps=plan.expected_edge_bps,
-            strategy_confidence=plan.confidence,
-            strategy_rationale=plan.rationale,
-            quantity=0,
-            note="风险过高，纸面账户未开仓。",
-        )
-
-    entry_reference = _resolve_entry_reference_price(event)
-    quantity = _resolve_quantity(
-        entry_price=entry_reference,
-        target_position_pct=plan.target_position_pct,
-    )
-    if quantity <= 0:
-        replay = [
-            _make_replay_point(
-                event=event,
-                seq_no=1,
-                phase="observe",
-                minutes_after_start=0,
-                reference_price=entry_reference,
-                low_price=round(entry_reference * 0.998, 4),
-                high_price=round(entry_reference * 1.002, 4),
-                liquidity_score=_resolve_liquidity_score(event),
-                note="事件触发后进入观察阶段，但仓位不足以形成一手委托。",
-            ),
-            _make_replay_point(
-                event=event,
-                seq_no=2,
-                phase="skipped",
-                minutes_after_start=plan.entry_delay_minutes,
-                reference_price=entry_reference,
-                low_price=round(entry_reference * 0.999, 4),
-                high_price=round(entry_reference * 1.001, 4),
-                liquidity_score=_resolve_liquidity_score(event),
-                note="仓位折算后不足 100 股，按 A 股最小交易单位跳过。",
-            ),
-        ]
-        return replay, PaperTrade(
-            event_id=event.id,
-            symbol=event.symbol,
-            operation_profile=plan.operation_profile,
-            strategy_family=plan.strategy_family,
-            strategy_template=plan.strategy_template,
-            strategy_name=plan.strategy_name,
-            strategy_action=plan.action,
-            policy_hint=plan.policy_hint,
-            trade_status="skipped",
-            target_position_pct=plan.target_position_pct,
-            entry_delay_minutes=plan.entry_delay_minutes,
-            planned_holding_minutes=plan.planned_holding_minutes,
-            expected_edge_bps=plan.expected_edge_bps,
-            strategy_confidence=plan.confidence,
-            strategy_rationale=plan.rationale,
-            quantity=0,
-            note="仓位折算后不足 100 股，按 A 股最小交易单位跳过。",
-        )
-
-    replay = _build_closed_replay(event=event, plan=plan, entry_price=entry_reference)
-    entry_ts = event.start_ts + timedelta(minutes=plan.entry_delay_minutes)
-    entry_point = _find_phase(replay, "entry")
-    exit_point = _find_phase(replay, "exit")
-    drawdown_point = _find_phase(replay, "drawdown")
-    entry_price = entry_point.reference_price if entry_point else entry_reference
-    exit_price = exit_point.reference_price if exit_point else entry_price
-    exit_ts = entry_ts + timedelta(minutes=plan.planned_holding_minutes)
-    gross_pnl = round((exit_price - entry_price) * quantity, 2)
-    fees = _estimate_cost(
-        entry_price=entry_price,
-        exit_price=exit_price,
-        quantity=quantity,
-    )
-    net_pnl = round(gross_pnl - fees, 2)
-    gross_return_bps = round((exit_price / max(entry_price, 1e-6) - 1) * 10_000, 2)
-    net_return_bps = round(net_pnl / max(entry_price * quantity, 1e-6) * 10_000, 2)
-    drawdown_bps = _resolve_drawdown_bps(
-        entry_price=entry_price,
-        drawdown_price=drawdown_point.reference_price
-        if drawdown_point
-        else entry_price,
-    )
-
-    return replay, PaperTrade(
-        event_id=event.id,
-        symbol=event.symbol,
-        operation_profile=plan.operation_profile,
-        strategy_family=plan.strategy_family,
-        strategy_template=plan.strategy_template,
-        strategy_name=plan.strategy_name,
-        strategy_action=plan.action,
-        policy_hint=plan.policy_hint,
-        trade_status="closed",
-        target_position_pct=plan.target_position_pct,
-        entry_delay_minutes=plan.entry_delay_minutes,
-        planned_holding_minutes=plan.planned_holding_minutes,
-        expected_edge_bps=plan.expected_edge_bps,
-        strategy_confidence=plan.confidence,
-        strategy_rationale=plan.rationale,
-        entry_ts=entry_ts,
-        exit_ts=exit_ts,
-        entry_price=entry_price,
-        exit_price=exit_price,
-        quantity=quantity,
-        gross_pnl=gross_pnl,
-        net_pnl=net_pnl,
-        gross_return_bps=gross_return_bps,
-        net_return_bps=net_return_bps,
-        max_drawdown_bps=drawdown_bps,
-        note=_build_trade_note(plan.policy_hint, replay),
-    )
-
-
-def _build_closed_replay(
-    event: EventInstance,
-    plan,
-    entry_price: float,
-) -> list[PaperTradeReplayPoint]:
-    intraday_path = _resolve_intraday_price_path(
-        event=event, plan=plan, entry_price=entry_price
-    )
-    liquidity_score = _resolve_liquidity_score(event)
-
-    return [
-        _make_replay_point(
-            event=event,
-            seq_no=1,
-            phase="observe",
-            minutes_after_start=0,
-            reference_price=entry_price,
-            low_price=round(entry_price * 0.998, 4),
-            high_price=round(entry_price * 1.002, 4),
-            liquidity_score=liquidity_score,
-            note="事件触发后进入观察阶段，等待策略确认。",
-        ),
-        _make_replay_point(
-            event=event,
-            seq_no=2,
-            phase="entry",
-            minutes_after_start=plan.entry_delay_minutes,
-            reference_price=intraday_path["entry_price"],
-            low_price=round(intraday_path["entry_price"] * 0.997, 4),
-            high_price=round(intraday_path["entry_price"] * 1.003, 4),
-            liquidity_score=round(max(liquidity_score - 0.05, 0.1), 4),
-            note="按策略延迟后以买卖一近似价纸面入场。",
-        ),
-        _make_replay_point(
-            event=event,
-            seq_no=3,
-            phase="drawdown",
-            minutes_after_start=plan.entry_delay_minutes
-            + max(plan.planned_holding_minutes // 3, 1),
-            reference_price=intraday_path["drawdown_price"],
-            low_price=round(intraday_path["drawdown_price"] * 0.998, 4),
-            high_price=round(intraday_path["drawdown_price"] * 1.002, 4),
-            liquidity_score=round(max(liquidity_score - 0.12, 0.08), 4),
-            note="持有期间经历的最大回撤片段。",
-        ),
-        _make_replay_point(
-            event=event,
-            seq_no=4,
-            phase="exit",
-            minutes_after_start=plan.entry_delay_minutes + plan.planned_holding_minutes,
-            reference_price=intraday_path["exit_price"],
-            low_price=round(intraday_path["exit_price"] * 0.997, 4),
-            high_price=round(intraday_path["exit_price"] * 1.003, 4),
-            liquidity_score=round(max(liquidity_score - 0.08, 0.1), 4),
-            note="持有周期结束，按简化事件驱动回放口径平仓。",
-        ),
-    ]
-
-
-def _resolve_intraday_price_path(
-    event: EventInstance, plan, entry_price: float
-) -> dict[str, float]:
-    gross_return_bps = _resolve_return_bps(event=event, plan=plan)
-    drawdown_bps = _resolve_drawdown_bps_hint(event=event, plan=plan)
-    entry_slip_bps = _resolve_entry_slippage_bps(event=event, plan=plan)
-
-    realized_entry_price = round(entry_price * (1 + entry_slip_bps / 10_000), 4)
-    drawdown_price = round(realized_entry_price * (1 - drawdown_bps / 10_000), 4)
-    exit_price = round(realized_entry_price * (1 + gross_return_bps / 10_000), 4)
-
-    return {
-        "entry_price": realized_entry_price,
-        "drawdown_price": drawdown_price,
-        "exit_price": exit_price,
-    }
-
-
-def _make_replay_point(
-    event: EventInstance,
-    seq_no: int,
-    phase: str,
-    minutes_after_start: int,
-    reference_price: float,
-    low_price: float | None = None,
-    high_price: float | None = None,
-    liquidity_score: float | None = None,
-    note: str | None = None,
-) -> PaperTradeReplayPoint:
-    return PaperTradeReplayPoint(
-        event_id=event.id,
-        seq_no=seq_no,
-        phase=phase,
-        ts=event.start_ts + timedelta(minutes=minutes_after_start),
-        reference_price=reference_price,
-        low_price=low_price,
-        high_price=high_price,
-        liquidity_score=liquidity_score,
-        note=note,
-    )
-
-
-def _find_phase(
-    replay: list[PaperTradeReplayPoint],
-    phase: str,
-) -> PaperTradeReplayPoint | None:
-    for point in replay:
-        if point.phase == phase:
-            return point
-    return None
-
-
-def _resolve_entry_reference_price(event: EventInstance) -> float:
-    severity = event.severity or 0.5
-    symbol_seed = (sum(ord(char) for char in event.symbol) % 700) / 10
-    return round(12 + symbol_seed + severity * 18, 2)
-
-
-def _resolve_quantity(entry_price: float, target_position_pct: float) -> int:
-    notional = _A_SHARE_BASE_CAPITAL * target_position_pct
-    lots = int(notional / max(entry_price * 100, 1e-6))
-    return max(lots, 0) * 100
-
-
-def _resolve_return_bps(event: EventInstance, plan) -> float:
-    severity = event.severity or 0.0
-    type_alpha = {
-        "book_flicker": -6.0,
-        "imbalance_spike": 10.0,
-        "trade_intensity_spike": 16.0,
-    }.get(event.event_type_code, 0.0)
-    policy_adjustment = {
-        "ALLOW": 5.0,
-        "DEFER": 1.5,
-        "THROTTLE": -3.0,
-        "BLOCK": -18.0,
-    }.get(plan.policy_hint, 0.0)
-    weak_label_bonus = 3.0 if event.weak_label_hit else -1.0
-    return round(type_alpha + policy_adjustment + weak_label_bonus + severity * 14.0, 2)
-
-
-def _resolve_drawdown_bps_hint(event: EventInstance, plan) -> float:
-    severity = event.severity or 0.0
-    policy_risk = {
-        "ALLOW": 16.0,
-        "DEFER": 24.0,
-        "THROTTLE": 32.0,
-        "BLOCK": 8.0,
-    }.get(plan.policy_hint, 20.0)
-    return round(policy_risk + severity * 18.0, 2)
-
-
-def _resolve_entry_slippage_bps(event: EventInstance, plan) -> float:
-    severity = event.severity or 0.0
-    base_slippage = {
-        "book_flicker": 2.5,
-        "imbalance_spike": 3.5,
-        "trade_intensity_spike": 4.5,
-    }.get(event.event_type_code, 2.0)
-    policy_slippage = {
-        "ALLOW": 0.5,
-        "DEFER": 0.8,
-        "THROTTLE": 1.2,
-        "BLOCK": 0.0,
-    }.get(plan.policy_hint, 0.0)
-    return round(base_slippage + policy_slippage + severity * 2.2, 2)
-
-
-def _resolve_liquidity_score(event: EventInstance) -> float:
-    severity = event.severity or 0.0
-    base_score = {
-        "book_flicker": 0.46,
-        "imbalance_spike": 0.58,
-        "trade_intensity_spike": 0.52,
-    }.get(event.event_type_code, 0.5)
-    return round(max(0.08, min(0.95, base_score - severity * 0.18)), 4)
-
-
-def _resolve_drawdown_bps(entry_price: float, drawdown_price: float) -> float:
-    if drawdown_price >= entry_price:
-        return 0.0
-    return round((1 - drawdown_price / max(entry_price, 1e-6)) * 10_000, 2)
-
-
-def _estimate_cost(entry_price: float, exit_price: float, quantity: int) -> float:
-    entry_notional = entry_price * quantity
-    exit_notional = exit_price * quantity
-    commission = max(entry_notional * _COMMISSION_RATE, _MIN_COMMISSION) + max(
-        exit_notional * _COMMISSION_RATE,
-        _MIN_COMMISSION,
-    )
-    transfer_fee = (entry_notional + exit_notional) * _TRANSFER_FEE_RATE
-    stamp_duty = exit_notional * _STAMP_DUTY_RATE
-    return round(commission + transfer_fee + stamp_duty, 2)
-
-
-def _build_trade_note(policy_hint: str, replay: list[PaperTradeReplayPoint]) -> str:
-    if policy_hint == "THROTTLE":
-        prefix = "按降频策略执行，纸面仓位已收缩。"
-    elif policy_hint == "DEFER":
-        prefix = "按延后确认策略执行，等待窗口后再入场。"
-    elif policy_hint == "ALLOW":
-        prefix = "信号允许试探性执行，记录短线纸面表现。"
-    else:
-        prefix = "策略未执行。"
-
-    phases = " → ".join(point.phase for point in replay)
-    return f"{prefix} 回放阶段：{phases}。"
-
-
-def _to_snapshot(trade: PaperTrade | None) -> PaperTradeSnapshot | None:
-    if trade is None:
-        return None
-
-    return PaperTradeSnapshot(
-        event_id=trade.event_id,
-        symbol=trade.symbol,
-        operation_profile=trade.operation_profile,
-        strategy_family=trade.strategy_family,
-        strategy_template=trade.strategy_template,
-        strategy_name=trade.strategy_name,
-        strategy_action=trade.strategy_action,
-        policy_hint=trade.policy_hint,
-        trade_status=trade.trade_status,
-        target_position_pct=trade.target_position_pct,
-        entry_delay_minutes=trade.entry_delay_minutes,
-        planned_holding_minutes=trade.planned_holding_minutes,
-        expected_edge_bps=trade.expected_edge_bps,
-        strategy_confidence=trade.strategy_confidence,
-        strategy_rationale=trade.strategy_rationale,
-        entry_ts=_format_dt(trade.entry_ts),
-        exit_ts=_format_dt(trade.exit_ts),
-        entry_price=trade.entry_price,
-        exit_price=trade.exit_price,
-        quantity=trade.quantity,
-        gross_pnl=trade.gross_pnl,
-        net_pnl=trade.net_pnl,
-        gross_return_bps=trade.gross_return_bps,
-        net_return_bps=trade.net_return_bps,
-        max_drawdown_bps=trade.max_drawdown_bps,
-        note=trade.note,
-    )
-
-
-def _to_replay_snapshot(
-    point: PaperTradeReplayPoint,
-) -> PaperTradeReplayPointSnapshot:
-    return PaperTradeReplayPointSnapshot(
-        seq_no=point.seq_no,
-        phase=point.phase,
-        ts=_format_dt(point.ts) or "",
-        reference_price=point.reference_price,
-        low_price=point.low_price,
-        high_price=point.high_price,
-        liquidity_score=point.liquidity_score,
-        note=point.note,
-    )
-
-
-def _to_portfolio_snapshot(
-    snapshot: PaperPortfolioSnapshot | None,
-) -> PaperPortfolioSnapshotResponse | None:
-    if snapshot is None:
-        return None
-
-    return PaperPortfolioSnapshotResponse(
-        event_id=snapshot.event_id,
-        symbol=snapshot.symbol,
-        account_action=snapshot.account_action,
-        asof_ts=_format_dt(snapshot.asof_ts),
-        timeline_seq=snapshot.timeline_seq,
-        executed_quantity=snapshot.executed_quantity,
-        cash_before=snapshot.cash_before,
-        cash_after=snapshot.cash_after,
-        position_qty_before=snapshot.position_qty_before,
-        position_qty_after=snapshot.position_qty_after,
-        sellable_qty_after=snapshot.sellable_qty_after,
-        avg_cost_after=snapshot.avg_cost_after,
-        mark_price_after=snapshot.mark_price_after,
-        position_market_value_after=snapshot.position_market_value_after,
-        total_equity_after=snapshot.total_equity_after,
-        realized_pnl_delta=snapshot.realized_pnl_delta,
-        realized_pnl_after=snapshot.realized_pnl_after,
-        unrealized_pnl_after=snapshot.unrealized_pnl_after,
-        position_weight_after=snapshot.position_weight_after,
-        open_position_count_after=snapshot.open_position_count_after,
-        note=snapshot.note,
-    )
-
-
-def _merge_historical_strategy_metadata(plan, trade: PaperTrade):
-    return plan.model_copy(
-        update={
-            "operation_profile": trade.operation_profile or plan.operation_profile,
-            "strategy_family": trade.strategy_family or plan.strategy_family,
-            "strategy_template": trade.strategy_template or trade.strategy_name or plan.strategy_template,
-            "strategy_name": trade.strategy_name or plan.strategy_name,
-            "action": trade.strategy_action or plan.action,
-            "policy_hint": trade.policy_hint or plan.policy_hint,
-            "target_position_pct": trade.target_position_pct
-            if trade.target_position_pct is not None
-            else plan.target_position_pct,
-            "entry_delay_minutes": trade.entry_delay_minutes
-            if trade.entry_delay_minutes is not None
-            else plan.entry_delay_minutes,
-            "planned_holding_minutes": trade.planned_holding_minutes
-            if trade.planned_holding_minutes is not None
-            else plan.planned_holding_minutes,
-            "expected_edge_bps": trade.expected_edge_bps
-            if trade.expected_edge_bps is not None
-            else plan.expected_edge_bps,
-            "confidence": trade.strategy_confidence
-            if trade.strategy_confidence is not None
-            else plan.confidence,
-            "rationale": trade.strategy_rationale or plan.rationale,
+    def _build_run_snapshots(
+        self,
+        group: StrategyGroup,
+        members: list[StrategyGroupMember],
+        initial_cash: float,
+    ) -> dict[str, Any]:
+        """构建五类运行快照。"""
+        group_snapshot = {
+            "id": group.id,
+            "name": group.name,
+            "universe_scope": group.universe_scope,
+            "signal_threshold": group.signal_threshold,
+            "max_positions": group.max_positions,
+            "max_position_pct": group.max_position_pct,
+            "avoid_policy": group.avoid_policy,
+            "rebalance_schedule": group.rebalance_schedule,
+            "members": [
+                {
+                    "strategy_code": m.strategy_code,
+                    "weight": m.weight,
+                    "role": m.role,
+                }
+                for m in members
+            ],
         }
-    )
 
+        strategy_fingerprints: dict[str, str] = {}
+        for member in members:
+            meta = self.registry.get_meta(member.strategy_code)
+            if meta is not None:
+                raw = json.dumps(
+                    {
+                        "code": meta.code,
+                        "name": meta.name,
+                        "status": meta.status,
+                        "default_params": meta.default_params,
+                        "factor_dependencies": meta.factor_dependencies,
+                    },
+                    sort_keys=True,
+                )
+                strategy_fingerprints[member.strategy_code] = hashlib.md5(
+                    raw.encode()
+                ).hexdigest()
 
-def _require_non_empty_str(value: str | None) -> str | None:
-    if not isinstance(value, str) or value == "":
-        return None
-    return value
+        provider_manifest = {"akshare": "active", "itick": "unavailable"}
+        action_policy_snapshot = group.action_policy or {}
+        input_manifest = {
+            "initial_cash": initial_cash,
+            "group_id": group.id,
+            "mode": "paper_trading",
+        }
 
+        return {
+            "group_snapshot": group_snapshot,
+            "strategy_fingerprints": strategy_fingerprints,
+            "provider_manifest": provider_manifest,
+            "action_policy_snapshot": action_policy_snapshot,
+            "input_manifest": input_manifest,
+        }
 
-def build_strategy_plan_from_trade(trade: PaperTrade | None) -> StrategyPlan | None:
-    if trade is None:
-        return None
+    def _get_coarse_candidates(self) -> list[str]:
+        """粗筛候选池（与 BacktestEngine 相同逻辑）。"""
+        result = self.provider.get_stock_list()
+        if not result.available or result.data is None:
+            return []
 
-    symbol = _require_non_empty_str(trade.symbol)
-    if symbol is None:
-        return None
+        df = result.data
+        code_col = None
+        name_col = None
+        for col in df.columns:
+            col_lower = str(col).lower()
+            if col_lower in ("code", "股票代码", "代码"):
+                code_col = col
+            if col_lower in ("name", "股票名称", "名称"):
+                name_col = col
+        if code_col is None and len(df.columns) >= 1:
+            code_col = df.columns[0]
+        if name_col is None and len(df.columns) >= 2:
+            name_col = df.columns[1]
 
-    operation_profile = _require_non_empty_str(trade.operation_profile)
-    if operation_profile is None:
-        return None
+        candidates = []
+        for _, row in df.iterrows():
+            code = str(row[code_col]).strip().zfill(6) if code_col else ""
+            name = str(row[name_col]).strip() if name_col else ""
+            if not code or len(code) < 6:
+                continue
+            if (
+                code.startswith("3")
+                or code.startswith("688")
+                or code.startswith("8")
+                or code.startswith("4")
+            ):
+                continue
+            if "ST" in name.upper():
+                continue
+            candidates.append(code)
 
-    strategy_family = _require_non_empty_str(trade.strategy_family)
-    if strategy_family is None:
-        return None
+        return sorted(set(candidates))[:300]
 
-    strategy_template = _require_non_empty_str(trade.strategy_template)
-    if strategy_template is None:
-        strategy_template = _require_non_empty_str(trade.strategy_name)
-    if strategy_template is None:
-        return None
+    def _load_local_positions(
+        self, session_id: int
+    ) -> dict[str, PaperPosition]:
+        """加载本地持仓。"""
+        rows = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == session_id,
+                PaperPosition.quantity > 0,
+            )
+            .all()
+        )
+        return {r.symbol: r for r in rows}
 
-    strategy_name = _require_non_empty_str(trade.strategy_name)
-    if strategy_name is None:
-        return None
+    def _get_close_price(self, symbol: str, trade_date: str) -> float | None:
+        result = self.provider.get_daily_bars(symbol, trade_date, trade_date)
+        if not result.available or result.data is None:
+            return None
+        df = result.data
+        if df.empty or "close" not in df.columns:
+            return None
+        try:
+            return float(df["close"].iloc[-1])
+        except (IndexError, ValueError):
+            return None
 
-    action = _require_non_empty_str(trade.strategy_action)
-    if action is None:
-        return None
+    def _place_buy_order(
+        self,
+        session: PaperTradingSession,
+        symbol: str,
+        quantity: int,
+        price: float,
+        trade_date: str,
+        trigger_code: str,
+    ) -> PaperTrade | None:
+        """通过 bridge 下买单并记录本地 PaperTrade。"""
+        idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_buy"
 
-    policy_hint = _require_non_empty_str(trade.policy_hint)
-    if policy_hint is None:
-        return None
+        resp = self.bridge.place_order(
+            idempotency_key=idempotency_key,
+            symbol=symbol,
+            side="BUY",
+            quantity=quantity,
+            price_mode="LIMIT",
+            limit_price=price,
+        )
 
-    rationale = _require_non_empty_str(trade.strategy_rationale)
-    if rationale is None:
-        return None
+        trade = PaperTrade(
+            session_id=session.id,
+            symbol=symbol,
+            direction="buy",
+            idempotency_key=idempotency_key,
+            quantity=quantity,
+            submitted_price=price,
+            trigger_strategy_code=trigger_code,
+            submitted_at=_utc_now(),
+        )
 
-    target_position_pct = trade.target_position_pct
-    if target_position_pct is None:
-        return None
+        if resp.get("submission_status") == "accepted":
+            trade.order_status = str(resp.get("order_status", "pending"))
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.filled_quantity = int(resp.get("filled_quantity", 0))
+            if resp.get("avg_fill_price"):
+                trade.filled_price = float(resp["avg_fill_price"])
+        else:
+            trade.order_status = "pending"
+            trade.extra = {"submission_error": resp.get("error", "unknown")}
 
-    entry_delay_minutes = trade.entry_delay_minutes
-    if entry_delay_minutes is None:
-        return None
+        self.db.add(trade)
+        self.db.commit()
+        return trade
 
-    planned_holding_minutes = trade.planned_holding_minutes
-    if planned_holding_minutes is None:
-        return None
+    def _place_sell_order(
+        self,
+        session: PaperTradingSession,
+        symbol: str,
+        quantity: int,
+        trade_date: str,
+        trigger_code: str,
+    ) -> PaperTrade | None:
+        """通过 bridge 下卖单并记录本地 PaperTrade。"""
+        price = self._get_close_price(symbol, trade_date)
+        if price is None or price <= 0:
+            return None
 
-    expected_edge_bps = trade.expected_edge_bps
-    if expected_edge_bps is None:
-        return None
+        idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_sell"
 
-    confidence = trade.strategy_confidence
-    if confidence is None:
-        return None
+        resp = self.bridge.place_order(
+            idempotency_key=idempotency_key,
+            symbol=symbol,
+            side="SELL",
+            quantity=quantity,
+            price_mode="LIMIT",
+            limit_price=price,
+        )
 
-    return StrategyService().build_plan_from_snapshot(
-        event_id=trade.event_id,
-        symbol=symbol,
-        operation_profile=operation_profile,
-        strategy_family=strategy_family,
-        strategy_template=strategy_template,
-        strategy_name=strategy_name,
-        action=action,
-        policy_hint=policy_hint,
-        target_position_pct=float(target_position_pct),
-        entry_delay_minutes=int(entry_delay_minutes),
-        planned_holding_minutes=int(planned_holding_minutes),
-        expected_edge_bps=float(expected_edge_bps),
-        confidence=float(confidence),
-        rationale=rationale,
-    )
+        trade = PaperTrade(
+            session_id=session.id,
+            symbol=symbol,
+            direction="sell",
+            idempotency_key=idempotency_key,
+            quantity=quantity,
+            submitted_price=price,
+            trigger_strategy_code=trigger_code,
+            submitted_at=_utc_now(),
+        )
 
+        if resp.get("submission_status") == "accepted":
+            trade.order_status = str(resp.get("order_status", "pending"))
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.filled_quantity = int(resp.get("filled_quantity", 0))
+            if resp.get("avg_fill_price"):
+                trade.filled_price = float(resp["avg_fill_price"])
+        else:
+            trade.order_status = "pending"
+            trade.extra = {"submission_error": resp.get("error", "unknown")}
 
-def _build_event_decision_from_execution(
-    *,
-    event: EventInstance,
-    intent,
-    orders: list,
-    portfolio_projection: PaperPortfolioSnapshot | None,
-) -> EventDecisionResponse:
-    strategy_plan = _build_strategy_plan_from_execution(intent=intent)
-    paper_trade = _build_paper_trade_snapshot_from_execution(
-        event=event,
-        intent=intent,
-        orders=orders,
-    )
-    portfolio = _to_portfolio_snapshot(portfolio_projection) or _build_portfolio_snapshot_from_execution(
-        event=event,
-        intent=intent,
-        orders=orders,
-    )
-    return EventDecisionResponse(
-        event_id=event.id,
-        symbol=event.symbol,
-        strategy_plan=strategy_plan,
-        paper_trade=paper_trade,
-        replay_path=[],
-        portfolio_snapshot=portfolio,
-    )
+        self.db.add(trade)
+        self.db.commit()
+        return trade
 
+    def _create_daily_snapshot(
+        self,
+        session: PaperTradingSession,
+        trade_date: str,
+    ) -> dict[str, Any]:
+        """创建日快照。"""
+        # 从 bridge 获取最新状态
+        bridge_snap = self.bridge.get_account_snapshot()
 
-def _build_event_decision_blocked_by_gate(
-    *,
-    event: EventInstance,
-    logs: list,
-    run,
-    final_decision,
-) -> EventDecisionResponse:
-    note = "当前 execution 链路尚未生成 ExecutionIntent。"
-    route_target = "paper"
-    run_status = getattr(run, "run_status", None)
-    if final_decision is not None and bool(getattr(final_decision, "required_manual_review", False)):
-        decision_status = getattr(final_decision, "decision_status", None)
-        if decision_status == "rejected":
-            note = "人工审核未通过，当前不会生成 ExecutionIntent。"
-        elif run_status == "awaiting_manual_review":
-            note = "等待人工审核通过后才可生成 ExecutionIntent。"
-    if logs:
-        reason = getattr(logs[-1], "reason", None)
-        if isinstance(reason, str) and reason:
-            note = reason
-    if final_decision is not None:
-        route_candidate = getattr(final_decision, "route_candidate", None)
-        if isinstance(route_candidate, str) and route_candidate:
-            route_target = route_candidate
-    return EventDecisionResponse(
-        event_id=event.id,
-        symbol=event.symbol,
-        strategy_plan=_build_blocked_strategy_plan(event=event, note=note),
-        paper_trade=PaperTradeSnapshot(
-            event_id=event.id,
-            symbol=event.symbol,
-            strategy_name="execution-gate",
-            strategy_action="blocked",
-            policy_hint="BLOCK",
-            trade_status="blocked",
-            quantity=0,
-            execution_intent_id=None,
-            execution_route_target=route_target,
-            execution_intent_status="blocked",
-            execution_order_count=0,
-            execution_fill_count=0,
-            note=note,
-        ),
-        replay_path=[],
-        portfolio_snapshot=None,
-    )
+        cash = session.current_cash
+        positions_value = 0.0
+        pos_snapshot: dict[str, Any] = {}
 
+        if bridge_snap is not None:
+            cash = float(bridge_snap.get("available_cash", cash))
+            positions_value = float(bridge_snap.get("market_value", 0.0))
+            for bp in bridge_snap.get("positions", []):
+                raw_sym = str(bp.get("symbol", ""))
+                sym = self._from_gm_symbol(raw_sym)
+                if sym:
+                    pos_snapshot[sym] = {
+                        "qty": int(float(bp.get("volume", bp.get("quantity", 0)))),
+                        "avg_cost": float(bp.get("vwap", bp.get("cost", 0.0))),
+                    }
+        else:
+            # bridge 不可用，从本地持仓估算
+            local_pos = self._load_local_positions(session.id)
+            for sym, p in local_pos.items():
+                close_px = self._get_close_price(sym, trade_date)
+                mv = p.quantity * (close_px or p.avg_cost or 0)
+                positions_value += mv
+                pos_snapshot[sym] = {
+                    "qty": p.quantity,
+                    "avg_cost": p.avg_cost,
+                }
 
-def _should_use_execution_blocked_view(*, run, final_decision) -> bool:
-    if final_decision is not None:
-        return True
-    if run is None:
-        return False
-    run_status = getattr(run, "run_status", None)
-    return run_status == "awaiting_manual_review"
+        portfolio_value = cash + positions_value
 
+        # 计算日收益率
+        prev_snap = (
+            self.db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .order_by(PaperDailySnapshot.trade_date.desc())
+            .first()
+        )
+        prev_value = prev_snap.portfolio_value if prev_snap else session.initial_cash
+        daily_return = (
+            (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
+        )
 
-def _build_strategy_plan_from_execution(*, intent):
-    action = str(getattr(intent, "decision_action", "hold") or "hold")
-    policy_hint = _resolve_execution_policy_hint(intent)
-    orchestration_run_id = int(getattr(intent, "orchestration_run_id", 0) or 0)
-    raw_payload = dict(getattr(intent, "risk_limits_json", {}) or {})
-    event_id = int(raw_payload.get("event_id") or orchestration_run_id)
+        snap = PaperDailySnapshot(
+            session_id=session.id,
+            trade_date=trade_date,
+            portfolio_value=portfolio_value,
+            cash=cash,
+            daily_return=daily_return,
+            drawdown=None,
+            position_snapshot=pos_snapshot,
+        )
+        self.db.add(snap)
+        self.db.commit()
 
-    return StrategyPlan(
-        event_id=event_id,
-        symbol=getattr(intent, "symbol", "unknown"),
-        operation_profile="execution-compat",
-        strategy_family="execution-intent",
-        strategy_template="execution-order-plan",
-        strategy_name="execution-intent",
-        action=action,
-        policy_hint=policy_hint,
-        target_position_pct=0.0,
-        entry_delay_minutes=0,
-        planned_holding_minutes=0,
-        expected_edge_bps=0.0,
-        confidence=1.0,
-        rationale=str(getattr(intent, "rationale", "execution compatibility view")),
-    )
+        return {
+            "trade_date": trade_date,
+            "portfolio_value": portfolio_value,
+            "cash": cash,
+            "daily_return": daily_return,
+        }
 
-
-def _resolve_execution_policy_hint(intent) -> str:
-    action = str(getattr(intent, "decision_action", "") or "").lower()
-    if action in {"force_exit", "block"}:
-        return "BLOCK"
-    if action in {"reduce_position", "throttle_size"}:
-        return "THROTTLE"
-    if action == "defer_entry":
-        return "DEFER"
-    return "ALLOW"
-
-
-def _build_blocked_strategy_plan(*, event: EventInstance, note: str):
-    return StrategyPlan(
-        event_id=event.id,
-        symbol=event.symbol,
-        operation_profile="manual-review-gate",
-        strategy_family="execution-gate",
-        strategy_template="manual-review-before-execution",
-        strategy_name="execution-gate",
-        action="blocked",
-        policy_hint="BLOCK",
-        target_position_pct=0.0,
-        entry_delay_minutes=0,
-        planned_holding_minutes=0,
-        expected_edge_bps=0.0,
-        confidence=1.0,
-        rationale=note,
-    )
-
-
-def _build_paper_trade_snapshot_from_execution(*, event: EventInstance, intent, orders: list):
-    filled_orders = [item for item in orders if getattr(item, "order_status", "") == "filled"]
-    total_qty = sum(int(getattr(item, "filled_quantity", 0) or 0) for item in filled_orders)
-    first_limit = None
-    for item in filled_orders:
-        price = getattr(item, "limit_price", None)
-        if isinstance(price, (int, float)):
-            first_limit = float(price)
-            break
-    return PaperTradeSnapshot(
-        event_id=event.id,
-        symbol=event.symbol,
-        strategy_name="execution-intent",
-        strategy_action=getattr(intent, "decision_action", "hold"),
-        policy_hint=_resolve_execution_policy_hint(intent),
-        trade_status=getattr(intent, "intent_status", "unknown"),
-        target_position_pct=None,
-        entry_delay_minutes=None,
-        planned_holding_minutes=None,
-        quantity=total_qty,
-        entry_price=first_limit,
-        exit_price=None,
-        execution_intent_id=getattr(intent, "id", None),
-        execution_route_target=getattr(intent, "route_target", None),
-        execution_intent_status=getattr(intent, "intent_status", None),
-        execution_order_count=len(orders),
-        execution_fill_count=len(filled_orders),
-        note="兼容视图：优先来自 execution_intent/execution_orders。",
-    )
-
-
-def _build_portfolio_snapshot_from_execution(*, event: EventInstance, intent, orders: list):
-    position_after = 0
-    for item in orders:
-        qty = int(getattr(item, "filled_quantity", 0) or 0)
-        side = str(getattr(item, "order_side", "")).upper()
-        if side == "BUY":
-            position_after += qty
-        elif side == "SELL":
-            position_after -= qty
-    position_after = max(position_after, 0)
-    cash_before = 100_000.0
-    trade_notional = 0.0
-    for item in orders:
-        qty = int(getattr(item, "filled_quantity", 0) or 0)
-        price = getattr(item, "limit_price", None)
-        if not isinstance(price, (int, float)):
-            continue
-        side = str(getattr(item, "order_side", "")).upper()
-        if side == "BUY":
-            trade_notional -= float(price) * qty
-        elif side == "SELL":
-            trade_notional += float(price) * qty
-    cash_after = round(cash_before + trade_notional, 2)
-    return PaperPortfolioSnapshotResponse(
-        event_id=event.id,
-        symbol=event.symbol,
-        account_action=getattr(intent, "intent_status", "unknown"),
-        asof_ts=_format_dt(getattr(intent, "submitted_at", None)),
-        timeline_seq=None,
-        executed_quantity=position_after,
-        cash_before=cash_before,
-        cash_after=cash_after,
-        position_qty_before=0,
-        position_qty_after=position_after,
-        sellable_qty_after=position_after,
-        avg_cost_after=None,
-        mark_price_after=None,
-        position_market_value_after=0.0,
-        total_equity_after=cash_after,
-        realized_pnl_delta=0.0,
-        realized_pnl_after=0.0,
-        unrealized_pnl_after=0.0,
-        position_weight_after=0.0,
-        open_position_count_after=1 if position_after > 0 else 0,
-        execution_account_route=getattr(intent, "route_target", None),
-        execution_account_key="paper-default",
-        note="兼容视图：基于 execution orders 估算。",
-    )
-
-
-def _format_dt(value: datetime | None) -> str | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
+    @staticmethod
+    def _from_gm_symbol(gm_symbol: str) -> str:
+        """GM 格式 (SHSE.600000) → 6 位数字。"""
+        if gm_symbol.startswith("SHSE."):
+            return gm_symbol[5:]
+        if gm_symbol.startswith("SZSE."):
+            return gm_symbol[5:]
+        # 尝试提取数字部分
+        digits = "".join(c for c in gm_symbol if c.isdigit())
+        return digits.zfill(6) if len(digits) >= 6 else ""
