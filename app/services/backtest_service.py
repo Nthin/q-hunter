@@ -129,12 +129,15 @@ class BacktestEngine:
 
             # 5. 遍历每个交易日
             prev_portfolio_value = initial_cash
+            # 粗筛候选池仅在本次回测开始时获取一次，避免逐日重复拉取全量股票列表
+            coarse_candidates = self._get_coarse_candidates(group, members)
             for trade_date in trade_dates:
-                cash, positions, day_trades = self._process_trading_day(
+                cash, positions, day_trades, close_price_map = self._process_trading_day(
                     trade_date=trade_date,
                     run=run,
                     group=group,
                     members=members,
+                    coarse_candidates=coarse_candidates,
                     cash=cash,
                     positions=positions,
                     strategies=strategies,
@@ -142,7 +145,7 @@ class BacktestEngine:
                 )
                 # 计算当日持仓市值
                 positions_value = self._calc_positions_value(
-                    trade_date, positions
+                    trade_date, positions, close_price_map
                 )
                 portfolio_value = cash + positions_value
 
@@ -346,19 +349,22 @@ class BacktestEngine:
         run: BacktestRun,
         group: StrategyGroup,
         members: list[StrategyGroupMember],
+        coarse_candidates: list[str],
         cash: float,
         positions: dict[str, dict[str, Any]],
         strategies: dict[str, Any],
         prev_portfolio_value: float,
-    ) -> tuple[float, dict[str, Any], list[BacktestTrade]]:
-        """处理单个交易日。返回 (new_cash, new_positions, trades)。"""
+    ) -> tuple[float, dict[str, Any], list[BacktestTrade], dict[str, float]]:
+        """处理单个交易日。返回 (new_cash, new_positions, trades, close_price_map)。"""
         all_trades: list[BacktestTrade] = []
+        # 当日价格缓存：避免同一交易日重复查询同一股票收盘价
+        close_price_map: dict[str, float] = {}
 
         # 构建权重字典（strategy_code → weight）
         weights = {m.strategy_code: m.weight for m in members}
 
-        # 1. 粗筛候选池
-        candidates = self._get_coarse_candidates(group, members)
+        # 1. 使用预先获取的粗筛候选池
+        candidates = coarse_candidates
 
         # 2. 对每只候选股票评估
         # 计算回溯开始日期（近 30 个交易日约 45 个自然日）
@@ -382,6 +388,11 @@ class BacktestEngine:
             daily_bars = daily_result.data
             if daily_bars.empty:
                 continue
+            if "close" in daily_bars.columns:
+                try:
+                    close_price_map[symbol] = float(daily_bars["close"].iloc[-1])
+                except (IndexError, ValueError, TypeError):
+                    pass
 
             # 构建 FactorContext（Phase 1 不使用分钟线）
             factor_ctx = FactorContext(
@@ -495,7 +506,7 @@ class BacktestEngine:
                 continue
 
             # 获取当日收盘价
-            price = self._get_close_price(symbol, trade_date)
+            price = self._get_close_price(symbol, trade_date, close_price_map)
             if price is None:
                 continue
 
@@ -515,7 +526,11 @@ class BacktestEngine:
         # 4. 执行买入（按 hunt_score 排序，资金和持仓数量限制）
         open_signals.sort(key=lambda x: x[1], reverse=True)
 
-        current_positions_value = self._calc_positions_value(trade_date, positions)
+        current_positions_value = self._calc_positions_value(
+            trade_date,
+            positions,
+            close_price_map,
+        )
         portfolio_value = cash + current_positions_value
 
         for symbol, hunt_score, trigger_code in open_signals:
@@ -528,7 +543,7 @@ class BacktestEngine:
                 break
 
             # 获取当日收盘价
-            price = self._get_close_price(symbol, trade_date)
+            price = self._get_close_price(symbol, trade_date, close_price_map)
             if price is None:
                 continue
 
@@ -548,7 +563,7 @@ class BacktestEngine:
                 all_trades.append(trade)
 
         self.db.commit()
-        return cash, positions, all_trades
+        return cash, positions, all_trades, close_price_map
 
     # ------------------------------------------------------------------
     # 买入执行
@@ -685,8 +700,18 @@ class BacktestEngine:
     # 辅助方法
     # ------------------------------------------------------------------
 
-    def _get_close_price(self, symbol: str, trade_date: str) -> float | None:
+    def _get_close_price(
+        self,
+        symbol: str,
+        trade_date: str,
+        close_price_map: dict[str, float] | None = None,
+    ) -> float | None:
         """获取指定日期的收盘价。"""
+        if close_price_map is not None:
+            cached_price = close_price_map.get(symbol)
+            if cached_price is not None and cached_price > 0:
+                return cached_price
+
         result = self.provider.get_daily_bars(symbol, trade_date, trade_date)
         if not result.available or result.data is None:
             return None
@@ -694,7 +719,10 @@ class BacktestEngine:
         if df.empty or "close" not in df.columns:
             return None
         try:
-            return float(df["close"].iloc[-1])
+            close_price = float(df["close"].iloc[-1])
+            if close_price_map is not None and close_price > 0:
+                close_price_map[symbol] = close_price
+            return close_price
         except (IndexError, ValueError):
             return None
 
@@ -702,6 +730,7 @@ class BacktestEngine:
         self,
         trade_date: str,
         positions: dict[str, dict[str, Any]],
+        close_price_map: dict[str, float] | None = None,
     ) -> float:
         """按当日收盘价估算持仓总市值。
 
@@ -709,7 +738,7 @@ class BacktestEngine:
         """
         total = 0.0
         for symbol, pos in positions.items():
-            price = self._get_close_price(symbol, trade_date)
+            price = self._get_close_price(symbol, trade_date, close_price_map)
             if price is not None and price > 0:
                 total += pos["qty"] * price
             else:
