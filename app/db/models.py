@@ -432,11 +432,16 @@ class EventScoreSnapshot(Base):
 
     __tablename__ = "event_score_snapshots"
     __table_args__ = (
+        Index("ix_ess_context", "context_type", "context_id"),
         Index("ix_ess_symbol_time", "symbol", "scored_at"),
         UniqueConstraint("event_fingerprint"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    context_type: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True
+    )
+    context_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     event_fingerprint: Mapped[str] = mapped_column(
         String(256), nullable=False, unique=True, index=True
     )

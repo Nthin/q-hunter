@@ -51,6 +51,7 @@ class PaperTradingService:
         self.bridge = BridgeAdapter(
             base_url=settings.gmtrade_bridge_base_url,
             bearer_token=settings.gmtrade_bridge_bearer_token,
+            account_id=settings.gmtrade_bridge_account_id,
         )
 
     # ------------------------------------------------------------------

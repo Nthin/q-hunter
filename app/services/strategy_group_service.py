@@ -7,7 +7,20 @@ from __future__ import annotations
 
 from sqlalchemy.orm import Session
 
-from app.db.models import StrategyGroup, StrategyGroupMember
+from app.db.models import (
+    StrategyGroup,
+    StrategyGroupMember,
+    BacktestRun,
+    BacktestTrade,
+    BacktestDailySnapshot,
+    PaperTradingSession,
+    PaperTrade,
+    PaperPosition,
+    PaperDailySnapshot,
+    DecisionSnapshot,
+    RunQueryRecord,
+    EventScoreSnapshot,
+)
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.base import StrategyStatus
 from app.schemas.strategy import (
@@ -153,10 +166,73 @@ class StrategyGroupService:
         if group is None:
             return False
 
-        # 先删除所有成员
+        # 1) 先删除关联 backtest 运行及其子表
+        backtest_run_ids = [
+            run_id
+            for (run_id,) in self.db.query(BacktestRun.id)
+            .filter(BacktestRun.group_id == group_id)
+            .all()
+        ]
+        if backtest_run_ids:
+            self.db.query(BacktestTrade).filter(
+                BacktestTrade.run_id.in_(backtest_run_ids)
+            ).delete(synchronize_session=False)
+            self.db.query(BacktestDailySnapshot).filter(
+                BacktestDailySnapshot.run_id.in_(backtest_run_ids)
+            ).delete(synchronize_session=False)
+            self.db.query(DecisionSnapshot).filter(
+                DecisionSnapshot.context_type == "backtest",
+                DecisionSnapshot.context_id.in_(backtest_run_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(RunQueryRecord).filter(
+                RunQueryRecord.context_type == "backtest",
+                RunQueryRecord.context_id.in_(backtest_run_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(EventScoreSnapshot).filter(
+                EventScoreSnapshot.context_type == "backtest",
+                EventScoreSnapshot.context_id.in_(backtest_run_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(BacktestRun).filter(
+                BacktestRun.id.in_(backtest_run_ids)
+            ).delete(synchronize_session=False)
+
+        # 2) 再删除关联 paper_trading 会话及其子表
+        paper_session_ids = [
+            session_id
+            for (session_id,) in self.db.query(PaperTradingSession.id)
+            .filter(PaperTradingSession.group_id == group_id)
+            .all()
+        ]
+        if paper_session_ids:
+            self.db.query(PaperTrade).filter(
+                PaperTrade.session_id.in_(paper_session_ids)
+            ).delete(synchronize_session=False)
+            self.db.query(PaperPosition).filter(
+                PaperPosition.session_id.in_(paper_session_ids)
+            ).delete(synchronize_session=False)
+            self.db.query(PaperDailySnapshot).filter(
+                PaperDailySnapshot.session_id.in_(paper_session_ids)
+            ).delete(synchronize_session=False)
+            self.db.query(DecisionSnapshot).filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id.in_(paper_session_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(RunQueryRecord).filter(
+                RunQueryRecord.context_type == "paper_trading",
+                RunQueryRecord.context_id.in_(paper_session_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(EventScoreSnapshot).filter(
+                EventScoreSnapshot.context_type == "paper_trading",
+                EventScoreSnapshot.context_id.in_(paper_session_ids),
+            ).delete(synchronize_session=False)
+            self.db.query(PaperTradingSession).filter(
+                PaperTradingSession.id.in_(paper_session_ids)
+            ).delete(synchronize_session=False)
+
+        # 3) 删除成员与策略组
         self.db.query(StrategyGroupMember).filter(
             StrategyGroupMember.group_id == group_id
-        ).delete()
+        ).delete(synchronize_session=False)
 
         self.db.delete(group)
         self.db.commit()
