@@ -1,0 +1,310 @@
+"""策略注册表：17 个内置策略的完整元数据目录。
+
+状态冻结：12 个 enabled，5 个 experimental。
+T6 阶段：12 个 enabled 策略已接入真实实现类，5 个 experimental 保持 UnimplementedStrategy 占位。
+"""
+from __future__ import annotations
+
+from app.domain.strategies.base import (
+    StrategyCategory,
+    StrategyMeta,
+    StrategyStatus,
+    UnimplementedStrategy,
+)
+from app.domain.strategies.hunt import (
+    TailExecutionContinuationStrategy,
+    OpeningAuctionContinuationStrategy,
+    HiddenAccumulationStrategy,
+    IndexRebalanceStrategy,
+    AnnouncementEventStrategy,
+    NorthboundFlowStrategy,
+    DragonTigerStrategy,
+)
+from app.domain.strategies.avoid import (
+    FalseBreakoutTrapStrategy,
+    HighDistributionDivergenceStrategy,
+    CrowdedMomentumTerminalStrategy,
+    MachineOscillationHarvestStrategy,
+    RegulatoryRiskSuppressionStrategy,
+)
+
+
+# ---------------------------------------------------------------------------
+# 17 个内置策略元数据定义
+# ---------------------------------------------------------------------------
+
+_BUILTIN_METAS: list[StrategyMeta] = [
+    # -----------------------------------------------------------------------
+    # Hunt 策略（猎机）
+    # -----------------------------------------------------------------------
+    StrategyMeta(
+        code="tail_execution_continuation",
+        name="尾盘量价延续",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="识别尾盘大额主动买入后次日延续的机会，依赖尾盘量比与偏离 VWAP 的共振信号。",
+        factor_dependencies=["tail_volume_ratio", "dev_vwap", "vwap", "gap"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="intraday",
+        default_params={"tail_vol_threshold": 0.35, "dev_vwap_min": 0.005},
+    ),
+    StrategyMeta(
+        code="opening_auction_continuation",
+        name="竞价延续",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="利用竞价集合撮合期量价结构判断开盘后延续方向，通过跳空幅度与竞价量过滤弱信号。",
+        factor_dependencies=["gap", "vwap", "ma_5", "ma_20"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="intraday",
+        default_params={"gap_min": 0.02, "gap_max": 0.09},
+    ),
+    StrategyMeta(
+        code="hidden_accumulation",
+        name="隐蔽吸筹",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="检测低振幅高换手异常量价结构，识别主力隐蔽建仓行为。",
+        factor_dependencies=["amp_5", "turnover_rate", "vwap", "ma_20"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="2-3d",
+        default_params={"amp_max": 0.03, "turnover_min": 0.02},
+    ),
+    StrategyMeta(
+        code="index_rebalance",
+        name="指数调仓流入",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="在指数成分股调整窗口期捕获被动资金流入预期，结合调仓评分和北向动向。",
+        factor_dependencies=["index_rebalance_score", "northbound_flow", "ret_20"],
+        data_dependencies=["daily_bars", "events"],
+        holding_period="5-10d",
+        default_params={"rebalance_score_min": 0.5},
+    ),
+    StrategyMeta(
+        code="announcement_event",
+        name="公告事件驱动",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="通过 LLM 对公告/新闻进行情感评分，识别重大正面催化剂并在合规窗口内捕获机会。",
+        factor_dependencies=["event_score", "risk_flag", "gap"],
+        data_dependencies=["daily_bars", "events"],
+        holding_period="1d",
+        default_params={"event_score_min": 0.6, "risk_flag_block": True},
+    ),
+    StrategyMeta(
+        code="northbound_flow",
+        name="北向资金跟踪",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="跟踪北向资金净买入流向，对持续净流入且动量配合的标的发出信号。",
+        factor_dependencies=["northbound_flow", "ret_20", "ma_20"],
+        data_dependencies=["daily_bars", "northbound"],
+        holding_period="2-3d",
+        default_params={"flow_threshold_m": 500},
+    ),
+    StrategyMeta(
+        code="dragon_tiger",
+        name="龙虎榜强势跟踪",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description="上榜龙虎榜后识别机构净买入强度，结合量价共振判断后续持续性。",
+        factor_dependencies=["dragon_tiger_strength", "turnover_rate", "vwap"],
+        data_dependencies=["daily_bars", "dragon_tiger"],
+        holding_period="1d",
+        default_params={"min_net_buy_m": 3000},
+    ),
+    # -----------------------------------------------------------------------
+    # Avoid 策略（规避）
+    # -----------------------------------------------------------------------
+    StrategyMeta(
+        code="false_breakout_trap",
+        name="假突破陷阱规避",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.ENABLED,
+        description="识别日内突破 20 日高点后快速回落的假突破结构，阻止追高建仓。",
+        factor_dependencies=["hhv_20_prev", "gap", "rsi_14", "vwap"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="intraday",
+        default_params={"hhv_break_ratio": 1.005, "rsi_overbought": 80},
+    ),
+    StrategyMeta(
+        code="high_distribution_divergence",
+        name="高位出货背离规避",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.ENABLED,
+        description="在价格创新高但量价背离时，识别高位出货信号，规避被套风险。",
+        factor_dependencies=["ret_20", "turnover_rate", "vwap", "dev_vwap"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="intraday",
+        default_params={"ret_20_min": 0.3, "vol_diverge_ratio": 0.6},
+    ),
+    StrategyMeta(
+        code="crowded_momentum_terminal",
+        name="拥挤动量末端规避",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.ENABLED,
+        description="检测赛道拥挤度过高时的动量衰竭信号，阻止在板块末端追涨。",
+        factor_dependencies=["crowding_score", "ret_20", "rsi_14"],
+        data_dependencies=["daily_bars"],
+        holding_period="1d",
+        default_params={"crowding_score_max": 0.8, "rsi_overbought": 75},
+    ),
+    StrategyMeta(
+        code="machine_oscillation_harvest",
+        name="机器震荡收割规避",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.ENABLED,
+        description="识别高频机器主导的低幅震荡收割模式，规避反复切割散户的标的。",
+        factor_dependencies=["amp_5", "turnover_rate", "vwap", "dev_vwap"],
+        data_dependencies=["daily_bars", "minute_bars"],
+        holding_period="intraday",
+        default_params={"amp_max": 0.025, "high_turnover_min": 0.05},
+    ),
+    StrategyMeta(
+        code="regulatory_risk_suppression",
+        name="监管风险压制规避",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.ENABLED,
+        description="通过 LLM 评分识别公告中的监管/行政处罚/立案调查等负面事件，强制触发规避。",
+        factor_dependencies=["event_score", "risk_flag"],
+        data_dependencies=["events"],
+        holding_period="5-10d",
+        default_params={"risk_flag_block": True, "event_score_max": -0.4},
+    ),
+    # -----------------------------------------------------------------------
+    # Experimental 策略（5 个）
+    # -----------------------------------------------------------------------
+    StrategyMeta(
+        code="impact_sweep_recovery",
+        name="冲击清扫恢复（实验）",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.EXPERIMENTAL,
+        description="识别大单冲击清扫后的流动性恢复反弹机会。依赖逐笔数据（Phase 1 不可用）。",
+        factor_dependencies=["abr", "vwap", "dev_vwap"],
+        data_dependencies=["minute_bars", "tick_data"],
+        holding_period="intraday",
+        default_params={},
+    ),
+    StrategyMeta(
+        code="liquidity_crash_recovery",
+        name="流动性崩溃恢复（实验）",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.EXPERIMENTAL,
+        description="识别短期流动性异常崩溃后的快速恢复机会。实验性，信号稳定性待验证。",
+        factor_dependencies=["abr", "amp_5", "vwap"],
+        data_dependencies=["minute_bars", "tick_data"],
+        holding_period="intraday",
+        default_params={},
+    ),
+    StrategyMeta(
+        code="intraday_execution_follow",
+        name="日内执行跟随（实验）",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.EXPERIMENTAL,
+        description="实时跟随机构日内分批建仓执行节奏。依赖高频数据，Phase 1 不可用。",
+        factor_dependencies=["abr", "northbound_flow", "vwap"],
+        data_dependencies=["minute_bars", "tick_data"],
+        holding_period="intraday",
+        default_params={},
+    ),
+    StrategyMeta(
+        code="sector_leader_diffusion",
+        name="板块龙头扩散（实验）",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.EXPERIMENTAL,
+        description="龙头股异动后识别板块内扩散传导路径，捕获补涨机会。模型待标定。",
+        factor_dependencies=["ret_20", "northbound_flow", "dragon_tiger_strength"],
+        data_dependencies=["daily_bars", "northbound", "dragon_tiger"],
+        holding_period="2-3d",
+        default_params={},
+    ),
+    StrategyMeta(
+        code="liquidity_toxicity_alert",
+        name="流动性毒性警报（实验）",
+        category=StrategyCategory.AVOID,
+        status=StrategyStatus.EXPERIMENTAL,
+        description="实验性流动性毒性检测：识别异常大单反向拍卖等毒性流动性结构。依赖 L2 数据。",
+        factor_dependencies=["abr", "vwap", "amp_5"],
+        data_dependencies=["minute_bars", "tick_data"],
+        holding_period="intraday",
+        default_params={},
+    ),
+]
+
+
+# ---------------------------------------------------------------------------
+# enabled 策略工厂映射（T6）
+# ---------------------------------------------------------------------------
+
+_ENABLED_STRATEGY_FACTORIES: dict[str, type] = {
+    # Hunt enabled
+    "tail_execution_continuation": TailExecutionContinuationStrategy,
+    "opening_auction_continuation": OpeningAuctionContinuationStrategy,
+    "hidden_accumulation": HiddenAccumulationStrategy,
+    "index_rebalance": IndexRebalanceStrategy,
+    "announcement_event": AnnouncementEventStrategy,
+    "northbound_flow": NorthboundFlowStrategy,
+    "dragon_tiger": DragonTigerStrategy,
+    # Avoid enabled
+    "false_breakout_trap": FalseBreakoutTrapStrategy,
+    "high_distribution_divergence": HighDistributionDivergenceStrategy,
+    "crowded_momentum_terminal": CrowdedMomentumTerminalStrategy,
+    "machine_oscillation_harvest": MachineOscillationHarvestStrategy,
+    "regulatory_risk_suppression": RegulatoryRiskSuppressionStrategy,
+}
+
+
+# ---------------------------------------------------------------------------
+# 注册表实现
+# ---------------------------------------------------------------------------
+
+
+class StrategyRegistry:
+    """内置策略注册表（单例）。"""
+
+    def __init__(self) -> None:
+        self._by_code: dict[str, StrategyMeta] = {m.code: m for m in _BUILTIN_METAS}
+        # T6 阶段：12 个 enabled 接入真实实现，5 个 experimental 保持占位
+        self._instances: dict[str, object] = {}
+        for code, meta in self._by_code.items():
+            factory = _ENABLED_STRATEGY_FACTORIES.get(code)
+            if factory is not None:
+                self._instances[code] = factory(meta)
+            else:
+                self._instances[code] = UnimplementedStrategy(meta)
+
+    def list_all(self) -> list[StrategyMeta]:
+        """返回 17 个内置策略元数据列表。"""
+        return list(self._by_code.values())
+
+    def list_by_status(self, status: StrategyStatus) -> list[StrategyMeta]:
+        return [m for m in self._by_code.values() if m.status == status]
+
+    def list_by_category(self, category: StrategyCategory) -> list[StrategyMeta]:
+        return [m for m in self._by_code.values() if m.category == category]
+
+    def get_meta(self, code: str) -> StrategyMeta | None:
+        return self._by_code.get(code)
+
+    def get_instance(self, code: str) -> object | None:
+        """获取策略实例（enabled 为真实实现类，experimental 为占位类）。"""
+        return self._instances.get(code)
+
+    def is_registered(self, code: str) -> bool:
+        return code in self._by_code
+
+    def count(self) -> int:
+        return len(self._by_code)
+
+
+# 全局单例
+_registry: StrategyRegistry | None = None
+
+
+def get_registry() -> StrategyRegistry:
+    """获取全局策略注册表单例。"""
+    global _registry
+    if _registry is None:
+        _registry = StrategyRegistry()
+    return _registry

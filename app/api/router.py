@@ -1,39 +1,29 @@
+"""新系统 API 路由聚合（T2 阶段）。"""
 from fastapi import APIRouter
 
-from app.core.config import settings
+from app.api.strategies import router as strategies_router
+from app.api.strategy_groups import router as strategy_groups_router
 from app.api.backtest import router as backtest_router
-from app.api.dashboard import router as dashboard_router
-from app.api.execution import router as execution_router
-from app.api.events import router as events_router
-from app.api.historical_eval import router as historical_eval_router
-from app.api.mvp import router as mvp_router
-from app.api.orchestration import router as orchestration_router
 from app.api.paper_trading import router as paper_trading_router
-from app.api.realtime import router as realtime_router
-from app.api.signals import router as signals_router
-from app.api.simulator import router as simulator_router
-from app.api.event_sources import router as event_sources_router
-from app.api.strategy import router as strategy_router
+from app.core.config import settings
 
 api_router = APIRouter(prefix="/api")
-api_router.include_router(events_router)
-api_router.include_router(signals_router)
-api_router.include_router(dashboard_router)
-api_router.include_router(mvp_router)
-api_router.include_router(paper_trading_router)
-api_router.include_router(simulator_router)
-api_router.include_router(strategy_router)
-api_router.include_router(orchestration_router)
-api_router.include_router(execution_router)
-api_router.include_router(historical_eval_router)
-api_router.include_router(realtime_router)
+
+api_router.include_router(strategies_router)
+api_router.include_router(strategy_groups_router)
 api_router.include_router(backtest_router)
-api_router.include_router(event_sources_router)
+api_router.include_router(paper_trading_router)
 
 
 @api_router.get("/system/config")
-def get_system_config():
+def get_system_config() -> dict:
     return {
-        "market_data_source": settings.market_data_source,
+        "app_name": settings.app_name,
+        "app_version": settings.app_version,
+        "database_url": settings.database_url,
         "akshare_cache_to_local": settings.akshare_cache_to_local,
+        "event_provider_type": settings.event_provider_type,
+        "llm_provider_type": settings.llm_provider_type,
+        "scheduler_enabled": settings.scheduler_enabled,
+        "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
     }

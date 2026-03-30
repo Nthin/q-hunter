@@ -1,0 +1,269 @@
+"""策略组 CRUD 服务层。
+
+T7 阶段实现：策略组的创建、查询、更新、删除及成员管理。
+校验逻辑：仅 enabled 状态的策略可加入策略组（Phase 1 冻结）。
+"""
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+from app.db.models import StrategyGroup, StrategyGroupMember
+from app.domain.strategies.registry import get_registry
+from app.domain.strategies.base import StrategyStatus
+from app.schemas.strategy import (
+    StrategyGroupCreatePayload,
+    StrategyGroupUpdatePayload,
+    MemberAddPayload,
+    MemberUpdatePayload,
+)
+
+
+def _validate_strategy_enabled(code: str) -> None:
+    """校验策略 code 在注册表中存在且状态为 enabled，否则抛出 ValueError。"""
+    registry = get_registry()
+    meta = registry.get_meta(code)
+    if meta is None or meta.status != StrategyStatus.ENABLED:
+        raise ValueError(f"策略 {code} 不存在或未启用，仅 enabled 策略可加入策略组")
+
+
+class StrategyGroupService:
+    """策略组 CRUD 服务。"""
+
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    # ------------------------------------------------------------------
+    # 查询
+    # ------------------------------------------------------------------
+
+    def list_groups(self, enabled_only: bool = False) -> list[StrategyGroup]:
+        """列出所有策略组，可按 enabled 过滤。"""
+        q = self.db.query(StrategyGroup)
+        if enabled_only:
+            q = q.filter(StrategyGroup.enabled.is_(True))
+        return q.order_by(StrategyGroup.created_at.desc()).all()
+
+    def get_group(self, group_id: int) -> StrategyGroup | None:
+        """按 ID 获取策略组，不存在返回 None。"""
+        return self.db.get(StrategyGroup, group_id)
+
+    # ------------------------------------------------------------------
+    # 创建
+    # ------------------------------------------------------------------
+
+    def create_group(self, payload: StrategyGroupCreatePayload) -> StrategyGroup:
+        """
+        创建策略组。
+        - 校验 name 唯一
+        - 校验 members 中每个 strategy_code 必须在注册表中存在且 status=enabled
+        - 写入 strategy_groups + strategy_group_members
+        """
+        # 校验 name 唯一
+        existing = (
+            self.db.query(StrategyGroup)
+            .filter(StrategyGroup.name == payload.name)
+            .first()
+        )
+        if existing is not None:
+            raise ValueError(f"策略组名称 '{payload.name}' 已存在")
+
+        # 校验所有成员策略均为 enabled
+        for member_input in payload.members:
+            _validate_strategy_enabled(member_input.strategy_code)
+
+        # 创建策略组主记录
+        group = StrategyGroup(
+            name=payload.name,
+            description=payload.description,
+            enabled=payload.enabled,
+            universe_scope=payload.universe_scope,
+            selection_filters=payload.selection_filters,
+            rebalance_schedule=payload.rebalance_schedule,
+            signal_threshold=payload.signal_threshold,
+            risk_budget=payload.risk_budget,
+            max_positions=payload.max_positions,
+            max_position_pct=payload.max_position_pct,
+            cooldown_days=payload.cooldown_days,
+            avoid_policy=payload.avoid_policy,
+            execution_constraints=payload.execution_constraints,
+            action_policy=payload.action_policy,
+        )
+        self.db.add(group)
+        self.db.flush()  # 获取 group.id
+
+        # 写入初始成员
+        for member_input in payload.members:
+            member = StrategyGroupMember(
+                group_id=group.id,
+                strategy_code=member_input.strategy_code,
+                weight=member_input.weight,
+                role=member_input.role,
+                notes=member_input.notes,
+                display_order=member_input.display_order,
+                enabled=member_input.enabled,
+            )
+            self.db.add(member)
+
+        self.db.commit()
+        self.db.refresh(group)
+        return group
+
+    # ------------------------------------------------------------------
+    # 更新
+    # ------------------------------------------------------------------
+
+    def update_group(
+        self, group_id: int, payload: StrategyGroupUpdatePayload
+    ) -> StrategyGroup:
+        """
+        更新策略组组级运行参数。
+        不允许更新 members（走 add_member / remove_member）。
+        """
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+
+        # 仅更新 payload 中非 None 的字段
+        update_fields = payload.model_dump(exclude_none=True)
+
+        # 如果更新 name，校验唯一性
+        if "name" in update_fields and update_fields["name"] != group.name:
+            existing = (
+                self.db.query(StrategyGroup)
+                .filter(StrategyGroup.name == update_fields["name"])
+                .first()
+            )
+            if existing is not None:
+                raise ValueError(f"策略组名称 '{update_fields['name']}' 已存在")
+
+        for field_name, value in update_fields.items():
+            setattr(group, field_name, value)
+
+        self.db.commit()
+        self.db.refresh(group)
+        return group
+
+    # ------------------------------------------------------------------
+    # 删除
+    # ------------------------------------------------------------------
+
+    def delete_group(self, group_id: int) -> bool:
+        """删除策略组（同时删除所有成员）。返回是否成功删除。"""
+        group = self.get_group(group_id)
+        if group is None:
+            return False
+
+        # 先删除所有成员
+        self.db.query(StrategyGroupMember).filter(
+            StrategyGroupMember.group_id == group_id
+        ).delete()
+
+        self.db.delete(group)
+        self.db.commit()
+        return True
+
+    # ------------------------------------------------------------------
+    # 成员管理
+    # ------------------------------------------------------------------
+
+    def get_members(self, group_id: int) -> list[StrategyGroupMember]:
+        """获取策略组所有成员列表，按 display_order 排序。"""
+        return (
+            self.db.query(StrategyGroupMember)
+            .filter(StrategyGroupMember.group_id == group_id)
+            .order_by(StrategyGroupMember.display_order, StrategyGroupMember.id)
+            .all()
+        )
+
+    def add_member(
+        self, group_id: int, payload: MemberAddPayload
+    ) -> StrategyGroupMember:
+        """
+        向策略组添加成员。
+        - 校验 strategy_code 是 enabled
+        - 校验组内不重复
+        - 校验策略组存在
+        """
+        # 校验策略组存在
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+
+        # 校验策略为 enabled
+        _validate_strategy_enabled(payload.strategy_code)
+
+        # 校验组内不重复
+        existing_member = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == group_id,
+                StrategyGroupMember.strategy_code == payload.strategy_code,
+            )
+            .first()
+        )
+        if existing_member is not None:
+            raise ValueError(
+                f"策略 {payload.strategy_code} 已在策略组 {group_id} 中，不可重复添加"
+            )
+
+        member = StrategyGroupMember(
+            group_id=group_id,
+            strategy_code=payload.strategy_code,
+            weight=payload.weight,
+            role=payload.role,
+            notes=payload.notes,
+            display_order=payload.display_order,
+            enabled=payload.enabled,
+        )
+        self.db.add(member)
+        self.db.commit()
+        self.db.refresh(member)
+        return member
+
+    def remove_member(self, group_id: int, strategy_code: str) -> bool:
+        """从策略组移除成员。返回是否成功移除。"""
+        member = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == group_id,
+                StrategyGroupMember.strategy_code == strategy_code,
+            )
+            .first()
+        )
+        if member is None:
+            return False
+
+        self.db.delete(member)
+        self.db.commit()
+        return True
+
+    def update_member(
+        self,
+        group_id: int,
+        strategy_code: str,
+        payload: MemberUpdatePayload,
+    ) -> StrategyGroupMember:
+        """
+        更新成员属性。
+        仅允许更新 weight / enabled / role / notes / display_order。
+        """
+        member = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == group_id,
+                StrategyGroupMember.strategy_code == strategy_code,
+            )
+            .first()
+        )
+        if member is None:
+            raise ValueError(
+                f"策略组 {group_id} 中不存在策略成员 {strategy_code}"
+            )
+
+        update_fields = payload.model_dump(exclude_none=True)
+        for field_name, value in update_fields.items():
+            setattr(member, field_name, value)
+
+        self.db.commit()
+        self.db.refresh(member)
+        return member

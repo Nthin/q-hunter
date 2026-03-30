@@ -1,0 +1,164 @@
+"""策略组完整 CRUD 接口（T7 实现）。
+
+端点列表：
+  GET    /strategy-groups             — 列表
+  POST   /strategy-groups             — 创建（含初始成员）
+  GET    /strategy-groups/{id}        — 详情（含成员）
+  PUT    /strategy-groups/{id}        — 更新组级参数
+  DELETE /strategy-groups/{id}        — 删除
+  POST   /strategy-groups/{id}/members           — 添加成员
+  PUT    /strategy-groups/{id}/members/{code}     — 更新成员
+  DELETE /strategy-groups/{id}/members/{code}     — 移除成员
+"""
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.core.dependencies import get_db
+from app.schemas.strategy import (
+    StrategyGroupDTO,
+    StrategyGroupListResponse,
+    StrategyGroupDetailDTO,
+    StrategyGroupMemberDTO,
+    StrategyGroupCreatePayload,
+    StrategyGroupUpdatePayload,
+    MemberAddPayload,
+    MemberUpdatePayload,
+)
+from app.services.strategy_group_service import StrategyGroupService
+
+router = APIRouter(prefix="/strategy-groups", tags=["strategy-groups"])
+
+
+# ------------------------------------------------------------------
+# 策略组 CRUD
+# ------------------------------------------------------------------
+
+
+@router.get("", response_model=StrategyGroupListResponse)
+def list_strategy_groups(
+    enabled_only: bool = False,
+    db: Session = Depends(get_db),
+) -> StrategyGroupListResponse:
+    """列出所有策略组，可通过 enabled_only=true 过滤。"""
+    svc = StrategyGroupService(db)
+    rows = svc.list_groups(enabled_only=enabled_only)
+    items = [StrategyGroupDTO.model_validate(r) for r in rows]
+    return StrategyGroupListResponse(items=items, total=len(items))
+
+
+@router.post("", response_model=StrategyGroupDTO, status_code=201)
+def create_strategy_group(
+    payload: StrategyGroupCreatePayload,
+    db: Session = Depends(get_db),
+) -> StrategyGroupDTO:
+    """创建策略组（含初始成员列表）。成员策略必须均为 enabled 状态。"""
+    svc = StrategyGroupService(db)
+    try:
+        group = svc.create_group(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return StrategyGroupDTO.model_validate(group)
+
+
+@router.get("/{group_id}", response_model=StrategyGroupDetailDTO)
+def get_strategy_group(
+    group_id: int,
+    db: Session = Depends(get_db),
+) -> StrategyGroupDetailDTO:
+    """获取策略组详情（含成员列表）。"""
+    svc = StrategyGroupService(db)
+    group = svc.get_group(group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail=f"策略组 {group_id} 不存在")
+    members = svc.get_members(group_id)
+    dto = StrategyGroupDetailDTO.model_validate(group)
+    dto.members = [StrategyGroupMemberDTO.model_validate(m) for m in members]
+    return dto
+
+
+@router.put("/{group_id}", response_model=StrategyGroupDTO)
+def update_strategy_group(
+    group_id: int,
+    payload: StrategyGroupUpdatePayload,
+    db: Session = Depends(get_db),
+) -> StrategyGroupDTO:
+    """更新策略组组级参数（不含成员，成员管理走 /members 子路由）。"""
+    svc = StrategyGroupService(db)
+    try:
+        group = svc.update_group(group_id, payload)
+    except ValueError as exc:
+        detail = str(exc)
+        if "不存在" in detail:
+            raise HTTPException(status_code=404, detail=detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return StrategyGroupDTO.model_validate(group)
+
+
+@router.delete("/{group_id}", status_code=204)
+def delete_strategy_group(
+    group_id: int,
+    db: Session = Depends(get_db),
+) -> None:
+    """删除策略组（同时删除所有成员），返回 204 No Content。"""
+    svc = StrategyGroupService(db)
+    deleted = svc.delete_group(group_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"策略组 {group_id} 不存在")
+
+
+# ------------------------------------------------------------------
+# 成员管理子路由
+# ------------------------------------------------------------------
+
+
+@router.post("/{group_id}/members", response_model=StrategyGroupMemberDTO, status_code=201)
+def add_member(
+    group_id: int,
+    payload: MemberAddPayload,
+    db: Session = Depends(get_db),
+) -> StrategyGroupMemberDTO:
+    """向策略组添加成员。策略必须为 enabled 状态且在组内不重复。"""
+    svc = StrategyGroupService(db)
+    try:
+        member = svc.add_member(group_id, payload)
+    except ValueError as exc:
+        detail = str(exc)
+        if "不存在" in detail and "成员" not in detail:
+            raise HTTPException(status_code=404, detail=detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return StrategyGroupMemberDTO.model_validate(member)
+
+
+@router.put(
+    "/{group_id}/members/{strategy_code}",
+    response_model=StrategyGroupMemberDTO,
+)
+def update_member(
+    group_id: int,
+    strategy_code: str,
+    payload: MemberUpdatePayload,
+    db: Session = Depends(get_db),
+) -> StrategyGroupMemberDTO:
+    """更新策略组成员属性（weight / enabled / role / notes / display_order）。"""
+    svc = StrategyGroupService(db)
+    try:
+        member = svc.update_member(group_id, strategy_code, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return StrategyGroupMemberDTO.model_validate(member)
+
+
+@router.delete("/{group_id}/members/{strategy_code}", status_code=204)
+def remove_member(
+    group_id: int,
+    strategy_code: str,
+    db: Session = Depends(get_db),
+) -> None:
+    """从策略组移除成员，返回 204 No Content。"""
+    svc = StrategyGroupService(db)
+    removed = svc.remove_member(group_id, strategy_code)
+    if not removed:
+        raise HTTPException(
+            status_code=404,
+            detail=f"策略组 {group_id} 中不存在成员 {strategy_code}",
+        )

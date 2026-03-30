@@ -1,18 +1,156 @@
-from pydantic import BaseModel
+"""策略与策略组相关 DTO（新系统）。"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from pydantic import BaseModel, Field
 
 
-class StrategyPlan(BaseModel):
-    event_id: int
-    symbol: str
-    operation_profile: str
-    strategy_family: str
-    strategy_template: str
-    strategy_name: str
-    action: str
-    policy_hint: str
-    target_position_pct: float
-    entry_delay_minutes: int
-    planned_holding_minutes: int
-    expected_edge_bps: float
-    confidence: float
-    rationale: str
+# ---------------------------------------------------------------------------
+# 策略组成员
+# ---------------------------------------------------------------------------
+
+
+class StrategyGroupMemberDTO(BaseModel):
+    id: int
+    group_id: int
+    strategy_code: str
+    weight: float
+    role: str | None = None
+    notes: str | None = None
+    display_order: int
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------------
+# 策略组
+# ---------------------------------------------------------------------------
+
+
+class StrategyGroupDTO(BaseModel):
+    id: int
+    name: str
+    description: str | None
+    enabled: bool
+    universe_scope: str
+    selection_filters: dict = Field(default_factory=dict)
+    rebalance_schedule: str
+    signal_threshold: float
+    risk_budget: dict = Field(default_factory=dict)
+    max_positions: int
+    max_position_pct: float
+    cooldown_days: int
+    avoid_policy: str
+    execution_constraints: dict = Field(default_factory=dict)
+    action_policy: dict = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class StrategyGroupListResponse(BaseModel):
+    items: list[StrategyGroupDTO]
+    total: int
+
+
+# ---------------------------------------------------------------------------
+# 内置策略（来自注册表，不存数据库）
+# ---------------------------------------------------------------------------
+
+
+class BuiltinStrategyDTO(BaseModel):
+    code: str
+    name: str
+    category: str  # hunt | avoid
+    status: str  # enabled | experimental
+    description: str | None = None
+    factor_deps: list[str] = Field(default_factory=list)
+    data_deps: list[str] = Field(default_factory=list)
+    holding_period: str | None = None
+    default_params: dict = Field(default_factory=dict)
+
+
+class BuiltinStrategyListResponse(BaseModel):
+    items: list[BuiltinStrategyDTO]
+    total: int
+
+
+# ---------------------------------------------------------------------------
+# 策略组 CRUD payload（T7 新增）
+# ---------------------------------------------------------------------------
+
+
+class MemberInput(BaseModel):
+    """创建策略组时的初始成员输入。"""
+    strategy_code: str
+    weight: float = 1.0
+    role: str | None = None
+    notes: str | None = None
+    display_order: int = 0
+    enabled: bool = True
+
+
+class StrategyGroupCreatePayload(BaseModel):
+    """创建策略组的请求体（含初始成员列表）。"""
+    name: str
+    description: str | None = None
+    enabled: bool = True
+    universe_scope: str = "main_board_a_share"
+    selection_filters: dict = Field(default_factory=dict)
+    rebalance_schedule: str = "daily_close"
+    signal_threshold: float = 1.0
+    risk_budget: dict = Field(default_factory=dict)
+    max_positions: int = 10
+    max_position_pct: float = 0.2
+    cooldown_days: int = 0
+    avoid_policy: str = "block_only"
+    execution_constraints: dict = Field(default_factory=dict)
+    action_policy: dict = Field(default_factory=dict)
+    members: list[MemberInput] = Field(default_factory=list)
+
+
+class StrategyGroupUpdatePayload(BaseModel):
+    """更新策略组组级参数的请求体（所有字段可选）。不包含 members。"""
+    name: str | None = None
+    description: str | None = None
+    enabled: bool | None = None
+    universe_scope: str | None = None
+    selection_filters: dict | None = None
+    rebalance_schedule: str | None = None
+    signal_threshold: float | None = None
+    risk_budget: dict | None = None
+    max_positions: int | None = None
+    max_position_pct: float | None = None
+    cooldown_days: int | None = None
+    avoid_policy: str | None = None
+    execution_constraints: dict | None = None
+    action_policy: dict | None = None
+
+
+class MemberAddPayload(BaseModel):
+    """添加策略组成员的请求体。"""
+    strategy_code: str
+    weight: float = 1.0
+    role: str | None = None
+    notes: str | None = None
+    display_order: int = 0
+    enabled: bool = True
+
+
+class MemberUpdatePayload(BaseModel):
+    """更新策略组成员属性的请求体（仅允许更新以下字段）。"""
+    weight: float | None = None
+    enabled: bool | None = None
+    role: str | None = None
+    notes: str | None = None
+    display_order: int | None = None
+
+
+class StrategyGroupDetailDTO(StrategyGroupDTO):
+    """策略组详情（含成员列表）。"""
+    members: list[StrategyGroupMemberDTO] = Field(default_factory=list)
