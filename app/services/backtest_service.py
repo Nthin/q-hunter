@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date as date_type
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -37,6 +38,23 @@ _SLIPPAGE_BPS = 0.0005       # 滑点 5bps
 _MIN_COMMISSION = 5.0        # 最低佣金 5 元
 _LOT_SIZE = 100              # A股最小买入单位 100 股
 
+# 在当前回测 FactorContext 下（minute_bars/northbound/dragon_tiger/events/event_scores 缺失）
+# 可确认无效的策略，直接跳过评估以减少无效计算。
+_BACKTEST_HARD_SKIP_STRATEGY_CODES: set[str] = {
+    "announcement_event",
+    "northbound_flow",
+    "dragon_tiger",
+    "regulatory_risk_suppression",
+}
+
+_UNIVERSE_BOARD_KEYS: set[str] = {
+    "sh_main",
+    "sz_main",
+    "chinext",
+    "star",
+    "bse",
+}
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -54,9 +72,106 @@ class BacktestEngine:
         self.provider = AkshareProvider()
         self.registry = get_registry()
 
+    @staticmethod
+    def _safe_repr(value: Any, limit: int = 240) -> str:
+        try:
+            text = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        except TypeError:
+            text = repr(value)
+        if len(text) <= limit:
+            return text
+        return f"{text[: limit - 3]}..."
+
+    def _format_stage_exception(
+        self,
+        stage: str,
+        exc: Exception,
+        **context: Any,
+    ) -> str:
+        parts = [f"stage={stage}"]
+        parts.extend(
+            f"{key}={self._safe_repr(value)}"
+            for key, value in context.items()
+            if value is not None
+        )
+        parts.append(f"error={type(exc).__name__}: {exc}")
+        return "回测阶段异常 | " + " | ".join(parts)
+
+    def _format_provider_failure(
+        self,
+        stage: str,
+        result: Any,
+        **context: Any,
+    ) -> str:
+        parts = [f"stage={stage}"]
+        parts.extend(
+            f"{key}={self._safe_repr(value)}"
+            for key, value in context.items()
+            if value is not None
+        )
+        status = getattr(result, "status", None)
+        status_text = getattr(status, "value", status)
+        if status_text is not None:
+            parts.append(f"provider_status={status_text}")
+        query_info = getattr(result, "query_info", None)
+        if query_info:
+            parts.append(f"query={self._safe_repr(query_info)}")
+        detail = getattr(result, "error_message", None) or getattr(result, "degrade_reason", None)
+        if detail:
+            parts.append(f"detail={detail}")
+        return "回测阶段失败 | " + " | ".join(parts)
+
     # ------------------------------------------------------------------
     # 主入口
     # ------------------------------------------------------------------
+
+    def create_pending_run(
+        self,
+        group_id: int,
+        start_date: str,
+        end_date: str,
+        initial_cash: float = 1_000_000.0,
+        universe: dict[str, Any] | None = None,
+    ) -> BacktestRun:
+        """创建 pending 状态回测任务记录。"""
+        group = self.db.get(StrategyGroup, group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+
+        members = (
+            self.db.query(StrategyGroupMember)
+            .filter(
+                StrategyGroupMember.group_id == group_id,
+                StrategyGroupMember.enabled.is_(True),
+            )
+            .all()
+        )
+
+        snapshots = self._build_run_snapshots(
+            group,
+            members,
+            start_date,
+            end_date,
+            initial_cash,
+            universe=universe,
+        )
+        run = BacktestRun(
+            group_id=group_id,
+            status="pending",
+            stage="init",
+            progress_pct=0.0,
+            start_date=start_date,
+            end_date=end_date,
+            group_snapshot=snapshots["group_snapshot"],
+            strategy_fingerprints=snapshots["strategy_fingerprints"],
+            provider_manifest=snapshots["provider_manifest"],
+            action_policy_snapshot=snapshots["action_policy_snapshot"],
+            input_manifest=snapshots["input_manifest"],
+        )
+        self.db.add(run)
+        self.db.commit()
+        self.db.refresh(run)
+        return run
 
     def run_backtest(
         self,
@@ -64,6 +179,8 @@ class BacktestEngine:
         start_date: str,
         end_date: str,
         initial_cash: float = 1_000_000.0,
+        run_id: int | None = None,
+        universe: dict[str, Any] | None = None,
     ) -> BacktestRun:
         """执行一次完整回测。
 
@@ -83,30 +200,59 @@ class BacktestEngine:
             .all()
         )
 
-        # 2. 创建 BacktestRun（状态 running，保存运行快照）
-        snapshots = self._build_run_snapshots(group, members, start_date, end_date, initial_cash)
-        run = BacktestRun(
-            group_id=group_id,
-            status="running",
-            start_date=start_date,
-            end_date=end_date,
-            group_snapshot=snapshots["group_snapshot"],
-            strategy_fingerprints=snapshots["strategy_fingerprints"],
-            provider_manifest=snapshots["provider_manifest"],
-            action_policy_snapshot=snapshots["action_policy_snapshot"],
-            input_manifest=snapshots["input_manifest"],
-            started_at=_utc_now(),
-        )
-        self.db.add(run)
-        self.db.commit()
-        self.db.refresh(run)
+        # 2. 获取或创建 BacktestRun，并更新为 running
+        if run_id is not None:
+            run = self.db.get(BacktestRun, run_id)
+            if run is None:
+                raise ValueError(f"回测记录 {run_id} 不存在")
+            run.status = "running"
+            run.stage = "init"
+            run.progress_pct = 0.0
+            run.error_message = None
+            run.started_at = _utc_now()
+            run.finished_at = None
+            self.db.commit()
+            self.db.refresh(run)
+        else:
+            snapshots = self._build_run_snapshots(
+                group,
+                members,
+                start_date,
+                end_date,
+                initial_cash,
+                universe=universe,
+            )
+            run = BacktestRun(
+                group_id=group_id,
+                status="running",
+                stage="init",
+                progress_pct=0.0,
+                start_date=start_date,
+                end_date=end_date,
+                group_snapshot=snapshots["group_snapshot"],
+                strategy_fingerprints=snapshots["strategy_fingerprints"],
+                provider_manifest=snapshots["provider_manifest"],
+                action_policy_snapshot=snapshots["action_policy_snapshot"],
+                input_manifest=snapshots["input_manifest"],
+                started_at=_utc_now(),
+            )
+            self.db.add(run)
+            self.db.commit()
+            self.db.refresh(run)
 
         try:
             # 3. 获取交易日历
+            self._update_progress(run, stage="loading", progress_pct=5.0)
             cal_result = self.provider.get_trade_calendar(start_date, end_date)
             if not cal_result.ok:
                 raise RuntimeError(
-                    f"获取交易日历失败: {cal_result.error_message or cal_result.degrade_reason}"
+                    self._format_provider_failure(
+                        "loading.trade_calendar",
+                        cal_result,
+                        group_id=group_id,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
                 )
             trade_dates: list[str] = cal_result.data
 
@@ -126,26 +272,82 @@ class BacktestEngine:
                     and meta.status == StrategyStatus.ENABLED
                 ):
                     strategies[member.strategy_code] = instance
+            evaluable_strategies = {
+                code: instance
+                for code, instance in strategies.items()
+                if code not in _BACKTEST_HARD_SKIP_STRATEGY_CODES
+            }
 
             # 5. 遍历每个交易日
             prev_portfolio_value = initial_cash
             # 粗筛候选池仅在本次回测开始时获取一次，避免逐日重复拉取全量股票列表
-            coarse_candidates = self._get_coarse_candidates(group, members)
-            for trade_date in trade_dates:
-                cash, positions, day_trades, close_price_map = self._process_trading_day(
-                    trade_date=trade_date,
-                    run=run,
-                    group=group,
-                    members=members,
-                    coarse_candidates=coarse_candidates,
-                    cash=cash,
-                    positions=positions,
-                    strategies=strategies,
-                    prev_portfolio_value=prev_portfolio_value,
+            try:
+                coarse_candidates = self._get_coarse_candidates(
+                    group,
+                    members,
+                    universe=universe,
                 )
+            except Exception as exc:
+                raise RuntimeError(
+                    self._format_stage_exception(
+                        "loading.coarse_candidates",
+                        exc,
+                        group_id=group_id,
+                        universe=universe,
+                    )
+                ) from exc
+            try:
+                preloaded_daily_bars = self._prefetch_daily_bars(
+                    symbols=coarse_candidates,
+                    start_date=start_date,
+                    end_date=end_date,
+                    lookback_days=60,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    self._format_stage_exception(
+                        "loading.prefetch_daily_bars",
+                        exc,
+                        group_id=group_id,
+                        symbol_count=len(coarse_candidates),
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                ) from exc
+
+            total_days = max(len(trade_dates), 1)
+            for idx, trade_date in enumerate(trade_dates, start=1):
+                day_progress = 20.0 + (75.0 * idx / total_days)
+                self._update_progress(run, stage="evaluating", progress_pct=day_progress)
+                try:
+                    cash, positions, day_trades, close_price_map = self._process_trading_day(
+                        trade_date=trade_date,
+                        run=run,
+                        group=group,
+                        members=members,
+                        coarse_candidates=coarse_candidates,
+                        preloaded_daily_bars=preloaded_daily_bars,
+                        cash=cash,
+                        positions=positions,
+                        strategies=evaluable_strategies,
+                        prev_portfolio_value=prev_portfolio_value,
+                    )
+                except Exception as exc:
+                    raise RuntimeError(
+                        self._format_stage_exception(
+                            "evaluating.process_trading_day",
+                            exc,
+                            group_id=group_id,
+                            trade_date=trade_date,
+                            symbol_count=len(coarse_candidates),
+                        )
+                    ) from exc
                 # 计算当日持仓市值
                 positions_value = self._calc_positions_value(
-                    trade_date, positions, close_price_map
+                    trade_date,
+                    positions,
+                    close_price_map,
+                    preloaded_daily_bars=preloaded_daily_bars,
                 )
                 portfolio_value = cash + positions_value
 
@@ -179,10 +381,13 @@ class BacktestEngine:
                 prev_portfolio_value = portfolio_value
 
             # 6. 计算汇总指标
+            self._update_progress(run, stage="evaluating", progress_pct=98.0)
             summary = self._calculate_summary(run.id, initial_cash)
 
             # 7. 更新 BacktestRun
             run.status = "completed"
+            run.stage = "completed"
+            run.progress_pct = 100.0
             run.finished_at = _utc_now()
             run.total_return = summary.get("total_return")
             run.annualized_return = summary.get("annualized_return")
@@ -195,14 +400,52 @@ class BacktestEngine:
 
         except Exception as exc:
             # 回测失败：更新状态
+            failed_stage = run.stage
             run.status = "failed"
-            run.error_message = str(exc)
+            run.stage = "failed"
+            run.error_message = (
+                "回测运行失败 | "
+                f"run_id={run.id} | group_id={group_id} | failed_stage={failed_stage} | "
+                f"start_date={start_date} | end_date={end_date} | "
+                f"error={type(exc).__name__}: {exc}"
+            )
             run.finished_at = _utc_now()
             self.db.commit()
             self.db.refresh(run)
             raise
 
         return run
+
+    def _update_progress(self, run: BacktestRun, stage: str, progress_pct: float) -> None:
+        run.stage = stage
+        run.progress_pct = max(0.0, min(100.0, float(progress_pct)))
+        self.db.commit()
+
+    def _prefetch_daily_bars(
+        self,
+        symbols: list[str],
+        start_date: str,
+        end_date: str,
+        lookback_days: int = 60,
+    ) -> dict[str, Any]:
+        """按 symbol 一次性预拉取全区间日线，减少重复 provider 调用。"""
+        if not symbols:
+            return {}
+        start_dt = date_type.fromisoformat(start_date)
+        preload_start = (start_dt - timedelta(days=lookback_days)).isoformat()
+
+        bars_cache: dict[str, Any] = {}
+        for symbol in symbols:
+            result = self.provider.get_daily_bars(symbol, preload_start, end_date)
+            if not result.available or result.data is None or result.data.empty:
+                continue
+            daily_bars = result.data
+            if "date" in daily_bars.columns:
+                normalized = daily_bars.copy()
+                normalized["__bt_date_key"] = normalized["date"].astype(str).str.slice(0, 10)
+                daily_bars = normalized.sort_values("__bt_date_key").reset_index(drop=True)
+            bars_cache[symbol] = daily_bars
+        return bars_cache
 
     # ------------------------------------------------------------------
     # 快照构建
@@ -215,6 +458,7 @@ class BacktestEngine:
         start_date: str,
         end_date: str,
         initial_cash: float,
+        universe: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """构建运行快照字段，用于回测可重现性追溯。"""
         # 策略组基本配置快照
@@ -266,12 +510,14 @@ class BacktestEngine:
         action_policy_snapshot = group.action_policy or {}
 
         # 输入参数清单
-        input_manifest = {
+        input_manifest: dict[str, Any] = {
             "start_date": start_date,
             "end_date": end_date,
             "initial_cash": initial_cash,
             "group_id": group.id,
         }
+        if universe:
+            input_manifest["universe"] = universe
 
         return {
             "group_snapshot": group_snapshot,
@@ -289,6 +535,7 @@ class BacktestEngine:
         self,
         group: StrategyGroup,
         members: list[StrategyGroupMember],
+        universe: dict[str, Any] | None = None,
     ) -> list[str]:
         """粗筛候选池（Phase 1 冻结规则）。
 
@@ -317,6 +564,9 @@ class BacktestEngine:
         if name_col is None and len(df.columns) >= 2:
             name_col = df.columns[1]
 
+        if universe is not None:
+            return self._resolve_universe_symbols(universe, df)
+
         candidates = []
         for _, row in df.iterrows():
             code = str(row[code_col]).strip().zfill(6) if code_col else ""
@@ -325,8 +575,8 @@ class BacktestEngine:
             if not code or len(code) < 6:
                 continue
 
-            # 排除创业板（3xxxxx）、科创板（688xxx）、北交所（8xxxxx/4xxxxx）
-            if code.startswith("3") or code.startswith("688") or code.startswith("8") or code.startswith("4"):
+            # 排除创业板（3xxxxx）、科创板（688xxx）、北交所（8xxxxx/4xxxxx/92xxxx）
+            if code.startswith("3") or code.startswith("688") or code.startswith("8") or code.startswith("4") or code.startswith("92"):
                 continue
 
             # 排除 ST 及 *ST
@@ -339,6 +589,98 @@ class BacktestEngine:
         candidates = sorted(set(candidates))[:300]
         return candidates
 
+    def get_universe_catalog(self) -> list[dict[str, str]]:
+        """返回稳定版标的范围目录：code/name/board。"""
+        result = self.provider.get_stock_list()
+        if not result.available or result.data is None:
+            return []
+
+        catalog: list[dict[str, str]] = []
+        for code, name in self._extract_stock_entries(result.data):
+            board = self._classify_board(code)
+            if board is None:
+                continue
+            catalog.append({"code": code, "name": name, "board": board})
+
+        catalog.sort(key=lambda item: item["code"])
+        return catalog
+
+    def _resolve_universe_symbols(self, universe: dict[str, Any], stock_df: Any) -> list[str]:
+        """将 universe 选择解析为最终 symbol 列表。"""
+        entries = self._extract_stock_entries(stock_df)
+        code_to_board: dict[str, str] = {}
+        for code, _ in entries:
+            board = self._classify_board(code)
+            if board is not None:
+                code_to_board[code] = board
+
+        scope = str(universe.get("scope") or "all").lower()
+        selected_boards = {
+            str(board).strip().lower()
+            for board in (universe.get("boards") or [])
+            if str(board).strip().lower() in _UNIVERSE_BOARD_KEYS
+        }
+        selected_stocks: set[str] = set()
+        for stock in (universe.get("stocks") or []):
+            raw = str(stock).strip()
+            if not raw:
+                continue
+            normalized = raw.zfill(6)
+            if len(normalized) == 6 and normalized.isdigit():
+                selected_stocks.add(normalized)
+
+        if scope == "all":
+            return sorted(code_to_board.keys())
+
+        symbols: set[str] = set()
+        if selected_boards:
+            symbols.update(
+                code
+                for code, board in code_to_board.items()
+                if board in selected_boards
+            )
+        symbols.update(selected_stocks)
+        return sorted(symbols)
+
+    def _extract_stock_entries(self, df: Any) -> list[tuple[str, str]]:
+        """从 provider 返回 dataframe 中提取 (code, name)。"""
+        code_col = None
+        name_col = None
+        for col in df.columns:
+            col_lower = str(col).lower()
+            if col_lower in ("code", "股票代码", "代码"):
+                code_col = col
+            if col_lower in ("name", "股票名称", "名称"):
+                name_col = col
+
+        if code_col is None and len(df.columns) >= 1:
+            code_col = df.columns[0]
+        if name_col is None and len(df.columns) >= 2:
+            name_col = df.columns[1]
+
+        entries: list[tuple[str, str]] = []
+        for _, row in df.iterrows():
+            code = str(row[code_col]).strip().zfill(6) if code_col else ""
+            name = str(row[name_col]).strip() if name_col else ""
+            if not code or len(code) != 6 or not code.isdigit():
+                continue
+            entries.append((code, name))
+        return entries
+
+    @staticmethod
+    def _classify_board(code: str) -> str | None:
+        if code.startswith("688"):
+            return "star"
+        if code.startswith("300") or code.startswith("301"):
+            return "chinext"
+        if code.startswith("8") or code.startswith("4") or code.startswith("92"):
+            return "bse"
+        if code.startswith("60"):
+            return "sh_main"
+        if code.startswith("00") or code.startswith("001") or code.startswith("002"):
+            return "sz_main"
+        return None
+
     # ------------------------------------------------------------------
     # 单日处理
     # ------------------------------------------------------------------
@@ -350,6 +692,7 @@ class BacktestEngine:
         group: StrategyGroup,
         members: list[StrategyGroupMember],
         coarse_candidates: list[str],
+        preloaded_daily_bars: dict[str, Any],
         cash: float,
         positions: dict[str, dict[str, Any]],
         strategies: dict[str, Any],
@@ -367,25 +710,20 @@ class BacktestEngine:
         candidates = coarse_candidates
 
         # 2. 对每只候选股票评估
-        # 计算回溯开始日期（近 30 个交易日约 45 个自然日）
-        from datetime import timedelta, date as date_type
-        td = date_type.fromisoformat(trade_date)
-        lookback_start = (td - timedelta(days=60)).isoformat()
 
         # 收集聚合信号
         open_signals: list[tuple[str, float, str]] = []
         # (symbol, hunt_score, trigger_code)
 
         exit_signals: set[str] = set()   # 需要卖出的持仓 symbol
+        decision_snaps: list[DecisionSnapshot] = []
 
         for symbol in candidates:
-            # 获取日线数据
-            daily_result = self.provider.get_daily_bars(
-                symbol, lookback_start, trade_date
+            # 从预加载缓存切片到当前交易日
+            daily_bars = self._slice_daily_bars_until(
+                preloaded_daily_bars.get(symbol),
+                trade_date,
             )
-            if not daily_result.available or daily_result.data is None:
-                continue
-            daily_bars = daily_result.data
             if daily_bars.empty:
                 continue
             if "close" in daily_bars.columns:
@@ -474,7 +812,7 @@ class BacktestEngine:
                 reason_summary=aggregated.reason_summary,
                 extra=aggregated.detail,
             )
-            self.db.add(snap)
+            decision_snaps.append(snap)
 
             # 收集开仓信号
             if aggregated.verdict == ActionVerdict.OPEN:
@@ -494,7 +832,8 @@ class BacktestEngine:
             ):
                 exit_signals.add(symbol)
 
-        self.db.commit()
+        if decision_snaps:
+            self.db.add_all(decision_snaps)
 
         # 3. 执行卖出（先卖再买，T+1 约束）
         for symbol in list(exit_signals):
@@ -506,7 +845,12 @@ class BacktestEngine:
                 continue
 
             # 获取当日收盘价
-            price = self._get_close_price(symbol, trade_date, close_price_map)
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
             if price is None:
                 continue
 
@@ -520,7 +864,6 @@ class BacktestEngine:
                 trigger_code="exit_signal",
             )
             if trade is not None:
-                self.db.add(trade)
                 all_trades.append(trade)
 
         # 4. 执行买入（按 hunt_score 排序，资金和持仓数量限制）
@@ -530,6 +873,7 @@ class BacktestEngine:
             trade_date,
             positions,
             close_price_map,
+            preloaded_daily_bars=preloaded_daily_bars,
         )
         portfolio_value = cash + current_positions_value
 
@@ -543,7 +887,12 @@ class BacktestEngine:
                 break
 
             # 获取当日收盘价
-            price = self._get_close_price(symbol, trade_date, close_price_map)
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
             if price is None:
                 continue
 
@@ -559,10 +908,11 @@ class BacktestEngine:
                 portfolio_value=portfolio_value,
             )
             if trade is not None:
-                self.db.add(trade)
                 all_trades.append(trade)
 
-        self.db.commit()
+        if all_trades:
+            self.db.add_all(all_trades)
+
         return cash, positions, all_trades, close_price_map
 
     # ------------------------------------------------------------------
@@ -705,12 +1055,27 @@ class BacktestEngine:
         symbol: str,
         trade_date: str,
         close_price_map: dict[str, float] | None = None,
+        preloaded_daily_bars: dict[str, Any] | None = None,
     ) -> float | None:
         """获取指定日期的收盘价。"""
         if close_price_map is not None:
             cached_price = close_price_map.get(symbol)
             if cached_price is not None and cached_price > 0:
                 return cached_price
+
+        if preloaded_daily_bars is not None:
+            sliced = self._slice_daily_bars_until(
+                preloaded_daily_bars.get(symbol),
+                trade_date,
+            )
+            if not sliced.empty and "close" in sliced.columns:
+                try:
+                    close_price = float(sliced["close"].iloc[-1])
+                    if close_price_map is not None and close_price > 0:
+                        close_price_map[symbol] = close_price
+                    return close_price
+                except (IndexError, ValueError, TypeError):
+                    return None
 
         result = self.provider.get_daily_bars(symbol, trade_date, trade_date)
         if not result.available or result.data is None:
@@ -731,6 +1096,7 @@ class BacktestEngine:
         trade_date: str,
         positions: dict[str, dict[str, Any]],
         close_price_map: dict[str, float] | None = None,
+        preloaded_daily_bars: dict[str, Any] | None = None,
     ) -> float:
         """按当日收盘价估算持仓总市值。
 
@@ -738,13 +1104,37 @@ class BacktestEngine:
         """
         total = 0.0
         for symbol, pos in positions.items():
-            price = self._get_close_price(symbol, trade_date, close_price_map)
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
             if price is not None and price > 0:
                 total += pos["qty"] * price
             else:
                 # 降级：按成本价估算
                 total += pos["qty"] * pos["avg_cost"]
         return total
+
+    @staticmethod
+    def _slice_daily_bars_until(daily_bars: Any, trade_date: str) -> Any:
+        """按交易日切片日线数据（包含 trade_date）。"""
+        if daily_bars is None:
+            import pandas as pd
+
+            return pd.DataFrame()
+        if daily_bars.empty:
+            return daily_bars
+
+        if "__bt_date_key" in daily_bars.columns:
+            date_keys = daily_bars["__bt_date_key"].to_numpy()
+            end_idx = date_keys.searchsorted(trade_date, side="right")
+            return daily_bars.iloc[:end_idx]
+        if "date" in daily_bars.columns:
+            normalized = daily_bars["date"].astype(str).str.slice(0, 10)
+            return daily_bars[normalized <= trade_date]
+        return daily_bars
 
     # ------------------------------------------------------------------
     # 汇总指标计算

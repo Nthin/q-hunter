@@ -406,6 +406,9 @@ class PaperTradingService:
         # 7. 保存 PaperDailySnapshot
         snapshot_data = self._create_daily_snapshot(session, trade_date)
 
+        session.last_executed_at = _utc_now()
+        self.db.commit()
+
         return {
             "trades_count": exit_count + open_count,
             "open_count": open_count,
@@ -735,8 +738,11 @@ class PaperTradingService:
             if resp.get("avg_fill_price"):
                 trade.filled_price = float(resp["avg_fill_price"])
         else:
-            trade.order_status = "pending"
-            trade.extra = {"submission_error": resp.get("error", "unknown")}
+            trade.order_status = str(resp.get("order_status", "bridge_error"))
+            trade.extra = {
+                "submission_error": resp.get("error", "unknown"),
+                "submission_status": resp.get("submission_status", "rejected"),
+            }
 
         self.db.add(trade)
         self.db.commit()
@@ -784,8 +790,11 @@ class PaperTradingService:
             if resp.get("avg_fill_price"):
                 trade.filled_price = float(resp["avg_fill_price"])
         else:
-            trade.order_status = "pending"
-            trade.extra = {"submission_error": resp.get("error", "unknown")}
+            trade.order_status = str(resp.get("order_status", "bridge_error"))
+            trade.extra = {
+                "submission_error": resp.get("error", "unknown"),
+                "submission_status": resp.get("submission_status", "rejected"),
+            }
 
         self.db.add(trade)
         self.db.commit()

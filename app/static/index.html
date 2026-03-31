@@ -8,2320 +8,672 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Work+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" rel="stylesheet" />
     <link rel="stylesheet" href="/static/styles.css" />
-    <link rel="stylesheet" href="/static/css/phase2.css" />
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
   </head>
   <body>
     <div class="app-layout">
+      <!-- ═══ 顶部栏 ═══ -->
       <header class="app-topbar">
         <div class="app-topbar-brand">
           <h1>Q·Hunter</h1>
           <span class="topbar-separator">|</span>
-          <span class="topbar-subtitle">A 股程序化交易 · 策略平台</span>
+          <span class="topbar-subtitle">A 股量化策略评估与模拟交易系统</span>
         </div>
         <div class="app-topbar-status">
-          <div class="status-panel">
-            <span class="status-dot" id="health-dot"></span>
-            <span id="health-text">系统状态：检查中｜最近刷新：-</span>
-          </div>
+          <span class="status-dot" id="health-dot"></span>
+          <span id="health-text">系统状态：检查中</span>
         </div>
       </header>
 
+      <!-- ═══ 侧边栏 ═══ -->
       <aside class="app-sidebar" id="app-sidebar">
         <nav class="sidebar-nav" aria-label="主导航">
-          <div class="sidebar-group">
-            <p class="sidebar-group-label">核心</p>
-            <button type="button" class="sidebar-item is-active" data-page-target="overview">
-              <span class="material-symbols-outlined">dashboard</span>
-              <span>总览首页</span>
-            </button>
-            <button type="button" class="sidebar-item" data-page-target="strategies">
-              <span class="material-symbols-outlined">psychology</span>
-              <span>策略管理</span>
-            </button>
-            <button type="button" class="sidebar-item" data-page-target="simulator-console">
-              <span class="material-symbols-outlined">swap_horiz</span>
-              <span>模拟交易</span>
-            </button>
-            <button type="button" class="sidebar-item" data-page-target="orchestration">
-              <span class="material-symbols-outlined">account_tree</span>
-              <span>编排详情</span>
-            </button>
-          </div>
-          <div class="sidebar-group">
-            <p class="sidebar-group-label">评估</p>
-            <button type="button" class="sidebar-item" data-page-target="historical-eval">
-              <span class="material-symbols-outlined">analytics</span>
-              <span>历史回溯评估</span>
-            </button>
-            <button type="button" class="sidebar-item" data-page-target="manual-review">
-              <span class="material-symbols-outlined">checklist</span>
-              <span>人工审核</span>
-            </button>
-            <button type="button" class="sidebar-item" data-page-target="execution-monitor">
-              <span class="material-symbols-outlined">monitoring</span>
-              <span>执行监控</span>
-            </button>
-          </div>
-          <div class="sidebar-group sidebar-group--bottom">
-            <p class="sidebar-group-label">系统</p>
-            <button type="button" class="sidebar-item" data-page-target="settings">
-              <span class="material-symbols-outlined">settings</span>
-              <span>设置与接入</span>
-            </button>
-          </div>
+          <button type="button" class="sidebar-item is-active" data-page-target="overview" title="总览">
+            <span class="material-symbols-outlined">dashboard</span>
+            <span>总览</span>
+          </button>
+          <button type="button" class="sidebar-item" data-page-target="strategies" title="策略库">
+            <span class="material-symbols-outlined">psychology</span>
+            <span>策略库</span>
+          </button>
+          <button type="button" class="sidebar-item" data-page-target="strategy-groups" title="策略组">
+            <span class="material-symbols-outlined">category</span>
+            <span>策略组</span>
+          </button>
+          <button type="button" class="sidebar-item" data-page-target="backtest" title="回测中心">
+            <span class="material-symbols-outlined">analytics</span>
+            <span>回测中心</span>
+          </button>
+          <button type="button" class="sidebar-item" data-page-target="paper-trading" title="模拟交易">
+            <span class="material-symbols-outlined">swap_horiz</span>
+            <span>模拟交易</span>
+          </button>
+          <button type="button" class="sidebar-item" data-page-target="settings" title="系统接入">
+            <span class="material-symbols-outlined">settings</span>
+            <span>系统接入</span>
+          </button>
         </nav>
         <div class="sidebar-footer">
-          <span class="sidebar-version">Q Hunter Core v2.4.0</span>
+          <span class="sidebar-version">Q Hunter v3.0</span>
         </div>
       </aside>
 
+      <!-- ═══ 主内容区 ═══ -->
       <main class="app-content">
+
+        <!-- ──────────────────────────────────────────────
+             页面 1：总览 (Overview)
+             ────────────────────────────────────────────── -->
         <section id="page-overview" class="page-view page-view--active" data-page-name="overview">
-          <section class="page-header page-header--main">
+          <div class="page-header">
             <div>
-              <p class="section-kicker">总览首页</p>
-              <h2>平台巡检入口</h2>
+              <p class="section-kicker">工作台</p>
+              <h2>策略评估总览</h2>
             </div>
-            <p class="section-copy">
-              聚焦平台状态、关键指标、最近运行与风险待办，并提供进入编排详情、设置与接入、人工审核和执行监控的稳定入口。
-            </p>
-          </section>
+            <p class="section-copy">快速查看策略组运行状态、最近回测结果与模拟交易摘要。</p>
+          </div>
 
-          <section class="panel overview-status-summary">
-            <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">顶部状态摘要</p>
-                <h4>平台健康与最近刷新</h4>
-              </div>
-              <span class="section-tag">Environment / Health</span>
-            </div>
-            <div class="metric-grid metric-grid--three">
-              <div class="metric-box">
-                <span>当前环境</span>
-                <strong>生产仿真环境</strong>
-                <small>用于量化遗漏识别与模拟链路巡检</small>
-              </div>
-              <div class="metric-box">
-                <span>系统健康摘要</span>
-                <strong id="overview-health-summary">健康检查中</strong>
-                <small id="overview-health-meta">等待健康状态返回</small>
-              </div>
-              <div class="metric-box">
-                <span>最近更新时间</span>
-                <strong id="overview-last-updated">-</strong>
-                <small>首屏摘要与状态信息同步时间</small>
-              </div>
-            </div>
-          </section>
-
-          <section class="kpi-strip kpi-strip--overview">
+          <!-- KPI 卡片行 -->
+          <div class="kpi-strip">
             <article class="kpi-card">
-              <span class="kpi-label">事件概览</span>
+              <span class="kpi-label">策略组</span>
               <div class="kpi-dual">
                 <div>
-                  <strong id="total-events">0</strong>
-                  <small>今日监控事件</small>
+                  <strong id="ov-group-total">-</strong>
+                  <small>已创建</small>
                 </div>
                 <div>
-                  <strong id="high-severity-events">0</strong>
-                  <small>高严重度预警</small>
+                  <strong id="ov-group-active">-</strong>
+                  <small>运行中</small>
                 </div>
               </div>
             </article>
-
             <article class="kpi-card">
-              <span class="kpi-label">覆盖范围</span>
+              <span class="kpi-label">回测</span>
               <div class="kpi-dual">
                 <div>
-                  <strong id="covered-symbols">0</strong>
-                  <small>覆盖股票</small>
+                  <strong id="ov-backtest-total">-</strong>
+                  <small>已完成</small>
                 </div>
                 <div>
-                  <strong id="avg-holding-minutes">0.0</strong>
-                  <small>平均持有分钟</small>
+                  <strong id="ov-backtest-best">-</strong>
+                  <small>最佳年化</small>
                 </div>
               </div>
             </article>
-
-            <article class="kpi-card kpi-card--stacked-metrics">
-              <span class="kpi-label">资金池</span>
+            <article class="kpi-card">
+              <span class="kpi-label">模拟交易</span>
               <div class="kpi-dual">
                 <div>
-                  <strong id="ending-total-equity">-</strong>
-                  <small>时点权益</small>
+                  <strong id="ov-paper-active">-</strong>
+                  <small>活跃会话</small>
                 </div>
                 <div>
-                  <strong id="portfolio-return-rate">-</strong>
-                  <small>总收益率</small>
-                </div>
-              </div>
-              <small id="ending-snapshot-asof">末次快照时间待生成</small>
-            </article>
-
-            <article class="kpi-card kpi-card--stacked-metrics">
-              <span class="kpi-label">模拟盘状态</span>
-              <div class="kpi-dual">
-                <div>
-                  <strong id="overview-simulator-kpi-status">未配置</strong>
-                  <small>执行状态</small>
-                </div>
-                <div>
-                  <strong id="overview-simulator-kpi-equity">-</strong>
+                  <strong id="ov-paper-equity">-</strong>
                   <small>账户权益</small>
                 </div>
               </div>
-              <small id="overview-simulator-kpi-meta"
-                >默认提供方为 gmtrade_simulator，当前链路以已保存配置与最近同步结果为准。</small
-              >
             </article>
-          </section>
+            <article class="kpi-card">
+              <span class="kpi-label">系统</span>
+              <div class="kpi-dual">
+                <div>
+                  <strong id="ov-health-status">-</strong>
+                  <small>健康状态</small>
+                </div>
+                <div>
+                  <strong id="ov-last-sync">-</strong>
+                  <small>最近同步</small>
+                </div>
+              </div>
+            </article>
+          </div>
 
-          <section class="panel overview-main-cta">
+          <!-- 快速操作：创建策略组向导 -->
+          <section class="panel overview-wizard-panel">
             <div class="detail-section-header">
               <div>
-                <p class="section-kicker">首页主操作（CTA）</p>
-                <h4>继续主流程与次级入口</h4>
+                <p class="section-kicker">快速启动</p>
+                <h4>创建新策略组</h4>
               </div>
-              <span class="section-tag">Primary CTA</span>
+              <span class="section-tag">Wizard</span>
             </div>
-            <div class="overview-main-cta-body">
-              <p class="detail-copy compact">
-                继续主流程请进入编排详情；人工审核入口与执行监控入口固定放在此区，避免首页承载深明细。
-              </p>
-              <div class="button-row">
-                <button type="button" class="primary-button" data-page-target="orchestration">
-                  继续主流程：进入编排详情
-                </button>
-                <button type="button" class="secondary-button" data-page-target="manual-review">
-                  进入人工审核列表页
-                </button>
-                <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                  进入执行监控页
-                </button>
-              </div>
+            <p class="detail-copy compact">通过 4 步向导快速构建策略组：定义身份 → 挑选策略 → 配置参数 → 验证发布。</p>
+            <div class="button-row">
+              <button type="button" class="primary-button" id="btn-start-wizard">
+                开始创建策略组
+              </button>
+              <button type="button" class="secondary-button" id="btn-resume-draft" style="display:none">
+                继续草稿
+              </button>
             </div>
           </section>
 
-          <section class="overview-core-grid">
-            <section class="panel overview-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">最近运行</p>
-                  <h4>编排运行摘要</h4>
-                </div>
-                <span class="section-tag">Recent Runs</span>
-              </div>
-              <ul id="overview-recent-runs-list" class="overview-summary-list">
-                <li class="overview-summary-empty">正在加载最近运行摘要…</li>
-              </ul>
-              <div class="button-row">
-                <button type="button" class="secondary-button" data-page-target="orchestration">
-                  进入编排详情
-                </button>
-              </div>
-            </section>
-
-            <section class="panel overview-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">最近事件</p>
-                  <h4>事件与执行动态</h4>
-                </div>
-                <span class="section-tag">Recent Events</span>
-              </div>
-              <ul id="overview-recent-events-list" class="overview-summary-list">
-                <li class="overview-summary-empty">正在加载最近事件摘要…</li>
-              </ul>
-              <div class="button-row">
-                <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                  进入执行监控页
-                </button>
-              </div>
-            </section>
-
-            <section class="panel overview-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">风险队列</p>
-                  <h4>执行风险摘要</h4>
-                </div>
-                <span class="section-tag">Risk Queue</span>
-              </div>
-              <ul id="overview-risk-queue-list" class="overview-summary-list">
-                <li class="overview-summary-empty">正在加载风险队列摘要…</li>
-              </ul>
-              <div class="button-row">
-                <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                  进入执行监控页
-                </button>
-              </div>
-            </section>
-
-            <section class="panel overview-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">待审核入口</p>
-                  <h4>人工审核待办</h4>
-                </div>
-                <span class="section-tag">Manual Review</span>
-              </div>
-              <div class="metric-grid metric-grid--two compact-grid">
-                <div class="metric-box">
-                  <span>待处理数量</span>
-                  <strong id="overview-review-pending-count">0</strong>
-                  <small>需要进入人工审核列表页处理</small>
-                </div>
-                <div class="metric-box">
-                  <span>最高优先级</span>
-                  <strong id="overview-review-priority">正常</strong>
-                  <small>基于当前风险队列摘要</small>
-                </div>
-              </div>
-              <p id="overview-review-status" class="detail-copy compact">正在加载待审核摘要…</p>
-              <div class="button-row">
-                <button
-                  id="overview-open-manual-review"
-                  type="button"
-                  class="primary-button"
-                  data-page-target="manual-review"
-                >
-                  进入人工审核列表页
-                </button>
-              </div>
-            </section>
-          </section>
-
-          <section class="panel overview-card overview-card--wide">
+          <!-- 最近回测 -->
+          <section class="panel">
             <div class="detail-section-header">
               <div>
-                <p class="section-kicker">快捷入口卡</p>
-                <h4>上下文跳转入口</h4>
+                <p class="section-kicker">最近回测</p>
+                <h4>回测记录摘要</h4>
               </div>
-              <span class="section-tag">Quick Access</span>
-            </div>
-            <div class="quick-entry-grid">
-              <article class="subpanel quick-entry-card">
-                <p class="section-kicker">对象级深操作</p>
-                <h4>编排详情</h4>
-                <p class="detail-copy compact">进入对象配置、校验与执行入口页面。</p>
-                <button type="button" class="secondary-button" data-page-target="orchestration">
-                  进入编排详情
-                </button>
-              </article>
-              <article class="subpanel quick-entry-card">
-                <p class="section-kicker">系统级维护</p>
-                <h4>设置与接入</h4>
-                <p class="detail-copy compact">进入接入配置、账户权限与桥接健康页面。</p>
-                <button type="button" class="secondary-button" data-page-target="settings">
-                  进入设置与接入
-                </button>
-              </article>
-            </div>
-            <details class="quick-entry-more">
-              <summary>展开更多入口</summary>
-              <div class="quick-entry-grid" style="margin-top:12px">
-                <article class="subpanel quick-entry-card">
-                  <p class="section-kicker">人工审核入口</p>
-                  <h4>人工审核列表页</h4>
-                  <p class="detail-copy compact">处理待审核任务与审批动作。</p>
-                  <button type="button" class="secondary-button" data-page-target="manual-review">
-                    进入人工审核列表页
-                  </button>
-                </article>
-                <article class="subpanel quick-entry-card">
-                  <p class="section-kicker">次级监控入口</p>
-                  <h4>执行监控</h4>
-                  <p class="detail-copy compact">查看执行明细、路由状态与失败原因摘要。</p>
-                  <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                    进入执行监控页
-                  </button>
-                </article>
-              </div>
-            </details>
-          </section>
-
-        </section>
-
-        <section id="page-strategies" class="page-view hidden" data-page-name="strategies">
-          <section class="page-header page-header--main">
-            <div>
-              <p class="section-kicker">策略管理</p>
-              <h2>交易策略中心</h2>
-            </div>
-            <p class="section-copy">
-              管理系统内置策略与自建策略。每个策略基于特定的量化因子识别市场中的程序化交易特征，并执行对应的 Avoid（规避）或 Income（获利）操作。
-            </p>
-          </section>
-
-          <div id="strategy-top-tabs" class="strategy-top-tabs">
-            <button type="button" class="strategy-top-tab is-active" data-strategy-top-tab="list">全部策略</button>
-            <button type="button" class="strategy-top-tab" data-strategy-top-tab="performance">收益评估</button>
-            <button type="button" class="strategy-top-tab" data-strategy-top-tab="deviation">偏差分析</button>
-            <button type="button" class="strategy-top-tab" data-strategy-top-tab="optimizer">优化建议 <span id="optimizer-alerts-badge" class="alerts-badge" style="display:none"></span></button>
-          </div>
-
-          <div class="strategy-tab-content is-active" data-strategy-tab-content="list">
-            <section class="panel strategy-filter-bar">
-              <div class="strategy-filter-tabs">
-                <button type="button" class="strategy-tab is-active" data-strategy-filter="all">全部策略</button>
-                <button type="button" class="strategy-tab" data-strategy-filter="avoid">Avoid 规避型</button>
-                <button type="button" class="strategy-tab" data-strategy-filter="income">Income 获利型</button>
-              </div>
-              <div class="strategy-actions">
-                <button type="button" class="primary-button" id="btn-create-strategy">+ 创建新策略</button>
-              </div>
-            </section>
-
-            <section class="strategy-cards-grid" id="strategy-cards-grid">
-              <div class="empty-state" id="strategy-cards-loading">加载策略列表中…</div>
-            </section>
-          </div>
-
-          <div class="strategy-tab-content" data-strategy-tab-content="performance" id="strategy-tab-performance">
-            <section class="panel">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">策略表现</p>
-                  <h4>策略收益排行榜</h4>
-                </div>
-                <span class="section-tag">Performance</span>
-              </div>
-              <div class="performance-ranking-grid" id="perf-ranking-grid">
-                <div class="empty-state">切换到此 Tab 时自动加载…</div>
-              </div>
-            </section>
-
-            <section class="panel compare-section">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">策略对比</p>
-                  <h4>多维对比分析</h4>
-                </div>
-                <button type="button" class="primary-button" id="perf-compare-btn">开始对比</button>
-              </div>
-              <p class="detail-copy compact">选择 2-4 个策略进行雷达图 + 柱状图对比</p>
-              <div class="compare-selector" id="perf-compare-selector"></div>
-              <div class="compare-charts-row" id="perf-compare-charts-row" style="display:none">
-                <div class="chart-container">
-                  <h5>五维雷达图</h5>
-                  <canvas id="perf-radar-canvas" height="280"></canvas>
-                </div>
-                <div class="chart-container">
-                  <h5>指标柱状对比</h5>
-                  <canvas id="perf-bar-canvas" height="280"></canvas>
-                </div>
-              </div>
-            </section>
-
-            <section class="performance-drill-panel" id="perf-drill-panel" style="display:none">
-              <div class="drill-header">
-                <h4 id="perf-drill-title">策略详情</h4>
-                <button type="button" class="secondary-button" id="perf-drill-close">收起</button>
-              </div>
-              <div class="performance-drill-kpis" id="perf-drill-kpis"></div>
-              <div class="chart-container" style="height:240px;margin-bottom:20px">
-                <h5>收益曲线</h5>
-                <canvas id="perf-drill-curve-canvas"></canvas>
-              </div>
-              <div class="table-wrap">
-                <table class="events-table">
-                  <thead>
-                    <tr>
-                      <th>标的</th><th>策略</th><th>状态</th><th>入场价</th><th>离场价</th><th>数量</th><th>净收益</th><th>持仓时长</th>
-                    </tr>
-                  </thead>
-                  <tbody id="perf-drill-trades-body">
-                    <tr><td colspan="8" class="empty-row">点击排行榜中的策略卡片查看详情</td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-
-
-          <!-- ── 偏差分析 Tab ── -->
-          <div class="strategy-tab-content" data-strategy-tab-content="deviation" id="strategy-tab-deviation">
-            <section class="panel">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">Phase 3A</p>
-                  <h4>预期 vs 实际偏差分析</h4>
-                </div>
-                <span class="section-tag">Deviation</span>
-              </div>
-              <div class="deviation-summary-cards" id="deviation-summary-cards"></div>
-              <div class="chart-container" style="max-width:640px;margin:20px auto">
-                <canvas id="deviation-scatter-canvas" height="360"></canvas>
-              </div>
-            </section>
-
-            <section class="panel" id="deviation-detail-panel" style="display:none">
-              <div class="drill-header">
-                <h4 id="deviation-detail-title">偏差归因详情</h4>
-                <button type="button" class="secondary-button" id="deviation-detail-close">收起</button>
-              </div>
-              <div id="deviation-detail-content"></div>
-            </section>
-          </div>
-
-          <!-- ── 优化建议 Tab ── -->
-          <div class="strategy-tab-content" data-strategy-tab-content="optimizer" id="strategy-tab-optimizer">
-            <section class="panel">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">Phase 3B</p>
-                  <h4>策略优化建议</h4>
-                </div>
-                <span class="section-tag">Optimizer</span>
-              </div>
-              <div id="optimizer-top-issues" style="display:none;margin-bottom:16px"></div>
-              <div class="optimizer-dashboard-grid" id="optimizer-dashboard-grid">
-                <div class="empty-state">切换到此 Tab 时自动加载…</div>
-              </div>
-            </section>
-
-            <section class="panel" id="optimizer-detail-panel" style="display:none">
-              <div class="drill-header">
-                <h4 id="optimizer-detail-title">优化建议详情</h4>
-                <button type="button" class="secondary-button" id="optimizer-detail-close">收起</button>
-              </div>
-              <div id="optimizer-detail-content"></div>
-            </section>
-          </div>
-
-          <!-- 策略创建/编辑对话框 -->
-          <dialog id="strategy-dialog" class="strategy-dialog">
-            <form id="strategy-dialog-form" method="dialog">
-              <header class="strategy-dialog-header">
-                <h3 id="strategy-dialog-title">创建新策略</h3>
-                <button type="button" class="strategy-dialog-close" id="strategy-dialog-close" aria-label="关闭">&times;</button>
-              </header>
-
-              <div class="strategy-dialog-body">
-                <!-- Step 1: 基本信息 -->
-                <fieldset class="strategy-dialog-step" data-step="1">
-                  <legend>Step 1：基本信息</legend>
-                  <label class="field">
-                    <span>策略名称 <em>*</em></span>
-                    <input id="strategy-field-name" name="name" type="text" required placeholder="如：高频报撤规避策略" />
-                  </label>
-                  <label class="field">
-                    <span>策略编码 <em>*</em></span>
-                    <input id="strategy-field-code" name="code" type="text" required placeholder="如：hf_cancel_avoid（英文+下划线）" pattern="[a-z0-9_]+" />
-                  </label>
-                  <label class="field">
-                    <span>策略类型 <em>*</em></span>
-                    <select id="strategy-field-category" name="category" required>
-                      <option value="">请选择</option>
-                      <option value="avoid">Avoid（规避型）</option>
-                      <option value="income">Income（获利型）</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>策略描述</span>
-                    <textarea id="strategy-field-description" name="description" rows="3" placeholder="策略的简要说明"></textarea>
-                  </label>
-                  <label class="field">
-                    <span>核心因子</span>
-                    <input type="text" id="strategy-field-core-factor" name="core_factor" placeholder="如 CancelRate, OFI, VPIN（逗号分隔）">
-                  </label>
-                </fieldset>
-
-                <!-- Step 2: 触发条件 -->
-                <fieldset class="strategy-dialog-step hidden" data-step="2">
-                  <legend>Step 2：触发条件与事件绑定</legend>
-                  <label class="field">
-                    <span>事件类型 <em>*</em></span>
-                    <select id="strategy-field-event-type" name="event_type_code" required>
-                      <option value="">请选择</option>
-                      <option value="book_flicker">盘口闪断</option>
-                      <option value="imbalance_spike">委托失衡放大</option>
-                      <option value="trade_intensity_spike">成交强度异动</option>
-                      <option value="northbound_flow">北向资金异动</option>
-                      <option value="announcement_event">公告事件驱动</option>
-                      <option value="dragon_tiger">龙虎榜异动</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>策略动作 <em>*</em></span>
-                    <select id="strategy-field-policy" name="policy_hint" required>
-                      <option value="">请选择</option>
-                      <option value="ALLOW">ALLOW（放行跟随）</option>
-                      <option value="DEFER">DEFER（延迟观察）</option>
-                      <option value="THROTTLE">THROTTLE（限流执行）</option>
-                      <option value="BLOCK">BLOCK（禁入锁定）</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>策略族 <em>*</em></span>
-                    <input id="strategy-field-family" name="strategy_family" type="text" required placeholder="如：avoid_hf, income_momentum" />
-                  </label>
-                  <label class="field">
-                    <span>策略模板 <em>*</em></span>
-                    <input id="strategy-field-template" name="strategy_template" type="text" required placeholder="如：cancel_rate_guard, ofi_rebound" />
-                  </label>
-                </fieldset>
-
-                <!-- Step 3: 执行参数 -->
-                <fieldset class="strategy-dialog-step hidden" data-step="3">
-                  <legend>Step 3：执行参数</legend>
-                  <label class="field">
-                    <span>最大仓位比例</span>
-                    <input id="strategy-field-max-position" name="max_target_position_pct" type="number" step="0.01" min="0" max="1" placeholder="0.10（即 10%）" />
-                  </label>
-                  <label class="field">
-                    <span>入场延迟（分钟）</span>
-                    <input id="strategy-field-delay" name="delay_minutes" type="number" min="0" placeholder="如：5" />
-                  </label>
-                  <label class="field">
-                    <span>委托类型</span>
-                    <input id="strategy-field-order-types" name="allowed_order_types" type="text" placeholder="如：limit,market（逗号分隔）" />
-                  </label>
-                  <label class="field">
-                    <span>策略优先级</span>
-                    <input id="strategy-field-priority" name="strategy_priority" type="number" min="1" max="999" value="100" />
-                  </label>
-                </fieldset>
-
-                <!-- Step 4: 确认 -->
-                <fieldset class="strategy-dialog-step hidden" data-step="4">
-                  <legend>Step 4：确认并提交</legend>
-                  <div class="strategy-confirm-summary" id="strategy-confirm-summary">
-                    <p class="detail-copy">请确认以下策略信息无误后提交：</p>
-                    <div id="strategy-confirm-details" class="orchestration-kv-list"></div>
-                  </div>
-                </fieldset>
-              </div>
-
-              <footer class="strategy-dialog-footer">
-                <div class="strategy-dialog-steps-indicator" id="strategy-steps-indicator">
-                  <span class="step-dot is-active" data-step="1">1</span>
-                  <span class="step-dot" data-step="2">2</span>
-                  <span class="step-dot" data-step="3">3</span>
-                  <span class="step-dot" data-step="4">4</span>
-                </div>
-                <div class="button-row">
-                  <button type="button" class="secondary-button" id="strategy-dialog-prev" disabled>上一步</button>
-                  <button type="button" class="primary-button" id="strategy-dialog-next">下一步</button>
-                  <button type="submit" class="primary-button hidden" id="strategy-dialog-submit">提交策略</button>
-                </div>
-                <p id="strategy-dialog-error" class="detail-copy compact" style="color:var(--md-error);display:none"></p>
-              </footer>
-            </form>
-          </dialog>
-        </section>
-
-        <section id="page-simulator-console" class="page-view hidden" data-page-name="simulator-console">
-          <section class="page-header page-header--main">
-            <div>
-              <p class="section-kicker">模拟交易</p>
-              <h2>模拟交易控制台</h2>
-            </div>
-            <p class="section-copy">
-              管理交易模式（手动 / 自动 / 纸面），查看账户概览、持仓与交易记录，并通过 MyQuant 集成实现策略驱动的模拟执行闭环。
-            </p>
-            <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-              <button type="button" class="p2-quick-link" data-page-target="settings" onclick="if(typeof handlePageSwitchRequest==='function')handlePageSwitchRequest('settings')">⚙️ MyQuant 配置</button>
-              <button type="button" class="p2-quick-link" data-page-target="strategies" onclick="if(typeof handlePageSwitchRequest==='function')handlePageSwitchRequest('strategies')">📊 策略收益评估</button>
-            </div>
-          </section>
-
-          <section class="panel" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px">
-            <div>
-              <p class="section-kicker">交易模式</p>
-              <div class="trading-mode-switcher">
-                <button type="button" class="trading-mode-btn is-active" data-mode="manual">
-                  <span class="mode-icon">✋</span> 手动
-                </button>
-                <button type="button" class="trading-mode-btn" data-mode="auto">
-                  <span class="mode-icon">⚡</span> 自动
-                </button>
-                <button type="button" class="trading-mode-btn" data-mode="paper">
-                  <span class="mode-icon">📝</span> 纸面
-                </button>
-              </div>
-              <p id="sc-mode-status" class="detail-copy compact" style="margin-top:8px">手动模式 — 策略触发后需人工确认</p>
-            </div>
-            <div id="sc-connection-indicator" class="connection-indicator" data-status="unknown">
-              <span class="indicator-dot"></span>
-              <span id="sc-connection-text">MyQuant: 状态未知</span>
-            </div>
-            <div style="display:flex;gap:8px;margin-top:8px;align-items:center">
-              <button type="button" class="secondary-button" id="sc-sync-status-btn">🔄 刷新 MyQuant 状态</button>
-              <small id="sc-last-sync-time" class="detail-copy compact"></small>
-            </div>
-          </section>
-
-          <section class="panel overview-status-summary">
-            <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">账户概览</p>
-                <h4>模拟账户资金状态</h4>
-              </div>
-              <span class="section-tag">Account</span>
-            </div>
-            <div class="metric-grid metric-grid--three" id="sc-account-grid">
-              <div class="metric-box">
-                <span>总资产</span>
-                <strong id="sc-kpi-total-equity">-</strong>
-                <small>账户权益总额</small>
-              </div>
-              <div class="metric-box">
-                <span>可用资金</span>
-                <strong id="sc-kpi-available-cash">-</strong>
-                <small>可用于开仓的资金</small>
-              </div>
-              <div class="metric-box">
-                <span>持仓市值</span>
-                <strong id="sc-kpi-market-value">-</strong>
-                <small>当前持仓合计市值</small>
-              </div>
-              <div class="metric-box">
-                <span>活跃持仓</span>
-                <strong id="sc-kpi-today-pnl">-</strong>
-                <small>当前持仓数量</small>
-              </div>
-            </div>
-          </section>
-
-          <section class="panel" id="sc-positions-panel">
-            <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">持仓汇总</p>
-                <h4>活跃持仓列表</h4>
-              </div>
-              <span class="section-tag">Positions</span>
+              <button type="button" class="secondary-button" data-page-target="backtest">查看全部</button>
             </div>
             <div class="table-wrap">
               <table class="events-table">
                 <thead>
                   <tr>
-                    <th>标的</th><th>策略</th><th>数量</th><th>成本均价</th><th>当前价</th><th>浮动盈亏</th><th>来源</th>
+                    <th>策略组</th><th>时间范围</th><th>年化收益</th><th>夏普比率</th><th>最大回撤</th><th>状态</th>
                   </tr>
                 </thead>
-                <tbody id="sc-positions-body">
-                  <tr><td colspan="7" class="empty-row">暂无活跃持仓</td></tr>
+                <tbody id="ov-recent-backtests-body">
+                  <tr><td colspan="6" class="empty-row">正在加载…</td></tr>
                 </tbody>
-                <tfoot id="sc-positions-footer" style="display:none">
-                  <tr><td colspan="5" style="text-align:right"><strong>总浮动 P&L</strong></td><td id="sc-positions-total-pnl" colspan="2"><strong>-</strong></td></tr>
-                </tfoot>
               </table>
             </div>
           </section>
 
+          <!-- 活跃模拟交易 -->
           <section class="panel">
             <div class="detail-section-header">
               <div>
-                <p class="section-kicker">交易记录</p>
-                <h4>订单列表</h4>
+                <p class="section-kicker">模拟交易</p>
+                <h4>活跃会话摘要</h4>
               </div>
-              <span class="section-tag">Orders</span>
+              <button type="button" class="secondary-button" data-page-target="paper-trading">查看全部</button>
             </div>
-
-            <div id="sc-trade-tabs">
-              <div class="trade-tabs">
-                <button type="button" class="trade-tab-btn" data-trade-tab="pending">待确认</button>
-                <button type="button" class="trade-tab-btn is-active" data-trade-tab="filled">已成交</button>
-                <button type="button" class="trade-tab-btn" data-trade-tab="failed">取消/失败</button>
-              </div>
-
-              <div id="sc-tab-pending" class="trade-tab-panel" data-trade-panel="pending">
-                <div id="sc-pending-body" class="pending-order-cards">
-                  <div class="empty-state">暂无待确认订单</div>
-                </div>
-              </div>
-
-              <div id="sc-tab-filled" class="trade-tab-panel is-active" data-trade-panel="filled">
-                <div class="table-wrap">
-                  <table class="events-table">
-                    <thead>
-                      <tr>
-                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>来源</th><th>外部单号</th>
-                      </tr>
-                    </thead>
-                    <tbody id="sc-filled-body">
-                      <tr><td colspan="8" class="empty-row">暂无已成交订单</td></tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div id="sc-tab-failed" class="trade-tab-panel" data-trade-panel="failed">
-                <div class="table-wrap">
-                  <table class="events-table">
-                    <thead>
-                      <tr>
-                        <th>提交时间</th><th>标的</th><th>策略</th><th>方向</th><th>数量</th><th>状态</th><th>来源</th><th>外部单号</th>
-                      </tr>
-                    </thead>
-                    <tbody id="sc-failed-body">
-                      <tr><td colspan="8" class="empty-row">暂无取消/失败订单</td></tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section class="panel">
-            <details class="settings-advanced-details">
-              <summary>自动模式安全阈值配置</summary>
-              <form id="sc-thresholds-form" class="auto-thresholds-grid" style="margin-top:12px">
-                <label class="field">
-                  <span>单笔最大金额</span>
-                  <input name="auto_max_amount" type="number" step="1000" min="0" placeholder="如 50000" />
-                </label>
-                <label class="field">
-                  <span>单日最大交易次数</span>
-                  <input name="auto_max_daily_trades" type="number" min="1" placeholder="如 10" />
-                </label>
-                <label class="field">
-                  <span>最大持仓比例</span>
-                  <input name="auto_max_position_pct" type="number" step="0.01" min="0" max="1" placeholder="如 0.3（30%）" />
-                </label>
-              </form>
-            </details>
-          </section>
-
-          <dialog id="sc-mode-confirm-dialog" class="confirm-dialog">
-            <h4 id="sc-confirm-title">确认切换模式</h4>
-            <p id="sc-confirm-desc">自动模式将跳过人工确认，策略触发后自动提交订单到 MyQuant。请确认已配置好安全阈值。</p>
-            <div class="button-row">
-              <button type="button" class="secondary-button" id="sc-confirm-cancel">取消</button>
-              <button type="button" class="primary-button" id="sc-confirm-ok">确认切换</button>
-            </div>
-          </dialog>
-        </section>
-
-        <section id="page-orchestration" class="page-view hidden" data-page-name="orchestration">
-          <section class="page-header page-header--main">
-            <div>
-              <p class="section-kicker">编排详情</p>
-              <h2>对象级深操作页面</h2>
-            </div>
-            <p class="section-copy">
-              统一承载对象基本信息、参数配置、数据范围、工作流、校验与最近变更，并提供进入人工审核列表页与执行监控页的上下文入口。
-            </p>
-          </section>
-
-          <section class="orchestration-skeleton-grid">
-            <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">基本信息 / 当前状态</p>
-              <h4>对象身份与状态</h4>
-              <div id="orchestration-basic-list" class="orchestration-kv-list"></div>
-            </article>
-            <article class="panel orchestration-skeleton-card">
-              <details>
-                <summary>参数配置 — 核心参数区</summary>
-                <div id="orchestration-params-list" class="orchestration-kv-list" style="margin-top:12px"></div>
-              </details>
-            </article>
-            <article class="panel orchestration-skeleton-card">
-              <details>
-                <summary>数据范围 — 来源与适用边界</summary>
-                <div id="orchestration-range-list" class="orchestration-kv-list" style="margin-top:12px"></div>
-              </details>
-            </article>
-            <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">工作流编排</p>
-              <h4>关键步骤视图</h4>
-              <div id="orchestration-workflow-list" class="orchestration-kv-list"></div>
-            </article>
-            <article class="panel orchestration-skeleton-card">
-              <details>
-                <summary>校验与预执行检查</summary>
-                <div id="orchestration-validation-list" class="orchestration-kv-list" style="margin-top:12px"></div>
-              </details>
-            </article>
-            <article class="panel orchestration-skeleton-card">
-              <p class="section-kicker">最近变更 / 历史记录</p>
-              <h4>历史记录摘要</h4>
-              <div id="orchestration-history-list" class="orchestration-kv-list"></div>
-            </article>
-            <article class="panel orchestration-skeleton-card orchestration-skeleton-card--wide">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">主操作 / 审核入口</p>
-                  <h4>编排详情 CTA</h4>
-                </div>
-                <span id="orchestration-review-status-badge" class="table-badge" data-tone="muted">
-                  待加载
-                </span>
-              </div>
-              <p id="orchestration-review-status-text" class="detail-copy compact">
-                当前审核状态待加载，请先选择对象。
-              </p>
-              <div class="button-row orchestration-main-actions">
-                <button id="orchestration-save-button" type="button" class="primary-button" disabled>
-                  保存（后续接入）
-                </button>
-                <button id="orchestration-save-run-button" type="button" class="primary-button" disabled>
-                  保存并运行（后续接入）
-                </button>
-                <button type="button" class="secondary-button" data-page-target="execution-monitor">
-                  进入执行监控页
-                </button>
-                <button type="button" class="secondary-button" data-page-target="manual-review">
-                  进入人工审核列表页
-                </button>
-              </div>
-              <p id="orchestration-cta-note" class="detail-copy compact orchestration-cta-note">
-                “保存 / 保存并运行”当前为占位入口，后续接入真实保存与触发 API。
-              </p>
-            </article>
-          </section>
-
-          <section id="orchestration-context-card" class="panel orchestration-context-card">
-            <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">对象上下文（最小闭环）</p>
-                <h4>当前对象摘要</h4>
-              </div>
-              <span class="section-tag">Object Context</span>
-            </div>
-            <p id="orchestration-context-summary" class="detail-copy">
-              请先从对象链路中选择目标对象，页面将展示对应对象的详情信息。
-            </p>
-            <p id="orchestration-context-meta" class="detail-copy compact">
-              当前可见层仅保留对象相关的必要信息，聚焦稳定的详情阅读体验。
-            </p>
-          </section>
-
-          <section id="orchestration-context-compat" class="hidden" aria-hidden="true" hidden>
-            <div class="subpanel">
-              <form id="filter-form" class="filters">
-                <label class="field">
-                  <span>事件类型</span>
-                  <select id="event-type-select" name="event_type">
-                    <option value="">全部类型</option>
-                    <option value="book_flicker">盘口闪断</option>
-                    <option value="imbalance_spike">委托失衡放大</option>
-                    <option value="trade_intensity_spike">成交强度异动</option>
-                  </select>
-                </label>
-
-                <label class="field">
-                  <span>代码 / 名称</span>
-                  <input id="symbol-input" name="symbol" placeholder="如 600000.SH" />
-                </label>
-
-                <div class="button-row">
-                  <button type="submit" class="primary-button">应用筛选</button>
-                  <button id="refresh-button" class="secondary-button" type="button">更新对象列表</button>
-                </div>
-              </form>
-            </div>
-
-            <div class="subpanel table-card">
-              <div class="subhead">
-                <span>对象列表</span>
-                <small>选择对象后刷新摘要</small>
-              </div>
-              <div class="table-wrap">
-                <table class="events-table">
-                  <thead>
-                    <tr>
-                      <th>事件类型</th>
-                      <th>股票代码 / 名称</th>
-                      <th>开始时间</th>
-                      <th>严重度</th>
-                    </tr>
-                  </thead>
-                  <tbody id="events-table-body">
-                    <tr>
-                      <td colspan="4" class="empty-row">正在加载对象数据…</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div id="detail-empty" class="empty-state">请选择对象，查看对象级摘要。</div>
-
-            <div id="detail-content" class="detail-content hidden">
-              <section class="hero-card">
-                <div class="hero-card-main">
-                  <p class="section-kicker">当前对象</p>
-                  <h3 id="detail-event-type">-</h3>
-                  <p id="detail-symbol" class="hero-card-title">-</p>
-                  <p id="detail-reasoning" class="hero-card-copy">-</p>
-                </div>
-                <div class="hero-card-meta">
-                  <div class="meta-chip">
-                    <span>触发时间</span>
-                    <strong id="detail-start-time">-</strong>
-                  </div>
-                  <div class="meta-chip">
-                    <span>所属行业</span>
-                    <strong id="detail-sector">-</strong>
-                  </div>
-                  <div class="meta-chip">
-                    <span>策略状态</span>
-                    <span id="detail-policy" class="policy-pill">-</span>
-                  </div>
-                  <div class="meta-chip">
-                    <span>严重度</span>
-                    <strong id="detail-severity-label">-</strong>
-                  </div>
-                </div>
-              </section>
-
-              <section class="metric-grid metric-grid--three">
-                <article class="metric-box">
-                  <span>风险评分</span>
-                  <strong id="detail-risk-score">-</strong>
-                  <small id="detail-baseline-status">基线状态 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>策略动作</span>
-                  <strong id="detail-strategy-action">-</strong>
-                  <small id="detail-strategy-name">-</small>
-                </article>
-                <article class="metric-box">
-                  <span>执行状态</span>
-                  <strong id="detail-trade-status">-</strong>
-                  <small id="detail-trade-window">-</small>
-                </article>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>摘要补充</span>
-                </div>
-                <p id="detail-replay-summary" class="detail-copy">-</p>
-                <p id="detail-account-note" class="detail-copy compact">-</p>
-              </section>
-
-              <div id="orchestration-detail-compat" class="hidden" aria-hidden="true">
-                <span id="detail-baseline-score">-</span>
-                <span id="detail-lob-score">-</span>
-                <span id="detail-lob-status">-</span>
-                <span id="detail-weak-label">-</span>
-                <span id="detail-data-quality">-</span>
-                <span id="detail-operation-profile">-</span>
-                <span id="detail-strategy-family">-</span>
-                <span id="detail-strategy-template">-</span>
-                <span id="detail-policy-context">-</span>
-                <span id="detail-target-position">-</span>
-                <span id="detail-strategy-window">-</span>
-                <span id="detail-expected-edge">-</span>
-                <span id="detail-strategy-confidence">-</span>
-                <span id="detail-strategy-rationale">-</span>
-                <span id="detail-net-pnl">-</span>
-                <span id="detail-return-bps">-</span>
-                <span id="detail-drawdown-bps">-</span>
-                <span id="detail-trade-note">-</span>
-                <span id="detail-account-action">-</span>
-                <span id="detail-executed-quantity">-</span>
-                <span id="detail-position-qty">-</span>
-                <span id="detail-open-positions">-</span>
-                <span id="detail-total-equity">-</span>
-                <span id="detail-cash-after">-</span>
-                <span id="detail-account-asof">-</span>
-                <ul id="detail-replay-path"></ul>
-                <ul id="detail-top-features"></ul>
-              </div>
-            </div>
-
-            <div class="subpanel hidden" aria-hidden="true" hidden>
-              <div class="subhead">
-                <span>执行接入摘要（兼容层）</span>
-              </div>
-              <p id="orchestration-simulator-route-line" class="route-copy">仿真交易接入 | 未开启</p>
-              <div class="metric-grid metric-grid--single">
-                <div class="metric-box">
-                  <span>连接状态</span>
-                  <strong id="simulator-connection-status">未开启</strong>
-                  <small id="simulator-connection-detail">请先开启仿真交易接入并保存配置。</small>
-                </div>
-                <div class="metric-box">
-                  <span>账户权益</span>
-                  <strong id="simulator-total-equity">-</strong>
-                  <small id="simulator-available-cash">可用资金 -</small>
-                </div>
-                <div class="metric-box">
-                  <span>最新委托</span>
-                  <strong id="simulator-order-status">未提交</strong>
-                  <small id="simulator-order-detail">开启接入并选择对象后，才可提交外部委托。</small>
-                </div>
-              </div>
-              <p id="simulator-status-message" class="detail-copy">
-                仿真交易接入默认关闭；开启前必须填写服务器地址、账户 ID 与 API Token。
-              </p>
-              <div class="button-row button-row--stacked">
-                <button id="simulator-submit-button" type="button" class="primary-button">提交模拟执行</button>
-                <button id="simulator-open-settings" type="button" class="secondary-button">查看详细配置</button>
-              </div>
+            <div class="table-wrap">
+              <table class="events-table">
+                <thead>
+                  <tr>
+                    <th>策略组</th><th>初始资金</th><th>当前权益</th><th>收益率</th><th>状态</th><th>创建时间</th>
+                  </tr>
+                </thead>
+                <tbody id="ov-active-sessions-body">
+                  <tr><td colspan="6" class="empty-row">暂无活跃会话</td></tr>
+                </tbody>
+              </table>
             </div>
           </section>
         </section>
 
-        <section id="page-historical-eval" class="page-view hidden" data-page-name="historical-eval">
-          <section class="page-header page-header--main">
+        <!-- ──────────────────────────────────────────────
+             页面 2：策略库 (Strategies)
+             ────────────────────────────────────────────── -->
+        <section id="page-strategies" class="page-view hidden" data-page-name="strategies">
+          <div class="page-header">
             <div>
-              <p class="section-kicker">历史回溯评估</p>
-              <h2>策略维度 · 历史回溯评估</h2>
+              <p class="section-kicker">策略库</p>
+              <h2>内置策略目录</h2>
             </div>
-            <p class="section-copy">
-              围绕历史事件样本提供筛选、摘要、逐条回放与组合快照视图，帮助你在同一页面内完成“看全局、选样本、读细节”的闭环分析。
-            </p>
-          </section>
-
-          <div id="he-top-tabs" class="strategy-top-tabs">
-            <button type="button" class="strategy-top-tab is-active" data-he-tab="event">事件评估</button>
-            <button type="button" class="strategy-top-tab" data-he-tab="backtest">策略回测</button>
+            <p class="section-copy">系统内置 17 个量化策略，分为 Hunt（获利）与 Avoid（规避）两类。策略逻辑固定，不可修改，仅可加入策略组使用。</p>
           </div>
 
-          <div class="strategy-tab-content is-active" data-he-tab-content="event" id="he-tab-event">
+          <!-- 筛选栏 -->
+          <div class="strategy-filter-bar">
+            <div class="strategy-filter-tabs">
+              <button type="button" class="strategy-tab is-active" data-filter="all">全部</button>
+              <button type="button" class="strategy-tab" data-filter="hunt">Hunt 获利</button>
+              <button type="button" class="strategy-tab" data-filter="avoid">Avoid 规避</button>
+              <button type="button" class="strategy-tab" data-filter="enabled">已启用</button>
+              <button type="button" class="strategy-tab" data-filter="experimental">实验性</button>
+            </div>
+          </div>
 
-          <section id="historical-eval-summary-card" class="panel overview-status-summary">
+          <!-- 策略卡片网格 -->
+          <div class="strategy-cards-grid" id="strategy-cards-grid">
+            <div class="empty-state">正在加载策略列表…</div>
+          </div>
+        </section>
+
+        <!-- ──────────────────────────────────────────────
+             页面 3：策略组 (Strategy Groups)
+             ────────────────────────────────────────────── -->
+        <section id="page-strategy-groups" class="page-view hidden" data-page-name="strategy-groups">
+          <div class="page-header">
+            <div>
+              <p class="section-kicker">策略组</p>
+              <h2>策略组管理</h2>
+            </div>
+            <p class="section-copy">管理已创建的策略组。每个策略组由 Hunt 和 Avoid 策略组合而成，可独立配置权重、阈值与风控参数。</p>
+          </div>
+
+          <div class="strategy-filter-bar">
+            <div class="strategy-filter-tabs">
+              <button type="button" class="strategy-tab is-active" data-group-filter="all">全部</button>
+              <button type="button" class="strategy-tab" data-group-filter="active">运行中</button>
+              <button type="button" class="strategy-tab" data-group-filter="draft">草稿</button>
+            </div>
+            <div class="strategy-actions">
+              <button type="button" class="primary-button" id="btn-create-group">+ 创建策略组</button>
+            </div>
+          </div>
+
+          <div class="strategy-cards-grid" id="group-cards-grid">
+            <div class="empty-state">正在加载策略组列表…</div>
+          </div>
+        </section>
+
+        <!-- ──────────────────────────────────────────────
+             页面 4：回测中心 (Backtest)
+             ────────────────────────────────────────────── -->
+        <section id="page-backtest" class="page-view hidden" data-page-name="backtest">
+          <div class="page-header">
+            <div>
+              <p class="section-kicker">回测中心</p>
+              <h2>回测实验</h2>
+            </div>
+            <p class="section-copy">基于历史行情对策略组进行 bar-by-bar 回测，生成包含深层归因的审计快照。</p>
+          </div>
+
+          <div class="strategy-filter-bar">
+            <div class="strategy-filter-tabs">
+              <button type="button" class="strategy-tab is-active" data-backtest-filter="all">全部</button>
+              <button type="button" class="strategy-tab" data-backtest-filter="completed">已完成</button>
+              <button type="button" class="strategy-tab" data-backtest-filter="failed">失败</button>
+            </div>
+            <div class="strategy-actions">
+              <button type="button" class="primary-button" id="btn-new-backtest">+ 新建回测</button>
+            </div>
+          </div>
+
+          <!-- 回测列表 -->
+          <div class="table-wrap">
+            <table class="events-table">
+              <thead>
+                <tr>
+                  <th>策略组</th><th>时间范围</th><th>初始资金</th><th>年化收益</th><th>夏普比率</th><th>最大回撤</th><th>状态</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="backtest-list-body">
+                <tr><td colspan="8" class="empty-row">正在加载回测记录…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 回测详情面板 -->
+          <section class="panel backtest-detail-panel" id="backtest-detail-panel" style="display:none">
             <div class="detail-section-header">
               <div>
-                <p class="section-kicker">顶部状态摘要</p>
-                <h4>回溯范围与全局 KPI</h4>
+                <p class="section-kicker" id="bt-detail-kicker">回测详情</p>
+                <h4 id="bt-detail-title">-</h4>
               </div>
-              <span class="section-tag">Historical Evaluation</span>
+              <button type="button" class="secondary-button" id="bt-detail-close">收起</button>
             </div>
-            <p id="historical-eval-summary-meta" class="detail-copy compact">正在初始化默认回溯区间…</p>
-            <p id="historical-eval-summary-scope" class="detail-copy compact">
-              当前默认按最近 90 天范围读取历史事件。
-            </p>
-            <div class="metric-grid metric-grid--three">
-              <article class="metric-box">
-                <span>总事件数</span>
-                <strong id="historical-eval-total-events">0</strong>
-                <small>当前筛选范围内命中的历史事件</small>
-              </article>
-              <article class="metric-box">
-                <span>覆盖标的</span>
-                <strong id="historical-eval-covered-symbols">0</strong>
-                <small>不同 symbol 去重后的样本覆盖数</small>
-              </article>
-              <article class="metric-box">
-                <span>完成评估</span>
-                <strong id="historical-eval-paper-trade-count">0</strong>
-                <small>已完成历史回溯评估的样本数</small>
-              </article>
-              <article class="metric-box">
-                <span>胜率</span>
-                <strong id="historical-eval-win-rate">-</strong>
-                <small id="historical-eval-winning-trade-meta">盈利样本 0 笔</small>
-              </article>
-              <article class="metric-box">
-                <span>总净收益</span>
-                <strong id="historical-eval-total-net-pnl">-</strong>
-                <small id="historical-eval-avg-return-meta">平均净收益率 -</small>
-              </article>
-              <article class="metric-box">
-                <span>最大回撤</span>
-                <strong id="historical-eval-max-drawdown">-</strong>
-                <small>以 completed 样本的回撤口径汇总</small>
-              </article>
-            </div>
-          </section>
 
-          <section id="historical-eval-context-card" class="panel orchestration-context-card">
+            <div class="bt-running-status" id="bt-running-status" style="display:none">
+              <div class="bt-running-header">
+                <span class="status-dot-pulse"></span>
+                <span>回测正在运行中…</span>
+                <span id="bt-running-elapsed" class="mono"></span>
+              </div>
+              <div class="progress-bar"><div class="progress-bar-fill" id="bt-progress-fill"></div></div>
+              <div class="bt-progress-meta">
+                <span>已处理: <strong id="bt-progress-bars">0</strong> / <strong id="bt-progress-total">0</strong> 个交易日</span>
+                <span>预计剩余: <strong id="bt-progress-eta">计算中…</strong></span>
+              </div>
+            </div>
+            <div class="bt-error-status" id="bt-error-status" style="display:none">
+              <div>⚠️</div>
+              <div><strong>回测执行失败</strong><p id="bt-error-message" class="bt-error-msg"></p></div>
+            </div>
+
+            <!-- KPI 行 -->
+            <div class="metric-grid metric-grid--four" id="bt-detail-kpis">
+              <div class="metric-box"><span>年化收益</span><strong id="bt-kpi-annual-return">-</strong><small>-</small></div>
+              <div class="metric-box"><span>夏普比率</span><strong id="bt-kpi-sharpe">-</strong><small>-</small></div>
+              <div class="metric-box"><span>最大回撤</span><strong id="bt-kpi-max-drawdown">-</strong><small>-</small></div>
+              <div class="metric-box"><span>胜率</span><strong id="bt-kpi-win-rate">-</strong><small>-</small></div>
+            </div>
+
+            <!-- 收益曲线图 -->
+            <div id="bt-equity-chart" style="width:100%;height:320px;margin:16px 0"></div>
+
+            <!-- 交易明细 -->
             <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">历史样本筛选与列表</p>
-                <h4>事件筛查主视图</h4>
-              </div>
-              <span class="section-tag">Master / Detail</span>
+              <div><p class="section-kicker">交易明细</p><h4>逐笔交易记录</h4></div>
             </div>
-
-            <div class="subpanel">
-              <form id="historical-eval-filter-form" class="filters">
-                <label class="field">
-                  <span>选择策略</span>
-                  <select id="historical-eval-strategy-select" name="strategy_code">
-                    <option value="">全部策略</option>
-                  </select>
-                </label>
-
-                <label class="field">
-                  <span>开始日期</span>
-                  <input id="historical-eval-start-date" name="start_date" type="date" required />
-                </label>
-
-                <label class="field">
-                  <span>结束日期</span>
-                  <input id="historical-eval-end-date" name="end_date" type="date" required />
-                </label>
-
-                <label class="field">
-                  <span>观察边界</span>
-                  <input id="historical-eval-as-of-date" name="as_of_date" type="date" />
-                </label>
-
-                <label class="field">
-                  <span>代码列表</span>
-                  <input id="historical-eval-symbols-input" name="symbols" placeholder="如 600000,000001.SZ" />
-                </label>
-
-                <label class="field">
-                  <span>事件类型</span>
-                  <select id="historical-eval-event-type-select" name="event_type">
-                    <option value="">全部类型</option>
-                    <option value="book_flicker">盘口闪断</option>
-                    <option value="imbalance_spike">委托失衡放大</option>
-                    <option value="trade_intensity_spike">成交强度异动</option>
-                    <option value="northbound_flow">北向资金异动</option>
-                    <option value="announcement_event">公告事件驱动</option>
-                    <option value="dragon_tiger">龙虎榜异动</option>
-                  </select>
-                </label>
-
-                <label class="field">
-                  <span>板块</span>
-                  <select id="historical-eval-board-select" name="board">
-                    <option value="">全部板块</option>
-                    <option value="1">沪深主板</option>
-                    <option value="2">创业板</option>
-                    <option value="0">其他</option>
-                  </select>
-                </label>
-
-                <div class="button-row">
-                  <button type="submit" class="primary-button">应用筛选</button>
-                  <button id="historical-eval-refresh-button" type="button" class="secondary-button">
-                    刷新历史样本
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            <div class="subpanel table-card">
-              <div class="subhead">
-                <span>历史事件列表</span>
-                <small>点击事件行后，在页面下方刷新深度详情区</small>
-              </div>
-              <div class="table-wrap">
-                <table class="events-table">
-                  <thead>
-                    <tr>
-                      <th>事件类型</th>
-                      <th>标的 / 行业</th>
-                      <th>触发时间</th>
-                      <th>严重度</th>
-                      <th>观察边界</th>
-                    </tr>
-                  </thead>
-                  <tbody id="historical-eval-table-body">
-                    <tr>
-                      <td colspan="5" class="empty-row">正在加载历史事件…</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div id="historical-eval-detail-empty" class="empty-state">
-              请选择历史事件，查看逐条回放、策略决策与组合快照。
-            </div>
-
-            <div id="historical-eval-detail-content" class="detail-content hidden">
-              <section class="hero-card">
-                <div class="hero-card-main">
-                  <p class="section-kicker">当前历史事件</p>
-                  <h3 id="historical-eval-detail-event-type">-</h3>
-                  <p id="historical-eval-detail-symbol" class="hero-card-title">-</p>
-                  <p id="historical-eval-detail-summary" class="hero-card-copy">-</p>
-                </div>
-                <div class="hero-card-meta">
-                  <div class="meta-chip">
-                    <span>交易日期</span>
-                    <strong id="historical-eval-detail-trade-date">-</strong>
-                  </div>
-                  <div class="meta-chip">
-                    <span>观察边界</span>
-                    <strong id="historical-eval-detail-as-of-date">-</strong>
-                  </div>
-                  <div class="meta-chip">
-                    <span>策略动作</span>
-                    <strong id="historical-eval-detail-strategy-action">-</strong>
-                  </div>
-                  <div class="meta-chip">
-                    <span>纸面交易</span>
-                    <span id="historical-eval-detail-trade-status" class="table-badge" data-tone="muted">-</span>
-                  </div>
-                </div>
-              </section>
-
-              <section class="metric-grid metric-grid--three">
-                <article class="metric-box">
-                  <span>净收益</span>
-                  <strong id="historical-eval-detail-net-pnl">-</strong>
-                  <small id="historical-eval-detail-gross-pnl">毛收益 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>净收益率</span>
-                  <strong id="historical-eval-detail-net-return-bps">-</strong>
-                  <small id="historical-eval-detail-gross-return-bps">毛收益率 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>最大回撤</span>
-                  <strong id="historical-eval-detail-max-drawdown">-</strong>
-                  <small id="historical-eval-detail-holding-days">持有天数 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>目标仓位</span>
-                  <strong id="historical-eval-detail-target-position">-</strong>
-                  <small id="historical-eval-detail-operation-profile">操作画像 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>预期边际</span>
-                  <strong id="historical-eval-detail-expected-edge">-</strong>
-                  <small id="historical-eval-detail-confidence">置信度 -</small>
-                </article>
-                <article class="metric-box">
-                  <span>数据锚点</span>
-                  <strong id="historical-eval-detail-data-anchor">-</strong>
-                  <small id="historical-eval-detail-data-quality">数据质量 -</small>
-                </article>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>事件明细</span>
-                  <small>识别结果、回放版本与交易落地字段</small>
-                </div>
-                <div id="historical-eval-detail-basic-list" class="orchestration-kv-list"></div>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>策略决策</span>
-                  <small>模板、家族、策略窗口与 rationale</small>
-                </div>
-                <div id="historical-eval-detail-strategy-list" class="orchestration-kv-list"></div>
-                <p id="historical-eval-detail-rationale" class="detail-copy compact">-</p>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>触发特征</span>
-                  <small>来自识别器的 top features 摘要</small>
-                </div>
-                <ul id="historical-eval-detail-top-features" class="feature-list">
-                  <li><span>暂无解释特征</span><strong>-</strong></li>
-                </ul>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>回放路径</span>
-                  <small>按 observe → entry → hold → exit 的阶段还原</small>
-                </div>
-                <ul id="historical-eval-detail-replay-path" class="timeline-list">
-                  <li><div><strong>暂无回放阶段</strong><small>-</small></div><div><span>-</span><small>-</small></div><p>等待加载历史回放路径。</p></li>
-                </ul>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>组合快照</span>
-                  <small>资金分配、结束权益与当前持仓影响</small>
-                </div>
-                <div id="historical-eval-detail-portfolio-list" class="orchestration-kv-list"></div>
-              </section>
-
-              <section class="subpanel">
-                <div class="subhead">
-                  <span>纸面交易快照</span>
-                  <small>入场 / 离场价格、数量与持有周期</small>
-                </div>
-                <div id="historical-eval-detail-paper-trade-list" class="orchestration-kv-list"></div>
-              </section>
+            <div class="table-wrap">
+              <table class="events-table">
+                <thead>
+                  <tr>
+                    <th>时间</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>收益</th><th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="bt-trades-body">
+                  <tr><td colspan="7" class="empty-row">点击回测记录查看详情</td></tr>
+                </tbody>
+              </table>
             </div>
           </section>
         </section>
 
-        <section id="page-settings" class="page-view hidden" data-page-name="settings">
-          <section class="page-header page-header--main">
+        <!-- ──────────────────────────────────────────────
+             页面 5：模拟交易 (Paper Trading)
+             ────────────────────────────────────────────── -->
+        <section id="page-paper-trading" class="page-view hidden" data-page-name="paper-trading">
+          <div class="page-header">
             <div>
-              <p class="section-kicker">设置与接入</p>
-              <h2>系统级配置中心</h2>
+              <p class="section-kicker">模拟交易</p>
+              <h2>模拟实盘监控</h2>
             </div>
-            <p class="section-copy">
-              页面首屏固定承载接入配置、账户权限、桥接健康、错误日志摘要、基础参数与高级设置折叠区，聚焦系统控制而非平台总览。
-            </p>
+            <p class="section-copy">将策略组挂载到 gmtrade_bridge 执行模拟盘，实时监控信号触发、撮合状态与持仓变动。</p>
+          </div>
+
+          <section class="panel pt-system-panel" id="pt-system-status" style="display:none">
+            <div class="detail-section-header">
+              <div><p class="section-kicker">交易桥接</p><h4>gmtrade_bridge 系统状态</h4></div>
+              <span class="bridge-badge" id="bridge-badge"><span id="bridge-dot"></span><span id="bridge-text">检测中…</span></span>
+            </div>
+            <div class="bridge-conn-row">
+              <div class="bridge-metric"><span class="label">连接状态</span><span id="bridge-conn">—</span></div>
+              <div class="bridge-metric"><span class="label">延迟</span><span id="bridge-latency" class="mono">—</span></div>
+              <div class="bridge-metric"><span class="label">数据源</span><span id="bridge-source">—</span></div>
+              <div class="bridge-metric"><span class="label">最近同步</span><span id="bridge-sync" class="mono">—</span></div>
+            </div>
+            <div class="bridge-account-row">
+              <div class="bridge-acct-card"><span class="label">账户总资产</span><strong id="bridge-total" class="mono">—</strong></div>
+              <div class="bridge-acct-card"><span class="label">可用资金</span><strong id="bridge-cash" class="mono">—</strong></div>
+              <div class="bridge-acct-card"><span class="label">持仓市值</span><strong id="bridge-mktval" class="mono">—</strong></div>
+              <div class="bridge-acct-card"><span class="label">冻结资金</span><strong id="bridge-frozen" class="mono">—</strong></div>
+            </div>
           </section>
 
-          <section class="settings-control-grid">
-            <article class="panel settings-card settings-control-card settings-control-card--wide">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">数据源接入</p>
-                  <h4>接入配置</h4>
-                </div>
-                <span class="section-tag">Connection</span>
+          <div class="strategy-filter-bar">
+            <div class="strategy-filter-tabs">
+              <button type="button" class="strategy-tab is-active" data-session-filter="all">全部</button>
+              <button type="button" class="strategy-tab" data-session-filter="active">运行中</button>
+              <button type="button" class="strategy-tab" data-session-filter="paused">已暂停</button>
+              <button type="button" class="strategy-tab" data-session-filter="closed">已关闭</button>
+            </div>
+            <div class="strategy-actions">
+              <button type="button" class="primary-button" id="btn-new-session">+ 新建会话</button>
+            </div>
+          </div>
+
+          <!-- 会话列表 -->
+          <div class="table-wrap">
+            <table class="events-table">
+              <thead>
+                <tr>
+                  <th>策略组</th><th>初始资金</th><th>当前权益</th><th>收益率</th><th>持仓数</th><th>状态</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="session-list-body">
+                <tr><td colspan="7" class="empty-row">正在加载会话列表…</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 会话详情面板 -->
+          <section class="panel session-detail-panel" id="session-detail-panel" style="display:none">
+            <div class="detail-section-header">
+              <div>
+                <p class="section-kicker" id="pt-detail-kicker">会话详情</p>
+                <h4 id="pt-detail-title">-</h4>
               </div>
-              <form id="settings-simulator-config-form" class="settings-form">
-                <label class="field field--checkbox">
-                  <span>仿真交易接入</span>
-                  <input id="settings-simulator-enabled" name="enabled" type="checkbox" />
-                </label>
-
-                <label class="field">
-                  <span>服务器地址</span>
-                  <input
-                    id="settings-simulator-base-url"
-                    name="base_url"
-                    placeholder="http://47.103.113.160:44000"
-                    value="http://47.103.113.160:44000"
-                  />
-                </label>
-
-                <label class="field">
-                  <span>账号 ID</span>
-                  <input
-                    id="settings-simulator-account-id"
-                    name="account_id"
-                    placeholder="请输入真实仿真账户 ID"
-                  />
-                </label>
-
-                <label class="field">
-                  <span>API 令牌</span>
-                  <input
-                    id="settings-simulator-api-token"
-                    name="api_token"
-                    type="password"
-                    placeholder="请输入 API Token"
-                  />
-                </label>
-              </form>
               <div class="button-row">
-                <button id="settings-simulator-save-button" type="button" class="primary-button">保存设置</button>
-                <button id="settings-simulator-sync-button" type="button" class="secondary-button">
-                  重新校验接入状态
-                </button>
+                <button type="button" class="secondary-button" id="pt-pause-btn">暂停</button>
+                <button type="button" class="secondary-button" id="pt-resume-btn">恢复</button>
+                <button type="button" class="secondary-button" id="pt-close-btn">关闭</button>
+                <button type="button" class="secondary-button" id="pt-detail-close">收起</button>
               </div>
-            </article>
-
-            <article class="panel settings-card settings-control-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">Phase 3C</p>
-                  <h4>事件源管理</h4>
-                </div>
-                <span class="section-tag">Event Sources</span>
-              </div>
-              <p class="detail-copy compact">已注册的数据事件源及其连接状态。</p>
-              <div id="event-sources-list" class="info-list">
-                <div class="empty-state">加载中…</div>
-              </div>
-            </article>
-
-            <article class="panel settings-card settings-control-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">行情数据</p>
-                  <h4>数据源配置</h4>
-                </div>
-                <span class="section-tag">Data Source</span>
-              </div>
-              <p class="detail-copy compact">行情数据来源模式（通过 <code>.env</code> 配置切换）。</p>
-              <dl class="info-list">
-                <div>
-                  <dt>数据源模式</dt>
-                  <dd id="settings-market-data-source">-</dd>
-                </div>
-                <div>
-                  <dt>AkShare 缓存到本地</dt>
-                  <dd id="settings-akshare-cache">-</dd>
-                </div>
-              </dl>
-            </article>
-
-            <article class="panel settings-card settings-control-card">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">账户 / 权限摘要</p>
-                  <h4>账户绑定与授权状态</h4>
-                </div>
-                <span class="section-tag">Account</span>
-              </div>
-              <dl class="info-list">
-                <div>
-                  <dt>接入提供方</dt>
-                  <dd id="settings-v2-provider-label">-</dd>
-                </div>
-                <div>
-                  <dt>账户 ID</dt>
-                  <dd id="settings-v2-account-id-text">-</dd>
-                </div>
-                <div>
-                  <dt>启用状态</dt>
-                  <dd id="settings-v2-enabled-status">未启用</dd>
-                </div>
-                <div>
-                  <dt>权限摘要</dt>
-                  <dd id="settings-v2-access-scope">只读（未启用）</dd>
-                </div>
-              </dl>
-            </article>
-
-            <article class="panel settings-card settings-control-card">
-              <details>
-                <summary>桥接健康 — 连接状态与会话摘要</summary>
-              <div class="status-summary">
-                <strong id="settings-v2-connection-status">未开启</strong>
-                <p id="settings-v2-connection-detail" class="detail-copy">请先开启仿真交易接入并保存配置。</p>
-              </div>
-              <dl class="info-list">
-                <div>
-                  <dt>当前链路</dt>
-                  <dd id="settings-v2-active-route">-</dd>
-                </div>
-                <div>
-                  <dt>最近同步</dt>
-                  <dd id="settings-v2-last-checked">未同步</dd>
-                </div>
-                <div>
-                  <dt>Bridge 会话</dt>
-                  <dd id="settings-v2-bridge-session-state">未建立</dd>
-                </div>
-                <div>
-                  <dt>会话快照</dt>
-                  <dd id="settings-v2-bridge-session-snapshot">-</dd>
-                </div>
-                <div>
-                  <dt>会话最近同步</dt>
-                  <dd id="settings-v2-bridge-session-last-synced">-</dd>
-                </div>
-                <div>
-                  <dt>最近错误</dt>
-                  <dd id="settings-v2-connection-error">无</dd>
-                </div>
-              </dl>
-              </details>
-            </article>
-
-            <article class="panel settings-card settings-control-card settings-control-card--wide">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">错误 / 日志摘要</p>
-                  <h4>最近连接日志</h4>
-                </div>
-                <span class="section-tag">Connection Logs</span>
-              </div>
-              <div class="settings-history-table-wrap">
-                <table class="settings-history-table">
-                  <thead>
-                    <tr>
-                      <th>时间</th>
-                      <th>动作</th>
-                      <th>状态</th>
-                      <th>摘要</th>
-                    </tr>
-                  </thead>
-                  <tbody id="settings-v2-connection-logs-body">
-                    <tr>
-                      <td colspan="4" class="empty-row">暂无连接日志。</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div class="button-row settings-log-summary-actions">
-                <button id="settings-log-detail-button" type="button" class="secondary-button">
-                  查看最近错误详情
-                </button>
-              </div>
-            </article>
-
-            <article class="panel settings-card settings-control-card settings-control-card--wide">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">基础参数</p>
-                  <h4>账户基线与回退提示</h4>
-                </div>
-                <span class="section-tag">Baseline</span>
-              </div>
-              <div class="metric-grid metric-grid--two compact-grid">
-                <div class="metric-box">
-                  <span>权益总额</span>
-                  <strong id="settings-v2-total-equity">-</strong>
-                </div>
-                <div class="metric-box">
-                  <span>可用资金</span>
-                  <strong id="settings-v2-available-cash">-</strong>
-                </div>
-                <div class="metric-box">
-                  <span>持仓市值</span>
-                  <strong id="settings-v2-market-value">-</strong>
-                </div>
-                <div class="metric-box">
-                  <span>活跃持仓</span>
-                  <strong id="settings-v2-position-count">-</strong>
-                </div>
-              </div>
-              <p id="settings-v2-last-sync" class="detail-copy">最近同步：-</p>
-              <p id="settings-v2-account-note" class="detail-copy compact">暂无账户附注。</p>
-              <p id="settings-v2-fallback-note" class="detail-copy compact">
-                仿真交易接入默认关闭；开启前必须填写服务器地址、账户 ID 与 API Token。
-              </p>
-            </article>
-
-            <article class="panel settings-card settings-control-card settings-control-card--wide">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">高级设置折叠区</p>
-                  <h4>低频参数与回退策略</h4>
-                </div>
-                <span class="section-tag">Advanced</span>
-              </div>
-              <details class="settings-advanced-details">
-                <summary>展开低频参数与附加说明</summary>
-                <p class="detail-copy compact">低频参数、回退策略与附加说明统一在此折叠区承载，不影响主阅读路径。</p>
-              </details>
-            </article>
-          </section>
-
-          <section id="settings-compat" class="hidden" aria-hidden="true" hidden>
-            <div class="settings-layout">
-            <aside class="panel settings-sidebar">
-              <div class="panel-header panel-header--compact">
-                <div>
-                  <p class="section-kicker">设置导航</p>
-                  <h2>设置与接入</h2>
-                </div>
-              </div>
-
-              <div class="settings-group">
-                <span class="settings-group-title">仿真交易</span>
-                <button type="button" class="settings-link is-active">连接配置</button>
-                <button type="button" class="settings-link">连接日志</button>
-                <button type="button" class="settings-link">账户快照</button>
-                <button type="button" class="settings-link">委托历史</button>
-              </div>
-
-              <div class="settings-group">
-                <span class="settings-group-title">系统设置</span>
-                <button type="button" class="settings-link">数据源</button>
-                <button type="button" class="settings-link">回测参数</button>
-                <button type="button" class="settings-link">通知配置</button>
-              </div>
-
-              <div class="settings-group settings-group--muted">
-                <span class="settings-group-title">角色权限</span>
-                <button type="button" class="settings-link">即将推出</button>
-              </div>
-            </aside>
-
-            <section class="settings-main">
-                <div class="page-header">
-                  <div>
-                    <p class="section-kicker">仿真交易配置</p>
-                    <h2>设置与接入</h2>
-                  </div>
-                  <p class="section-copy">
-                    当前页面展示接入开关、最近同步结果、连接日志、账户快照、当前选中事件最新委托与近期委托历史；真实接入状态以已保存配置与最近同步结果为准。
-                  </p>
-                </div>
-
-              <div class="settings-grid">
-                <section class="panel settings-card settings-card--wide">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">仿真交易</p>
-                      <h4>连接配置</h4>
-                    </div>
-                    <span class="section-tag">Toggle / Access</span>
-                  </div>
-
-                  <form id="simulator-config-form" class="settings-form">
-                    <label class="field field--checkbox">
-                      <span>仿真交易接入</span>
-                      <input id="simulator-enabled" name="enabled" type="checkbox" />
-                    </label>
-
-                    <label class="field">
-                      <span>服务器地址</span>
-                      <input
-                        id="simulator-base-url"
-                        name="base_url"
-                        placeholder="http://47.103.113.160:44000"
-                        value="http://47.103.113.160:44000"
-                      />
-                    </label>
-
-                    <label class="field">
-                      <span>账号 ID</span>
-                      <input id="simulator-account-id" name="account_id" placeholder="请输入真实仿真账户 ID" />
-                    </label>
-
-                    <label class="field">
-                      <span>API 令牌</span>
-                      <input id="simulator-api-token" name="api_token" type="password" placeholder="请输入 API Token" />
-                    </label>
-                  </form>
-
-                  <div class="button-row">
-                    <button id="simulator-save-button" type="button" class="primary-button">保存</button>
-                    <button id="simulator-sync-button" type="button" class="secondary-button">同步</button>
-                  </div>
-                </section>
-
-                <section class="panel settings-card">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">当前状态</p>
-                      <h4>最近同步结果</h4>
-                    </div>
-                    <span class="section-tag">Status</span>
-                  </div>
-
-                  <div class="status-summary">
-                    <strong id="settings-connection-status">未开启</strong>
-                    <p id="settings-connection-detail" class="detail-copy">请先开启仿真交易接入并保存配置。</p>
-                  </div>
-
-                  <dl class="info-list">
-                    <div>
-                      <dt>接入类型</dt>
-                      <dd id="settings-provider-label">-</dd>
-                    </div>
-                    <div>
-                      <dt>当前链路</dt>
-                      <dd id="settings-active-route">-</dd>
-                    </div>
-                    <div>
-                      <dt>账户</dt>
-                      <dd id="settings-account-id-text">-</dd>
-                    </div>
-                    <div>
-                      <dt>最近同步</dt>
-                      <dd id="settings-last-checked">-</dd>
-                    </div>
-                    <div>
-                      <dt>Bridge 会话</dt>
-                      <dd id="settings-bridge-session-state">未建立</dd>
-                    </div>
-                    <div>
-                      <dt>会话快照</dt>
-                      <dd id="settings-bridge-session-snapshot">-</dd>
-                    </div>
-                    <div>
-                      <dt>会话最近同步</dt>
-                      <dd id="settings-bridge-session-last-synced">-</dd>
-                    </div>
-                    <div>
-                      <dt>最近错误</dt>
-                      <dd id="settings-connection-error">无</dd>
-                    </div>
-                  </dl>
-
-                  <p id="settings-fallback-note" class="detail-copy">
-                     关闭接入后不会发起同步或提交流程；开启前必须完整填写服务器地址、账户 ID 与 API Token。
-                  </p>
-                </section>
-
-                <section class="panel settings-card">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">连接日志</p>
-                      <h4>最近连接记录</h4>
-                    </div>
-                    <span class="section-tag">Connection History</span>
-                  </div>
-
-                  <div class="settings-history-table-wrap">
-                    <table class="settings-history-table">
-                      <thead>
-                        <tr>
-                          <th>时间</th>
-                          <th>动作</th>
-                          <th>状态</th>
-                          <th>摘要</th>
-                        </tr>
-                      </thead>
-                      <tbody id="settings-connection-logs-body">
-                        <tr>
-                          <td colspan="4" class="empty-row">暂无连接日志。</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                <section class="panel settings-card">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">账户快照</p>
-                      <h4>外部账户摘要</h4>
-                    </div>
-                    <span class="section-tag">Account</span>
-                  </div>
-
-                  <div class="metric-grid metric-grid--two compact-grid">
-                    <div class="metric-box">
-                      <span>权益总额</span>
-                      <strong id="settings-total-equity">-</strong>
-                    </div>
-                    <div class="metric-box">
-                      <span>可用资金</span>
-                      <strong id="settings-available-cash">-</strong>
-                    </div>
-                    <div class="metric-box">
-                      <span>持仓市值</span>
-                      <strong id="settings-market-value">-</strong>
-                    </div>
-                    <div class="metric-box">
-                      <span>活跃持仓</span>
-                      <strong id="settings-position-count">-</strong>
-                    </div>
-                  </div>
-
-                  <p id="settings-last-sync" class="detail-copy">最近同步：-</p>
-                  <p id="settings-account-note" class="detail-copy compact">暂无账户附注。</p>
-                </section>
-
-                <section class="panel settings-card">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">最新委托</p>
-                      <h4>当前选中事件的最新外部委托</h4>
-                    </div>
-                    <span class="section-tag">Order</span>
-                  </div>
-
-                  <div class="metric-grid metric-grid--single compact-grid">
-                    <div class="metric-box">
-                      <span>委托状态</span>
-                      <strong id="settings-order-status">未提交</strong>
-                      <small id="settings-order-detail">选择事件后可查看该事件最新委托。</small>
-                    </div>
-                  </div>
-                  <p id="settings-order-fill" class="detail-copy">成交明细：-</p>
-                  <p id="settings-order-submitted" class="detail-copy">提交时间：-</p>
-                  <p id="settings-order-note" class="detail-copy compact">当前未选择事件，暂无最新委托摘要。</p>
-                </section>
-
-                <section class="panel settings-card settings-card--wide">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">委托历史</p>
-                      <h4>近期外部委托列表</h4>
-                    </div>
-                    <span class="section-tag">Order History</span>
-                  </div>
-
-                  <div class="settings-history-table-wrap">
-                    <table class="settings-history-table settings-history-table--orders">
-                      <thead>
-                        <tr>
-                          <th>提交时间</th>
-                          <th>事件</th>
-                          <th>标的</th>
-                          <th>方向</th>
-                          <th>数量</th>
-                          <th>状态</th>
-                          <th>外部单号</th>
-                        </tr>
-                      </thead>
-                      <tbody id="settings-order-history-body">
-                        <tr>
-                          <td colspan="7" class="empty-row">暂无委托历史。</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                <section class="panel settings-card settings-card--wide">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">系统操作</p>
-                      <h4>演示数据与历史策略快照</h4>
-                    </div>
-                    <span class="section-tag">Bootstrap</span>
-                  </div>
-
-                  <div class="button-row">
-                    <button id="bootstrap-button" type="button" class="primary-button">初始化演示数据</button>
-                    <button id="backfill-button" type="button" class="secondary-button">回填历史策略元数据</button>
-                  </div>
-                  <p id="action-status" class="detail-copy">
-                    历史策略快照缺失时，可先回填元数据；若演示数据失效，再重新初始化。
-                  </p>
-                </section>
-
-                <section class="panel settings-card settings-card--wide">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">高级设置折叠区</p>
-                      <h4>低频参数与回退策略</h4>
-                    </div>
-                    <span class="section-tag">Advanced Settings</span>
-                  </div>
-                  <details class="settings-advanced-details">
-                    <summary>展开低频参数与审计附加项</summary>
-                    <p class="detail-copy compact">
-                      该区域仅承载低频参数、回退策略与附加审计项，避免影响设置页首屏主阅读路径。
-                    </p>
-                  </details>
-                </section>
-              </div>
-            </section>
             </div>
-          </section>
-          </div><!-- /he-tab-event -->
 
-          <div class="strategy-tab-content" data-he-tab-content="backtest" id="he-tab-backtest">
-            <section class="panel">
-              <div class="detail-section-header">
-                <div>
-                  <p class="section-kicker">策略回测</p>
-                  <h4>配置回测参数</h4>
-                </div>
-                <span class="section-tag">Backtest</span>
-              </div>
-              <div class="backtest-config-form">
-                <label class="field">
-                  <span>选择策略</span>
-                  <select id="bt-strategy-select">
-                    <option value="">-- 请选择策略 --</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>策略版本</span>
-                  <select id="bt-version-select" disabled>
-                    <option value="">最新活跃版本</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>开始日期</span>
-                  <input type="date" id="bt-start-date" />
-                </label>
-                <label class="field">
-                  <span>结束日期</span>
-                  <input type="date" id="bt-end-date" />
-                </label>
-                <label class="field">
-                  <span>标的筛选（可选）</span>
-                  <input type="text" id="bt-symbols-input" placeholder="逗号分隔，如 sh.600519,sz.000858" />
-                </label>
-                <label class="field">
-                  <span>滑点 (bp)</span>
-                  <input type="number" id="bt-slippage-input" step="0.1" min="0" placeholder="默认 2.0" value="2.0" />
-                </label>
-                <div style="display:flex;align-items:end">
-                  <button type="button" class="primary-button" id="bt-run-btn">🚀 开始回测</button>
-                </div>
-              </div>
-            </section>
-
-            <section id="bt-result-section" style="display:none">
-              <div id="bt-loading" class="backtest-loading" style="display:none">
-                <div class="spinner"></div>
-                <p>正在执行策略回测，请稍候…</p>
-              </div>
-              <div id="bt-result-content">
-                <section class="panel">
-                  <div class="detail-section-header">
-                    <div>
-                      <p class="section-kicker">回测结果</p>
-                      <h4 id="bt-result-title">-</h4>
-                      <p id="bt-result-version" class="detail-copy compact" style="margin-top:4px"></p>
-                    </div>
-                    <span class="section-tag">Result</span>
-                  </div>
-                  <div class="backtest-kpi-grid" id="bt-kpi-grid"></div>
-                  <div class="chart-container" style="height:260px;margin-bottom:20px">
-                    <h5>收益曲线</h5>
-                    <canvas id="bt-curve-canvas"></canvas>
-                  </div>
-                  <div class="table-wrap">
-                    <table class="events-table">
-                      <thead>
-                        <tr>
-                          <th>标的</th><th>事件类型</th><th>交易日期</th><th>入场价</th><th>离场价</th><th>数量</th><th>净收益</th><th>持仓天数</th>
-                        </tr>
-                      </thead>
-                      <tbody id="bt-trades-body">
-                        <tr><td colspan="8" class="empty-row">暂无交易记录</td></tr>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              </div>
-            </section>
-
-            <section class="panel backtest-history-section" id="bt-history-section">
-              <details open>
-                <summary>回测历史记录</summary>
-                <div class="table-wrap" style="margin-top:12px">
-                  <table class="events-table">
-                    <thead>
-                      <tr>
-                        <th>策略</th><th>时间范围</th><th>事件数</th><th>交易数</th><th>胜率</th><th>净收益</th><th>执行时间</th><th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody id="bt-history-body">
-                      <tr><td colspan="8" class="empty-row">暂无回测历史</td></tr>
-                    </tbody>
-                  </table>
-                </div>
-              </details>
-            </section>
-          </div><!-- /he-tab-backtest -->
-
-        </section>
-
-        <section id="page-manual-review" class="page-view hidden" data-page-name="manual-review">
-          <nav class="breadcrumb" aria-label="导航">
-            <a href="#" data-page-target="overview">总览</a>
-            <span class="breadcrumb-sep">/</span>
-            <a href="#" data-page-target="orchestration">编排详情</a>
-            <span class="breadcrumb-sep">/</span>
-            <span>人工审核</span>
-          </nav>
-          <section class="page-header page-header--main">
-            <div>
-              <p class="section-kicker">人工审核</p>
-              <h2>次级审核列表页</h2>
+            <!-- KPI 行 -->
+            <div class="metric-grid metric-grid--four" id="pt-detail-kpis">
+              <div class="metric-box"><span>当前权益</span><strong id="pt-kpi-equity">-</strong><small>-</small></div>
+              <div class="metric-box"><span>可用资金</span><strong id="pt-kpi-cash">-</strong><small>-</small></div>
+              <div class="metric-box"><span>持仓市值</span><strong id="pt-kpi-market-value">-</strong><small>-</small></div>
+              <div class="metric-box"><span>累计收益</span><strong id="pt-kpi-total-return">-</strong><small>-</small></div>
             </div>
-            <p class="section-copy">
-              由总览首页待办入口或编排详情对象入口进入；列表页承接批量审核任务，单条动作在抽屉内完成。
-            </p>
-          </section>
 
-          <section class="panel secondary-page-card">
+            <!-- 收益曲线 -->
+            <div id="pt-equity-chart" style="width:100%;height:280px;margin:16px 0"></div>
+
+            <!-- 持仓列表 -->
             <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">审核列表</p>
-                <h4>待处理任务队列</h4>
-              </div>
-              <span class="section-tag">Manual Review Queue</span>
+              <div><p class="section-kicker">持仓</p><h4>当前持仓明细</h4></div>
             </div>
-            <p id="manual-review-list-summary" class="detail-copy compact">正在加载审核任务列表…</p>
-            <div class="settings-history-table-wrap">
-              <table class="settings-history-table">
+            <div class="table-wrap">
+              <table class="events-table">
                 <thead>
-                  <tr>
-                    <th>任务 ID</th>
-                    <th>对象</th>
-                    <th>优先级</th>
-                    <th>状态</th>
-                    <th>更新时间</th>
-                    <th>操作</th>
-                  </tr>
+                  <tr><th>标的</th><th>数量</th><th>成本价</th><th>当前价</th><th>浮动盈亏</th></tr>
                 </thead>
-                <tbody id="manual-review-queue-body">
-                  <tr>
-                    <td colspan="6" class="empty-row">待接入人工审核任务数据。</td>
-                  </tr>
+                <tbody id="pt-positions-body">
+                  <tr><td colspan="5" class="empty-row">暂无持仓</td></tr>
                 </tbody>
               </table>
             </div>
-            <div class="button-row">
-              <button id="manual-review-refresh-button" type="button" class="secondary-button">刷新审核列表</button>
-              <button type="button" class="secondary-button" data-page-target="overview">返回总览首页</button>
-              <button type="button" class="secondary-button" data-page-target="orchestration">
-                返回编排详情
-              </button>
+
+            <!-- 交易记录 -->
+            <div class="detail-section-header" style="margin-top:24px">
+              <div><p class="section-kicker">交易记录</p><h4>逐笔成交</h4></div>
+            </div>
+            <div class="table-wrap">
+              <table class="events-table">
+                <thead>
+                  <tr><th>时间</th><th>标的</th><th>方向</th><th>价格</th><th>数量</th><th>收益</th><th>操作</th></tr>
+                </thead>
+                <tbody id="pt-trades-body">
+                  <tr><td colspan="7" class="empty-row">暂无交易记录</td></tr>
+                </tbody>
+              </table>
             </div>
           </section>
         </section>
 
-        <section
-          id="page-execution-monitor"
-          class="page-view hidden"
-          data-page-name="execution-monitor"
-        >
-          <nav class="breadcrumb" aria-label="导航">
-            <a href="#" data-page-target="overview">总览</a>
-            <span class="breadcrumb-sep">/</span>
-            <a href="#" data-page-target="orchestration">编排详情</a>
-            <span class="breadcrumb-sep">/</span>
-            <span>执行监控</span>
-          </nav>
-          <section class="page-header page-header--main">
+        <!-- ──────────────────────────────────────────────
+             页面 6：系统接入 (Settings)
+             ────────────────────────────────────────────── -->
+        <section id="page-settings" class="page-view hidden" data-page-name="settings">
+          <div class="page-header">
             <div>
-              <p class="section-kicker">执行监控</p>
-              <h2>次级监控页</h2>
+              <p class="section-kicker">系统接入</p>
+              <h2>配置与环境</h2>
             </div>
-            <p class="section-copy">
-              由总览首页执行摘要入口或编排详情执行状态入口进入，承接执行明细、路由状态与失败原因摘要。
-            </p>
+            <p class="section-copy">配置数据 Provider、券商 API 密钥与系统全局变量。</p>
+          </div>
+
+          <section class="panel">
+            <div class="detail-section-header">
+              <div><p class="section-kicker">系统配置</p><h4>当前运行环境</h4></div>
+            </div>
+            <div class="metric-grid metric-grid--two" id="settings-config-grid">
+              <div class="metric-box"><span>应用名称</span><strong id="cfg-app-name">-</strong><small>-</small></div>
+              <div class="metric-box"><span>应用版本</span><strong id="cfg-app-version">-</strong><small>-</small></div>
+              <div class="metric-box"><span>数据源</span><strong id="cfg-event-provider">-</strong><small>-</small></div>
+              <div class="metric-box"><span>LLM 引擎</span><strong id="cfg-llm-provider">-</strong><small>-</small></div>
+              <div class="metric-box"><span>交易桥接</span><strong id="cfg-bridge-url">-</strong><small>-</small></div>
+              <div class="metric-box"><span>调度器</span><strong id="cfg-scheduler">-</strong><small>-</small></div>
+            </div>
           </section>
 
-          <section class="panel secondary-page-card">
+          <section class="panel">
             <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">执行摘要</p>
-                <h4>订单流与路由状态</h4>
-              </div>
-              <span class="section-tag">Execution Summary</span>
+              <div><p class="section-kicker">健康检查</p><h4>系统连通性</h4></div>
+              <button type="button" class="secondary-button" id="btn-check-health">刷新状态</button>
             </div>
-            <p id="execution-monitor-summary" class="detail-copy compact">正在加载执行监控摘要…</p>
             <div class="metric-grid metric-grid--three">
-              <div class="metric-box">
-                <span>订单流摘要</span>
-                <strong id="execution-monitor-order-flow">-</strong>
-                <small id="execution-monitor-order-flow-meta">统计执行委托与成交状态</small>
-              </div>
-              <div class="metric-box">
-                <span>路由状态</span>
-                <strong id="execution-monitor-route-status">-</strong>
-                <small id="execution-monitor-route-status-meta">统计各路由执行意图分布</small>
-              </div>
-              <div class="metric-box">
-                <span>失败原因 / 控制规则</span>
-                <strong id="execution-monitor-failure-summary">-</strong>
-                <small id="execution-monitor-failure-summary-meta">统计异常委托与生效规则</small>
-              </div>
-            </div>
-
-            <div class="detail-section-header">
-              <div>
-                <p class="section-kicker">执行链列表</p>
-                <h4>单条详情抽屉入口</h4>
-              </div>
-              <span class="section-tag">Execution Records</span>
-            </div>
-            <div class="settings-history-table-wrap">
-              <table class="settings-history-table">
-                <thead>
-                  <tr>
-                    <th>更新时间</th>
-                    <th>事件 / 对象</th>
-                    <th>路由</th>
-                    <th>执行状态</th>
-                    <th>失败原因 / 规则</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="execution-monitor-records-body">
-                  <tr>
-                    <td colspan="6" class="empty-row">正在加载执行记录…</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div class="button-row">
-              <button type="button" class="secondary-button" data-page-target="overview">返回总览首页</button>
-              <button type="button" class="secondary-button" data-page-target="orchestration">
-                返回编排详情
-              </button>
+              <div class="metric-box"><span>API 状态</span><strong id="health-api-status">-</strong><small>-</small></div>
+              <div class="metric-box"><span>数据库</span><strong id="health-db-status">-</strong><small>-</small></div>
+              <div class="metric-box"><span>交易桥接</span><strong id="health-bridge-status">-</strong><small>-</small></div>
             </div>
           </section>
         </section>
+
       </main>
     </div>
 
-    <aside id="manual-review-drawer" class="drawer-shell hidden" aria-label="人工审核详情抽屉">
-      <div class="panel drawer-panel manual-review-drawer-panel">
-        <div class="detail-section-header">
+    <!-- ═══════════════════════════════════════════════════
+         决策快照抽屉 (Decision Snapshot Drawer)
+         ═══════════════════════════════════════════════════ -->
+    <div class="drawer-backdrop" id="snapshot-drawer-backdrop" style="display:none"></div>
+    <aside class="snapshot-drawer" id="snapshot-drawer" style="display:none">
+      <div class="drawer-header">
+        <div>
+          <p class="section-kicker">决策快照</p>
+          <h4 id="snapshot-drawer-title">-</h4>
+        </div>
+        <button type="button" class="drawer-close-btn" id="snapshot-drawer-close">&times;</button>
+      </div>
+      <div class="drawer-body" id="snapshot-drawer-body">
+        <!-- 结论层 -->
+        <div class="snapshot-conclusion" id="snapshot-conclusion">
+          <span class="snapshot-conclusion-icon" id="snapshot-conclusion-icon"></span>
           <div>
-            <p class="section-kicker">审核详情抽屉</p>
-            <h4 id="manual-review-drawer-title">单条审核详情</h4>
+            <strong id="snapshot-conclusion-text">-</strong>
+            <small id="snapshot-conclusion-meta">-</small>
           </div>
-          <button id="manual-review-drawer-close" type="button" class="secondary-button">关闭</button>
         </div>
-
-        <div class="orchestration-drawer-status-row">
-          <span id="manual-review-drawer-task-status" class="table-badge" data-tone="muted">待加载</span>
-          <small id="manual-review-drawer-task-id" class="detail-copy compact">任务 ID：-</small>
+        <!-- Avoid 阻断区 -->
+        <div class="snapshot-section" id="snapshot-avoid-section" style="display:none">
+          <h5 class="snapshot-section-title avoid-title">⛔ Avoid 阻断</h5>
+          <div id="snapshot-avoid-list"></div>
         </div>
-
-        <dl class="orchestration-kv-list orchestration-kv-list--drawer">
-          <div class="orchestration-kv-item">
-            <span>对象范围</span>
-            <strong id="manual-review-drawer-scope">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>编排运行</span>
-            <strong id="manual-review-drawer-run-id">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>审核门</span>
-            <strong id="manual-review-drawer-required">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>截止时间</span>
-            <strong id="manual-review-drawer-deadline">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>更新时间</span>
-            <strong id="manual-review-drawer-updated-at">-</strong>
-          </div>
-        </dl>
-
-        <div class="subpanel manual-review-drawer-block">
-          <div class="subhead">
-            <span>摘要与原因</span>
-          </div>
-          <p id="manual-review-drawer-summary" class="detail-copy compact">-</p>
-          <p id="manual-review-drawer-reason" class="detail-copy compact">-</p>
+        <!-- Hunt 评分区 -->
+        <div class="snapshot-section" id="snapshot-hunt-section">
+          <h5 class="snapshot-section-title hunt-title">🎯 Hunt 评分</h5>
+          <div id="snapshot-hunt-list"></div>
         </div>
-
-        <div class="subpanel manual-review-drawer-block">
-          <div class="subhead">
-            <span>时间线 / 动作记录</span>
-          </div>
-          <ul id="manual-review-drawer-timeline" class="timeline-list manual-review-drawer-timeline">
-            <li>
-              <div><strong>等待加载</strong><small>-</small></div>
-              <p>请在审核列表中选择任务查看详情。</p>
-            </li>
-          </ul>
-        </div>
-
-        <label class="field">
-          <span>审核备注</span>
-          <textarea
-            id="manual-review-drawer-comment"
-            rows="3"
-            placeholder="可填写审核说明（approve/reject/comment/cancel 均可附带）"
-          ></textarea>
-        </label>
-        <p id="manual-review-drawer-action-status" class="detail-copy compact">请选择审核动作。</p>
-
-        <div class="button-row">
-          <button type="button" class="primary-button" data-manual-review-action="approve">通过</button>
-          <button type="button" class="danger-button" data-manual-review-action="reject">驳回</button>
-          <button type="button" class="secondary-button" data-manual-review-action="comment">评论</button>
-          <button type="button" class="secondary-button" data-manual-review-action="cancel">取消任务</button>
-        </div>
+        <!-- 底层因子区 -->
+        <details class="snapshot-factors">
+          <summary>底层因子快照</summary>
+          <div id="snapshot-factors-body"></div>
+        </details>
       </div>
     </aside>
 
-    <aside
-      id="execution-monitor-drawer"
-      class="drawer-shell hidden execution-monitor-drawer"
-      aria-label="执行监控详情抽屉"
-    >
-      <div class="panel drawer-panel execution-monitor-drawer-panel">
-        <div class="detail-section-header">
-          <div>
-            <p class="section-kicker">执行详情抽屉</p>
-            <h4 id="execution-monitor-drawer-title">单条执行链详情</h4>
-          </div>
-          <button id="execution-monitor-drawer-close" type="button" class="secondary-button">关闭</button>
+    <!-- ═══════════════════════════════════════════════════
+         策略组创建向导对话框
+         ═══════════════════════════════════════════════════ -->
+    <div class="dialog-backdrop" id="wizard-backdrop" style="display:none"></div>
+    <div class="wizard-dialog" id="wizard-dialog" style="display:none">
+      <div class="wizard-header">
+        <h3>创建策略组</h3>
+        <button type="button" class="drawer-close-btn" id="wizard-close">&times;</button>
+      </div>
+      <!-- 进度条 -->
+      <div class="wizard-progress">
+        <div class="wizard-progress-step is-active" data-step="1"><span>1</span><small>定义身份</small></div>
+        <div class="wizard-progress-step" data-step="2"><span>2</span><small>挑选策略</small></div>
+        <div class="wizard-progress-step" data-step="3"><span>3</span><small>配置参数</small></div>
+        <div class="wizard-progress-step" data-step="4"><span>4</span><small>验证发布</small></div>
+      </div>
+      <div class="wizard-body">
+        <!-- Step 1: 定义身份 -->
+        <div class="wizard-step is-active" data-step="1">
+          <label class="field"><span>策略组名称 *</span><input type="text" id="wiz-name" placeholder="如：沪深300增强组合" required></label>
+          <label class="field"><span>描述</span><textarea id="wiz-desc" rows="2" placeholder="策略组的简要说明"></textarea></label>
         </div>
-
-        <div class="orchestration-drawer-status-row">
-          <span id="execution-monitor-drawer-status" class="table-badge" data-tone="muted">待加载</span>
-          <small id="execution-monitor-drawer-event-id" class="detail-copy compact">事件：-</small>
+        <!-- Step 2: 挑选策略 -->
+        <div class="wizard-step" data-step="2">
+          <div class="wizard-strategy-pool">
+            <div class="wizard-pool-column">
+              <h5>Hunt 获利策略</h5>
+              <div id="wiz-hunt-pool"></div>
+            </div>
+            <div class="wizard-pool-column">
+              <h5>Avoid 规避策略</h5>
+              <div id="wiz-avoid-pool"></div>
+            </div>
+          </div>
+          <div class="wizard-selected">
+            <h5>已选策略</h5>
+            <div id="wiz-selected-list"></div>
+          </div>
         </div>
-
-        <dl class="orchestration-kv-list orchestration-kv-list--drawer">
-          <div class="orchestration-kv-item">
-            <span>对象</span>
-            <strong id="execution-monitor-drawer-symbol">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>编排运行</span>
-            <strong id="execution-monitor-drawer-run-id">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>执行意图</span>
-            <strong id="execution-monitor-drawer-intent-id">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>路由</span>
-            <strong id="execution-monitor-drawer-route">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>更新时间</span>
-            <strong id="execution-monitor-drawer-updated-at">-</strong>
-          </div>
-        </dl>
-
-        <div class="subpanel execution-monitor-drawer-block">
-          <div class="subhead">
-            <span>决策 / 模拟盘快照</span>
-          </div>
-          <p id="execution-monitor-drawer-decision" class="detail-copy compact">-</p>
-          <p id="execution-monitor-drawer-simulator-order" class="detail-copy compact">-</p>
+        <!-- Step 3: 配置参数 -->
+        <div class="wizard-step" data-step="3">
+          <div id="wiz-params-list"></div>
         </div>
-
-        <div class="subpanel execution-monitor-drawer-block">
-          <div class="subhead">
-            <span>订单与成交</span>
-          </div>
-          <ul id="execution-monitor-drawer-orders" class="timeline-list execution-monitor-drawer-timeline">
-            <li>
-              <div><strong>等待加载</strong><small>-</small></div>
-              <p>请在执行链列表中选择记录查看订单详情。</p>
-            </li>
-          </ul>
-          <ul id="execution-monitor-drawer-fills" class="timeline-list execution-monitor-drawer-timeline">
-            <li>
-              <div><strong>等待加载</strong><small>-</small></div>
-              <p>请选择执行记录查看成交明细。</p>
-            </li>
-          </ul>
-        </div>
-
-        <div class="subpanel execution-monitor-drawer-block">
-          <div class="subhead">
-            <span>控制动作日志</span>
-          </div>
-          <ul id="execution-monitor-drawer-logs" class="timeline-list execution-monitor-drawer-timeline">
-            <li>
-              <div><strong>等待加载</strong><small>-</small></div>
-              <p>选择执行记录后展示控制动作日志。</p>
-            </li>
-          </ul>
+        <!-- Step 4: 验证发布 -->
+        <div class="wizard-step" data-step="4">
+          <div class="wizard-confirm" id="wiz-confirm"></div>
         </div>
       </div>
-    </aside>
+      <div class="wizard-footer">
+        <button type="button" class="secondary-button" id="wizard-prev" disabled>上一步</button>
+        <button type="button" class="primary-button" id="wizard-next">下一步</button>
+        <button type="button" class="primary-button" id="wizard-submit" style="display:none">创建并发布</button>
+      </div>
+    </div>
 
-    <aside id="settings-log-drawer" class="drawer-shell settings-log-drawer hidden" aria-label="连接日志详情抽屉">
-      <div class="panel drawer-panel settings-log-drawer-panel">
-        <div class="detail-section-header">
-          <div>
-            <p class="section-kicker">日志详情抽屉</p>
-            <h4 id="settings-log-drawer-title">连接日志详情</h4>
-          </div>
-          <button id="settings-log-drawer-close" type="button" class="secondary-button">关闭</button>
+    <!-- ═══════════════════════════════════════════════════
+         回测创建对话框
+         ═══════════════════════════════════════════════════ -->
+    <div class="dialog-backdrop" id="backtest-dialog-backdrop" style="display:none"></div>
+    <div class="dialog-shell backtest-dialog-shell" id="backtest-dialog" style="display:none">
+      <div class="dialog-panel">
+        <div class="dialog-header">
+          <h3>新建回测</h3>
+          <button type="button" class="drawer-close-btn" id="backtest-dialog-close">&times;</button>
         </div>
-
-        <div class="orchestration-drawer-status-row">
-          <span id="settings-log-drawer-status" class="table-badge" data-tone="muted">待加载</span>
-          <small id="settings-log-drawer-created-at" class="detail-copy compact">时间：-</small>
+        <div class="dialog-body">
+          <label class="field"><span>策略组 *</span><select id="bt-group-select"></select></label>
+          <label class="field"><span>起始日期 *</span><input type="date" id="bt-start-date"></label>
+          <label class="field"><span>结束日期 *</span><input type="date" id="bt-end-date"></label>
+          <label class="field"><span>初始资金</span><input type="number" id="bt-initial-cash" value="1000000" min="10000" step="10000"></label>
+          <section class="bt-universe-section">
+            <div class="bt-universe-header">
+              <h4>标的范围</h4>
+              <small>未选择时沿用当前默认范围</small>
+            </div>
+            <div class="bt-universe-mode">
+              <label><input type="radio" name="bt-universe-mode" value="none" checked> 默认</label>
+              <label><input type="radio" name="bt-universe-mode" value="all"> 全市场</label>
+              <label><input type="radio" name="bt-universe-mode" value="custom"> 自定义</label>
+            </div>
+            <div class="bt-universe-custom" id="bt-universe-custom" style="display:none">
+              <div class="bt-board-grid">
+                <label><input type="checkbox" value="sh_main" data-bt-board> 沪主板</label>
+                <label><input type="checkbox" value="sz_main" data-bt-board> 深主板</label>
+                <label><input type="checkbox" value="chinext" data-bt-board> 创业板</label>
+                <label><input type="checkbox" value="star" data-bt-board> 科创板</label>
+                <label><input type="checkbox" value="bse" data-bt-board> 北交所</label>
+              </div>
+              <div class="bt-stock-search">
+                <input type="text" id="bt-stock-search" placeholder="搜索个股代码/名称，如 600519 或 贵州茅台">
+                <div class="bt-stock-search-results" id="bt-stock-search-results"></div>
+              </div>
+              <div class="bt-selected-stocks">
+                <div class="bt-selected-title">已选个股</div>
+                <div class="bt-selected-list" id="bt-selected-stocks"></div>
+              </div>
+            </div>
+          </section>
         </div>
-
-        <dl class="orchestration-kv-list orchestration-kv-list--drawer">
-          <div class="orchestration-kv-item">
-            <span>Provider</span>
-            <strong id="settings-log-drawer-provider">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>Account ID</span>
-            <strong id="settings-log-drawer-account-id">-</strong>
-          </div>
-          <div class="orchestration-kv-item">
-            <span>动作</span>
-            <strong id="settings-log-drawer-action">-</strong>
-          </div>
-        </dl>
-
-        <div class="subpanel manual-review-drawer-block">
-          <div class="subhead">
-            <span>消息</span>
-          </div>
-          <p id="settings-log-drawer-message" class="detail-copy compact">请选择日志查看详情。</p>
+        <div class="dialog-footer">
+          <button type="button" class="secondary-button" id="bt-dialog-cancel">取消</button>
+          <button type="button" class="primary-button" id="bt-dialog-submit">开始回测</button>
         </div>
       </div>
-    </aside>
+    </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4" defer></script>
-    <script src="/static/app.js" defer></script>
-    <script src="/static/js/phase2-utils.js" defer></script>
-    <script src="/static/js/simulator-console.js" defer></script>
-    <script src="/static/js/strategy-performance.js" defer></script>
-    <script src="/static/js/backtest-module.js" defer></script>
-    <script src="/static/js/deviation-analysis.js" defer></script>
-    <script src="/static/js/strategy-optimizer.js" defer></script>
+    <!-- ═══════════════════════════════════════════════════
+         模拟交易创建对话框
+         ═══════════════════════════════════════════════════ -->
+    <div class="dialog-backdrop" id="session-dialog-backdrop" style="display:none"></div>
+    <div class="dialog-shell" id="session-dialog" style="display:none">
+      <div class="dialog-panel">
+        <div class="dialog-header">
+          <h3>新建模拟交易会话</h3>
+          <button type="button" class="drawer-close-btn" id="session-dialog-close">&times;</button>
+        </div>
+        <div class="dialog-body">
+          <label class="field"><span>策略组 *</span><select id="pt-group-select"></select></label>
+          <label class="field"><span>初始资金</span><input type="number" id="pt-initial-cash" value="1000000" min="10000" step="10000"></label>
+        </div>
+        <div class="dialog-footer">
+          <button type="button" class="secondary-button" id="pt-dialog-cancel">取消</button>
+          <button type="button" class="primary-button" id="pt-dialog-submit">创建会话</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/app.js"></script>
   </body>
 </html>

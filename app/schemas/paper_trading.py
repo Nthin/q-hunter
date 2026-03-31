@@ -15,6 +15,7 @@ class PaperTradingSessionDTO(BaseModel):
     total_return: float | None = None
     max_drawdown: float | None = None
     started_at: datetime | None = None
+    last_executed_at: datetime | None = None
     closed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime

@@ -1,4 +1,7 @@
 """模拟交易接口（T9 完整实现）。"""
+import logging
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
@@ -20,6 +23,7 @@ from app.schemas.paper_trading import (
 from app.services.paper_trading_service import PaperTradingService
 
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -41,6 +45,26 @@ def create_session(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # 创建后立即执行一次日任务；失败不影响 session 创建
+    trade_date = datetime.now(timezone.utc).date().isoformat()
+    try:
+        svc.execute_daily(session.id, trade_date)
+        db.refresh(session)
+    except Exception as exc:
+        logger.exception(
+            "paper session initial execute_daily failed: session_id=%s trade_date=%s err=%s",
+            session.id,
+            trade_date,
+            exc,
+        )
+        input_manifest = dict(session.input_manifest or {})
+        input_manifest["initial_execute_error"] = str(exc)
+        input_manifest["initial_execute_trade_date"] = trade_date
+        session.input_manifest = input_manifest
+        db.commit()
+        db.refresh(session)
+
     return PaperTradingSessionDTO.model_validate(session)
 
 

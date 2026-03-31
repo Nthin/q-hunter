@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     scheduler_timezone: str = "Asia/Shanghai"
 
     # ---------- gmtrade_bridge ----------
-    gmtrade_bridge_base_url: str = "http://localhost:8001"
+    gmtrade_bridge_base_url: str = "http://localhost:44000"
     gmtrade_bridge_bearer_token: str | None = None
     gmtrade_bridge_account_id: str = "default"
 

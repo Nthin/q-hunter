@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -9,7 +10,10 @@ from pydantic import BaseModel, Field
 class BacktestRunDTO(BaseModel):
     id: int
     group_id: int
+    initial_cash: float | None = None
     status: str
+    stage: str | None = None
+    progress_pct: float | None = None
     start_date: str | None = None
     end_date: str | None = None
     total_return: float | None = None
@@ -71,12 +75,28 @@ class BacktestDailySnapshotDTO(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class BacktestUniversePayload(BaseModel):
+    """回测标的范围选择。"""
+
+    scope: Literal["all", "custom"] = "all"
+    boards: list[str] = Field(default_factory=list)
+    stocks: list[str] = Field(default_factory=list)
+
+
 class BacktestCreatePayload(BaseModel):
     """发起回测的请求体。"""
     group_id: int
     start_date: str   # "2024-01-01"
     end_date: str     # "2024-12-31"
     initial_cash: float = 1_000_000.0
+    universe: BacktestUniversePayload | None = None
+
+
+class BacktestCreateAcceptedResponse(BaseModel):
+    run_id: int
+    status: str
+    stage: str | None = None
+    progress_pct: float | None = None
 
 
 class BacktestRunDetailDTO(BacktestRunDTO):

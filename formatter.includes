@@ -1,0 +1,9 @@
+{
+  "formatter": {
+    "includes": [
+      "app/static/**/*.html",
+      "app/static/**/*.css",
+      "app/static/**/*.js"
+    ]
+  }
+}

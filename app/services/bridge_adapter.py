@@ -36,7 +36,7 @@ def _to_gm_symbol(code: str) -> str:
 class BridgeAdapter:
     """gmtrade_bridge HTTP 适配器。
 
-    所有写接口（place_order）失败时不抛异常，返回带 submission_unknown 的 dict。
+    所有写接口（place_order）失败时不抛异常，返回带 rejected 的 dict。
     读接口失败时返回空值或空列表。
     health_check 失败时抛异常。
     """
@@ -84,7 +84,8 @@ class BridgeAdapter:
     ) -> dict[str, Any]:
         """POST /orders — 下单。
 
-        失败时返回 {"submission_status": "submission_unknown", "error": str}，不抛异常。
+        失败时返回
+        {"submission_status": "rejected", "order_status": "bridge_error", "error": str}，不抛异常。
         成功时返回 bridge 原始响应字段 + {"submission_status": "accepted"}。
         """
         gm_symbol = _to_gm_symbol(symbol)
@@ -112,7 +113,8 @@ class BridgeAdapter:
                     error_detail,
                 )
                 return {
-                    "submission_status": "submission_unknown",
+                    "submission_status": "rejected",
+                    "order_status": "bridge_error",
                     "error": f"HTTP {resp.status_code}: {error_detail}",
                 }
             data = resp.json()
@@ -121,7 +123,8 @@ class BridgeAdapter:
         except Exception as exc:
             logger.exception("bridge place_order exception: %s", exc)
             return {
-                "submission_status": "submission_unknown",
+                "submission_status": "rejected",
+                "order_status": "bridge_error",
                 "error": str(exc),
             }
 

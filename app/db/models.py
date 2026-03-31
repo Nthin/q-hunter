@@ -130,6 +130,8 @@ class BacktestRun(Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="pending", index=True
     )
+    stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     # 运行快照字段（冻结契约）
     group_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     strategy_fingerprints: Mapped[dict[str, Any]] = mapped_column(
@@ -259,6 +261,9 @@ class PaperTradingSession(Base):
     max_drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_executed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
