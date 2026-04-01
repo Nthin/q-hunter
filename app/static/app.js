@@ -1,5 +1,5 @@
 /**
- * Quan Omission Seeker v3.0 — Frontend Application
+ * Q Hunter v3.0 — Frontend Application
  * Modern Fin-SaaS SPA: Strategy Groups, Backtests, Paper Trading
  */
 
@@ -457,43 +457,22 @@ async function loadBridgeStatus() {
 	};
 
 	try {
-		let bridgeUrl = "http://localhost:44000";
-		let isConfigured = false;
-		try {
-			const cfg = state.systemConfig || (await API.get("/system/config"));
-			state.systemConfig = cfg;
-			if (cfg?.gmtrade_bridge_base_url) {
-				bridgeUrl = cfg.gmtrade_bridge_base_url;
-				isConfigured = true;
-			}
-		} catch {
-			// /api/system/config 不可用时，降级到默认地址
-		}
-
 		panel.style.display = "";
-		const startedAt = performance.now();
 
 		let data;
 		try {
-			const signal = AbortSignal.timeout(3000);
-			const res = await fetch(`${bridgeUrl.replace(/\/$/, "")}/health`, {
-				signal,
-			});
-			if (!res.ok) {
-				setOffline(
-					isConfigured
-						? `连接失败 (${res.status})`
-						: `默认地址不可达 (${res.status})`,
-				);
-				return;
-			}
-			data = await res.json();
+			data = await API.get("/bridge/health");
 		} catch {
-			setOffline(isConfigured ? "不可达" : "未配置/默认地址不可达");
+			setOffline("后端代理不可用");
 			return;
 		}
 
-		const latency = Math.max(1, Math.round(performance.now() - startedAt));
+		if (data.status === "error") {
+			setOffline(`不可达: ${data.error || "未知错误"}`);
+			return;
+		}
+
+		const latency = data.latency_ms || 0;
 		panel.classList.remove("is-offline");
 		panel.classList.add("is-online");
 		badge.classList.remove("offline");
@@ -506,7 +485,8 @@ async function loadBridgeStatus() {
 			"bridge-source",
 			data.source ||
 				data.provider ||
-				(isConfigured ? "gmtrade_bridge" : "gmtrade_bridge(default)"),
+				data.bridge_url ||
+				"gmtrade_bridge",
 		);
 		setField(
 			"bridge-sync",
@@ -637,6 +617,16 @@ function updateBacktestStatusPanel(detail, snapshotsCount) {
 	const chart = document.getElementById("bt-equity-chart");
 	const tradesBody = document.getElementById("bt-trades-body");
 
+	const stageLabels = {
+		pending: "排队中",
+		loading_calendar: "加载交易日历",
+		loading_market_data: "加载行情数据",
+		evaluating: "策略评估",
+		summarizing: "汇总指标",
+		completed: "已完成",
+		failed: "失败",
+	};
+
 	const status = detail.status;
 	if (status === "running") {
 		runningPanel.style.display = "";
@@ -669,16 +659,10 @@ function updateBacktestStatusPanel(detail, snapshotsCount) {
 		const elapsedSec = Number.isFinite(startedAtMs)
 			? Math.max(0, (new Date().getTime() - startedAtMs) / 1000)
 			: 0;
-		const totalDays = estimateTotalDays(
-			detail.start_date,
-			detail.end_date,
-			snapshotsCount,
-		);
-		const processed = Math.max(0, snapshotsCount || 0);
-		const progress = Math.min(
-			100,
-			totalDays > 0 ? (processed / totalDays) * 100 : 0,
-		);
+
+		// 使用后端返回的 progress_pct 和 stage 展示进度
+		const progress = Math.min(100, Math.max(0, detail.progress_pct || 0));
+		const stageName = stageLabels[detail.stage] || detail.stage || "准备中";
 		const etaSec =
 			progress > 0
 				? Math.max(0, elapsedSec / (progress / 100) - elapsedSec)
@@ -688,9 +672,9 @@ function updateBacktestStatusPanel(detail, snapshotsCount) {
 			`已运行 ${fmtDuration(elapsedSec)}`;
 		document.getElementById("bt-progress-fill").style.width =
 			`${progress.toFixed(1)}%`;
-		document.getElementById("bt-progress-bars").textContent = String(processed);
-		document.getElementById("bt-progress-total").textContent =
-			String(totalDays);
+		document.getElementById("bt-progress-stage").textContent = stageName;
+		document.getElementById("bt-progress-pct").textContent =
+			progress.toFixed(1);
 		document.getElementById("bt-progress-eta").textContent =
 			etaSec == null ? "计算中…" : fmtDuration(etaSec);
 		return;

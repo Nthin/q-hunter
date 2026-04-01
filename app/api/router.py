@@ -1,4 +1,7 @@
 """新系统 API 路由聚合（T2 阶段）。"""
+import logging
+import time
+
 from fastapi import APIRouter
 
 from app.api.strategies import router as strategies_router
@@ -6,6 +9,9 @@ from app.api.strategy_groups import router as strategy_groups_router
 from app.api.backtest import router as backtest_router
 from app.api.paper_trading import router as paper_trading_router
 from app.core.config import settings
+from app.services.bridge_adapter import BridgeAdapter
+
+logger = logging.getLogger(__name__)
 
 api_router = APIRouter(prefix="/api")
 
@@ -31,3 +37,32 @@ def get_system_config() -> dict:
         "scheduler_enabled": settings.scheduler_enabled,
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
     }
+
+
+@api_router.get("/bridge/health")
+def bridge_health_proxy() -> dict:
+    """后端代理：检查 gmtrade_bridge 健康状态，避免前端跨域直连。"""
+    adapter = BridgeAdapter(
+        base_url=settings.gmtrade_bridge_base_url,
+        bearer_token=settings.gmtrade_bridge_bearer_token,
+        account_id=settings.gmtrade_bridge_account_id,
+    )
+    start = time.monotonic()
+    try:
+        data = adapter.health_check()
+        latency_ms = max(1, round((time.monotonic() - start) * 1000))
+        return {
+            "status": "ok",
+            "latency_ms": latency_ms,
+            "bridge_url": settings.gmtrade_bridge_base_url,
+            **data,
+        }
+    except Exception as exc:
+        latency_ms = max(1, round((time.monotonic() - start) * 1000))
+        logger.warning("bridge health proxy failed: %s", exc)
+        return {
+            "status": "error",
+            "latency_ms": latency_ms,
+            "bridge_url": settings.gmtrade_bridge_base_url,
+            "error": str(exc),
+        }

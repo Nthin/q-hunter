@@ -22,7 +22,7 @@ async def lifespan(_app: FastAPI):
         shutdown_backtest_runtime()
 
 
-app = FastAPI(title="Quan Omission Seeker", lifespan=lifespan)
+app = FastAPI(title="Q Hunter", lifespan=lifespan)
 app.include_router(api_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

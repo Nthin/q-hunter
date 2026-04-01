@@ -1,4 +1,4 @@
-# Quan Omission Seeker
+# Q Hunter
 
 基于 **FastAPI + SQLAlchemy + Pydantic** 的 A 股量化策略研究工作台。当前系统聚焦于：
 

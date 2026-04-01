@@ -42,8 +42,8 @@ _SLIPPAGE_BPS = 0.0005       # 滑点 5bps
 _MIN_COMMISSION = 5.0        # 最低佣金 5 元
 _LOT_SIZE = 100              # A股最小买入单位 100 股
 _CANDIDATE_CHUNK_SIZE = 50
-_PROGRESS_MIN_STEP = 10.0
-_PROGRESS_MIN_INTERVAL_SECONDS = 2.5
+_PROGRESS_MIN_STEP = 2.0
+_PROGRESS_MIN_INTERVAL_SECONDS = 1.0
 
 logger = logging.getLogger("backtest.service")
 
@@ -114,22 +114,14 @@ class _RunProgressReporter:
             self._last_stage = stage
             self._last_progress = clamped_progress
             self._last_persisted_at = now
-        except OperationalError as exc:
+        except OperationalError:
             db.rollback()
-            if "database is locked" in str(exc).lower():
-                logger.warning(
-                    "回测进度写入跳过 | run_id=%s stage=%s progress=%.2f | reason=database_locked",
-                    self.run_id,
-                    stage,
-                    clamped_progress,
-                )
-            else:
-                logger.exception(
-                    "回测进度写入失败，已降级忽略 | run_id=%s stage=%s progress=%.2f",
-                    self.run_id,
-                    stage,
-                    clamped_progress,
-                )
+            logger.exception(
+                "回测进度写入失败，已降级忽略 | run_id=%s stage=%s progress=%.2f",
+                self.run_id,
+                stage,
+                clamped_progress,
+            )
         except Exception:
             db.rollback()
             logger.exception(

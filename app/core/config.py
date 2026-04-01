@@ -44,7 +44,7 @@ def _mask_database_url(database_url: str) -> str:
 
 class Settings(BaseSettings):
     # ---------- 基础 ----------
-    app_name: str = "Quan Omission Seeker"
+    app_name: str = "Q Hunter"
     app_version: str = "2.0.0"
 
     # ---------- 数据库 ----------
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     scheduler_timezone: str = "Asia/Shanghai"
 
     # ---------- gmtrade_bridge ----------
-    gmtrade_bridge_base_url: str = "http://localhost:44000"
+    gmtrade_bridge_base_url: str = "http://47.103.113.160:44000"
     gmtrade_bridge_bearer_token: str | None = None
     gmtrade_bridge_account_id: str = "default"
 
