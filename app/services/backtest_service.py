@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import time
 from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.db.engine import SessionLocal
 from app.db.models import (
     BacktestDailySnapshot,
     BacktestRun,
@@ -37,6 +41,11 @@ _STAMP_TAX_RATE = 0.001      # 印花税 千1，仅卖出
 _SLIPPAGE_BPS = 0.0005       # 滑点 5bps
 _MIN_COMMISSION = 5.0        # 最低佣金 5 元
 _LOT_SIZE = 100              # A股最小买入单位 100 股
+_CANDIDATE_CHUNK_SIZE = 50
+_PROGRESS_MIN_STEP = 10.0
+_PROGRESS_MIN_INTERVAL_SECONDS = 2.5
+
+logger = logging.getLogger("backtest.service")
 
 # 在当前回测 FactorContext 下（minute_bars/northbound/dragon_tiger/events/event_scores 缺失）
 # 可确认无效的策略，直接跳过评估以减少无效计算。
@@ -58,6 +67,79 @@ _UNIVERSE_BOARD_KEYS: set[str] = {
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+class _RunProgressReporter:
+    """独立 session 的进度写入器，避免频繁 commit 主执行 session。"""
+
+    def __init__(
+        self,
+        run_id: int,
+        min_step: float = _PROGRESS_MIN_STEP,
+        min_interval_seconds: float = _PROGRESS_MIN_INTERVAL_SECONDS,
+    ) -> None:
+        self.run_id = run_id
+        self.min_step = min_step
+        self.min_interval_seconds = min_interval_seconds
+        self._last_stage: str | None = None
+        self._last_progress: float | None = None
+        self._last_persisted_at = 0.0
+
+    def update(self, stage: str, progress_pct: float, *, force: bool = False) -> None:
+        clamped_progress = max(0.0, min(100.0, float(progress_pct)))
+        now = time.monotonic()
+        should_persist = force
+        if not should_persist:
+            should_persist = self._last_stage != stage
+        if not should_persist and self._last_progress is None:
+            should_persist = True
+        if not should_persist and self._last_progress is not None:
+            should_persist = abs(clamped_progress - self._last_progress) >= self.min_step
+        if not should_persist:
+            should_persist = (now - self._last_persisted_at) >= self.min_interval_seconds
+        if not should_persist and clamped_progress >= 100.0:
+            should_persist = True
+
+        if not should_persist:
+            return
+
+        db = SessionLocal()
+        try:
+            run = db.get(BacktestRun, self.run_id)
+            if run is None or run.status in ("completed", "failed"):
+                return
+            run.stage = stage
+            run.progress_pct = clamped_progress
+            db.commit()
+            self._last_stage = stage
+            self._last_progress = clamped_progress
+            self._last_persisted_at = now
+        except OperationalError as exc:
+            db.rollback()
+            if "database is locked" in str(exc).lower():
+                logger.warning(
+                    "回测进度写入跳过 | run_id=%s stage=%s progress=%.2f | reason=database_locked",
+                    self.run_id,
+                    stage,
+                    clamped_progress,
+                )
+            else:
+                logger.exception(
+                    "回测进度写入失败，已降级忽略 | run_id=%s stage=%s progress=%.2f",
+                    self.run_id,
+                    stage,
+                    clamped_progress,
+                )
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "回测进度写入失败，已降级忽略 | run_id=%s stage=%s progress=%.2f",
+                self.run_id,
+                stage,
+                clamped_progress,
+            )
+        finally:
+            db.close()
 
 
 class BacktestEngine:
@@ -146,6 +228,8 @@ class BacktestEngine:
             )
             .all()
         )
+        if not members:
+            raise ValueError(f"策略组 {group_id} 没有已启用的成员")
 
         snapshots = self._build_run_snapshots(
             group,
@@ -158,7 +242,7 @@ class BacktestEngine:
         run = BacktestRun(
             group_id=group_id,
             status="pending",
-            stage="init",
+            stage="queued",
             progress_pct=0.0,
             start_date=start_date,
             end_date=end_date,
@@ -199,6 +283,8 @@ class BacktestEngine:
             )
             .all()
         )
+        if not members:
+            raise ValueError(f"策略组 {group_id} 没有已启用的成员")
 
         # 2. 获取或创建 BacktestRun，并更新为 running
         if run_id is not None:
@@ -206,7 +292,7 @@ class BacktestEngine:
             if run is None:
                 raise ValueError(f"回测记录 {run_id} 不存在")
             run.status = "running"
-            run.stage = "init"
+            run.stage = "initializing"
             run.progress_pct = 0.0
             run.error_message = None
             run.started_at = _utc_now()
@@ -225,7 +311,7 @@ class BacktestEngine:
             run = BacktestRun(
                 group_id=group_id,
                 status="running",
-                stage="init",
+                stage="initializing",
                 progress_pct=0.0,
                 start_date=start_date,
                 end_date=end_date,
@@ -240,9 +326,17 @@ class BacktestEngine:
             self.db.commit()
             self.db.refresh(run)
 
+        progress_reporter = _RunProgressReporter(run.id)
+
         try:
             # 3. 获取交易日历
-            self._update_progress(run, stage="loading", progress_pct=5.0)
+            self._update_progress(
+                run,
+                stage="loading_calendar",
+                progress_pct=5.0,
+                reporter=progress_reporter,
+                force=True,
+            )
             cal_result = self.provider.get_trade_calendar(start_date, end_date)
             if not cal_result.ok:
                 raise RuntimeError(
@@ -277,6 +371,10 @@ class BacktestEngine:
                 for code, instance in strategies.items()
                 if code not in _BACKTEST_HARD_SKIP_STRATEGY_CODES
             }
+            if not evaluable_strategies:
+                raise RuntimeError(
+                    f"策略组 {group_id} 当前没有可执行的正式回测策略"
+                )
 
             # 5. 遍历每个交易日
             prev_portfolio_value = initial_cash
@@ -297,11 +395,23 @@ class BacktestEngine:
                     )
                 ) from exc
             try:
+                self._update_progress(
+                    run,
+                    stage="loading_market_data",
+                    progress_pct=10.0,
+                    reporter=progress_reporter,
+                )
                 preloaded_daily_bars = self._prefetch_daily_bars(
                     symbols=coarse_candidates,
                     start_date=start_date,
                     end_date=end_date,
                     lookback_days=60,
+                    progress_callback=lambda processed, total: self._update_progress(
+                        run,
+                        stage="loading_market_data",
+                        progress_pct=10.0 + (15.0 * processed / max(total, 1)),
+                        reporter=progress_reporter,
+                    ),
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -316,11 +426,13 @@ class BacktestEngine:
                 ) from exc
 
             total_days = max(len(trade_dates), 1)
+            total_chunks = max(
+                1,
+                (len(coarse_candidates) + _CANDIDATE_CHUNK_SIZE - 1) // _CANDIDATE_CHUNK_SIZE,
+            )
             for idx, trade_date in enumerate(trade_dates, start=1):
-                day_progress = 20.0 + (75.0 * idx / total_days)
-                self._update_progress(run, stage="evaluating", progress_pct=day_progress)
                 try:
-                    cash, positions, day_trades, close_price_map = self._process_trading_day(
+                    cash, positions, _day_trades, close_price_map = self._process_trading_day(
                         trade_date=trade_date,
                         run=run,
                         group=group,
@@ -331,6 +443,17 @@ class BacktestEngine:
                         positions=positions,
                         strategies=evaluable_strategies,
                         prev_portfolio_value=prev_portfolio_value,
+                        progress_callback=lambda chunk_done, chunk_total, day_index=idx: self._update_progress(
+                            run,
+                            stage="evaluating",
+                            progress_pct=25.0
+                            + (
+                                70.0
+                                * ((((day_index - 1) * total_chunks) + chunk_done)
+                                / max(total_days * total_chunks, 1))
+                            ),
+                            reporter=progress_reporter,
+                        ),
                     )
                 except Exception as exc:
                     raise RuntimeError(
@@ -381,7 +504,13 @@ class BacktestEngine:
                 prev_portfolio_value = portfolio_value
 
             # 6. 计算汇总指标
-            self._update_progress(run, stage="evaluating", progress_pct=98.0)
+            self._update_progress(
+                run,
+                stage="summarizing",
+                progress_pct=98.0,
+                reporter=progress_reporter,
+                force=True,
+            )
             summary = self._calculate_summary(run.id, initial_cash)
 
             # 7. 更新 BacktestRun
@@ -397,28 +526,43 @@ class BacktestEngine:
             run.trade_count = summary.get("trade_count")
             self.db.commit()
             self.db.refresh(run)
+            progress_reporter.update("completed", 100.0, force=True)
 
         except Exception as exc:
             # 回测失败：更新状态
             failed_stage = run.stage
-            run.status = "failed"
-            run.stage = "failed"
-            run.error_message = (
+            self.db.rollback()
+            persisted_run = self.db.get(BacktestRun, run.id)
+            target_run = persisted_run or run
+            target_run.status = "failed"
+            target_run.stage = "failed"
+            target_run.error_message = (
                 "回测运行失败 | "
                 f"run_id={run.id} | group_id={group_id} | failed_stage={failed_stage} | "
                 f"start_date={start_date} | end_date={end_date} | "
                 f"error={type(exc).__name__}: {exc}"
             )
-            run.finished_at = _utc_now()
+            target_run.finished_at = _utc_now()
             self.db.commit()
-            self.db.refresh(run)
+            self.db.refresh(target_run)
             raise
 
         return run
 
-    def _update_progress(self, run: BacktestRun, stage: str, progress_pct: float) -> None:
+    def _update_progress(
+        self,
+        run: BacktestRun,
+        stage: str,
+        progress_pct: float,
+        reporter: _RunProgressReporter | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
         run.stage = stage
         run.progress_pct = max(0.0, min(100.0, float(progress_pct)))
+        if reporter is not None:
+            reporter.update(stage, float(run.progress_pct or 0.0), force=force)
+            return
         self.db.commit()
 
     def _prefetch_daily_bars(
@@ -427,17 +571,23 @@ class BacktestEngine:
         start_date: str,
         end_date: str,
         lookback_days: int = 60,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
         """按 symbol 一次性预拉取全区间日线，减少重复 provider 调用。"""
         if not symbols:
+            if progress_callback is not None:
+                progress_callback(1, 1)
             return {}
         start_dt = date_type.fromisoformat(start_date)
         preload_start = (start_dt - timedelta(days=lookback_days)).isoformat()
 
         bars_cache: dict[str, Any] = {}
-        for symbol in symbols:
+        total = len(symbols)
+        for idx, symbol in enumerate(symbols, start=1):
             result = self.provider.get_daily_bars(symbol, preload_start, end_date)
             if not result.available or result.data is None or result.data.empty:
+                if progress_callback is not None:
+                    progress_callback(idx, total)
                 continue
             daily_bars = result.data
             if "date" in daily_bars.columns:
@@ -445,7 +595,14 @@ class BacktestEngine:
                 normalized["__bt_date_key"] = normalized["date"].astype(str).str.slice(0, 10)
                 daily_bars = normalized.sort_values("__bt_date_key").reset_index(drop=True)
             bars_cache[symbol] = daily_bars
+            if progress_callback is not None:
+                progress_callback(idx, total)
         return bars_cache
+
+    @staticmethod
+    def _iter_symbol_chunks(symbols: list[str], chunk_size: int = _CANDIDATE_CHUNK_SIZE):
+        for idx in range(0, len(symbols), chunk_size):
+            yield symbols[idx: idx + chunk_size]
 
     # ------------------------------------------------------------------
     # 快照构建
@@ -697,6 +854,7 @@ class BacktestEngine:
         positions: dict[str, dict[str, Any]],
         strategies: dict[str, Any],
         prev_portfolio_value: float,
+        progress_callback: Callable[[int, int], None] | None = None,
     ) -> tuple[float, dict[str, Any], list[BacktestTrade], dict[str, float]]:
         """处理单个交易日。返回 (new_cash, new_positions, trades, close_price_map)。"""
         all_trades: list[BacktestTrade] = []
@@ -707,133 +865,35 @@ class BacktestEngine:
         weights = {m.strategy_code: m.weight for m in members}
 
         # 1. 使用预先获取的粗筛候选池
-        candidates = coarse_candidates
+        candidate_chunks = list(self._iter_symbol_chunks(coarse_candidates)) or [[]]
 
         # 2. 对每只候选股票评估
-
-        # 收集聚合信号
         open_signals: list[tuple[str, float, str]] = []
-        # (symbol, hunt_score, trigger_code)
-
         exit_signals: set[str] = set()   # 需要卖出的持仓 symbol
-        decision_snaps: list[DecisionSnapshot] = []
-
-        for symbol in candidates:
-            # 从预加载缓存切片到当前交易日
-            daily_bars = self._slice_daily_bars_until(
-                preloaded_daily_bars.get(symbol),
-                trade_date,
-            )
-            if daily_bars.empty:
-                continue
-            if "close" in daily_bars.columns:
-                try:
-                    close_price_map[symbol] = float(daily_bars["close"].iloc[-1])
-                except (IndexError, ValueError, TypeError):
-                    pass
-
-            # 构建 FactorContext（Phase 1 不使用分钟线）
-            factor_ctx = FactorContext(
-                symbol=symbol,
+        total_chunks = len(candidate_chunks)
+        for chunk_idx, candidate_chunk in enumerate(candidate_chunks, start=1):
+            (
+                batch_open_signals,
+                batch_exit_signals,
+                batch_close_price_map,
+                batch_decision_snaps,
+            ) = self._evaluate_candidate_batch(
                 trade_date=trade_date,
-                daily_bars=daily_bars,
-                minute_bars=None,
-                northbound=None,
-                dragon_tiger=None,
-                events=[],
-                event_scores={},
-                extra={},
+                run=run,
+                group=group,
+                positions=positions,
+                weights=weights,
+                strategies=strategies,
+                candidates=candidate_chunk,
+                preloaded_daily_bars=preloaded_daily_bars,
             )
-
-            # 按策略类别分组评估
-            factor_cache = FactorCache()
-            hunt_results = []
-            avoid_results = []
-
-            for code, strategy_instance in strategies.items():
-                meta = self.registry.get_meta(code)
-                if meta is None:
-                    continue
-
-                ctx = StrategyContext(
-                    factor_ctx=factor_ctx,
-                    factor_cache=factor_cache,
-                    params=meta.default_params,
-                )
-                try:
-                    result = strategy_instance.evaluate(ctx, symbol)
-                except Exception:
-                    # 单个策略评估失败不影响其他策略
-                    continue
-
-                if meta.category == StrategyCategory.HUNT:
-                    hunt_results.append(result)
-                else:
-                    avoid_results.append(result)
-
-            # 信号聚合
-            aggregated = aggregate_signals(
-                symbol=symbol,
-                trade_date=trade_date,
-                hunt_results=hunt_results,
-                avoid_results=avoid_results,
-                weights={code: weights.get(code, 1.0) for code in weights},
-                threshold=group.signal_threshold,
-                avoid_policy=group.avoid_policy,
-            )
-
-            # 保存 DecisionSnapshot
-            decision_time = datetime.fromisoformat(f"{trade_date}T15:00:00+00:00")
-            snap = DecisionSnapshot(
-                context_type="backtest",
-                context_id=run.id,
-                symbol=symbol,
-                decision_time=decision_time,
-                hunt_signals=[
-                    {
-                        "strategy_code": r.strategy_code,
-                        "status": r.status.value,
-                        "score": r.score,
-                        "reason": r.reason,
-                    }
-                    for r in hunt_results
-                ],
-                avoid_hits=[
-                    {
-                        "strategy_code": r.strategy_code,
-                        "status": r.status.value,
-                        "score": r.score,
-                        "reason": r.reason,
-                    }
-                    for r in aggregated.avoid_hits
-                ],
-                final_action=aggregated.verdict.value,
-                final_score=aggregated.hunt_score,
-                reason_summary=aggregated.reason_summary,
-                extra=aggregated.detail,
-            )
-            decision_snaps.append(snap)
-
-            # 收集开仓信号
-            if aggregated.verdict == ActionVerdict.OPEN:
-                trigger_code = (
-                    aggregated.hunt_signals[0].strategy_code
-                    if aggregated.hunt_signals
-                    else ""
-                )
-                open_signals.append(
-                    (symbol, aggregated.hunt_score or 0.0, trigger_code)
-                )
-
-            # 收集平仓信号（针对持仓中的股票）
-            if symbol in positions and aggregated.verdict in (
-                ActionVerdict.EXIT,
-                ActionVerdict.REDUCE,
-            ):
-                exit_signals.add(symbol)
-
-        if decision_snaps:
-            self.db.add_all(decision_snaps)
+            open_signals.extend(batch_open_signals)
+            exit_signals.update(batch_exit_signals)
+            close_price_map.update(batch_close_price_map)
+            if batch_decision_snaps:
+                self.db.add_all(batch_decision_snaps)
+            if progress_callback is not None:
+                progress_callback(chunk_idx, total_chunks)
 
         # 3. 执行卖出（先卖再买，T+1 约束）
         for symbol in list(exit_signals):
@@ -914,6 +974,133 @@ class BacktestEngine:
             self.db.add_all(all_trades)
 
         return cash, positions, all_trades, close_price_map
+
+    def _evaluate_candidate_batch(
+        self,
+        trade_date: str,
+        run: BacktestRun,
+        group: StrategyGroup,
+        positions: dict[str, dict[str, Any]],
+        weights: dict[str, float],
+        strategies: dict[str, Any],
+        candidates: list[str],
+        preloaded_daily_bars: dict[str, Any],
+    ) -> tuple[
+        list[tuple[str, float, str]],
+        set[str],
+        dict[str, float],
+        list[DecisionSnapshot],
+    ]:
+        open_signals: list[tuple[str, float, str]] = []
+        exit_signals: set[str] = set()
+        close_price_map: dict[str, float] = {}
+        decision_snaps: list[DecisionSnapshot] = []
+
+        for symbol in candidates:
+            daily_bars = self._slice_daily_bars_until(
+                preloaded_daily_bars.get(symbol),
+                trade_date,
+            )
+            if daily_bars.empty:
+                continue
+            if "close" in daily_bars.columns:
+                try:
+                    close_price_map[symbol] = float(daily_bars["close"].iloc[-1])
+                except (IndexError, ValueError, TypeError):
+                    pass
+
+            factor_ctx = FactorContext(
+                symbol=symbol,
+                trade_date=trade_date,
+                daily_bars=daily_bars,
+                minute_bars=None,
+                northbound=None,
+                dragon_tiger=None,
+                events=[],
+                event_scores={},
+                extra={},
+            )
+
+            factor_cache = FactorCache()
+            hunt_results = []
+            avoid_results = []
+
+            for code, strategy_instance in strategies.items():
+                meta = self.registry.get_meta(code)
+                if meta is None:
+                    continue
+
+                ctx = StrategyContext(
+                    factor_ctx=factor_ctx,
+                    factor_cache=factor_cache,
+                    params=meta.default_params,
+                )
+                try:
+                    result = strategy_instance.evaluate(ctx, symbol)
+                except Exception:
+                    continue
+
+                if meta.category == StrategyCategory.HUNT:
+                    hunt_results.append(result)
+                else:
+                    avoid_results.append(result)
+
+            aggregated = aggregate_signals(
+                symbol=symbol,
+                trade_date=trade_date,
+                hunt_results=hunt_results,
+                avoid_results=avoid_results,
+                weights={code: weights.get(code, 1.0) for code in weights},
+                threshold=group.signal_threshold,
+                avoid_policy=group.avoid_policy,
+            )
+
+            decision_snaps.append(
+                DecisionSnapshot(
+                    context_type="backtest",
+                    context_id=run.id,
+                    symbol=symbol,
+                    decision_time=datetime.fromisoformat(f"{trade_date}T15:00:00+00:00"),
+                    hunt_signals=[
+                        {
+                            "strategy_code": r.strategy_code,
+                            "status": r.status.value,
+                            "score": r.score,
+                            "reason": r.reason,
+                        }
+                        for r in hunt_results
+                    ],
+                    avoid_hits=[
+                        {
+                            "strategy_code": r.strategy_code,
+                            "status": r.status.value,
+                            "score": r.score,
+                            "reason": r.reason,
+                        }
+                        for r in aggregated.avoid_hits
+                    ],
+                    final_action=aggregated.verdict.value,
+                    final_score=aggregated.hunt_score,
+                    reason_summary=aggregated.reason_summary,
+                    extra=aggregated.detail,
+                )
+            )
+
+            if aggregated.verdict == ActionVerdict.OPEN:
+                trigger_code = (
+                    aggregated.hunt_signals[0].strategy_code
+                    if aggregated.hunt_signals
+                    else ""
+                )
+                open_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
+
+            if symbol in positions and aggregated.verdict in (
+                ActionVerdict.EXIT,
+                ActionVerdict.REDUCE,
+            ):
+                exit_signals.add(symbol)
+
+        return open_signals, exit_signals, close_price_map, decision_snaps
 
     # ------------------------------------------------------------------
     # 买入执行

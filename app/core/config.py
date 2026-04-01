@@ -1,10 +1,45 @@
 from pathlib import Path
+from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SQLITE_PATH = PROJECT_ROOT / "data" / "mvp.sqlite3"
+
+
+def _build_default_postgres_url(
+    host: str,
+    port: int,
+    name: str,
+    user: str,
+    password: str,
+) -> str:
+    quoted_user = quote_plus(user)
+    quoted_password = quote_plus(password)
+    return (
+        f"postgresql+psycopg://{quoted_user}:{quoted_password}"
+        f"@{host}:{port}/{name}"
+    )
+
+
+def _mask_database_url(database_url: str) -> str:
+    parts = urlsplit(database_url)
+    if not parts.scheme or not parts.netloc:
+        return database_url
+
+    masked_auth = ""
+    if parts.username:
+        masked_auth = parts.username
+        if parts.password is not None:
+            masked_auth += ":******"
+        masked_auth += "@"
+
+    hostname = parts.hostname or ""
+    port = f":{parts.port}" if parts.port else ""
+    masked_netloc = f"{masked_auth}{hostname}{port}"
+    return urlunsplit(
+        (parts.scheme, masked_netloc, parts.path, parts.query, parts.fragment)
+    )
 
 
 class Settings(BaseSettings):
@@ -13,7 +48,18 @@ class Settings(BaseSettings):
     app_version: str = "2.0.0"
 
     # ---------- 数据库 ----------
-    database_url: str = f"sqlite+pysqlite:///{DEFAULT_SQLITE_PATH}"
+    database_url: str | None = None
+    database_host: str = "127.0.0.1"
+    database_port: int = 5432
+    database_name: str = "quan_omission_seeker"
+    database_user: str = "postgres"
+    database_password: str = "postgres"
+    database_echo: bool = False
+    database_pool_size: int = 10
+    database_max_overflow: int = 20
+    database_pool_timeout: int = 30
+    database_pool_recycle: int = 1800
+    database_connect_timeout: int = 30
 
     # ---------- AkShare ----------
     akshare_cache_to_local: bool = True
@@ -36,8 +82,41 @@ class Settings(BaseSettings):
     gmtrade_bridge_bearer_token: str | None = None
     gmtrade_bridge_account_id: str = "default"
 
+    @property
+    def resolved_database_url(self) -> str:
+        if self.database_url:
+            return self.database_url
+        return _build_default_postgres_url(
+            host=self.database_host,
+            port=self.database_port,
+            name=self.database_name,
+            user=self.database_user,
+            password=self.database_password,
+        )
+
+    @property
+    def database_backend(self) -> str:
+        return urlsplit(self.resolved_database_url).scheme.split("+", 1)[0]
+
+    @property
+    def masked_database_url(self) -> str:
+        return _mask_database_url(self.resolved_database_url)
+
+    @property
+    def database_host_display(self) -> str | None:
+        return urlsplit(self.resolved_database_url).hostname
+
+    @property
+    def database_port_display(self) -> int | None:
+        return urlsplit(self.resolved_database_url).port
+
+    @property
+    def database_name_display(self) -> str | None:
+        database_name = urlsplit(self.resolved_database_url).path.lstrip("/")
+        return database_name or None
+
     model_config = SettingsConfigDict(
-        env_file=PROJECT_ROOT / ".env",
+        env_file=(PROJECT_ROOT / "config" / "postgresql.env", PROJECT_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )

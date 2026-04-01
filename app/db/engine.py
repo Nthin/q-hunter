@@ -1,32 +1,28 @@
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
-from app.core.config import PROJECT_ROOT, settings
+from app.core.config import settings
 
 
 def _build_engine():
-    database_url = settings.database_url
-    if database_url.startswith("sqlite"):
-        (PROJECT_ROOT / "data").mkdir(parents=True, exist_ok=True)
-        return create_engine(
-            database_url,
-            connect_args={"check_same_thread": False},
-        )
-    return create_engine(database_url)
+    database_url = settings.resolved_database_url
+    engine_kwargs = {
+        "echo": settings.database_echo,
+        "pool_pre_ping": True,
+        "pool_size": settings.database_pool_size,
+        "max_overflow": settings.database_max_overflow,
+        "pool_timeout": settings.database_pool_timeout,
+        "pool_recycle": settings.database_pool_recycle,
+        "connect_args": {
+            "connect_timeout": settings.database_connect_timeout,
+        },
+    }
+    return create_engine(database_url, **engine_kwargs)
 
 
 engine = _build_engine()
-
-
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
-    if engine.url.get_backend_name() != "sqlite":
-        return
-    cursor = dbapi_connection.cursor()
-    cursor.execute("PRAGMA foreign_keys=ON")
-    cursor.close()
 
 
 class Base(DeclarativeBase):

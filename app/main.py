@@ -7,6 +7,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
 from app.db.engine import init_db
+from app.services.backtest_runtime import shutdown_backtest_runtime, start_backtest_runtime
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -14,7 +15,11 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
-    yield
+    start_backtest_runtime()
+    try:
+        yield
+    finally:
+        shutdown_backtest_runtime()
 
 
 app = FastAPI(title="Quan Omission Seeker", lifespan=lifespan)

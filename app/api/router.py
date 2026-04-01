@@ -20,7 +20,11 @@ def get_system_config() -> dict:
     return {
         "app_name": settings.app_name,
         "app_version": settings.app_version,
-        "database_url": settings.database_url,
+        "database_backend": settings.database_backend,
+        "database_url": settings.masked_database_url,
+        "database_host": settings.database_host_display,
+        "database_port": settings.database_port_display,
+        "database_name": settings.database_name_display,
         "akshare_cache_to_local": settings.akshare_cache_to_local,
         "event_provider_type": settings.event_provider_type,
         "llm_provider_type": settings.llm_provider_type,
