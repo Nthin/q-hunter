@@ -1,110 +1,91 @@
 # Quan Omission Seeker
 
-当前仓库是一个基于 **FastAPI + SQLAlchemy + Pydantic** 的 A 股量化事件研究工作台。现阶段实现聚焦于：
+基于 **FastAPI + SQLAlchemy + Pydantic** 的 A 股量化策略研究工作台。当前系统聚焦于：
 
-- 从 CSV tick 数据中识别疑似程序化交易事件
-- 基于事件生成风险评分、策略提示和策略模板
-- 对事件执行纸面交易回放与资金池快照汇总
-- 将当前事件提交到外部模拟盘链路
-- 通过内置静态页面统一查看事件、策略、回放与模拟盘状态
+- 内置策略库：17 个预定义策略（hunt 猎机 + avoid 规避），支持只读查询
+- 策略组管理：将多个策略组合为策略组，支持完整 CRUD 与成员管理
+- 历史回测：基于策略组发起异步回测，生成交易明细与日净值快照
+- 模拟交易：创建模拟交易会话，支持每日执行、持仓同步与对账
+- 通过 gmtrade_bridge 对接外部仿真交易执行环境
+- 内置静态工作台页面，统一查看策略、回测、模拟交易状态
 
-项目不是一个通用量化平台，也不是完整的生产级交易系统；当前更接近 **围绕事件识别 -> 策略匹配 -> 模拟执行 -> 结果回看** 的 MVP 工作台。
+项目的核心故事线是：**内置策略库 → 策略组组合 → 历史回测 → 模拟交易追踪**。
 
-## 当前实现范围
+## 系统架构
 
-### 1. 数据摄取与事件生成
+### 1. 内置策略库
 
-- 入口脚本：`app/scripts/run_ingest.py`
-- 输入源：一个或多个 CSV 文件，或包含 CSV 的目录
-- 可选补充：`--sector-map` 指定 `symbol,sector` 映射 CSV
-- 当前固定窗口：`120` 秒
-- 当前必需列：
-  - `ts`
-  - `symbol`
-  - `bid_px_1`
-  - `bid_vol_1`
-  - `ask_px_1`
-  - `ask_vol_1`
-  - `last_px`
-  - `last_vol`
-- 数据质量状态：`ok`、`bad_tick`、`missing_column`、`sparse_window`
-- 当前事件类型：
-  - `book_flicker`
-  - `imbalance_spike`
-  - `trade_intensity_spike`
+- 策略注册表：`app/domain/strategies/registry.py`
+- 当前共 17 个内置策略，状态冻结为 12 个 enabled + 5 个 experimental
+- 策略分为两大类：
+  - **Hunt（猎机）**：捕获交易机会，包括尾盘量价延续、竞价延续、隐蔽吸筹、指数调仓流入、公告事件驱动、北向资金跟踪、龙虎榜强势跟踪
+  - **Avoid（规避）**：识别并规避风险，包括假突破陷阱规避、高位出货背离规避、拥挤动量末端规避、机器震荡收割规避、监管风险压制规避
+- 5 个 experimental 策略（冲击清扫恢复、流动性崩溃恢复、日内执行跟随、板块龙头扩散、情绪过热反转规避）当前为占位实现，Phase 1 不可用
+- 策略基类与实现：`app/domain/strategies/base.py`、`app/domain/strategies/hunt/`、`app/domain/strategies/avoid/`
 
-说明：`app/services/pipeline_runner.py` 当前只负责把事件候选入库，不会在导入后自动重建纸面交易链路。
+### 2. 因子体系
 
-### 2. 模型、信号与策略
+- 因子注册入口：`app/domain/factors/__init__.py`
+- 因子分类：
+  - 技术因子：`app/domain/factors/technical.py`（均线、RSI、振幅、VWAP 等）
+  - 量价因子：`app/domain/factors/price_volume.py`（换手率、量比、偏离度等）
+  - 动量因子：`app/domain/factors/momentum.py`（收益率、拥挤度等）
+  - 订单流因子：`app/domain/factors/order_flow.py`（异常买卖比等）
+  - 事件因子：`app/domain/factors/event.py`（事件评分、风险标记、龙虎榜强度等）
 
-- 基线模型：`app/services/baseline_model.py`
-  - 默认 artifact 路径：`artifacts/baseline_artifact.json`
-  - 支持环境变量：`BASELINE_ARTIFACT_PATH`
-  - 若 artifact 缺失，会回退到内置默认权重
-- LOB 模型：`app/services/lob_model.py`
-  - 当前为降级占位实现
-  - 返回状态为 `degraded`
-  - 默认消息为 `not configured`
-- 事件信号：`app/services/signal_service.py`
-  - 生成 `risk_score`
-  - 生成 `algo_intensity_score`
-  - 生成 `toxicity_score`
-  - 生成 `policy_hint`（`ALLOW / THROTTLE / DEFER / BLOCK`）
-- 策略服务：`app/services/strategy_service.py`
-  - 生成操作画像、策略家族、策略模板、目标仓位、延迟、持有时长、edge 和 rationale
+### 3. 策略组管理
 
-### 3. 纸面交易、资金池与演示数据
+- 服务层：`app/services/strategy_group_service.py`
+- 数据模型：`app/db/models.py` 中的 `StrategyGroup` + `StrategyGroupMember`
+- 策略组是运行时核心实体，回测和模拟交易均基于策略组发起
+- Phase 1 约束：只允许 enabled 策略入组，不开放策略级 `params_override`
 
-- 纸面交易服务：`app/services/paper_trading_service.py`
-  - 生成事件级决策与回放点
-  - 生成 `PaperPortfolioSnapshot`
-- 仪表盘汇总：`app/services/dashboard_service.py`
-  - 汇总事件数量、主导画像、策略模板、收益、胜率、回撤、资金池权益等
-- MVP 演示数据：`app/services/mvp_bootstrap_service.py`
-  - `POST /api/mvp/bootstrap` 会生成演示窗口、事件、纸面交易和资金池快照
-  - `POST /api/mvp/backfill-strategy-metadata` 用于回填历史策略元数据
+### 4. 历史回测
 
-### 4. 外部模拟盘接入
+- 回测引擎：`app/services/backtest_service.py`
+- 异步运行时：`app/services/backtest_runtime.py`（后台线程池执行）
+- 调度模式：1m bar-by-bar 回放，候选池基础过滤 + 策略类型粗筛 + 评分排序截断
+- 数据模型：`BacktestRun`、`BacktestTrade`、`BacktestDailySnapshot`
 
-- 核心入口：`app/api/simulator.py`
-- 当前内部 provider 语义统一归一化为：`gmtrade_simulator`
-- 当前主项目 Python 版本要求：`>=3.13`
-- gmtrade 官方 wheel 当前并不覆盖主项目运行环境，因此当前稳定路径是：
-  - 使用独立 HTTP bridge（例如 `gmtrade_bridge/`）
-  - 或在兼容环境中运行原生 gmtrade SDK
+### 5. 模拟交易
 
-当前实现已经改成**显式接入开关**：
+- 服务层：`app/services/paper_trading_service.py`
+- 会话生命周期：创建 → 运行 → 暂停/恢复 → 关闭
+- 支持每日执行、持仓同步、订单对账
+- 数据模型：`PaperTradingSession`、`PaperTrade`、`PaperPosition`、`PaperDailySnapshot`
+- 外部执行桥接：`app/services/bridge_adapter.py` → `gmtrade_bridge/`
 
-- 默认关闭仿真交易接入
-- 开启前必须完整填写并保存：
-  - `base_url`
-  - `account_id`
-  - `api_token`
-- 关闭时：
-  - `POST /api/simulator/test-connection` 会拒绝
-  - `POST /api/simulator/sync-account` 会拒绝
-  - `POST /api/simulator/events/{event_id}/submit` 会拒绝
+### 6. 数据服务
 
-更详细的接入说明见：`docs/handoff-gmtrade-simulator-integration.md`。
+- Provider 基类：`app/services/data/provider_base.py`
+- AkShare 数据源：`app/services/data/akshare_provider.py`（A 股日线、分钟线等）
+- iTick 数据源：`app/services/data/itick_provider.py`
+- 事件数据源：`app/services/data/event_provider.py`（公告、龙虎榜、北向资金等）
+- 事件 Provider 类型可通过配置切换：`akshare | itick | mock`
 
-### 5. 前端工作台
+### 7. 审计与快照
 
-- 根路径 `/` 直接返回 `app/static/index.html`
+- `DecisionSnapshot`：策略决策快照，含上下文、信号、动作等完整记录
+- `RunQueryRecord`：运行时数据查询记录
+- `EventScoreSnapshot`：事件评分快照
+
+### 8. 前端工作台
+
+- 根路径 `/` 返回 `app/static/index.html`
 - 静态资源挂载于 `/static`
-- 页面当前包含两个主视图：
-  - 主工作台
-  - 设置与接入
-- 页面当前聚合的信息区域包括：
-  - 事件池与筛选
-  - 事件识别
-  - 策略评估
-  - 事件模拟
-  - 资金池结算
-  - 模型解释
-  - 外部模拟盘状态
-  - 连接日志
-  - 账户快照
-  - 最新委托与委托历史
+- 页面结构：
+  - **总览首页**：状态摘要、KPI 概览、最近运行与事件
+  - **编排详情**：策略组配置、回测详情、模拟交易详情
+  - **设置与接入**：数据源配置、桥接健康、系统参数
+  - **人工审核**（次级页）：审核任务列表与详情
+  - **执行监控**（次级页）：订单流、路由状态、执行链
+
+### 9. gmtrade Bridge
+
+- 独立部署的 HTTP 桥接服务：`gmtrade_bridge/`
+- 用于对接掘金量化（gmtrade）仿真交易环境
+- Docker 化部署：`gmtrade_bridge/Dockerfile` + `gmtrade_bridge/deploy.sh`
+- 本仓库通过 `bridge_adapter` 与 bridge 通信，只做 tracking projection 与审计
 
 ## 运行方式
 
@@ -112,10 +93,9 @@
 
 - Python：`>=3.13`
 - 依赖管理：`uv` + `uv.lock`
-- 默认数据库：SQLite，路径为 `data/mvp.sqlite3`
-- 可通过项目根目录 `.env` 中的 `DATABASE_URL` 覆盖数据库连接
-
-当使用 SQLite 时，`app/db/base.py` 会自动创建 `data/` 目录，并在运行时补齐部分历史 schema 字段。
+- 主要依赖：`fastapi`、`uvicorn`、`sqlalchemy`、`psycopg`、`pydantic`、`pydantic-settings`、`akshare`
+- 默认数据库：PostgreSQL（默认连接 `127.0.0.1:5432/quan_omission_seeker`）
+- 可通过项目根目录 `.env` 或 `config/postgresql.env` 覆盖数据库连接配置
 
 ### 启动服务
 
@@ -124,75 +104,82 @@ uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+启动时会自动初始化数据库表结构并启动回测后台运行时。
+
 启动后可访问：
 
 - 工作台：`http://127.0.0.1:8000/`
 - 健康检查：`http://127.0.0.1:8000/health`
 
-### 可选脚本
-
-单独建表：
-
-```bash
-uv run python app/scripts/init_db.py
-```
-
-导入 CSV 并生成事件：
-
-```bash
-uv run python app/scripts/run_ingest.py <csv 文件或目录> [--sector-map <sector-map.csv>]
-```
-
 ## 主要 HTTP 接口
 
 ### 基础入口
 
-- `GET /`
-- `GET /health`
+- `GET /` — 工作台页面
+- `GET /health` — 健康检查
 
-### 事件与信号
+### 策略
 
-- `GET /api/events`
-- `GET /api/events/{event_id}`
-- `GET /api/signals/from-event/{event_id}`
+- `GET /api/strategies` — 列出所有内置策略（17 个完整元数据）
 
-### 仪表盘与纸面交易
+### 策略组
 
-- `GET /api/dashboard/summary`
-- `GET /api/paper-trading/events/{event_id}`
+- `GET /api/strategy-groups` — 列表（支持 `enabled_only` 过滤）
+- `POST /api/strategy-groups` — 创建（含初始成员）
+- `GET /api/strategy-groups/{id}` — 详情（含成员列表）
+- `PUT /api/strategy-groups/{id}` — 更新组级参数
+- `DELETE /api/strategy-groups/{id}` — 删除
+- `POST /api/strategy-groups/{id}/members` — 添加成员
+- `PUT /api/strategy-groups/{id}/members/{code}` — 更新成员
+- `DELETE /api/strategy-groups/{id}/members/{code}` — 移除成员
 
-### MVP 数据
+### 回测
 
-- `POST /api/mvp/bootstrap`
-- `POST /api/mvp/backfill-strategy-metadata`
+- `POST /api/backtests` — 发起回测（异步，返回 202）
+- `GET /api/backtests` — 列表
+- `GET /api/backtests/{id}` — 详情
+- `GET /api/backtests/{id}/trades` — 交易明细
+- `GET /api/backtests/{id}/snapshots` — 日净值快照
+- `GET /api/backtests/universe/options` — 回测标的范围目录
 
-### 模拟盘接入
+### 模拟交易
 
-- `GET /api/simulator/state`
-- `GET /api/simulator/connection-logs`
-- `GET /api/simulator/orders`
-- `GET /api/simulator/events/{event_id}`
-- `POST /api/simulator/configure`
-- `POST /api/simulator/test-connection`
-- `POST /api/simulator/sync-account`
-- `POST /api/simulator/events/{event_id}/submit`
+- `POST /api/paper-trading/sessions` — 创建会话
+- `GET /api/paper-trading/sessions` — 列表
+- `GET /api/paper-trading/sessions/{id}` — 详情
+- `POST /api/paper-trading/sessions/{id}/pause` — 暂停
+- `POST /api/paper-trading/sessions/{id}/resume` — 恢复
+- `POST /api/paper-trading/sessions/{id}/close` — 关闭
+- `POST /api/paper-trading/sessions/{id}/execute-daily` — 执行每日策略
+- `POST /api/paper-trading/sessions/{id}/sync-positions` — 同步持仓
+- `POST /api/paper-trading/sessions/{id}/reconcile-orders` — 对账
+- `GET /api/paper-trading/sessions/{id}/trades` — 交易记录
+- `GET /api/paper-trading/sessions/{id}/positions` — 当前持仓
+- `GET /api/paper-trading/sessions/{id}/snapshots` — 日快照
+
+### 系统
+
+- `GET /api/system/config` — 系统配置信息
 
 ## 目录速览
 
-- `app/main.py`：FastAPI 主入口
-- `app/api/`：HTTP API 路由
-- `app/services/`：事件、模型、策略、纸面交易、模拟盘等核心逻辑
-- `app/db/`：数据库引擎、模型与运行时 schema 处理
-- `app/schemas/`：请求/响应与领域结构
-- `app/scripts/`：数据导入与初始化脚本
-- `app/static/`：内置工作台页面
-- `docs/handoff-gmtrade-simulator-integration.md`：模拟盘接入现状说明
-- `docs/deep-research-report.md`：历史研究归档与当前实现对照
+- `app/main.py`：FastAPI 主入口，启动时初始化数据库与回测运行时
+- `app/api/`：HTTP API 路由（strategies、strategy_groups、backtest、paper_trading）
+- `app/core/`：配置与依赖注入
+- `app/db/`：数据库引擎与 ORM 模型
+- `app/domain/`：领域层
+  - `app/domain/factors/`：因子定义与计算（技术、量价、动量、订单流、事件）
+  - `app/domain/strategies/`：策略定义、注册表与信号聚合器
+- `app/services/`：业务服务层（回测引擎、模拟交易、策略组、桥接适配器、数据 Provider）
+- `app/schemas/`：Pydantic 请求/响应模型
+- `app/static/`：内置工作台前端页面
+- `gmtrade_bridge/`：独立的 gmtrade 仿真交易桥接服务
+- `config/`：环境配置文件
+- `docs/`：设计文档与重构计划
 
 ## 当前限制
 
-- 当前只支持基于 CSV 的离线导入，不包含真实实时行情接入
-- LOB 模型尚未接入真实模型推理能力，当前为降级占位
-- `run_ingest.py` 当前只负责事件入库，不自动重建完整纸面交易结果
-- gmtrade 原生链路受 Python 版本兼容性影响，当前建议通过独立 HTTP bridge 或兼容环境接入，不再提供仓库内置桥接演示链路
-- 仓库当前没有成体系的自动化测试套件与构建流水线说明
+- 5 个 experimental 策略为占位实现，暂不可用于回测和模拟交易
+- 不开放策略级参数覆盖（`params_override`），只使用内置默认参数
+- gmtrade 原生 SDK 受 Python 版本与平台兼容性影响，当前通过独立 HTTP bridge 接入
+- 仓库当前没有自动化测试套件
