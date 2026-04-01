@@ -110,7 +110,7 @@
 - 当前后端未完成项是 `app/services/paper_trading_service.py` 的一组真实类型错误：旧 `PaperTrade` 上多个可空字段被直接传给 `StrategyService.build_plan_from_snapshot(...)` 的非空参数，问题集中在 `build_strategy_plan_from_trade()`；继续推进 Task 4 前应优先做最小类型收口，然后再补一次后端质量审阅。
 - 当前环境已可积极使用 `ty`、`ruff`、`ast-grep` 等工具；但仓库里仍存在较多 `datetime.utcnow()` 的全局 deprecation warning，本轮若未涉及时间语义，不要顺手扩大范围重构。
 
-## 2026-03-24 quan omission seeker console visual baseline spec final review state
+## 2026-03-24 Q Hunter console visual baseline spec final review state
 
 - 前端代码仍未开始修改；当前工作焦点是先收口视觉基线 spec，再进入 user review gate，之后才会讨论前端实现。
 - 正式母项目仍是 Stitch 项目 `Quan Omission Seeker Formal Redesign`（`projects/18224468747963999064`）。
@@ -119,7 +119,7 @@
   2. `15f6fd853c6b4b7a9962c9857106fd78` → `设置与接入`
   3. `10b8cfb67a87432cb3e2196372feafc9` → `编排详情`
 - 内容参考稿是 `e18293c19d714205b0a362859b890474`，仅保留工作流、自检区、历史区的组织方式参考，不再作为正式模板继续演化。
-- 视觉 spec 文件路径为：`docs/superpowers/specs/2026-03-24-quan-omission-seeker-console-visual-baseline-design.md`。
+- 视觉 spec 文件路径为：`docs/superpowers/specs/2026-03-24-Q Hunter-console-visual-baseline-design.md`。
 - 该 spec 已经完成多轮收紧，并已显式锚定 **Material Design 3（M3）**；当前色彩 token、组件交互态、按钮/输入/抽屉/对话框等最小可执行约束已基本齐备。
 - 用户已明确拍板两项关键决策：
   1. Material 基线版本 = **Material 3（推荐）**
@@ -129,10 +129,10 @@
   2. 把“审计细节”的承载形态收成唯一落点：设置页只保留日志摘要，详细审计信息统一由日志详情抽屉承载，不再把“审计细节”列为独立折叠项。
 - 当前正确推进顺序是：补 `MEMORY.md` → 收紧 spec 最后两处歧义 → 再发起 @oracle 复审；只有 spec 审核通过后，才进入 user review gate，而不是直接开始前端实现。
 
-## 2026-03-24 quan omission seeker frontend plan approved and ready for task1
+## 2026-03-24 Q Hunter frontend plan approved and ready for task1
 
-- 视觉基线 spec `docs/superpowers/specs/2026-03-24-quan-omission-seeker-console-visual-baseline-design.md` 已通过 @oracle 复审，也已经过用户 review gate；当前不再继续修改 spec，后续以前端独立实施计划为准推进。
-- 已新增并通过复审的独立前端实施计划文件为：`docs/superpowers/plans/2026-03-24-quan-omission-seeker-console-visual-baseline-implementation-plan.md`。
+- 视觉基线 spec `docs/superpowers/specs/2026-03-24-Q Hunter-console-visual-baseline-design.md` 已通过 @oracle 复审，也已经过用户 review gate；当前不再继续修改 spec，后续以前端独立实施计划为准推进。
+- 已新增并通过复审的独立前端实施计划文件为：`docs/superpowers/plans/2026-03-24-Q Hunter-console-visual-baseline-implementation-plan.md`。
 - 正式视觉基线仍固定为 3 张：
   1. `2e58cf7c737147f2b2dae9b72e8abaf4` → `总览首页`
   2. `15f6fd853c6b4b7a9962c9857106fd78` → `设置与接入`
@@ -141,7 +141,7 @@
 - 当前前端代码仍未开始修改；下一步应从独立前端计划的 **Task 1 页面骨架与导航收敛** 开始，而不是直接并行改整套前端。
 - 继续严格遵守用户约束：最小范围改动、不生成测试文件、不跑测试、不主动提交 commit、遇到关键歧义先汇报。
 
-## 2026-03-25 quan omission seeker frontend task1 spec review latest state
+## 2026-03-25 Q Hunter frontend task1 spec review latest state
 
 - 前端独立计划已经进入实际执行，当前正在做 **Task 1 页面骨架与导航收敛**，尚未进入 Task 2 视觉 token 迁移或 Task 3 `app.js` 状态重组。
 - Task 1 的 implementer 子代理已做过两轮最小修改，当前实际改动文件是：`app/static/index.html`、`app/static/app.js`。
@@ -172,14 +172,14 @@
 
 - 用户已明确要求：**继续直到前端任务完成**，除非用户主动提出，否则不要再就执行选项或实现路径找用户确认。
 - 后续若出现实现细节不确定，应优先依据以下顺序自主决策并继续推进，而不是阻塞：
-  1. 已批准视觉 spec：`docs/superpowers/specs/2026-03-24-quan-omission-seeker-console-visual-baseline-design.md`
-  2. 已通过复审的独立前端实施计划：`docs/superpowers/plans/2026-03-24-quan-omission-seeker-console-visual-baseline-implementation-plan.md`
+  1. 已批准视觉 spec：`docs/superpowers/specs/2026-03-24-Q Hunter-console-visual-baseline-design.md`
+  2. 已通过复审的独立前端实施计划：`docs/superpowers/plans/2026-03-24-Q Hunter-console-visual-baseline-implementation-plan.md`
   3. 当前代码与此前长期记忆中的实现边界
 - 继续遵守用户既有约束：最小范围改动、不生成测试文件、不跑测试、不主动提交 commit。
 
 ## 2026-03-25 frontend task1 completed and task2 ready
 
-- 前端独立实施计划 `docs/superpowers/plans/2026-03-24-quan-omission-seeker-console-visual-baseline-implementation-plan.md` 已正式进入执行阶段，Task 1「页面骨架与导航收敛」已经完成 implementer 修复、规范审阅通过、代码质量审阅通过。
+- 前端独立实施计划 `docs/superpowers/plans/2026-03-24-Q Hunter-console-visual-baseline-implementation-plan.md` 已正式进入执行阶段，Task 1「页面骨架与导航收敛」已经完成 implementer 修复、规范审阅通过、代码质量审阅通过。
 - Task 1 最终落地结果：
   1. 顶部一级导航已稳定为 `总览首页 / 编排详情 / 设置与接入`。
   2. `人工审核 / 执行监控` 仍仅作次级入口，不进入一级导航。

@@ -94,7 +94,7 @@
 - Python：`>=3.13`
 - 依赖管理：`uv` + `uv.lock`
 - 主要依赖：`fastapi`、`uvicorn`、`sqlalchemy`、`psycopg`、`pydantic`、`pydantic-settings`、`akshare`
-- 默认数据库：PostgreSQL（默认连接 `127.0.0.1:5432/quan_omission_seeker`）
+- 默认数据库：PostgreSQL（默认连接 `127.0.0.1:5432/q_hunter`）
 - 可通过项目根目录 `.env` 或 `config/postgresql.env` 覆盖数据库连接配置
 
 ### 启动服务

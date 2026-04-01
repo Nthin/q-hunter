@@ -694,7 +694,7 @@ wheels = [
 ]
 
 [[package]]
-name = "quan-omission-seeker"
+name = "q-hunter"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

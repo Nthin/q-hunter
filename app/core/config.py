@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     database_url: str | None = None
     database_host: str = "127.0.0.1"
     database_port: int = 5432
-    database_name: str = "quan_omission_seeker"
+    database_name: str = "q_hunter"
     database_user: str = "postgres"
     database_password: str = "postgres"
     database_echo: bool = False
