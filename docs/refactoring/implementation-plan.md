@@ -27,13 +27,13 @@
 推荐采用：
 
 1. **全量注册 17 个内置策略**，统一建立元数据与运行契约
-2. **Phase 1 固定启用 12 个策略**，优先完成可回测、可模拟交易的闭环
-3. 对依赖逐笔/L2/板块联动的 5 个策略先标记为 `experimental`
+2. **当前固定启用 5 个策略**，仅保留运行时能力已闭环的策略进入正式执行
+3. 其余 12 个策略统一标记为 `experimental`，待分钟线/事件/北向/龙虎榜/L2 等链路补齐后再转正
 
 固定清单如下：
 
-- **enabled（12）**：`tail_execution_continuation`、`opening_auction_continuation`、`hidden_accumulation`、`index_rebalance`、`announcement_event`、`northbound_flow`、`dragon_tiger`、`false_breakout_trap`、`high_distribution_divergence`、`crowded_momentum_terminal`、`machine_oscillation_harvest`、`regulatory_risk_suppression`
-- **experimental（5）**：`impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`sector_leader_diffusion`、`liquidity_toxicity_alert`
+- **enabled（5）**：`opening_auction_continuation`、`hidden_accumulation`、`false_breakout_trap`、`crowded_momentum_terminal`、`machine_oscillation_harvest`
+- **experimental（12）**：`tail_execution_continuation`、`index_rebalance`、`announcement_event`、`northbound_flow`、`dragon_tiger`、`high_distribution_divergence`、`regulatory_risk_suppression`、`impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`sector_leader_diffusion`、`liquidity_toxicity_alert`
 
 这样既满足“前期覆盖文档策略”的目标，又不会因为数据源不稳定导致第一阶段交付失控。
 

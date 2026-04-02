@@ -18,8 +18,8 @@ def list_strategies() -> BuiltinStrategyListResponse:
             category=meta.category.value,
             status=meta.status.value,
             description=meta.description,
-            factor_deps=meta.factor_dependencies,
-            data_deps=meta.data_dependencies,
+            factor_dependencies=meta.factor_dependencies,
+            data_dependencies=meta.data_dependencies,
             holding_period=meta.holding_period,
             default_params=meta.default_params,
         )

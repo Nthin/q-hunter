@@ -47,15 +47,6 @@ _PROGRESS_MIN_INTERVAL_SECONDS = 1.0
 
 logger = logging.getLogger("backtest.service")
 
-# 在当前回测 FactorContext 下（minute_bars/northbound/dragon_tiger/events/event_scores 缺失）
-# 可确认无效的策略，直接跳过评估以减少无效计算。
-_BACKTEST_HARD_SKIP_STRATEGY_CODES: set[str] = {
-    "announcement_event",
-    "northbound_flow",
-    "dragon_tiger",
-    "regulatory_risk_suppression",
-}
-
 _UNIVERSE_BOARD_KEYS: set[str] = {
     "sh_main",
     "sz_main",
@@ -222,6 +213,17 @@ class BacktestEngine:
         )
         if not members:
             raise ValueError(f"策略组 {group_id} 没有已启用的成员")
+        executable_members = [
+            member
+            for member in members
+            if (
+                (meta := self.registry.get_meta(member.strategy_code)) is not None
+                and meta.status == StrategyStatus.ENABLED
+                and self.registry.get_instance(member.strategy_code) is not None
+            )
+        ]
+        if not executable_members:
+            raise ValueError(f"策略组 {group_id} 当前没有可执行的正式回测策略")
 
         snapshots = self._build_run_snapshots(
             group,
@@ -358,12 +360,7 @@ class BacktestEngine:
                     and meta.status == StrategyStatus.ENABLED
                 ):
                     strategies[member.strategy_code] = instance
-            evaluable_strategies = {
-                code: instance
-                for code, instance in strategies.items()
-                if code not in _BACKTEST_HARD_SKIP_STRATEGY_CODES
-            }
-            if not evaluable_strategies:
+            if not strategies:
                 raise RuntimeError(
                     f"策略组 {group_id} 当前没有可执行的正式回测策略"
                 )
@@ -433,7 +430,7 @@ class BacktestEngine:
                         preloaded_daily_bars=preloaded_daily_bars,
                         cash=cash,
                         positions=positions,
-                        strategies=evaluable_strategies,
+                        strategies=strategies,
                         prev_portfolio_value=prev_portfolio_value,
                         progress_callback=lambda chunk_done, chunk_total, day_index=idx: self._update_progress(
                             run,
@@ -570,7 +567,11 @@ class BacktestEngine:
         lookback_days: int = 60,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> dict[str, Any]:
-        """按 symbol 一次性预拉取全区间日线，减少重复 provider 调用。"""
+        """按 symbol 一次性预拉取全区间日线，减少重复 provider 调用。
+
+        使用 ThreadPoolExecutor 并发拉取，AkshareProvider 内部的
+        _throttle_lock 保证全局限速安全。
+        """
         if not symbols:
             if progress_callback is not None:
                 progress_callback(1, 1)
@@ -580,20 +581,40 @@ class BacktestEngine:
 
         bars_cache: dict[str, Any] = {}
         total = len(symbols)
-        for idx, symbol in enumerate(symbols, start=1):
+        completed_count = 0
+        lock = __import__("threading").Lock()
+
+        def _fetch_one(symbol: str) -> tuple[str, Any]:
             result = self.provider.get_daily_bars(symbol, preload_start, end_date)
             if not result.available or result.data is None or result.data.empty:
-                if progress_callback is not None:
-                    progress_callback(idx, total)
-                continue
+                return symbol, None
             daily_bars = result.data
             if "date" in daily_bars.columns:
                 normalized = daily_bars.copy()
                 normalized["__bt_date_key"] = normalized["date"].astype(str).str.slice(0, 10)
                 daily_bars = normalized.sort_values("__bt_date_key").reset_index(drop=True)
-            bars_cache[symbol] = daily_bars
-            if progress_callback is not None:
-                progress_callback(idx, total)
+            return symbol, daily_bars
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        max_workers = min(8, max(1, len(symbols)))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(_fetch_one, sym): sym for sym in symbols}
+            for future in as_completed(futures):
+                try:
+                    symbol, daily_bars = future.result()
+                    if daily_bars is not None:
+                        bars_cache[symbol] = daily_bars
+                except Exception:
+                    logger.debug(
+                        "并发预拉取日线失败 | symbol=%s",
+                        futures[future],
+                        exc_info=True,
+                    )
+                with lock:
+                    completed_count += 1
+                    if progress_callback is not None:
+                        progress_callback(completed_count, total)
         return bars_cache
 
     @staticmethod
@@ -699,7 +720,14 @@ class BacktestEngine:
         """
         result = self.provider.get_stock_list()
         if not result.available or result.data is None:
-            return []
+            raise RuntimeError(
+                self._format_provider_failure(
+                    "loading.stock_list",
+                    result,
+                    group_id=group.id,
+                    universe=universe,
+                )
+            )
 
         df = result.data
         # 提取代码列（列名可能是 "code"/"股票代码"/"代码" 等）
@@ -867,6 +895,7 @@ class BacktestEngine:
         # 2. 对每只候选股票评估
         open_signals: list[tuple[str, float, str]] = []
         exit_signals: set[str] = set()   # 需要卖出的持仓 symbol
+        day_decision_snaps: list[DecisionSnapshot] = []
         total_chunks = len(candidate_chunks)
         for chunk_idx, candidate_chunk in enumerate(candidate_chunks, start=1):
             (
@@ -888,9 +917,13 @@ class BacktestEngine:
             exit_signals.update(batch_exit_signals)
             close_price_map.update(batch_close_price_map)
             if batch_decision_snaps:
-                self.db.add_all(batch_decision_snaps)
+                day_decision_snaps.extend(batch_decision_snaps)
             if progress_callback is not None:
                 progress_callback(chunk_idx, total_chunks)
+
+        # 按交易日批量写入 DecisionSnapshot，减少 session 脏对象数量
+        if day_decision_snaps:
+            self.db.add_all(day_decision_snaps)
 
         # 3. 执行卖出（先卖再买，T+1 约束）
         for symbol in list(exit_signals):

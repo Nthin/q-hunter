@@ -4,13 +4,18 @@ T8-A：接入真实 AkShare API，替代 T3 占位实现。
 """
 from __future__ import annotations
 
+import logging
+import threading
 import time
 from datetime import date
 from typing import Any, Callable
 
 import akshare as ak
+import pandas as pd
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+logger = logging.getLogger("data.akshare")
 
 
 class AkshareProvider:
@@ -23,6 +28,10 @@ class AkshareProvider:
         self._cache: dict[tuple[Any, ...], tuple[float, ProviderResult]] = {}
         # 限速基准时间（monotonic 秒）
         self._last_request_time: float = 0.0
+        # 线程安全限速锁（并发拉取时使用）
+        self._throttle_lock = threading.Lock()
+        # 磁盘缓存（延迟初始化，避免子进程 import 时创建目录）
+        self._disk_cache: Any = None
 
     def _get_cache(self, cache_key: tuple[Any, ...]) -> ProviderResult | None:
         cached = self._cache.get(cache_key)
@@ -42,14 +51,22 @@ class AkshareProvider:
     ) -> None:
         self._cache[cache_key] = (time.time() + ttl_seconds, result)
 
+    def _get_disk_cache(self) -> Any:
+        """延迟获取磁盘缓存单例。"""
+        if self._disk_cache is None:
+            from app.services.data.cache import get_disk_cache
+            self._disk_cache = get_disk_cache()
+        return self._disk_cache
+
     def _throttle_request(self) -> None:
-        """AkShare 请求限速：相邻请求至少间隔 200ms。"""
+        """AkShare 请求限速：相邻请求至少间隔 200ms（线程安全）。"""
         min_interval = 0.2
-        now = time.monotonic()
-        elapsed = now - self._last_request_time
-        if elapsed < min_interval:
-            time.sleep(min_interval - elapsed)
-        self._last_request_time = time.monotonic()
+        with self._throttle_lock:
+            now = time.monotonic()
+            elapsed = now - self._last_request_time
+            if elapsed < min_interval:
+                time.sleep(min_interval - elapsed)
+            self._last_request_time = time.monotonic()
 
     @staticmethod
     def _safe_repr(value: Any, limit: int = 180) -> str:
@@ -132,8 +149,8 @@ class AkshareProvider:
         _ed: str,
         adjust: str,
         query: dict,
-    ) -> ProviderResult | None:
-        """通过新浪源获取日线数据，返回 ProviderResult 或 None（失败时）。"""
+    ) -> ProviderResult:
+        """通过新浪源获取日线数据。"""
         try:
             sina_symbol = self._to_sina_symbol(symbol_6)
             self._throttle_request()
@@ -145,14 +162,15 @@ class AkshareProvider:
                 adjust=adjust,
             )
             if df_sina is None or df_sina.empty:
-                return None
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="新浪源未返回日线数据",
+                )
             # stock_zh_a_daily 返回列已是英文，但需补齐回测所需列
             if "turnover" in df_sina.columns and "turnover_rate" not in df_sina.columns:
                 df_sina = df_sina.rename(columns={"turnover": "turnover_rate"})
-            # 新浪源 turnover_rate 为小数比例（0.0013=0.13%），
-            # 东方财富为百分比数值（0.13=0.13%），统一转为百分比
-            if "turnover_rate" in df_sina.columns:
-                df_sina["turnover_rate"] = df_sina["turnover_rate"] * 100
+            # 新浪源 turnover_rate 为小数比例（0.0013=0.13%），保持该契约不再转百分比数值
             # 新浪源 date 列为 datetime.date，统一转为字符串 YYYY-MM-DD
             if "date" in df_sina.columns:
                 df_sina["date"] = df_sina["date"].astype(str)
@@ -165,8 +183,14 @@ class AkshareProvider:
                 data=df_sina,
                 query_info=query,
             )
-        except Exception:
-            return None
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_daily_bars(stock_zh_a_daily)", query, exc
+                ),
+            )
 
     def get_daily_bars(
         self,
@@ -177,7 +201,8 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
-        当前仅使用新浪源（stock_zh_a_daily）。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+        API 返回后同时写入磁盘缓存和内存缓存。
         """
         symbol_6 = self._to_symbol_6(symbol)
         query = {
@@ -193,21 +218,31 @@ class AkshareProvider:
         if cached is not None:
             return cached
 
+        # 尝试磁盘缓存
+        disk_cache = self._get_disk_cache()
+        disk_df = disk_cache.get_daily_bars(symbol_6, start_date, end_date, adjust)
+        if disk_df is not None and not disk_df.empty:
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=disk_df,
+                query_info={**query, "source": "disk_cache"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+
         # akshare 要求 YYYYMMDD 格式
         _sd = start_date.replace("-", "")
         _ed = end_date.replace("-", "")
 
         result = self._fetch_daily_bars_sina(symbol_6, _sd, _ed, adjust, query)
-        if result is not None:
+        if result.status != ProviderStatus.ERROR:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
-            return result
-
-        result = ProviderResult(
-            status=ProviderStatus.MISSING_DATA,
-            query_info=query,
-            degrade_reason="新浪源无法获取数据",
-        )
-        self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+        # 写入磁盘缓存（仅成功或降级时）
+        if result.available and result.data is not None and not result.data.empty:
+            try:
+                disk_cache.put_daily_bars(symbol_6, adjust, result.data)
+            except Exception:
+                logger.debug("日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True)
         return result
 
     # ------------------------------------------------------------------
@@ -313,7 +348,7 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取北向资金净买入历史数据，过滤指定交易日。
 
-        调用 ak.stock_hsgt_north_net_flow_in_em(symbol='北上')。
+        调用 ak.stock_hsgt_hist_em(symbol='北向资金')。
         """
         query = {"provider": self.provider_name, "trade_date": trade_date}
         td_norm = trade_date.replace("/", "-")
@@ -325,7 +360,7 @@ class AkshareProvider:
             return cached
 
         try:
-            df = self._call_with_retry(ak.stock_hsgt_north_net_flow_in_em, symbol="北上")
+            df = self._call_with_retry(ak.stock_hsgt_hist_em, symbol="北向资金")
             if df is None or df.empty:
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
@@ -357,7 +392,7 @@ class AkshareProvider:
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
-                    "get_northbound_flow(stock_hsgt_north_net_flow_in_em)",
+                    "get_northbound_flow(stock_hsgt_hist_em)",
                     query,
                     e,
                 ),
@@ -485,8 +520,7 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取 A 股交易日历列表（list[str]，格式 YYYY-MM-DD）。
 
-        调用 ak.tool_trade_date_hist_sina() 获取全量交易日后过滤范围。
-        exchange 参数保留兼容性但 akshare 该接口不区分交易所。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
         """
         query = {
             "provider": self.provider_name,
@@ -499,6 +533,29 @@ class AkshareProvider:
         if cached is not None:
             return cached
 
+        # 尝试磁盘缓存（全量交易日历，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"trade_calendar_{exchange}"
+        all_dates_cached = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+
+        def _norm(d: str) -> str:
+            d = d.strip()
+            if len(d) == 8 and "-" not in d:
+                return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+            return d[:10]
+
+        if all_dates_cached is not None:
+            sd = _norm(start_date)
+            ed = _norm(end_date)
+            filtered = [d for d in all_dates_cached if sd <= d <= ed]
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=filtered,
+                query_info={**query, "source": "disk_cache"},
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+
         try:
             df = self._call_with_retry(ak.tool_trade_date_hist_sina)
             if df is None or df.empty:
@@ -509,17 +566,16 @@ class AkshareProvider:
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
                 return result
-            # 列名通常为 "trade_date"，转为字符串后过滤
             col = df.columns[0]
             dates = df[col].astype(str).tolist()
-            # 统一格式 YYYY-MM-DD
-            def _norm(d: str) -> str:
-                d = d.strip()
-                if len(d) == 8 and "-" not in d:
-                    return f"{d[:4]}-{d[4:6]}-{d[6:]}"
-                return d[:10]
-
             dates = [_norm(d) for d in dates]
+
+            # 写入磁盘缓存（全量日历）
+            try:
+                disk_cache.put_static(disk_key, dates)
+            except Exception:
+                logger.debug("交易日历磁盘缓存写入失败", exc_info=True)
+
             sd = _norm(start_date)
             ed = _norm(end_date)
             filtered = [d for d in dates if sd <= d <= ed]
@@ -608,14 +664,30 @@ class AkshareProvider:
     def get_stock_list(self) -> ProviderResult:
         """获取全部 A 股列表（含代码、名称等基础信息）。
 
-        调用 ak.stock_info_a_code_name() 获取精简列表；
-        若该接口失败，降级使用 ak.stock_zh_a_spot_em() 获取实时行情快照。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
         """
         query = {"provider": self.provider_name}
         cache_key = ("stock_list",)
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # 尝试磁盘缓存（TTL 24 小时）
+        disk_cache = self._get_disk_cache()
+        disk_data = disk_cache.get_static("stock_list", ttl_seconds=24 * 60 * 60)
+        if disk_data is not None:
+            try:
+                df = pd.DataFrame(disk_data)
+                if not df.empty:
+                    result = ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "disk_cache"},
+                    )
+                    self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                    return result
+            except Exception:
+                logger.debug("股票列表磁盘缓存反序列化失败", exc_info=True)
 
         try:
             df = self._call_with_retry(ak.stock_info_a_code_name)
@@ -627,6 +699,11 @@ class AkshareProvider:
                 query_info=query,
             )
             self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            # 写入磁盘缓存
+            try:
+                disk_cache.put_static("stock_list", df.to_dict(orient="records"))
+            except Exception:
+                logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
             return result
         except Exception as e:
             # 降级使用实时行情快照
@@ -652,6 +729,11 @@ class AkshareProvider:
                     ),
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                # 降级数据也写入磁盘缓存
+                try:
+                    disk_cache.put_static("stock_list", df.to_dict(orient="records"))
+                except Exception:
+                    logger.debug("股票列表磁盘缓存写入失败（降级）", exc_info=True)
                 return result
             except Exception as e2:
                 return ProviderResult(

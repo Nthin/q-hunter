@@ -369,12 +369,12 @@ Phase 1 允许用户调整的仅有：
 | `tail_execution_continuation` | 尾盘执行残留延续 | T+1~T+5 | TailVolRatio, DevVWAP, ABR_30m | claude-3, gemini-5.1, gpt-3 |
 | `impact_sweep_recovery` | 冲击扫单后回补 | T+1~T+3 | OFI, DevVWAP, V_5min | claude-2, gemini-5.2, gpt-4(部分) |
 | `liquidity_crash_recovery` | 流动性踩踏恢复 | T+1~T+10 | MaxDrawdown_30m, LR, VR, Spread | claude-6, gemini-5.4, gpt-4 |
-| `hidden_accumulation` | 隐性吸筹/派发波段 | 5~20日 | BSR/ABR, CP, MA均线族, Drawdown | claude-5, grok-5, gpt-5 |
+| `hidden_accumulation` | 隐性吸筹/派发波段 | 5~20日 | Amp_5, TurnoverRate, MA_20, DevVWAP | claude-5, grok-5, gpt-5 |
 | `index_rebalance` | 指数/ETF调仓流跟随 | 生效日前后1~10日 | IndexAddProb, TailVolRatio, RelRet | claude-7, gemini-5.6, gpt-7, grok-3 |
 | `announcement_event` | 公告事件驱动 | T~T+10 | EventScore, SentimentScore, Gap, ABR | claude-11, gemini-5.5(部分), gpt-6 |
 | `northbound_flow` | 北向资金实时追踪 | 日内~5日 | NorthFlow累计, 时段流入速率 | claude-10 |
 | `dragon_tiger` | 龙虎榜机构席位追踪 | 3~10日 | InstitScore, Turnover | claude-12 |
-| `opening_auction_continuation` | 开盘竞价承接延续 | T~T+2 | Gap, OpenVolRatio, ABR_5m, DevVWAP | gpt-1 |
+| `opening_auction_continuation` | 开盘竞价承接延续 | T~T+2 | Gap, MA_5, MA_20 | gpt-1 |
 | `intraday_execution_follow` | 盘中未完成执行跟随 | 当日尾盘~T+3 | ABR_5m连续, DevVWAP, VR | gpt-2 |
 | `sector_leader_diffusion` | 龙头带动板块扩散 | T~T+7 | LeaderStrength, Breadth, Ret差异 | gpt-8 |
 
@@ -382,10 +382,10 @@ Phase 1 允许用户调整的仅有：
 
 | ID | 名称 | 生效周期 | 核心因子 | 来源文档 |
 |----|------|---------|---------|---------|
-| `false_breakout_trap` | 假突破陷阱 | 短期 | HHV20, CP, UR, VR | gpt-9 |
+| `false_breakout_trap` | 假突破陷阱 | 短期 | HHV20Prev, Gap, RSI_14 | gpt-9 |
 | `high_distribution_divergence` | 高位派发/量价背离 | 中期 | Ret20, VR, CP, UR | gpt-10 |
 | `crowded_momentum_terminal` | 拥挤动量末端 | 中长期 | Ret20, Turnover比, RSI, Amp比 | claude-4+9, gpt-11 |
-| `machine_oscillation_harvest` | 机器震荡收割日 | 短期 | Amp, 实体比, DevVWAP, VR | gpt-12 |
+| `machine_oscillation_harvest` | 机器震荡收割日 | 短期 | Amp_5, TurnoverRate, DevVWAP | gpt-12 |
 | `regulatory_risk_suppression` | 监管/问询/风险提示压制 | 短中期 | RiskFlag, Ret_3, ABR | gpt-13 |
 | `liquidity_toxicity_alert` | 流动性毒性升高 | 短中期 | Spread比, 波动率, OFI反转频率 | claude-1+9, gemini-5.3, gpt-14 |
 
@@ -564,29 +564,19 @@ Phase 1 默认预算：
 
 1. **基础可交易过滤（全策略共享）**
    - 仅保留 `main_board_a_share`
-   - 排除：创业板、科创板、北交所、ST、停牌、退市整理
-2. **策略驱动入池（按 enabled 策略类型补充候选）**
-   - `tail_execution_continuation` / `opening_auction_continuation` / `machine_oscillation_harvest`：基于分钟线量价快速指标入池
-   - `hidden_accumulation` / `false_breakout_trap` / `high_distribution_divergence` / `crowded_momentum_terminal`：基于日线与板块热度粗筛入池
-   - `announcement_event` / `regulatory_risk_suppression`：基于当日公告/新闻事件命中入池
-   - `northbound_flow`：基于北向资金相关标的或 ETF/成分映射入池
-   - `dragon_tiger`：基于最新龙虎榜披露标的入池
-   - `index_rebalance`：基于指数调整公告候选名单入池
-3. **合并去重后计算 `strategy_coarse_score`**
+   - 当前已实现排除：创业板、科创板、北交所、ST
+   - 停牌、退市整理过滤尚未在当前候选池实现中落地
+2. **当前实现：统一候选池粗筛**
+   - 直接加载 A 股股票列表
+   - 仅保留主板 A 股
+   - 排除：创业板、科创板、北交所、ST
+3. **排序与截断**
 
-`strategy_coarse_score` 定义为：
+- 当前实现按代码去重并排序后，固定截断为前 300 只
+- 尚未实现按 enabled 策略类型补充候选，也未落地 `strategy_coarse_score`
+- Backtest 若传入 `universe`，会改走 `_resolve_universe_symbols()`，按范围解析结果返回，不走默认 300 截断；Paper 目前仍仅支持统一主板候选池粗筛
 
-- 每个 enabled 策略命中粗筛条件记 `1` 分
-- 若该策略在组内权重高于默认中位权重，则额外加 `0.5` 分
-- 事件类粗筛（公告/龙虎榜/指数调整）命中时额外加 `0.5` 分，用于避免被纯流动性排序淹没
-
-最终截断排序固定为：
-
-1. `strategy_coarse_score` 降序
-2. 最近成交额降序
-3. 最近换手率降序
-
-这样可以保证事件类、资金类、量价类 enabled 策略在粗筛阶段都有稳定入池路径。
+> 如需恢复“策略驱动入池 / `strategy_coarse_score`”方案，应视为后续功能补充，而不是当前已实现行为。
 
 #### Phase 1 Provider Contract 补充
 
@@ -831,7 +821,7 @@ bridge 返回状态统一映射为：
 
 ## 13. Phase 1 Enable Matrix（冻结基线）
 
-为同时满足“覆盖文档中的策略实现思路”和“Phase 1 可落地”，Phase 1 冻结采用 **17 个全量注册，其中 12 个 enabled、5 个 experimental** 的方案。
+为同时满足“覆盖文档中的策略实现思路”和“Phase 1 可落地”，当前冻结基线采用 **17 个全量注册，其中 5 个 enabled、12 个 experimental** 的方案。
 
 ### 13.1 全量注册（17 个都在注册表中可见）
 
@@ -839,29 +829,29 @@ bridge 返回状态统一映射为：
 - API 可查询完整策略目录
 - Phase 1 仅允许 `enabled=true` 的策略加入任何可保存的策略组；`experimental` 只在策略目录中可见，不允许入组
 
-### 13.2 Phase 1 首批启用（固定为 12 个）
+### 13.2 Phase 1 首批启用（当前固定为 5 个）
 
 | 策略ID | 类别 | 主要依赖 | Phase 1 状态 |
 |--------|------|---------|--------------|
-| `tail_execution_continuation` | hunt | AkShare 分钟线 | enabled |
-| `opening_auction_continuation` | hunt | AkShare 日线+分钟线 | enabled |
-| `hidden_accumulation` | hunt | 日线/分钟线近似 ABR | enabled |
-| `index_rebalance` | hunt | 指数公告 + 日线/分钟线 | enabled |
-| `announcement_event` | hunt | 公告 + LLM | enabled |
-| `northbound_flow` | hunt | 北向资金 | enabled |
-| `dragon_tiger` | hunt | 龙虎榜 | enabled |
+| `tail_execution_continuation` | hunt | AkShare 分钟线 | experimental |
+| `opening_auction_continuation` | hunt | AkShare 日线 | enabled |
+| `hidden_accumulation` | hunt | 日线 | enabled |
+| `index_rebalance` | hunt | 指数公告/事件 | experimental |
+| `announcement_event` | hunt | 公告 + LLM | experimental |
+| `northbound_flow` | hunt | 北向资金 | experimental |
+| `dragon_tiger` | hunt | 龙虎榜 | experimental |
 | `false_breakout_trap` | avoid | 日线 | enabled |
-| `high_distribution_divergence` | avoid | 日线 | enabled |
+| `high_distribution_divergence` | avoid | 日线 + 分钟线偏离 | experimental |
 | `crowded_momentum_terminal` | avoid | 日线/板块热度 | enabled |
-| `machine_oscillation_harvest` | avoid | 分钟线 | enabled |
-| `regulatory_risk_suppression` | avoid | 公告 + LLM/规则 | enabled |
+| `machine_oscillation_harvest` | avoid | 日线 | enabled |
+| `regulatory_risk_suppression` | avoid | 公告 + LLM/规则 | experimental |
 | `impact_sweep_recovery` | hunt | 逐笔 / OFI | experimental |
 | `liquidity_crash_recovery` | hunt | 盘口/分钟线/事件 | experimental |
 | `intraday_execution_follow` | hunt | 连续 ABR / 分钟线 | experimental |
 | `sector_leader_diffusion` | hunt | 板块联动/广度 | experimental |
 | `liquidity_toxicity_alert` | avoid | L2 / VPIN / Spread | experimental |
 
-> `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表，待 L2 / 逐笔 / 板块联动数据链路稳定后开启。
+> `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表；除 L2 / 逐笔 / 板块联动外，也包括分钟线、事件、北向、龙虎榜等运行时链路尚未闭环的策略。
 
 ### 13.3 Phase 2 进入条件
 

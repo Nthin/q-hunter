@@ -582,6 +582,42 @@ wheels = [
 ]
 
 [[package]]
+name = "pyarrow"
+version = "23.0.1"
+source = { registry = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/simple/" }
+sdist = { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1.tar.gz", hash = "sha256:b8c5873e33440b2bc2f4a79d2b47017a89c5a24116c055625e6f2ee50523f019" }
+wheels = [
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-macosx_12_0_arm64.whl", hash = "sha256:6b8fda694640b00e8af3c824f99f789e836720aa8c9379fb435d4c4953a756b8" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-macosx_12_0_x86_64.whl", hash = "sha256:8ff51b1addc469b9444b7c6f3548e19dc931b172ab234e995a60aea9f6e6025f" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:71c5be5cbf1e1cb6169d2a0980850bccb558ddc9b747b6206435313c47c37677" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:9b6f4f17b43bc39d56fec96e53fe89d94bac3eb134137964371b45352d40d0c2" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-musllinux_1_2_aarch64.whl", hash = "sha256:9fc13fc6c403d1337acab46a2c4346ca6c9dec5780c3c697cf8abfd5e19b6b37" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-musllinux_1_2_x86_64.whl", hash = "sha256:5c16ed4f53247fa3ffb12a14d236de4213a4415d127fe9cebed33d51671113e2" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313-win_amd64.whl", hash = "sha256:cecfb12ef629cf6be0b1887f9f86463b0dd3dc3195ae6224e74006be4736035a" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-macosx_12_0_arm64.whl", hash = "sha256:29f7f7419a0e30264ea261fdc0e5fe63ce5a6095003db2945d7cd78df391a7e1" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-macosx_12_0_x86_64.whl", hash = "sha256:33d648dc25b51fd8055c19e4261e813dfc4d2427f068bcecc8b53d01b81b0500" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-manylinux_2_28_aarch64.whl", hash = "sha256:cd395abf8f91c673dd3589cadc8cc1ee4e8674fa61b2e923c8dd215d9c7d1f41" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-manylinux_2_28_x86_64.whl", hash = "sha256:00be9576d970c31defb5c32eb72ef585bf600ef6d0a82d5eccaae96639cf9d07" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-musllinux_1_2_aarch64.whl", hash = "sha256:c2139549494445609f35a5cda4eb94e2c9e4d704ce60a095b342f82460c73a83" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-musllinux_1_2_x86_64.whl", hash = "sha256:7044b442f184d84e2351e5084600f0d7343d6117aabcbc1ac78eb1ae11eb4125" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp313-cp313t-win_amd64.whl", hash = "sha256:a35581e856a2fafa12f3f54fce4331862b1cfb0bef5758347a858a4aa9d6bae8" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-macosx_12_0_arm64.whl", hash = "sha256:5df1161da23636a70838099d4aaa65142777185cc0cdba4037a18cee7d8db9ca" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-macosx_12_0_x86_64.whl", hash = "sha256:fa8e51cb04b9f8c9c5ace6bab63af9a1f88d35c0d6cbf53e8c17c098552285e1" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:0b95a3994f015be13c63148fef8832e8a23938128c185ee951c98908a696e0eb" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:4982d71350b1a6e5cfe1af742c53dfb759b11ce14141870d05d9e540d13bc5d1" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-musllinux_1_2_aarch64.whl", hash = "sha256:c250248f1fe266db627921c89b47b7c06fee0489ad95b04d50353537d74d6886" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:5f4763b83c11c16e5f4c15601ba6dfa849e20723b46aa2617cb4bffe8768479f" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314-win_amd64.whl", hash = "sha256:3a4c85ef66c134161987c17b147d6bffdca4566f9a4c1d81a0a01cdf08414ea5" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-macosx_12_0_arm64.whl", hash = "sha256:17cd28e906c18af486a499422740298c52d7c6795344ea5002a7720b4eadf16d" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-macosx_12_0_x86_64.whl", hash = "sha256:76e823d0e86b4fb5e1cf4a58d293036e678b5a4b03539be933d3b31f9406859f" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:a62e1899e3078bf65943078b3ad2a6ddcacf2373bc06379aac61b1e548a75814" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:df088e8f640c9fae3b1f495b3c64755c4e719091caf250f3a74d095ddf3c836d" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:46718a220d64677c93bc243af1d44b55998255427588e400677d7192671845c7" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:a09f3876e87f48bc2f13583ab551f0379e5dfb83210391e68ace404181a20690" },
+    { url = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/packages/pyarrow/23.0.1/pyarrow-23.0.1-cp314-cp314t-win_amd64.whl", hash = "sha256:527e8d899f14bd15b740cd5a54ad56b7f98044955373a17179d5956ddb93d9ce" },
+]
+
+[[package]]
 name = "pycparser"
 version = "3.0"
 source = { registry = "http://nexus.oss.asiainfo.com:8099/nexus/repository/pypi-group/simple/" }
@@ -701,6 +737,7 @@ dependencies = [
     { name = "akshare" },
     { name = "fastapi" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "pyarrow" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "sqlalchemy" },
@@ -712,6 +749,7 @@ requires-dist = [
     { name = "akshare" },
     { name = "fastapi" },
     { name = "psycopg", extras = ["binary"] },
+    { name = "pyarrow", specifier = ">=23.0.1" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "sqlalchemy" },

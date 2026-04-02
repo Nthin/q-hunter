@@ -328,7 +328,7 @@ function renderStrategyCards(strategies) {
       </div>
       <p class="strategy-card-desc">${fmt(s.description)}</p>
       <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">
-        因子: ${(s.factor_deps || []).join(", ") || "-"}
+        因子: ${(s.factor_dependencies || []).join(", ") || "-"}
       </div>
     </div>
   `,
@@ -483,10 +483,7 @@ async function loadBridgeStatus() {
 		setField("bridge-latency", `${latency}ms`);
 		setField(
 			"bridge-source",
-			data.source ||
-				data.provider ||
-				data.bridge_url ||
-				"gmtrade_bridge",
+			data.source || data.provider || data.bridge_url || "gmtrade_bridge",
 		);
 		setField(
 			"bridge-sync",
@@ -1032,8 +1029,12 @@ async function loadWizardPools() {
 	}
 	const huntPool = document.getElementById("wiz-hunt-pool");
 	const avoidPool = document.getElementById("wiz-avoid-pool");
-	const hunts = state.strategies.filter((s) => s.category === "hunt");
-	const avoids = state.strategies.filter((s) => s.category === "avoid");
+	const hunts = state.strategies.filter(
+		(s) => s.category === "hunt" && s.status === "enabled",
+	);
+	const avoids = state.strategies.filter(
+		(s) => s.category === "avoid" && s.status === "enabled",
+	);
 
 	huntPool.innerHTML = hunts
 		.map(
@@ -1182,6 +1183,16 @@ function wizardPrev() {
 
 async function wizardSubmit() {
 	const d = state.wizardData;
+	const invalidSelections = d.selectedStrategies.filter(
+		(code) =>
+			state.strategies.find((s) => s.code === code)?.status !== "enabled",
+	);
+	if (invalidSelections.length > 0) {
+		alert(
+			`以下策略当前未启用，不能加入策略组: ${invalidSelections.join(", ")}`,
+		);
+		return;
+	}
 	const members = d.selectedStrategies.map((code) => {
 		const weightInput = document.querySelector(`[data-param-weight="${code}"]`);
 		return {

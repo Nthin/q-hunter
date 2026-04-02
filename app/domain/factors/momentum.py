@@ -28,7 +28,7 @@ def compute_ret_20(ctx: FactorContext) -> FactorResult:
 
 def compute_turnover_rate(ctx: FactorContext) -> FactorResult:
     """
-    当日换手率（%）。
+    当日换手率（比例值，0.02=2%）。
     依赖：daily_bars（含 turnover_rate 字段）
     """
     if ctx.daily_bars is None:
@@ -63,7 +63,7 @@ def compute_crowding_score(ctx: FactorContext) -> FactorResult:
         rsi_result = compute_rsi_14(ctx)
 
         scores = []
-        # turnover_rate：归一化到 0~1，以 10% 为满分
+        # turnover_rate：归一化到 0~1，以 10%（0.10）为满分
         if turnover_result.ok and turnover_result.value is not None:
             tv = float(turnover_result.value)
             scores.append(min(1.0, tv / 0.10))

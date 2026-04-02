@@ -76,6 +76,17 @@ class PaperTradingService:
         )
         if not members:
             raise ValueError(f"策略组 {group_id} 没有已启用的成员")
+        executable_members = [
+            member
+            for member in members
+            if (
+                (meta := self.registry.get_meta(member.strategy_code)) is not None
+                and meta.status == StrategyStatus.ENABLED
+                and self.registry.get_instance(member.strategy_code) is not None
+            )
+        ]
+        if not executable_members:
+            raise ValueError(f"策略组 {group_id} 当前没有可执行的正式模拟盘策略")
 
         snapshots = self._build_run_snapshots(group, members, initial_cash)
 
@@ -206,6 +217,8 @@ class PaperTradingService:
                 and meta.status == StrategyStatus.ENABLED
             ):
                 strategies[member.strategy_code] = instance
+        if not strategies:
+            raise RuntimeError(f"策略组 {session.group_id} 当前没有可执行的正式模拟盘策略")
 
         weights = {m.strategy_code: m.weight for m in members}
 
@@ -638,7 +651,8 @@ class PaperTradingService:
         """粗筛候选池（与 BacktestEngine 相同逻辑）。"""
         result = self.provider.get_stock_list()
         if not result.available or result.data is None:
-            return []
+            detail = result.error_message or result.degrade_reason or "A 股列表 provider 不可用"
+            raise RuntimeError(f"模拟盘候选池加载失败 | provider_status={result.status.value} | detail={detail}")
 
         df = result.data
         code_col = None
@@ -665,6 +679,7 @@ class PaperTradingService:
                 or code.startswith("688")
                 or code.startswith("8")
                 or code.startswith("4")
+                or code.startswith("92")
             ):
                 continue
             if "ST" in name.upper():

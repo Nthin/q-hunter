@@ -69,8 +69,8 @@ class BuiltinStrategyDTO(BaseModel):
     category: str  # hunt | avoid
     status: str  # enabled | experimental
     description: str | None = None
-    factor_deps: list[str] = Field(default_factory=list)
-    data_deps: list[str] = Field(default_factory=list)
+    factor_dependencies: list[str] = Field(default_factory=list)
+    data_dependencies: list[str] = Field(default_factory=list)
     holding_period: str | None = None
     default_params: dict = Field(default_factory=dict)
 

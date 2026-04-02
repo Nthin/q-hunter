@@ -233,8 +233,8 @@
 
 **冻结清单**
 
-- **enabled（12）**：`tail_execution_continuation`、`opening_auction_continuation`、`hidden_accumulation`、`index_rebalance`、`announcement_event`、`northbound_flow`、`dragon_tiger`、`false_breakout_trap`、`high_distribution_divergence`、`crowded_momentum_terminal`、`machine_oscillation_harvest`、`regulatory_risk_suppression`
-- **experimental（5）**：`impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`sector_leader_diffusion`、`liquidity_toxicity_alert`
+- **enabled（5）**：`opening_auction_continuation`、`hidden_accumulation`、`false_breakout_trap`、`crowded_momentum_terminal`、`machine_oscillation_harvest`
+- **experimental（12）**：`tail_execution_continuation`、`index_rebalance`、`announcement_event`、`northbound_flow`、`dragon_tiger`、`high_distribution_divergence`、`regulatory_risk_suppression`、`impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`sector_leader_diffusion`、`liquidity_toxicity_alert`
 
 **验收标准**
 
@@ -297,7 +297,7 @@
 - 以调度点驱动的 bar-by-bar 回放内核执行回测
 - 执行动作契约与 A 股成交约束
 - 采用“粗筛候选池 → 细查”查询预算策略
-- `strategy_coarse_score` 的排序规则与截断规则必须按架构文档冻结实现
+- 候选池粗筛规则必须与架构文档保持一致；当前实现为主板 A 股基础过滤后按代码去重排序并截断，`strategy_coarse_score` 保留为后续能力补充
 - `backtest_run` 必须持久化 `group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`
 - 生成 run / trade / daily snapshot / decision snapshot / result summary
 - 持久化 decision snapshot / run query record / event score snapshot / input manifest / query manifest / strategy fingerprints
@@ -418,6 +418,6 @@
 
 ## 4. 当前冻结基线
 
-当前文档已经冻结采用：**17 个全量注册，其中 12 个 enabled、5 个 experimental**。
+当前文档已经冻结采用：**17 个全量注册，其中 5 个 enabled、12 个 experimental**。
 
 如果后续要改为“17 个全部进入正式回测/模拟交易”，应视为范围变更，并重写 T6、T8、T9 的工作量评估。

@@ -33,3 +33,7 @@ dist/
 .air/
 .jbeval/
 .idea/
+.blackboxcli/
+
+### Data cache ###
+data/cache/
