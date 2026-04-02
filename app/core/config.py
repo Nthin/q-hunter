@@ -79,8 +79,9 @@ class Settings(BaseSettings):
 
     # ---------- gmtrade_bridge ----------
     gmtrade_bridge_base_url: str = "http://47.103.113.160:44000"
-    gmtrade_bridge_bearer_token: str | None = None
-    gmtrade_bridge_account_id: str = "default"
+    gmtrade_bridge_bearer_token: str = "0a5b3df23c0adb054a538b1c4efb7f337f9aa493"
+    gmtrade_bridge_account_id: str = "83c287fd-2669-11f1-8180-00163e022aa6"
+    gmtrade_bridge_strategy_id: str = "4864d584-28cb-11f1-bcdd-5254003db0a5"
 
     @property
     def resolved_database_url(self) -> str:

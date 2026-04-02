@@ -550,11 +550,16 @@ class BacktestEngine:
         *,
         force: bool = False,
     ) -> None:
-        run.stage = stage
-        run.progress_pct = max(0.0, min(100.0, float(progress_pct)))
+        clamped = max(0.0, min(100.0, float(progress_pct)))
         if reporter is not None:
-            reporter.update(stage, float(run.progress_pct or 0.0), force=force)
+            # reporter 使用独立 session 更新进度，主 session 不能有未提交的脏写
+            # 否则 PostgreSQL 行锁会导致 reporter 的 UPDATE 阻塞
+            if self.db.dirty:
+                self.db.commit()
+            reporter.update(stage, clamped, force=force)
             return
+        run.stage = stage
+        run.progress_pct = clamped
         self.db.commit()
 
     def _prefetch_daily_bars(

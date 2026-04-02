@@ -36,12 +36,18 @@ def get_system_config() -> dict:
         "llm_provider_type": settings.llm_provider_type,
         "scheduler_enabled": settings.scheduler_enabled,
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
+        "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
+        "gmtrade_bridge_strategy_id": settings.gmtrade_bridge_strategy_id,
+        "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
     }
 
 
 @api_router.get("/bridge/health")
 def bridge_health_proxy() -> dict:
-    """后端代理：检查 gmtrade_bridge 健康状态，避免前端跨域直连。"""
+    """后端代理：检查 gmtrade_bridge 健康状态，避免前端跨域直连。
+
+    成功时额外获取账户快照，返回 account 字段供前端展示资产信息。
+    """
     adapter = BridgeAdapter(
         base_url=settings.gmtrade_bridge_base_url,
         bearer_token=settings.gmtrade_bridge_bearer_token,
@@ -51,12 +57,29 @@ def bridge_health_proxy() -> dict:
     try:
         data = adapter.health_check()
         latency_ms = max(1, round((time.monotonic() - start) * 1000))
-        return {
+        result: dict = {
             "status": "ok",
             "latency_ms": latency_ms,
             "bridge_url": settings.gmtrade_bridge_base_url,
             **data,
         }
+        # 获取账户快照，填充资产数据
+        try:
+            snapshot = adapter.get_account_snapshot()
+            if snapshot:
+                result["account"] = {
+                    "total_assets": snapshot.get("total_equity"),
+                    "available_cash": snapshot.get("available_cash"),
+                    "market_value": snapshot.get("market_value"),
+                    "frozen_cash": (
+                        (snapshot.get("cash") or 0)
+                        - (snapshot.get("available_cash") or 0)
+                    ) if snapshot.get("cash") is not None else None,
+                    "position_count": snapshot.get("position_count"),
+                }
+        except Exception as acct_exc:
+            logger.warning("bridge account snapshot failed: %s", acct_exc)
+        return result
     except Exception as exc:
         latency_ms = max(1, round((time.monotonic() - start) * 1000))
         logger.warning("bridge health proxy failed: %s", exc)

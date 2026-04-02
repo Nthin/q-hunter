@@ -1,0 +1,664 @@
+"""AkShare 数据 provider（Phase 1 主数据链路）。
+
+T8-A：接入真实 AkShare API，替代 T3 占位实现。
+"""
+from __future__ import annotations
+
+import time
+from datetime import date
+from typing import Any, Callable
+
+import akshare as ak
+
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+
+class AkshareProvider:
+    """Phase 1 主 market data provider，调用 AkShare 真实接口。"""
+
+    provider_name = "akshare"
+
+    def __init__(self) -> None:
+        # 简单内存缓存：cache_key -> (expire_ts, ProviderResult)
+        self._cache: dict[tuple[Any, ...], tuple[float, ProviderResult]] = {}
+        # 限速基准时间（monotonic 秒）
+        self._last_request_time: float = 0.0
+
+    def _get_cache(self, cache_key: tuple[Any, ...]) -> ProviderResult | None:
+        cached = self._cache.get(cache_key)
+        if cached is None:
+            return None
+        expire_ts, result = cached
+        if time.time() >= expire_ts:
+            self._cache.pop(cache_key, None)
+            return None
+        return result
+
+    def _set_cache(
+        self,
+        cache_key: tuple[Any, ...],
+        ttl_seconds: int,
+        result: ProviderResult,
+    ) -> None:
+        self._cache[cache_key] = (time.time() + ttl_seconds, result)
+
+    def _throttle_request(self) -> None:
+        """AkShare 请求限速：相邻请求至少间隔 200ms。"""
+        min_interval = 0.2
+        now = time.monotonic()
+        elapsed = now - self._last_request_time
+        if elapsed < min_interval:
+            time.sleep(min_interval - elapsed)
+        self._last_request_time = time.monotonic()
+
+    @staticmethod
+    def _safe_repr(value: Any, limit: int = 180) -> str:
+        text = repr(value)
+        if len(text) <= limit:
+            return text
+        return f"{text[: limit - 3]}..."
+
+    def _format_query(self, query: dict[str, Any]) -> str:
+        return ", ".join(
+            f"{key}={self._safe_repr(value)}"
+            for key, value in query.items()
+        )
+
+    def _build_error_message(
+        self,
+        operation: str,
+        query: dict[str, Any],
+        exc: Exception,
+    ) -> str:
+        return (
+            f"{operation} 失败 | "
+            f"query: {self._format_query(query)} | "
+            f"error: {type(exc).__name__}: {exc}"
+        )
+
+    def _call_with_retry(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """调用 AkShare 接口，失败重试 2 次（总尝试 3 次）。"""
+        total_attempts = 3
+        last_error: Exception | None = None
+        func_name = getattr(func, "__name__", repr(func))
+        for attempt in range(total_attempts):
+            try:
+                self._throttle_request()
+                return func(*args, **kwargs)
+            except Exception as exc:  # noqa: PERF203
+                last_error = exc
+                if attempt < total_attempts - 1:
+                    time.sleep(1)
+        if last_error is None:
+            raise RuntimeError(
+                f"AkShare 接口调用失败 | func={func_name} | attempts={total_attempts}"
+            )
+        raise RuntimeError(
+            "AkShare 接口调用失败 | "
+            f"func={func_name} | attempts={total_attempts} | "
+            f"args={self._safe_repr(args)} | kwargs={self._safe_repr(kwargs)} | "
+            f"last_error={type(last_error).__name__}: {last_error}"
+        ) from last_error
+
+    # ------------------------------------------------------------------
+    # 内部工具
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _to_symbol_6(symbol: str) -> str:
+        """将带交易所前缀的代码（如 SH600000）转为 6 位纯数字代码。"""
+        # 支持 "SH000001"、"000001.SH"、"000001" 三种格式
+        s = symbol.strip().upper()
+        for prefix in ("SH", "SZ", "BJ"):
+            s = s.replace(prefix, "")
+        s = s.replace(".", "")
+        return s[-6:] if len(s) >= 6 else s
+
+    @staticmethod
+    def _to_sina_symbol(symbol_6: str) -> str:
+        """将 6 位纯数字代码转为新浪格式（sh600519 / sz000858）。"""
+        if symbol_6.startswith("6") or symbol_6.startswith("9"):
+            return f"sh{symbol_6}"
+        return f"sz{symbol_6}"
+
+    # ------------------------------------------------------------------
+    # 日线数据
+    # ------------------------------------------------------------------
+
+    def _fetch_daily_bars_sina(
+        self,
+        symbol_6: str,
+        _sd: str,
+        _ed: str,
+        adjust: str,
+        query: dict,
+    ) -> ProviderResult | None:
+        """通过新浪源获取日线数据，返回 ProviderResult 或 None（失败时）。"""
+        try:
+            sina_symbol = self._to_sina_symbol(symbol_6)
+            self._throttle_request()
+            df_sina = self._call_with_retry(
+                ak.stock_zh_a_daily,
+                symbol=sina_symbol,
+                start_date=_sd,
+                end_date=_ed,
+                adjust=adjust,
+            )
+            if df_sina is None or df_sina.empty:
+                return None
+            # stock_zh_a_daily 返回列已是英文，但需补齐回测所需列
+            if "turnover" in df_sina.columns and "turnover_rate" not in df_sina.columns:
+                df_sina = df_sina.rename(columns={"turnover": "turnover_rate"})
+            # 新浪源 turnover_rate 为小数比例（0.0013=0.13%），
+            # 东方财富为百分比数值（0.13=0.13%），统一转为百分比
+            if "turnover_rate" in df_sina.columns:
+                df_sina["turnover_rate"] = df_sina["turnover_rate"] * 100
+            # 新浪源 date 列为 datetime.date，统一转为字符串 YYYY-MM-DD
+            if "date" in df_sina.columns:
+                df_sina["date"] = df_sina["date"].astype(str)
+            # 补充缺失列为 NaN 以保持接口一致
+            for col in ("amplitude", "pct_change", "change"):
+                if col not in df_sina.columns:
+                    df_sina[col] = None
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df_sina,
+                query_info=query,
+            )
+        except Exception:
+            return None
+
+    def get_daily_bars(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
+    ) -> ProviderResult:
+        """获取历史日线 OHLCV + 换手率。
+
+        当前仅使用新浪源（stock_zh_a_daily）。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "start_date": start_date,
+            "end_date": end_date,
+            "adjust": adjust,
+        }
+        cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        # akshare 要求 YYYYMMDD 格式
+        _sd = start_date.replace("-", "")
+        _ed = end_date.replace("-", "")
+
+        result = self._fetch_daily_bars_sina(symbol_6, _sd, _ed, adjust, query)
+        if result is not None:
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+
+        result = ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="新浪源无法获取数据",
+        )
+        self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+        return result
+
+    # ------------------------------------------------------------------
+    # 分钟线数据
+    # ------------------------------------------------------------------
+
+    def get_minute_bars(
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "1min",
+    ) -> ProviderResult:
+        """获取分钟线数据。
+
+        akshare 分钟线接口仅返回最近交易日数据，不支持历史分钟线查询。
+        当 trade_date 为今天时尝试调用；否则返回 MISSING_DATA 并附加说明。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "trade_date": trade_date,
+            "freq": freq,
+        }
+
+        # 判断请求日期是否为今天
+        today_str = date.today().strftime("%Y-%m-%d")
+        # 统一 trade_date 格式为 YYYY-MM-DD（兼容 YYYYMMDD）
+        td = trade_date.replace("-", "")
+        today_td = today_str.replace("-", "")
+        if td != today_td:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=(
+                    "akshare 分钟线接口仅支持最近交易日数据，"
+                    f"请求日期 {trade_date} 非今日，无法查询历史分钟线"
+                ),
+            )
+
+        # 将 freq 映射到 akshare period 参数（"1min" → "1"）
+        freq_map = {"1min": "1", "5min": "5", "15min": "15", "30min": "30", "60min": "60"}
+        period = freq_map.get(freq, "1")
+
+        try:
+            df = self._call_with_retry(
+                ak.stock_zh_a_hist_min_em,
+                symbol=symbol_6,
+                period=period,
+                adjust="",
+            )
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 分钟线返回空数据",
+                )
+            # 重命名列
+            col_map = {
+                "时间": "time",
+                "开盘": "open",
+                "收盘": "close",
+                "最高": "high",
+                "最低": "low",
+                "成交量": "volume",
+                "成交额": "amount",
+            }
+            df = df.rename(columns=col_map)
+            # 过滤指定交易日数据（time 列格式 "2024-01-02 09:31:00"）
+            if "time" in df.columns:
+                date_prefix = trade_date[:10]  # 取 YYYY-MM-DD 前缀
+                df = df[df["time"].astype(str).str.startswith(date_prefix)]
+            if df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"过滤后 {trade_date} 当天无分钟线数据",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_minute_bars(stock_zh_a_hist_min_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 北向资金
+    # ------------------------------------------------------------------
+
+    def get_northbound_flow(
+        self,
+        trade_date: str,
+    ) -> ProviderResult:
+        """获取北向资金净买入历史数据，过滤指定交易日。
+
+        调用 ak.stock_hsgt_north_net_flow_in_em(symbol='北上')。
+        """
+        query = {"provider": self.provider_name, "trade_date": trade_date}
+        td_norm = trade_date.replace("/", "-")
+        if len(td_norm) == 8 and "-" not in td_norm:
+            td_norm = f"{td_norm[:4]}-{td_norm[4:6]}-{td_norm[6:]}"
+        cache_key = ("northbound_flow", td_norm)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(ak.stock_hsgt_north_net_flow_in_em, symbol="北上")
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 北向资金返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            # 统一日期格式后过滤
+            date_col = df.columns[0]  # 第一列通常为日期
+            df[date_col] = df[date_col].astype(str).str.replace("/", "-")
+            row = df[df[date_col] == td_norm]
+            if row.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"北向资金数据中未找到 {trade_date} 对应行",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=row.reset_index(drop=True),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_northbound_flow(stock_hsgt_north_net_flow_in_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 龙虎榜
+    # ------------------------------------------------------------------
+
+    def get_dragon_tiger(
+        self,
+        trade_date: str,
+    ) -> ProviderResult:
+        """获取龙虎榜明细。
+
+        调用 ak.stock_lhb_detail_em(start_date, end_date)。
+        日期格式需为 YYYYMMDD。
+        """
+        query = {"provider": self.provider_name, "trade_date": trade_date}
+        # 将 YYYY-MM-DD 转为 YYYYMMDD
+        td_plain = trade_date.replace("-", "")
+        cache_key = ("dragon_tiger", td_plain)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(
+                ak.stock_lhb_detail_em,
+                start_date=td_plain,
+                end_date=td_plain,
+            )
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"{trade_date} 无龙虎榜数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_dragon_tiger(stock_lhb_detail_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 公告/新闻
+    # ------------------------------------------------------------------
+
+    def get_announcements(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+    ) -> ProviderResult:
+        """获取个股公告列表。
+
+        akshare 公告接口功能有限，此处使用 ak.stock_notice_report 尝试获取。
+        若接口不稳定，返回 MISSING_DATA 并说明降级原因；
+        后续详细公告解析由 event_provider.py 负责。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "start_date": start_date,
+            "end_date": end_date,
+        }
+        try:
+            df = self._call_with_retry(ak.stock_notice_report, symbol=symbol_6)
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 公告接口返回空数据",
+                )
+            # 尝试按日期过滤（列名因版本而异，容错处理）
+            date_cols = [c for c in df.columns if "日期" in str(c) or "date" in str(c).lower()]
+            if date_cols:
+                dc = date_cols[0]
+                df[dc] = df[dc].astype(str)
+                df = df[
+                    (df[dc] >= start_date.replace("-", ""))
+                    & (df[dc] <= end_date.replace("-", ""))
+                ]
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info=query,
+            )
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=(
+                    f"{self._build_error_message('get_announcements(stock_notice_report)', query, e)} "
+                    "| 建议由 event_provider 补充"
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # 交易日历
+    # ------------------------------------------------------------------
+
+    def get_trade_calendar(
+        self,
+        start_date: str,
+        end_date: str,
+        exchange: str = "SSE",
+    ) -> ProviderResult:
+        """获取 A 股交易日历列表（list[str]，格式 YYYY-MM-DD）。
+
+        调用 ak.tool_trade_date_hist_sina() 获取全量交易日后过滤范围。
+        exchange 参数保留兼容性但 akshare 该接口不区分交易所。
+        """
+        query = {
+            "provider": self.provider_name,
+            "start_date": start_date,
+            "end_date": end_date,
+            "exchange": exchange,
+        }
+        cache_key = ("trade_calendar", start_date, end_date, exchange)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(ak.tool_trade_date_hist_sina)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 交易日历返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+            # 列名通常为 "trade_date"，转为字符串后过滤
+            col = df.columns[0]
+            dates = df[col].astype(str).tolist()
+            # 统一格式 YYYY-MM-DD
+            def _norm(d: str) -> str:
+                d = d.strip()
+                if len(d) == 8 and "-" not in d:
+                    return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+                return d[:10]
+
+            dates = [_norm(d) for d in dates]
+            sd = _norm(start_date)
+            ed = _norm(end_date)
+            filtered = [d for d in dates if sd <= d <= ed]
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=filtered,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_trade_calendar(tool_trade_date_hist_sina)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 板块/行业
+    # ------------------------------------------------------------------
+
+    def get_sector_stocks(
+        self,
+        sector: str,
+    ) -> ProviderResult:
+        """获取板块/行业成分股列表。
+
+        优先尝试行业板块接口，失败后降级到概念板块接口。
+        """
+        query = {"provider": self.provider_name, "sector": sector}
+        try:
+            df = self._call_with_retry(ak.stock_board_industry_cons_em, symbol=sector)
+            if df is None or df.empty:
+                # 降级尝试概念板块
+                df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"行业/概念板块 '{sector}' 无成分股数据",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+        except Exception as e:
+            # 行业板块失败时再试概念板块
+            try:
+                df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
+                if df is None or df.empty:
+                    return ProviderResult(
+                        status=ProviderStatus.MISSING_DATA,
+                        query_info=query,
+                        degrade_reason=f"概念板块 '{sector}' 无成分股数据",
+                    )
+                return ProviderResult(
+                    status=ProviderStatus.DEGRADED,
+                    data=df,
+                    query_info=query,
+                    degrade_reason=(
+                        "get_sector_stocks 降级成功 | "
+                        f"query: {self._format_query(query)} | "
+                        f"industry_error: {type(e).__name__}: {e} | "
+                        "fallback=stock_board_concept_cons_em"
+                    ),
+                )
+            except Exception as e2:
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    error_message=(
+                        f"{self._build_error_message('get_sector_stocks(stock_board_industry_cons_em)', query, e)} | "
+                        f"fallback_error: {type(e2).__name__}: {e2}"
+                    ),
+                    query_info=query,
+                )
+
+    # ------------------------------------------------------------------
+    # 全量 A 股列表（回测粗筛辅助）
+    # ------------------------------------------------------------------
+
+    def get_stock_list(self) -> ProviderResult:
+        """获取全部 A 股列表（含代码、名称等基础信息）。
+
+        调用 ak.stock_info_a_code_name() 获取精简列表；
+        若该接口失败，降级使用 ak.stock_zh_a_spot_em() 获取实时行情快照。
+        """
+        query = {"provider": self.provider_name}
+        cache_key = ("stock_list",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(ak.stock_info_a_code_name)
+            if df is None or df.empty:
+                raise ValueError("stock_info_a_code_name 返回空")
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            # 降级使用实时行情快照
+            try:
+                df = self._call_with_retry(ak.stock_zh_a_spot_em)
+                if df is None or df.empty:
+                    result = ProviderResult(
+                        status=ProviderStatus.MISSING_DATA,
+                        query_info=query,
+                        degrade_reason="A 股列表两个接口均返回空数据",
+                    )
+                    self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                    return result
+                result = ProviderResult(
+                    status=ProviderStatus.DEGRADED,
+                    data=df,
+                    query_info=query,
+                    degrade_reason=(
+                        "get_stock_list 降级成功 | "
+                        f"query: {self._format_query(query)} | "
+                        f"primary_error: {type(e).__name__}: {e} | "
+                        "fallback=stock_zh_a_spot_em"
+                    ),
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+            except Exception as e2:
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    error_message=(
+                        f"{self._build_error_message('get_stock_list(stock_info_a_code_name)', query, e)} | "
+                        f"fallback_error: {type(e2).__name__}: {e2}"
+                    ),
+                    query_info=query,
+                )
