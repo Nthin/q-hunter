@@ -70,12 +70,14 @@ class FalseBreakoutTrapStrategy:
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(min(1.0, score), 4),
                 reason=f"假突破信号：破前高{today_high:.2f}/前高{hhv:.2f}={broke_high}，收盘回落={closed_below}，RSI={rsi}",
-                detail={"hhv_20_prev": hhv, "today_high": today_high, "today_close": today_close, "rsi_14": rsi, "gap": gap_val},
+                detail={"hhv_20_prev": hhv, "today_high": today_high, "today_close": today_close, "rsi_14": rsi,
+                        "gap": gap_val},
             )
         return StrategyResult(
             strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
             status=StrategyResultStatus.NOT_TRIGGERED,
             score=0.0,
             reason="无假突破信号",
-            detail={"hhv_20_prev": hhv, "today_high": today_high, "today_close": today_close, "rsi_14": rsi, "gap": gap_val},
+            detail={"hhv_20_prev": hhv, "today_high": today_high, "today_close": today_close, "rsi_14": rsi,
+                    "gap": gap_val},
         )

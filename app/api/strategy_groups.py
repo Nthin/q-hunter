@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_db
+from app.db.models import StrategyGroupMember
 from app.schemas.strategy import (
     StrategyGroupDTO,
     StrategyGroupListResponse,
@@ -36,20 +37,26 @@ router = APIRouter(prefix="/strategy-groups", tags=["strategy-groups"])
 
 @router.get("", response_model=StrategyGroupListResponse)
 def list_strategy_groups(
-    enabled_only: bool = False,
-    db: Session = Depends(get_db),
+        enabled_only: bool = False,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupListResponse:
     """列出所有策略组，可通过 enabled_only=true 过滤。"""
     svc = StrategyGroupService(db)
     rows = svc.list_groups(enabled_only=enabled_only)
-    items = [StrategyGroupDTO.model_validate(r) for r in rows]
+    items = []
+    for r in rows:
+        dto = StrategyGroupDTO.model_validate(r)
+        codes = [m.strategy_code for m in
+                 db.query(StrategyGroupMember).filter(StrategyGroupMember.group_id == r.id).all()]
+        dto.member_codes = codes
+        items.append(dto)
     return StrategyGroupListResponse(items=items, total=len(items))
 
 
 @router.post("", response_model=StrategyGroupDTO, status_code=201)
 def create_strategy_group(
-    payload: StrategyGroupCreatePayload,
-    db: Session = Depends(get_db),
+        payload: StrategyGroupCreatePayload,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupDTO:
     """创建策略组（含初始成员列表）。成员策略必须均为 enabled 状态。"""
     svc = StrategyGroupService(db)
@@ -62,8 +69,8 @@ def create_strategy_group(
 
 @router.get("/{group_id}", response_model=StrategyGroupDetailDTO)
 def get_strategy_group(
-    group_id: int,
-    db: Session = Depends(get_db),
+        group_id: int,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupDetailDTO:
     """获取策略组详情（含成员列表）。"""
     svc = StrategyGroupService(db)
@@ -78,9 +85,9 @@ def get_strategy_group(
 
 @router.put("/{group_id}", response_model=StrategyGroupDTO)
 def update_strategy_group(
-    group_id: int,
-    payload: StrategyGroupUpdatePayload,
-    db: Session = Depends(get_db),
+        group_id: int,
+        payload: StrategyGroupUpdatePayload,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupDTO:
     """更新策略组组级参数（不含成员，成员管理走 /members 子路由）。"""
     svc = StrategyGroupService(db)
@@ -96,8 +103,8 @@ def update_strategy_group(
 
 @router.delete("/{group_id}", status_code=204)
 def delete_strategy_group(
-    group_id: int,
-    db: Session = Depends(get_db),
+        group_id: int,
+        db: Session = Depends(get_db),
 ) -> None:
     """删除策略组（同时删除所有成员），返回 204 No Content。"""
     svc = StrategyGroupService(db)
@@ -113,9 +120,9 @@ def delete_strategy_group(
 
 @router.post("/{group_id}/members", response_model=StrategyGroupMemberDTO, status_code=201)
 def add_member(
-    group_id: int,
-    payload: MemberAddPayload,
-    db: Session = Depends(get_db),
+        group_id: int,
+        payload: MemberAddPayload,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupMemberDTO:
     """向策略组添加成员。策略必须为 enabled 状态且在组内不重复。"""
     svc = StrategyGroupService(db)
@@ -134,10 +141,10 @@ def add_member(
     response_model=StrategyGroupMemberDTO,
 )
 def update_member(
-    group_id: int,
-    strategy_code: str,
-    payload: MemberUpdatePayload,
-    db: Session = Depends(get_db),
+        group_id: int,
+        strategy_code: str,
+        payload: MemberUpdatePayload,
+        db: Session = Depends(get_db),
 ) -> StrategyGroupMemberDTO:
     """更新策略组成员属性（weight / enabled / role / notes / display_order）。"""
     svc = StrategyGroupService(db)
@@ -150,9 +157,9 @@ def update_member(
 
 @router.delete("/{group_id}/members/{strategy_code}", status_code=204)
 def remove_member(
-    group_id: int,
-    strategy_code: str,
-    db: Session = Depends(get_db),
+        group_id: int,
+        strategy_code: str,
+        db: Session = Depends(get_db),
 ) -> None:
     """从策略组移除成员，返回 204 No Content。"""
     svc = StrategyGroupService(db)

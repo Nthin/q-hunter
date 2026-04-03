@@ -152,6 +152,30 @@ function fmtDuration(seconds) {
 }
 
 // ═══════════════════════════════════════════════════════════
+// Slide-Over Panel Helpers
+// ═══════════════════════════════════════════════════════════
+function openSlideout(panelId, backdropId) {
+	const panel = document.getElementById(panelId);
+	const backdrop = document.getElementById(backdropId);
+	if (panel) panel.classList.add("is-open");
+	if (backdrop) backdrop.classList.add("is-open");
+}
+function closeSlideout(panelId, backdropId) {
+	const panel = document.getElementById(panelId);
+	const backdrop = document.getElementById(backdropId);
+	if (panel) panel.classList.remove("is-open");
+	if (backdrop) backdrop.classList.remove("is-open");
+}
+
+// ═══════════════════════════════════════════════════════════
+// Collapsible Panel Toggle
+// ═══════════════════════════════════════════════════════════
+function togglePanel(headerEl) {
+	const panel = headerEl.closest(".panel-collapsible");
+	if (panel) panel.classList.toggle("is-collapsed");
+}
+
+// ═══════════════════════════════════════════════════════════
 // Navigation
 // ═══════════════════════════════════════════════════════════
 function navigateTo(page) {
@@ -211,7 +235,7 @@ async function loadOverview() {
 		document.getElementById("ov-group-total").textContent =
 			state.strategyGroups.length;
 		document.getElementById("ov-group-active").textContent =
-			state.strategyGroups.filter((g) => g.status === "active").length;
+			state.sessions.filter((s) => s.status === "active").length;
 		document.getElementById("ov-backtest-total").textContent =
 			state.backtests.filter((b) => b.status === "completed").length;
 
@@ -276,13 +300,13 @@ async function loadOverview() {
 		} else {
 			sessBody.innerHTML = activeSessions
 				.map((s) => {
-					const ret = s.initial_cash
-						? (s.current_equity - s.initial_cash) / s.initial_cash
+					const ret = s.baseline_equity
+						? (s.current_equity - s.baseline_equity) / s.baseline_equity
 						: null;
 					return `
           <tr>
             <td>${fmt(s.group_name || `Group #${s.group_id}`)}</td>
-            <td>${fmtCurrency(s.initial_cash)}</td>
+            <td>${fmtCurrency(s.baseline_equity)}</td>
             <td>${fmtCurrency(s.current_equity)}</td>
             <td data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
             <td><span class="badge badge--active">运行中</span></td>
@@ -318,17 +342,18 @@ function renderStrategyCards(strategies) {
 	grid.innerHTML = strategies
 		.map(
 			(s) => `
-    <div class="strategy-card">
+    <div class="strategy-card" onclick="showStrategyDetail('${s.code}')">
       <div class="strategy-card-header">
         <h4>${fmt(s.name)}</h4>
         <div class="strategy-card-meta">
           <span class="badge badge--${s.category}">${s.category === "hunt" ? "Hunt" : "Avoid"}</span>
-          <span class="badge badge--${s.status === "enabled" ? "enabled" : "experimental"}">${s.status === "enabled" ? "已启用" : "实验性"}</span>
+          <span class="badge badge--${s.status === "enabled" ? "enabled" : "experimental"}">${s.status === "enabled" ? "可用" : "暂不可用"}</span>
         </div>
       </div>
       <p class="strategy-card-desc">${fmt(s.description)}</p>
-      <div style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">
-        因子: ${(s.factor_dependencies || []).join(", ") || "-"}
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-top:4px">
+        <span>周期: ${fmt(s.holding_period)}</span>
+        <span>因子: ${(s.factor_dependencies || []).length}</span>
       </div>
     </div>
   `,
@@ -338,14 +363,31 @@ function renderStrategyCards(strategies) {
 
 async function loadStrategyGroups() {
 	try {
-		const data = await API.get("/strategy-groups");
-		state.strategyGroups = data.items || [];
+		const [groupData, sessionData] = await Promise.all([
+			API.get("/strategy-groups"),
+			API.get("/paper-trading/sessions").catch(() => ({ items: [] })),
+		]);
+		state.strategyGroups = groupData.items || [];
+		state.sessions = sessionData.items || [];
 		renderGroupCards(state.strategyGroups);
 	} catch (err) {
 		console.error("Groups load error:", err);
 		document.getElementById("group-cards-grid").innerHTML =
 			'<div class="empty-state">加载失败</div>';
 	}
+}
+
+function _getGroupPnl(groupId) {
+	// 找该策略组最新的会话，计算收益率
+	const sess = state.sessions
+		.filter((s) => s.group_id === groupId)
+		.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+	if (sess.length === 0) return null;
+	const latest = sess[0];
+	const base = latest.baseline_equity || latest.initial_cash;
+	const cur = latest.current_equity;
+	if (!base || !cur) return null;
+	return { ret: (cur - base) / base, equity: cur, status: latest.status };
 }
 
 function renderGroupCards(groups) {
@@ -356,26 +398,44 @@ function renderGroupCards(groups) {
 		return;
 	}
 	grid.innerHTML = groups
-		.map(
-			(g) => `
-    <div class="strategy-card" data-group-id="${g.id}">
+		.map((g) => {
+			const pnl = _getGroupPnl(g.id);
+			let pnlHtml = '';
+			let borderClass = '';
+			if (pnl !== null) {
+				const isUp = pnl.ret >= 0;
+				const tone = isUp ? 'profit' : 'loss';
+				borderClass = ` group-card--${tone}`;
+				pnlHtml = `
+					<div class="group-pnl-strip group-pnl-strip--${tone}">
+						<span class="group-pnl-value">${isUp ? '+' : ''}${(pnl.ret * 100).toFixed(2)}%</span>
+						<span class="group-pnl-label">${fmtCurrency(pnl.equity)}</span>
+					</div>`;
+			}
+			const hasActiveSession = state.sessions.some((s) => s.group_id === g.id && s.status === "active");
+			const badgeHtml = hasActiveSession
+				? '<span class="badge badge--active">模拟中</span>'
+				: '';
+			return `
+    <div class="strategy-card${borderClass}" data-group-id="${g.id}" onclick="showGroupDetail(${g.id})">
       <div class="strategy-card-header">
         <h4>${fmt(g.name)}</h4>
-        <span class="badge badge--${g.status === "active" ? "active" : "disabled"}">${fmt(g.status)}</span>
+        ${badgeHtml}
       </div>
+      ${pnlHtml}
       <p class="strategy-card-desc">${fmt(g.description)}</p>
       <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted)">
-        <span>成员: ${fmt(g.member_count || g.members?.length || 0)}</span>
+        <span>成员: ${fmt(g.member_count || g.member_codes?.length || 0)}</span>
         <span>创建: ${fmtDate(g.created_at)}</span>
       </div>
-      <div class="button-row">
+      <div class="button-row" onclick="event.stopPropagation()">
         <button class="secondary-button" onclick="openBacktestDialog(${g.id})">回测</button>
         <button class="secondary-button" onclick="openSessionDialog(${g.id})">模拟</button>
         <button class="secondary-button" onclick="deleteGroup(${g.id})" style="color:var(--error)">删除</button>
       </div>
     </div>
-  `,
-		)
+  `;
+		})
 		.join("");
 }
 
@@ -388,6 +448,16 @@ async function loadBacktests() {
 		console.error("Backtests load error:", err);
 		document.getElementById("backtest-list-body").innerHTML =
 			'<tr><td colspan="8" class="empty-row">加载失败</td></tr>';
+	}
+}
+
+async function deleteBacktestRun(runId) {
+	if (!confirm("确认删除此回测记录？删除后不可恢复。")) return;
+	try {
+		await API.delete(`/backtests/${runId}`);
+		await loadBacktests();
+	} catch (err) {
+		alert("删除失败: " + err.message);
 	}
 }
 
@@ -411,6 +481,7 @@ function renderBacktestList(backtests) {
       <td><span class="badge badge--${b.status === "completed" ? "completed" : b.status === "failed" ? "failed" : "running"}">${fmt(b.status)}</span></td>
       <td>
         <button class="secondary-button" onclick="showBacktestDetail(${b.id})">${b.status === "running" ? "查看进度" : "详情"}</button>
+        <button class="secondary-button" onclick="deleteBacktestRun(${b.id})" style="color:var(--error)">删除</button>
       </td>
     </tr>
   `,
@@ -521,8 +592,8 @@ function renderSessionList(sessions) {
 	}
 	body.innerHTML = sessions
 		.map((s) => {
-			const ret = s.initial_cash
-				? (s.current_equity - s.initial_cash) / s.initial_cash
+			const ret = s.baseline_equity
+				? (s.current_equity - s.baseline_equity) / s.baseline_equity
 				: null;
 			const statusClass =
 				s.status === "active"
@@ -533,7 +604,7 @@ function renderSessionList(sessions) {
 			return `
       <tr>
         <td>${fmt(s.group_name || `Group #${s.group_id}`)}</td>
-        <td>${fmtCurrency(s.initial_cash)}</td>
+        <td>${fmtCurrency(s.baseline_equity)}</td>
         <td>${fmtCurrency(s.current_equity)}</td>
         <td data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
         <td>${fmt(s.position_count)}</td>
@@ -555,17 +626,20 @@ async function loadSettings() {
 		document.getElementById("cfg-app-version").textContent = fmt(
 			config.app_version,
 		);
-		document.getElementById("cfg-event-provider").textContent = fmt(
-			config.event_provider_type,
-		);
-		document.getElementById("cfg-llm-provider").textContent = fmt(
-			config.llm_provider_type,
-		);
-		document.getElementById("cfg-bridge-url").textContent = fmt(
-			config.gmtrade_bridge_base_url,
-		);
+		document.getElementById("cfg-event-provider").textContent =
+			config.akshare_cache_to_local ? "AkShare (本地缓存)" : "AkShare";
+		document.getElementById("cfg-llm-provider").textContent =
+			config.llm_enabled ? fmt(config.llm_provider_type) : "未启用";
+		document.getElementById("cfg-bridge-url").textContent =
+			config.gmtrade_bridge_has_token
+				? fmt(config.gmtrade_bridge_base_url)
+				: "未配置";
 		document.getElementById("cfg-scheduler").textContent =
-			config.scheduler_enabled ? "已启用" : "未启用";
+			config.paper_trading_scheduler_running
+				? `运行中 (每日 ${config.paper_trading_execute_time})`
+				: config.paper_trading_scheduler_enabled
+					? "已启用 (待启动)"
+					: "未启用";
 	} catch (err) {
 		console.error("Settings load error:", err);
 	}
@@ -702,8 +776,17 @@ async function showBacktestDetail(runId) {
 		clearBacktestPollTimer();
 	}
 	state.activeBacktestId = runId;
-	const panel = document.getElementById("backtest-detail-panel");
-	panel.style.display = "";
+	openSlideout("backtest-detail-panel", "bt-slideout-backdrop");
+
+	// Highlight selected row
+	document.querySelectorAll("#backtest-list-body tr").forEach((tr) => {
+		tr.classList.remove("is-selected-row");
+	});
+	const rows = document.querySelectorAll("#backtest-list-body tr");
+	rows.forEach((tr) => {
+		const btn = tr.querySelector(`button[onclick*="showBacktestDetail(${runId})"]`);
+		if (btn) tr.classList.add("is-selected-row");
+	});
 
 	try {
 		const [detail, tradesRes, snapshotsRes] = await Promise.all([
@@ -888,8 +971,8 @@ async function refreshSessionDetail(sessionId) {
 	document.getElementById("pt-detail-title").textContent =
 		`${session.group_name || `Group #${session.group_id}`} 模拟会话`;
 
-	const ret = session.initial_cash
-		? (session.current_equity - session.initial_cash) / session.initial_cash
+	const ret = session.baseline_equity
+		? (session.current_equity - session.baseline_equity) / session.baseline_equity
 		: null;
 	const metricValues = {
 		"pt-kpi-equity": fmtCurrency(session.current_equity),
@@ -925,8 +1008,7 @@ async function showSessionDetail(sessionId) {
 	state.activeSessionId = sessionId;
 	state.sessionMetricSnapshot = {};
 	clearSessionPollTimer();
-	const panel = document.getElementById("session-detail-panel");
-	panel.style.display = "";
+	openSlideout("session-detail-panel", "pt-slideout-backdrop");
 
 	try {
 		const session = await refreshSessionDetail(sessionId);
@@ -1079,18 +1161,25 @@ function toggleWizardStrategy(code, checked) {
 
 function renderWizardSelected() {
 	const list = document.getElementById("wiz-selected-list");
+	// 先从 DOM 中读取当前已调整的权重，保存到 state
+	if (!state.wizardData.memberWeights) state.wizardData.memberWeights = {};
+	document.querySelectorAll(".weight-input").forEach((el) => {
+		state.wizardData.memberWeights[el.dataset.code] = parseFloat(el.value || 1.0);
+	});
 	if (state.wizardData.selectedStrategies.length === 0) {
 		list.innerHTML =
 			'<div class="empty-state" style="padding:12px">尚未选择策略</div>';
 		return;
 	}
+	const weights = state.wizardData.memberWeights;
 	list.innerHTML = state.wizardData.selectedStrategies
 		.map((code) => {
 			const s = state.strategies.find((x) => x.code === code);
+			const w = weights[code] ?? 1.0;
 			return `
       <div class="wizard-selected-item">
         <span class="badge badge--${s?.category || "hunt"}">${s?.name || code}</span>
-        <input type="number" class="weight-input" value="1.0" min="0.1" max="10" step="0.1" data-code="${code}">
+        <input type="number" class="weight-input" value="${w}" min="0.1" max="10" step="0.1" data-code="${code}">
       </div>
     `;
 		})
@@ -1127,33 +1216,49 @@ function renderWizardStep() {
 
 function renderWizardParams() {
 	const container = document.getElementById("wiz-params-list");
-	const selected = state.wizardData.selectedStrategies;
-	if (selected.length === 0) {
-		container.innerHTML =
-			'<div class="empty-state">请先在步骤 2 选择策略</div>';
-		return;
-	}
-	container.innerHTML = selected
-		.map((code) => {
-			const s = state.strategies.find((x) => x.code === code);
-			return `
+	const gp = state.wizardData.groupParams || {};
+	container.innerHTML = `
       <div class="wizard-param-row">
-        <label>${s?.name || code}</label>
-        <input type="number" value="1.0" min="0.1" max="10" step="0.1" data-param-weight="${code}">
+        <label>信号阈值 <small style="color:var(--text-muted)">触发策略平均得分 ≥ 此值时开仓</small></label>
+        <input type="number" id="wiz-gp-threshold" value="${gp.signal_threshold ?? 0.5}" min="0.1" max="1.0" step="0.05">
+      </div>
+      <div class="wizard-param-row">
+        <label>最大持仓数</label>
+        <input type="number" id="wiz-gp-max-pos" value="${gp.max_positions ?? 10}" min="1" max="100" step="1">
+      </div>
+      <div class="wizard-param-row">
+        <label>单股最大仓位 <small style="color:var(--text-muted)">占总资金比例，如 0.2 = 20%</small></label>
+        <input type="number" id="wiz-gp-max-pct" value="${gp.max_position_pct ?? 0.2}" min="0.01" max="1.0" step="0.05">
+      </div>
+      <div class="wizard-param-row">
+        <label>冷却天数 <small style="color:var(--text-muted)">卖出后 N 天内不再买入同一标的</small></label>
+        <input type="number" id="wiz-gp-cooldown" value="${gp.cooldown_days ?? 0}" min="0" max="30" step="1">
+      </div>
+      <div class="wizard-param-row">
+        <label>规避策略</label>
+        <select id="wiz-gp-avoid-policy">
+          <option value="block_only" ${(gp.avoid_policy || "block_only") === "block_only" ? "selected" : ""}>仅阻止新开仓</option>
+          <option value="force_exit" ${gp.avoid_policy === "force_exit" ? "selected" : ""}>强制平仓</option>
+        </select>
       </div>
     `;
-		})
-		.join("");
 }
 
 function renderWizardConfirm() {
 	const container = document.getElementById("wiz-confirm");
 	const d = state.wizardData;
+	const gp = d.groupParams || {};
+	const avoidLabel = gp.avoid_policy === "force_exit" ? "强制平仓" : "仅阻止新开仓";
 	container.innerHTML = `
     <div class="wizard-confirm-item"><span>名称</span><strong>${d.name || "-"}</strong></div>
     <div class="wizard-confirm-item"><span>描述</span><strong>${d.description || "-"}</strong></div>
     <div class="wizard-confirm-item"><span>策略数量</span><strong>${d.selectedStrategies.length}</strong></div>
     <div class="wizard-confirm-item"><span>策略列表</span><strong>${d.selectedStrategies.join(", ") || "-"}</strong></div>
+    <div class="wizard-confirm-item"><span>信号阈值</span><strong>${gp.signal_threshold ?? 0.5}</strong></div>
+    <div class="wizard-confirm-item"><span>最大持仓数</span><strong>${gp.max_positions ?? 10}</strong></div>
+    <div class="wizard-confirm-item"><span>单股最大仓位</span><strong>${((gp.max_position_pct ?? 0.2) * 100).toFixed(0)}%</strong></div>
+    <div class="wizard-confirm-item"><span>冷却天数</span><strong>${gp.cooldown_days ?? 0} 天</strong></div>
+    <div class="wizard-confirm-item"><span>规避策略</span><strong>${avoidLabel}</strong></div>
   `;
 }
 
@@ -1167,6 +1272,24 @@ function wizardNext() {
 			alert("请输入策略组名称");
 			return;
 		}
+	}
+	if (state.wizardStep === 2) {
+		// 保存 step 2 中的策略权重
+		const weights = {};
+		document.querySelectorAll(".weight-input").forEach((el) => {
+			weights[el.dataset.code] = parseFloat(el.value || 1.0);
+		});
+		state.wizardData.memberWeights = weights;
+	}
+	if (state.wizardStep === 3) {
+		// 保存 step 3 中的组合参数
+		state.wizardData.groupParams = {
+			signal_threshold: parseFloat(document.getElementById("wiz-gp-threshold").value || 0.5),
+			max_positions: parseInt(document.getElementById("wiz-gp-max-pos").value || 10),
+			max_position_pct: parseFloat(document.getElementById("wiz-gp-max-pct").value || 0.2),
+			cooldown_days: parseInt(document.getElementById("wiz-gp-cooldown").value || 0),
+			avoid_policy: document.getElementById("wiz-gp-avoid-policy").value || "block_only",
+		};
 	}
 	if (state.wizardStep < 4) {
 		state.wizardStep++;
@@ -1193,26 +1316,31 @@ async function wizardSubmit() {
 		);
 		return;
 	}
-	const members = d.selectedStrategies.map((code) => {
-		const weightInput = document.querySelector(`[data-param-weight="${code}"]`);
-		return {
-			strategy_code: code,
-			weight: parseFloat(weightInput?.value || 1.0),
-			role: state.strategies.find((s) => s.code === code)?.category || "hunt",
-		};
-	});
+	const savedWeights = d.memberWeights || {};
+	const members = d.selectedStrategies.map((code) => ({
+		strategy_code: code,
+		weight: savedWeights[code] ?? 1.0,
+		role: state.strategies.find((s) => s.code === code)?.category || "hunt",
+	}));
+	const gp = d.groupParams || {};
 
 	try {
 		await API.post("/strategy-groups", {
 			name: d.name,
 			description: d.description,
+			signal_threshold: gp.signal_threshold ?? 0.5,
+			max_positions: gp.max_positions ?? 10,
+			max_position_pct: gp.max_position_pct ?? 0.2,
+			cooldown_days: gp.cooldown_days ?? 0,
+			avoid_policy: gp.avoid_policy || "block_only",
 			members: members,
 		});
 		closeWizard();
 		loadStrategyGroups();
 		loadOverview();
+		showToast("策略组创建成功", "success");
 	} catch (err) {
-		alert("创建失败: " + err.message);
+		showToast("创建失败: " + err.message, "error");
 	}
 }
 
@@ -1446,8 +1574,8 @@ function closeSessionDialog() {
 
 async function submitSession() {
 	const groupId = parseInt(document.getElementById("pt-group-select").value);
-	const initialCash =
-		parseFloat(document.getElementById("pt-initial-cash").value) || 1000000;
+	const maxLossBudget =
+		parseFloat(document.getElementById("pt-max-loss-budget").value) || 0;
 
 	if (!groupId) {
 		alert("请选择策略组");
@@ -1457,13 +1585,223 @@ async function submitSession() {
 	try {
 		await API.post("/paper-trading/sessions", {
 			group_id: groupId,
-			initial_cash: initialCash,
+			max_loss_budget: maxLossBudget,
 		});
 		closeSessionDialog();
 		loadSessions();
 		loadOverview();
 	} catch (err) {
 		alert("会话创建失败: " + err.message);
+	}
+}
+
+// ═══════════════════════════════════════════════════════════
+// Factor & Data Dependency Metadata
+// ═══════════════════════════════════════════════════════════
+const FACTOR_META = {
+	ret_20: { label: "20日动量", desc: "过去20日收益率", formula: "(C₀-C₋₂₀)/C₋₂₀", source: "daily_bars" },
+	turnover_rate: { label: "换手率", desc: "当日换手率（小数比例）", formula: "成交量/流通股本", source: "daily_bars" },
+	crowding_score: { label: "拥挤度", desc: "换手率+动量+RSI加权归一化", formula: "avg(TV_norm, Ret_norm, RSI_norm)", source: "daily_bars" },
+	gap: { label: "跳空幅度", desc: "当日开盘相对前日收盘涨跌幅", formula: "(Open-PrevClose)/PrevClose", source: "daily_bars" },
+	vwap: { label: "VWAP", desc: "成交量加权平均价", formula: "ΣAmt/ΣVol", source: "minute_bars" },
+	dev_vwap: { label: "偏离VWAP", desc: "最新价偏离VWAP幅度", formula: "(LastPrice-VWAP)/VWAP", source: "minute_bars" },
+	tail_volume_ratio: { label: "尾盘量比", desc: "尾盘30分钟成交占全天比", formula: "TailVol/TotalVol", source: "minute_bars" },
+	ma_5: { label: "MA5", desc: "5日均线", formula: "SMA(Close,5)", source: "daily_bars" },
+	ma_10: { label: "MA10", desc: "10日均线", formula: "SMA(Close,10)", source: "daily_bars" },
+	ma_20: { label: "MA20", desc: "20日均线", formula: "SMA(Close,20)", source: "daily_bars" },
+	rsi_14: { label: "RSI(14)", desc: "14日相对强弱指标", formula: "100-100/(1+RS)", source: "daily_bars" },
+	amp_5: { label: "5日振幅", desc: "近5日振幅均值", formula: "avg((H-L)/PrevC)", source: "daily_bars" },
+	hhv_20_prev: { label: "20日前高", desc: "过去20日最高收盘价", formula: "max(Close[-21:-1])", source: "daily_bars" },
+	abr: { label: "主动买入比", desc: "主动买入量/总成交量（需逐笔）", formula: "ActiveBuy/TotalVol", source: "tick_data" },
+	northbound_flow: { label: "北向资金", desc: "北向资金标的级净买入（万元）", formula: "沪/深股通净买入", source: "northbound" },
+	event_score: { label: "事件评分", desc: "公告情感评分加权聚合", formula: "avg(LLM/关键词评分)", source: "events" },
+	risk_flag: { label: "风险标记", desc: "是否涉及监管/处罚/立案", formula: "any(event.risk_flag)", source: "events" },
+	dragon_tiger_strength: { label: "龙虎榜强度", desc: "龙虎榜净买入归一化（0~1）", formula: "net_buy/50000万", source: "dragon_tiger" },
+	index_rebalance_score: { label: "指数调仓评分", desc: "指数成分调整事件评分", formula: "presence+event_score", source: "events" },
+	leader_strength: { label: "龙头强度", desc: "板块龙头综合强度（0~1）", formula: "涨幅×5+龙虎榜×3+北向", source: "sector_data" },
+	sector_breadth: { label: "板块扩散度", desc: "板块内上涨股票占比", formula: "rising_count/total", source: "sector_data" },
+};
+const DATA_DEP_META = {
+	daily_bars: { label: "日线行情", desc: "OHLCV + 换手率" },
+	minute_bars: { label: "分钟线", desc: "5分钟K线" },
+	northbound: { label: "北向资金", desc: "标的级持股变动" },
+	dragon_tiger: { label: "龙虎榜", desc: "机构/营业部净买入" },
+	events: { label: "事件公告", desc: "公告抓取 + LLM评分" },
+	tick_data: { label: "逐笔数据", desc: "Level-2逐笔成交（Phase 3）" },
+};
+const HOLDING_PERIOD_LABELS = {
+	intraday: "日内（T+0~T+1）",
+	"1d": "超短（T+1）",
+	"2-3d": "短线（T+2~T+3）",
+	"5-10d": "波段（T+5~T+10）",
+};
+const PARAM_META = {
+	// 板块龙头扩散
+	min_breadth: { label: "最低扩散度", desc: "板块内上涨股票占比下限" },
+	min_leader_strength: { label: "最低龙头强度", desc: "龙头综合评分下限" },
+	max_follower_ret: { label: "补涨涨幅上限", desc: "跟随股近期涨幅不超过此值" },
+	// 龙虎榜
+	min_net_buy_m: { label: "最低净买入（万）", desc: "龙虎榜净买入金额门槛" },
+	// 北向资金
+	flow_threshold_m: { label: "北向流入门槛（万）", desc: "北向资金净买入触发阈值" },
+	// 尾盘执行残留
+	tail_vol_threshold: { label: "尾盘量比阈值", desc: "尾盘成交量占比触发下限" },
+	dev_vwap_min: { label: "VWAP偏离下限", desc: "收盘价偏离VWAP最低幅度" },
+	// 开盘竞价承接
+	gap_min: { label: "最低跳空幅度", desc: "开盘跳空涨幅下限" },
+	gap_max: { label: "最高跳空幅度", desc: "开盘跳空涨幅上限（过大不追）" },
+	// 多日吸筹
+	amp_max: { label: "最大振幅", desc: "日振幅上限（低波动才算吸筹）" },
+	turnover_min: { label: "最低换手率", desc: "换手率下限（量能不可过低）" },
+	// 指数调仓
+	rebalance_score_min: { label: "调仓评分下限", desc: "指数成分调整事件评分阈值" },
+	// 公告事件
+	event_score_min: { label: "事件评分下限", desc: "正面公告情感评分触发阈值" },
+	event_score_max: { label: "事件评分上限", desc: "负面公告情感评分阻断阈值" },
+	risk_flag_block: { label: "风险标记阻断", desc: "命中监管/处罚标记时阻止开仓" },
+	// 假突破陷阱
+	hhv_break_ratio: { label: "前高突破比", desc: "价格突破前高的比例阈值" },
+	rsi_overbought: { label: "RSI超买阈值", desc: "RSI达到此值视为超买" },
+	// 高位派发
+	ret_20_min: { label: "20日涨幅下限", desc: "近20日累计涨幅触发阈值" },
+	// 拥挤动量
+	crowding_score_max: { label: "拥挤度上限", desc: "拥挤度超过此值触发规避" },
+	// 机器震荡
+	high_turnover_min: { label: "高换手率阈值", desc: "异常高换手率触发下限" },
+};
+
+// ═══════════════════════════════════════════════════════════
+// Strategy Detail Slideout
+// ═══════════════════════════════════════════════════════════
+function showStrategyDetail(code) {
+	const s = state.strategies.find((x) => x.code === code);
+	if (!s) return;
+
+	openSlideout("strategy-detail-panel", "strategy-slideout-backdrop");
+
+	document.getElementById("strategy-detail-title").textContent = s.name;
+	document.getElementById("strategy-detail-badges").innerHTML = `
+		<span class="badge badge--${s.category}">${s.category === "hunt" ? "Hunt 获利" : "Avoid 规避"}</span>
+		<span class="badge badge--${s.status === "enabled" ? "enabled" : "experimental"}">${s.status === "enabled" ? "可用" : "暂不可用"}</span>
+	`;
+	document.getElementById("strategy-detail-desc").textContent = fmt(s.description);
+
+	// 属性
+	const holdLabel = HOLDING_PERIOD_LABELS[s.holding_period] || s.holding_period || "-";
+	document.getElementById("strategy-detail-attrs").innerHTML = `
+		<div class="metric-box"><span>策略代码</span><strong style="font-size:13px">${s.code}</strong></div>
+		<div class="metric-box"><span>持仓周期</span><strong style="font-size:14px">${holdLabel}</strong></div>
+		<div class="metric-box"><span>类别</span><strong style="font-size:14px">${s.category === "hunt" ? "Hunt 主动寻机" : "Avoid 风险规避"}</strong></div>
+	`;
+
+	// 因子依赖（卡片形式）
+	const factors = s.factor_dependencies || [];
+	const factorsEl = document.getElementById("strategy-detail-factors");
+	if (factors.length === 0) {
+		factorsEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted)">无因子依赖</div>';
+	} else {
+		factorsEl.innerHTML = factors
+			.map((f) => {
+				const meta = FACTOR_META[f] || {};
+				return `<div class="metric-box" style="flex:1;min-width:200px">
+					<span>${meta.label || f}</span>
+					<strong style="font-size:13px">${meta.desc || "-"}</strong>
+					<small style="font-family:var(--font-mono)">${meta.formula || ""}</small>
+				</div>`;
+			})
+			.join("");
+	}
+
+	// 数据依赖
+	const dataDeps = s.data_dependencies || [];
+	const dataDepsEl = document.getElementById("strategy-detail-data-deps");
+	if (dataDeps.length === 0) {
+		dataDepsEl.innerHTML = '<span style="font-size:13px;color:var(--text-muted)">无数据依赖</span>';
+	} else {
+		dataDepsEl.innerHTML = dataDeps
+			.map((d) => {
+				const meta = DATA_DEP_META[d] || {};
+				return `<div class="metric-box" style="flex:1;min-width:160px"><span>${meta.label || d}</span><strong style="font-size:12px">${meta.desc || d}</strong></div>`;
+			})
+			.join("");
+	}
+
+	// 默认参数
+	const params = s.default_params || {};
+	const paramsEl = document.getElementById("strategy-detail-params");
+	const paramKeys = Object.keys(params);
+	if (paramKeys.length === 0) {
+		paramsEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted)">无自定义参数（使用系统默认）</div>';
+	} else {
+		paramsEl.innerHTML = '<div style="display:flex;flex-wrap:wrap;gap:12px">' +
+			paramKeys.map((k) => {
+				const pm = PARAM_META[k] || {};
+				return `<div class="metric-box" style="flex:1;min-width:200px">
+					<span>${pm.label || k}</span>
+					<strong style="font-size:14px">${params[k]}</strong>
+					<small>${pm.desc || k}</small>
+				</div>`;
+			}).join("") +
+			"</div>";
+	}
+
+	// 所属策略组
+	const groupsEl = document.getElementById("strategy-detail-groups");
+	const belongGroups = state.strategyGroups.filter((g) => {
+		const codes = g.member_codes || [];
+		return codes.includes(code);
+	});
+	if (belongGroups.length === 0) {
+		groupsEl.innerHTML = '<div style="font-size:13px;color:var(--text-muted)">尚未加入任何策略组</div>';
+	} else {
+		groupsEl.innerHTML = belongGroups
+			.map((g) => `<div class="metric-box" style="cursor:pointer" onclick="closeSlideout('strategy-detail-panel','strategy-slideout-backdrop');showGroupDetail(${g.id})"><span>策略组</span><strong style="font-size:14px">${g.name}</strong><small>点击查看</small></div>`)
+			.join("");
+	}
+}
+
+// ═══════════════════════════════════════════════════════════
+// Strategy Group Detail
+// ═══════════════════════════════════════════════════════════
+async function showGroupDetail(groupId) {
+	openSlideout("group-detail-panel", "group-slideout-backdrop");
+	try {
+		const detail = await API.get(`/strategy-groups/${groupId}`);
+		document.getElementById("group-detail-title").textContent = fmt(detail.name);
+		document.getElementById("group-detail-desc").textContent = fmt(detail.description, "无描述");
+
+		const avoidLabel = detail.avoid_policy === "force_exit" ? "强制平仓" : "仅阻止新开仓";
+		document.getElementById("group-detail-params").innerHTML = `
+			<div class="metric-box"><span>信号阈值</span><strong>${fmtNumber(detail.signal_threshold, 2)}</strong></div>
+			<div class="metric-box"><span>最大持仓数</span><strong>${detail.max_positions}</strong></div>
+			<div class="metric-box"><span>单股最大仓位</span><strong>${fmtPct(detail.max_position_pct, 0)}</strong></div>
+			<div class="metric-box"><span>冷却天数</span><strong>${detail.cooldown_days} 天</strong></div>
+			<div class="metric-box"><span>规避策略</span><strong>${avoidLabel}</strong></div>
+			<div class="metric-box"><span>调仓频率</span><strong>${fmt(detail.rebalance_schedule)}</strong></div>
+		`;
+
+		const members = detail.members || [];
+		const membersBody = document.getElementById("group-detail-members");
+		if (members.length === 0) {
+			membersBody.innerHTML = '<tr><td colspan="4" class="empty-row">无策略成员</td></tr>';
+		} else {
+			membersBody.innerHTML = members.map(m => {
+				const meta = state.strategies.find(s => s.code === m.strategy_code);
+				const name = meta ? meta.name : m.strategy_code;
+				const category = meta ? meta.category : (m.role || "-");
+				return `
+					<tr>
+						<td><strong>${name}</strong><br><span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">${m.strategy_code}</span></td>
+						<td><span class="badge badge--${category}">${category === "hunt" ? "Hunt" : category === "avoid" ? "Avoid" : category}</span></td>
+						<td class="mono">${fmtNumber(m.weight, 1)}</td>
+						<td>${m.enabled ? '<span class="badge badge--enabled">启用</span>' : '<span class="badge badge--disabled">停用</span>'}</td>
+					</tr>
+				`;
+			}).join("");
+		}
+	} catch (err) {
+		console.error("Group detail error:", err);
+		showToast("加载策略组详情失败", "error");
 	}
 }
 
@@ -1507,7 +1845,7 @@ async function closeSession(sessionId) {
 	try {
 		await API.post(`/paper-trading/sessions/${sessionId}/close`);
 		clearSessionPollTimer();
-		document.getElementById("session-detail-panel").style.display = "none";
+		closeSlideout("session-detail-panel", "pt-slideout-backdrop");
 		loadSessions();
 	} catch (err) {
 		alert("关闭失败: " + err.message);
@@ -1570,10 +1908,14 @@ function setupFilters() {
 			btn.classList.add("is-active");
 			const filter = btn.dataset.groupFilter;
 			let filtered = state.strategyGroups;
-			if (filter === "active")
-				filtered = state.strategyGroups.filter((g) => g.status === "active");
-			else if (filter === "draft")
-				filtered = state.strategyGroups.filter((g) => g.status === "draft");
+			if (filter === "trading")
+				filtered = state.strategyGroups.filter((g) =>
+					state.sessions.some((s) => s.group_id === g.id && s.status === "active")
+				);
+			else if (filter === "backtested")
+				filtered = state.strategyGroups.filter((g) =>
+					state.backtests.some((b) => b.group_id === g.id)
+				);
 			renderGroupCards(filtered);
 		});
 	});
@@ -1652,6 +1994,22 @@ document.addEventListener("DOMContentLoaded", () => {
 		.getElementById("btn-create-group")
 		?.addEventListener("click", openWizard);
 
+	// Group detail slideout
+	document.getElementById("group-detail-close")?.addEventListener("click", () => {
+		closeSlideout("group-detail-panel", "group-slideout-backdrop");
+	});
+	document.getElementById("group-slideout-backdrop")?.addEventListener("click", () => {
+		closeSlideout("group-detail-panel", "group-slideout-backdrop");
+	});
+
+	// Strategy detail slideout
+	document.getElementById("strategy-detail-close")?.addEventListener("click", () => {
+		closeSlideout("strategy-detail-panel", "strategy-slideout-backdrop");
+	});
+	document.getElementById("strategy-slideout-backdrop")?.addEventListener("click", () => {
+		closeSlideout("strategy-detail-panel", "strategy-slideout-backdrop");
+	});
+
 	// Backtest buttons
 	document
 		.getElementById("btn-new-backtest")
@@ -1711,7 +2069,14 @@ document.addEventListener("DOMContentLoaded", () => {
 	document.getElementById("bt-detail-close")?.addEventListener("click", () => {
 		clearBacktestPollTimer();
 		state.activeBacktestId = null;
-		document.getElementById("backtest-detail-panel").style.display = "none";
+		closeSlideout("backtest-detail-panel", "bt-slideout-backdrop");
+		document.querySelectorAll("#backtest-list-body tr").forEach((tr) => tr.classList.remove("is-selected-row"));
+	});
+	document.getElementById("bt-slideout-backdrop")?.addEventListener("click", () => {
+		clearBacktestPollTimer();
+		state.activeBacktestId = null;
+		closeSlideout("backtest-detail-panel", "bt-slideout-backdrop");
+		document.querySelectorAll("#backtest-list-body tr").forEach((tr) => tr.classList.remove("is-selected-row"));
 	});
 
 	// Session buttons
@@ -1733,7 +2098,12 @@ document.addEventListener("DOMContentLoaded", () => {
 	document.getElementById("pt-detail-close")?.addEventListener("click", () => {
 		clearSessionPollTimer();
 		state.activeSessionId = null;
-		document.getElementById("session-detail-panel").style.display = "none";
+		closeSlideout("session-detail-panel", "pt-slideout-backdrop");
+	});
+	document.getElementById("pt-slideout-backdrop")?.addEventListener("click", () => {
+		clearSessionPollTimer();
+		state.activeSessionId = null;
+		closeSlideout("session-detail-panel", "pt-slideout-backdrop");
 	});
 	document
 		.getElementById("pt-pause-btn")

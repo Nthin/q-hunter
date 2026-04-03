@@ -9,8 +9,10 @@ from pydantic import BaseModel, Field
 class PaperTradingSessionDTO(BaseModel):
     id: int
     group_id: int
+    group_name: str | None = None
     status: str
-    initial_cash: float
+    max_loss_budget: float = 0.0
+    baseline_equity: float = 0.0
     current_cash: float
     total_return: float | None = None
     max_drawdown: float | None = None
@@ -109,7 +111,7 @@ class PaperDailySnapshotListResponse(BaseModel):
 
 class PaperTradingCreatePayload(BaseModel):
     group_id: int
-    initial_cash: float = 1_000_000.0
+    max_loss_budget: float = 0.0  # 0 表示不限制
 
 
 class PaperTradingExecuteDailyPayload(BaseModel):

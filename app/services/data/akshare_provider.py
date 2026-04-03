@@ -44,10 +44,10 @@ class AkshareProvider:
         return result
 
     def _set_cache(
-        self,
-        cache_key: tuple[Any, ...],
-        ttl_seconds: int,
-        result: ProviderResult,
+            self,
+            cache_key: tuple[Any, ...],
+            ttl_seconds: int,
+            result: ProviderResult,
     ) -> None:
         self._cache[cache_key] = (time.time() + ttl_seconds, result)
 
@@ -82,10 +82,10 @@ class AkshareProvider:
         )
 
     def _build_error_message(
-        self,
-        operation: str,
-        query: dict[str, Any],
-        exc: Exception,
+            self,
+            operation: str,
+            query: dict[str, Any],
+            exc: Exception,
     ) -> str:
         return (
             f"{operation} 失败 | "
@@ -143,12 +143,12 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def _fetch_daily_bars_sina(
-        self,
-        symbol_6: str,
-        _sd: str,
-        _ed: str,
-        adjust: str,
-        query: dict,
+            self,
+            symbol_6: str,
+            _sd: str,
+            _ed: str,
+            adjust: str,
+            query: dict,
     ) -> ProviderResult:
         """通过新浪源获取日线数据。"""
         try:
@@ -193,11 +193,11 @@ class AkshareProvider:
             )
 
     def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
-        adjust: str = "hfq",
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            adjust: str = "hfq",
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
@@ -250,10 +250,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_minute_bars(
-        self,
-        symbol: str,
-        trade_date: str,
-        freq: str = "1min",
+            self,
+            symbol: str,
+            trade_date: str,
+            freq: str = "1min",
     ) -> ProviderResult:
         """获取分钟线数据。
 
@@ -343,8 +343,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_northbound_flow(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         """获取北向资金净买入历史数据，过滤指定交易日。
 
@@ -404,8 +404,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_dragon_tiger(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         """获取龙虎榜明细。
 
@@ -457,10 +457,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_announcements(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
     ) -> ProviderResult:
         """获取个股公告列表。
 
@@ -492,7 +492,7 @@ class AkshareProvider:
                 df = df[
                     (df[dc] >= start_date.replace("-", ""))
                     & (df[dc] <= end_date.replace("-", ""))
-                ]
+                    ]
             return ProviderResult(
                 status=ProviderStatus.OK,
                 data=df.reset_index(drop=True),
@@ -513,10 +513,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_trade_calendar(
-        self,
-        start_date: str,
-        end_date: str,
-        exchange: str = "SSE",
+            self,
+            start_date: str,
+            end_date: str,
+            exchange: str = "SSE",
     ) -> ProviderResult:
         """获取 A 股交易日历列表（list[str]，格式 YYYY-MM-DD）。
 
@@ -602,8 +602,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_sector_stocks(
-        self,
-        sector: str,
+            self,
+            sector: str,
     ) -> ProviderResult:
         """获取板块/行业成分股列表。
 
@@ -656,6 +656,285 @@ class AkshareProvider:
                     ),
                     query_info=query,
                 )
+
+    # ------------------------------------------------------------------
+    # 北向资金标的级持股变动
+    # ------------------------------------------------------------------
+
+    def get_northbound_stock_statistics(
+            self,
+            trade_date: str,
+            indicator: str = "今日排行",
+    ) -> ProviderResult:
+        """获取沪/深股通标的级持股变动数据。
+
+        调用 ak.stock_hsgt_stock_statistics_em，返回标的级净买入 dict。
+        """
+        query = {"provider": self.provider_name, "trade_date": trade_date, "indicator": indicator}
+        cache_key = ("northbound_stock_stats", trade_date, indicator)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        result_data: dict[str, float] = {}
+        for market in ["北向资金增持排行", "北向资金减持排行"]:
+            try:
+                df = self._call_with_retry(ak.stock_hsgt_stock_statistics_em, symbol=market)
+                if df is None or df.empty:
+                    continue
+                # 寻找代码列和持股变动列
+                code_col = None
+                change_col = None
+                for col in df.columns:
+                    col_str = str(col)
+                    if "代码" in col_str or col_str == "code":
+                        code_col = col
+                    if "持股变动" in col_str or "变动" in col_str:
+                        change_col = col
+                    if "增持市值" in col_str or "减持市值" in col_str or "市值变动" in col_str:
+                        if change_col is None:
+                            change_col = col
+                if code_col is None or change_col is None:
+                    continue
+                for _, row in df.iterrows():
+                    code = str(row[code_col]).strip().zfill(6)
+                    try:
+                        val = float(row[change_col])
+                    except (ValueError, TypeError):
+                        continue
+                    result_data[code] = result_data.get(code, 0.0) + val
+            except Exception:
+                logger.debug("北向标的级数据获取失败 | market=%s", market, exc_info=True)
+
+        if not result_data:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=f"北向标的级持股变动在 {trade_date} 无数据",
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+
+        result = ProviderResult(
+            status=ProviderStatus.OK,
+            data=result_data,
+            query_info={**query, "stock_count": len(result_data)},
+        )
+        self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
+        return result
+
+    # ------------------------------------------------------------------
+    # 指数成分股变更
+    # ------------------------------------------------------------------
+
+    def get_index_constituents_change(
+            self,
+            index_code: str = "000300",
+    ) -> ProviderResult:
+        """获取指数历史成分股变更（调入/调出）。
+
+        调用 ak.index_stock_cons_csindex_em。
+        """
+        query = {"provider": self.provider_name, "index_code": index_code}
+        cache_key = ("index_cons_change", index_code)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(ak.index_stock_cons_csindex_em, symbol=index_code)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"指数 {index_code} 无成分股变更数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_index_constituents_change(index_stock_cons_csindex_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 龙虎榜标准化输出
+    # ------------------------------------------------------------------
+
+    def get_dragon_tiger_standardized(
+            self,
+            trade_date: str,
+    ) -> ProviderResult:
+        """获取龙虎榜数据并标准化为 list[dict] 格式。
+
+        每个 dict 包含: symbol, code, name, net_buy, net_buy_amount 等字段。
+        """
+        raw_result = self.get_dragon_tiger(trade_date)
+        if not raw_result.available or raw_result.data is None:
+            return raw_result
+
+        df = raw_result.data
+        if df.empty:
+            return raw_result
+
+        standardized: list[dict[str, Any]] = []
+        # 寻找关键列
+        code_col = name_col = buy_col = sell_col = net_col = None
+        for col in df.columns:
+            col_str = str(col)
+            if "代码" in col_str or col_str == "code":
+                code_col = col
+            elif "名称" in col_str or col_str == "name":
+                name_col = col
+            elif "买入" in col_str and "净" not in col_str:
+                buy_col = col
+            elif "卖出" in col_str and "净" not in col_str:
+                sell_col = col
+            elif "净" in col_str and ("买" in col_str or "额" in col_str):
+                net_col = col
+
+        if code_col is None:
+            return raw_result
+
+        for _, row in df.iterrows():
+            code = str(row[code_col]).strip().zfill(6)
+            name = str(row[name_col]).strip() if name_col else ""
+            buy_amt = float(row[buy_col]) if buy_col and row[buy_col] is not None else 0.0
+            sell_amt = float(row[sell_col]) if sell_col and row[sell_col] is not None else 0.0
+            if net_col and row[net_col] is not None:
+                try:
+                    net_buy = float(row[net_col])
+                except (ValueError, TypeError):
+                    net_buy = buy_amt - sell_amt
+            else:
+                net_buy = buy_amt - sell_amt
+            standardized.append({
+                "symbol": code,
+                "code": code,
+                "name": name,
+                "net_buy": net_buy,
+                "net_buy_amount": net_buy,
+                "buy_amount": buy_amt,
+                "sell_amount": sell_amt,
+            })
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=standardized,
+            query_info={**raw_result.query_info, "standardized_count": len(standardized)},
+        )
+
+    # ------------------------------------------------------------------
+    # 行业板块成分映射（板块龙头扩散策略依赖）
+    # ------------------------------------------------------------------
+
+    def get_industry_board_map(self) -> ProviderResult:
+        """构建行业板块双向映射：symbol→industry / industry→[symbols]。
+
+        调用 ak.stock_board_industry_name_em() 获取行业列表，
+        然后批量获取每个行业的成分股。结果缓存 24 小时。
+        返回 data = {"symbol_to_industry": dict, "industry_to_symbols": dict}
+        """
+        query = {"provider": self.provider_name, "operation": "industry_board_map"}
+        cache_key = ("industry_board_map",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            boards_df = self._call_with_retry(ak.stock_board_industry_name_em)
+            if boards_df is None or boards_df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="行业板块列表为空",
+                )
+
+            # 提取板块名列
+            name_col = None
+            for col in boards_df.columns:
+                if "板块" in str(col) or "名称" in str(col) or str(col) == "name":
+                    name_col = col
+                    break
+            if name_col is None and len(boards_df.columns) >= 1:
+                name_col = boards_df.columns[0]
+
+            board_names = boards_df[name_col].astype(str).tolist()
+
+            symbol_to_industry: dict[str, str] = {}
+            industry_to_symbols: dict[str, list[str]] = {}
+
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            def _fetch_board(bname: str) -> tuple[str, list[str]]:
+                try:
+                    df = self._call_with_retry(ak.stock_board_industry_cons_em, symbol=bname)
+                    if df is None or df.empty:
+                        return bname, []
+                    code_col = None
+                    for c in df.columns:
+                        if "代码" in str(c) or str(c).lower() == "code":
+                            code_col = c
+                            break
+                    if code_col is None and len(df.columns) >= 1:
+                        code_col = df.columns[0]
+                    codes = [str(row[code_col]).strip().zfill(6) for _, row in df.iterrows()]
+                    return bname, codes
+                except Exception:
+                    return bname, []
+
+            max_workers = min(4, len(board_names))
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                futures = {executor.submit(_fetch_board, bn): bn for bn in board_names}
+                for future in as_completed(futures):
+                    bname, codes = future.result()
+                    if codes:
+                        industry_to_symbols[bname] = codes
+                        for code in codes:
+                            symbol_to_industry[code] = bname
+
+            if not symbol_to_industry:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="所有行业板块成分股获取失败",
+                )
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "symbol_to_industry": symbol_to_industry,
+                    "industry_to_symbols": industry_to_symbols,
+                },
+                query_info={
+                    **query,
+                    "board_count": len(industry_to_symbols),
+                    "symbol_count": len(symbol_to_industry),
+                },
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_industry_board_map", query, e
+                ),
+                query_info=query,
+            )
 
     # ------------------------------------------------------------------
     # 全量 A 股列表（回测粗筛辅助）

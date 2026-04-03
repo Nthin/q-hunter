@@ -51,7 +51,7 @@ class CrowdedMomentumTerminalStrategy:
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(score, 4),
-                reason=f"拥挤度 {crowding:.3f} >= {crowding_score_max}，RSI={rsi}，ret20={ret20:.3f}",
+                reason=f"拥挤度 {crowding:.3f} >= {crowding_score_max}，RSI={rsi}，ret20={f'{ret20:.3f}' if ret20 is not None else 'N/A'}",
                 detail={"crowding_score": crowding, "ret_20": ret20, "rsi_14": rsi},
             )
         reason_parts = []

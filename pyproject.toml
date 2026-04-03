@@ -13,4 +13,7 @@ dependencies = [
     "pydantic-settings",
     "akshare",
     "pyarrow>=23.0.1",
+    "baostock",
+    "requests",
+    "openai",
 ]

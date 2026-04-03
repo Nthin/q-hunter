@@ -53,7 +53,11 @@ class OpeningAuctionContinuationStrategy:
             trend_ok = True  # 数据缺失时不过滤
 
         if trend_ok:
-            score = min(1.0, (gap_val - gap_min) / (gap_max - gap_min + 1e-9))
+            # 基础分 0.4（刚触发）线性递增至 gap_max 时 0.9
+            base = 0.4 + 0.5 * min(1.0, (gap_val - gap_min) / (gap_max - gap_min + 1e-9))
+            # 趋势加分：ma5 >= ma20 时 +0.1
+            trend_bonus = 0.1 if (ma5 is not None and ma20 is not None and ma5 >= ma20) else 0.0
+            score = min(1.0, base + trend_bonus)
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,

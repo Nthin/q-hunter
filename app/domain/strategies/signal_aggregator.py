@@ -38,8 +38,8 @@ class AggregatedSignal:
     symbol: str
     trade_date: str
     verdict: ActionVerdict
-    hunt_score: float | None = None    # 归一化 hunt 加权得分（0-1）
-    avoid_triggered: bool = False      # 是否有 avoid 策略触发
+    hunt_score: float | None = None  # 归一化 hunt 加权得分（0-1）
+    avoid_triggered: bool = False  # 是否有 avoid 策略触发
     hunt_signals: list[StrategyResult] = field(default_factory=list)
     avoid_hits: list[StrategyResult] = field(default_factory=list)
     reason_summary: str | None = None
@@ -52,13 +52,13 @@ class AggregatedSignal:
 
 
 def aggregate_signals(
-    symbol: str,
-    trade_date: str,
-    hunt_results: list[StrategyResult],
-    avoid_results: list[StrategyResult],
-    weights: dict[str, float] | None = None,
-    threshold: float = 1.0,
-    avoid_policy: str = "block_only",
+        symbol: str,
+        trade_date: str,
+        hunt_results: list[StrategyResult],
+        avoid_results: list[StrategyResult],
+        weights: dict[str, float] | None = None,
+        threshold: float = 1.0,
+        avoid_policy: str = "block_only",
 ) -> AggregatedSignal:
     """
     将多个策略结果聚合为最终动作裁决。
@@ -75,7 +75,7 @@ def aggregate_signals(
     - 对每个 triggered 的 hunt 结果：
       - score_i = result.score * weight_i（weight 默认 1.0）
     - total_score = sum(score_i)
-    - 归一化：norm_score = total_score / sum(所有 hunt 权重)（含未触发的）
+    - 归一化：norm_score = total_score / sum(triggered hunt 权重)（仅触发的策略参与归一化）
 
     Step 3: 阈值判定
     - norm_score >= threshold → OPEN
@@ -143,12 +143,9 @@ def aggregate_signals(
         if r.status == StrategyResultStatus.TRIGGERED and r.score is not None
     ]
 
-    # 计算所有 hunt（非 MISSING_DATA）的权重总和，用于归一化
-    valid_hunt_results = [
-        r for r in hunt_results
-        if r.status != StrategyResultStatus.MISSING_DATA
-    ]
-    total_weight = sum(_weights.get(r.strategy_code, 1.0) for r in valid_hunt_results)
+    # 仅用 triggered hunt 的权重总和做归一化，
+    # 避免大量 NOT_TRIGGERED 策略稀释分数导致永远无法达到阈值
+    total_weight = sum(_weights.get(r.strategy_code, 1.0) for r in triggered_hunts)
 
     # ------------------------------------------------------------------
     # Step 3: 阈值判定

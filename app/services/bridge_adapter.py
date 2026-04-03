@@ -14,6 +14,37 @@ logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = 30  # seconds
 
+# 掘金 SDK order status 整数枚举 → 可读字符串
+_GM_ORDER_STATUS_MAP: dict[int, str] = {
+    1: "submitted",
+    2: "partially_filled",
+    3: "filled",
+    5: "partially_cancelled",
+    6: "cancelled",
+    8: "rejected",
+    9: "suspended",
+    10: "expired",
+    11: "pending",
+}
+
+# 终态集合（不再需要对账更新）
+_TERMINAL_STATUSES = frozenset({
+    "filled", "cancelled", "rejected", "expired",
+    "partially_cancelled", "suspended",
+})
+
+
+def _normalize_order_status(raw: Any) -> str:
+    """将掘金 SDK 原始 order_status 值标准化为可读字符串。"""
+    if isinstance(raw, int):
+        return _GM_ORDER_STATUS_MAP.get(raw, f"unknown_{raw}")
+    if isinstance(raw, str):
+        # 已经是字符串，但可能是数字字符串
+        if raw.isdigit():
+            return _GM_ORDER_STATUS_MAP.get(int(raw), raw)
+        return raw
+    return str(raw) if raw is not None else "unknown"
+
 
 def _to_gm_symbol(code: str) -> str:
     """将 6 位数字代码转换为 GM 格式 (SHSE.600000 / SZSE.000001)。"""
@@ -42,13 +73,15 @@ class BridgeAdapter:
     """
 
     def __init__(
-        self,
-        base_url: str,
-        bearer_token: str | None = None,
-        account_id: str = "default",
+            self,
+            base_url: str,
+            bearer_token: str | None = None,
+            account_id: str = "default",
+            strategy_id: str = "",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.account_id = account_id
+        self.strategy_id = strategy_id
         self._headers: dict[str, str] = {}
         if bearer_token:
             self._headers["Authorization"] = f"Bearer {bearer_token}"
@@ -72,24 +105,25 @@ class BridgeAdapter:
     # ------------------------------------------------------------------
 
     def place_order(
-        self,
-        *,
-        idempotency_key: str,
-        symbol: str,
-        side: str,
-        quantity: int,
-        price_mode: str = "LIMIT",
-        limit_price: float | None = None,
-        source_decision_id: int | None = None,
+            self,
+            *,
+            idempotency_key: str,
+            symbol: str,
+            side: str,
+            quantity: int,
+            price_mode: str = "LIMIT",
+            limit_price: float | None = None,
+            source_decision_id: int | None = None,
     ) -> dict[str, Any]:
         """POST /orders — 下单。
 
-        失败时返回
-        {"submission_status": "rejected", "order_status": "bridge_error", "error": str}，不抛异常。
-        成功时返回 bridge 原始响应字段 + {"submission_status": "accepted"}。
+        返回值 submission_status 三种情况：
+        - "accepted"         — bridge HTTP 成功且 broker 未拒绝
+        - "broker_rejected"  — bridge HTTP 成功但 broker 拒绝了委托
+        - "rejected"         — bridge HTTP 失败或网络异常
         """
         gm_symbol = _to_gm_symbol(symbol)
-        payload = {
+        payload: dict[str, Any] = {
             "client_order_id": idempotency_key,
             "account_id": self.account_id,
             "symbol": gm_symbol,
@@ -98,6 +132,8 @@ class BridgeAdapter:
             "requested_quantity": quantity,
             "limit_price": limit_price,
         }
+        if self.strategy_id:
+            payload["strategy_id"] = self.strategy_id
         try:
             resp = requests.post(
                 f"{self.base_url}/orders",
@@ -118,7 +154,25 @@ class BridgeAdapter:
                     "error": f"HTTP {resp.status_code}: {error_detail}",
                 }
             data = resp.json()
-            data["submission_status"] = "accepted"
+
+            # 标准化 order_status
+            raw_status = data.get("order_status")
+            normalized = _normalize_order_status(raw_status)
+            data["order_status"] = normalized
+
+            # 检测 broker 拒单（HTTP 200 但 broker 拒绝）
+            reject_detail = data.get("ord_rej_reason_detail") or ""
+            if normalized == "rejected" or data.get("ord_rej_reason"):
+                data["submission_status"] = "broker_rejected"
+                data["error"] = reject_detail or f"broker rejected (status={raw_status})"
+                logger.warning(
+                    "bridge place_order broker_rejected: symbol=%s reason=%s",
+                    gm_symbol,
+                    reject_detail,
+                )
+            else:
+                data["submission_status"] = "accepted"
+
             return data
         except Exception as exc:
             logger.exception("bridge place_order exception: %s", exc)
@@ -149,7 +203,14 @@ class BridgeAdapter:
             resp.raise_for_status()
             data = resp.json()
             items = data.get("items", [])
-            return items[0] if items else None
+            if not items:
+                return None
+            item = items[0]
+            # 标准化 order_status
+            item["order_status"] = _normalize_order_status(
+                item.get("order_status")
+            )
+            return item
         except Exception as exc:
             logger.warning("bridge get_order failed: %s", exc)
             return None

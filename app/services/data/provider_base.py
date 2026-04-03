@@ -13,10 +13,10 @@ from typing import Any, Protocol
 
 class ProviderStatus(str, Enum):
     OK = "ok"
-    DEGRADED = "degraded"          # 返回了数据但存在质量降级
-    UNAVAILABLE = "unavailable"    # provider 不可用（未接入/未配置）
+    DEGRADED = "degraded"  # 返回了数据但存在质量降级
+    UNAVAILABLE = "unavailable"  # provider 不可用（未接入/未配置）
     MISSING_DATA = "missing_data"  # 请求范围内无数据
-    ERROR = "error"                # 调用失败
+    ERROR = "error"  # 调用失败
 
 
 # ---------------------------------------------------------------------------
@@ -69,59 +69,59 @@ class MarketDataProvider(Protocol):
     provider_name: str
 
     def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
-        adjust: str = "hfq",
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            adjust: str = "hfq",
     ) -> ProviderResult:
         """获取历史日线数据。返回 DataFrame in data。"""
         ...
 
     def get_minute_bars(
-        self,
-        symbol: str,
-        trade_date: str,
-        freq: str = "1min",
+            self,
+            symbol: str,
+            trade_date: str,
+            freq: str = "1min",
     ) -> ProviderResult:
         """获取历史分钟线数据。"""
         ...
 
     def get_northbound_flow(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         """获取北向资金净买入数据。"""
         ...
 
     def get_dragon_tiger(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         """获取龙虎榜数据。"""
         ...
 
     def get_announcements(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
     ) -> ProviderResult:
         """获取公告/新闻列表。"""
         ...
 
     def get_trade_calendar(
-        self,
-        start_date: str,
-        end_date: str,
-        exchange: str = "SSE",
+            self,
+            start_date: str,
+            end_date: str,
+            exchange: str = "SSE",
     ) -> ProviderResult:
         """获取交易日历。"""
         ...
 
     def get_sector_stocks(
-        self,
-        sector: str,
+            self,
+            sector: str,
     ) -> ProviderResult:
         """获取板块/行业股票成分列表。"""
         ...
@@ -133,26 +133,26 @@ class EventProvider(Protocol):
     provider_name: str
 
     def fetch_events(
-        self,
-        symbol: str,
-        trade_date: str,
+            self,
+            symbol: str,
+            trade_date: str,
     ) -> ProviderResult:
         """抓取指定标的当日事件文本列表。"""
         ...
 
     def score_event(
-        self,
-        event_fingerprint: str,
-        raw_text: str,
-        symbol: str,
-        event_type: str,
+            self,
+            event_fingerprint: str,
+            raw_text: str,
+            symbol: str,
+            event_type: str,
     ) -> ProviderResult:
         """对单条事件进行 LLM 评分，返回 EventScoreResult。"""
         ...
 
     def get_frozen_score(
-        self,
-        event_fingerprint: str,
+            self,
+            event_fingerprint: str,
     ) -> ProviderResult:
         """从数据库读取已冻结的评分快照。"""
         ...

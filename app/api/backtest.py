@@ -11,7 +11,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_db
-from app.db.models import BacktestDailySnapshot, BacktestRun, BacktestTrade
+from app.db.models import (
+    BacktestDailySnapshot,
+    BacktestRun,
+    BacktestTrade,
+    DecisionSnapshot,
+    EventScoreSnapshot,
+    RunQueryRecord,
+    StrategyGroup,
+)
 from app.schemas.backtest import (
     BacktestCreateAcceptedResponse,
     BacktestCreatePayload,
@@ -27,20 +35,30 @@ from app.services.backtest_service import BacktestEngine
 router = APIRouter(prefix="/backtests", tags=["backtests"])
 
 
-def _build_backtest_run_dto_payload(run: BacktestRun) -> dict:
+def _build_backtest_run_dto_payload(run: BacktestRun, db=None) -> dict:
     payload = BacktestRunDTO.model_validate(run).model_dump()
     payload["initial_cash"] = (run.input_manifest or {}).get("initial_cash")
+    if db is not None:
+        group = db.get(StrategyGroup, run.group_id)
+        if group:
+            payload["group_name"] = group.name
     return payload
 
 
-def _build_backtest_run_detail_payload(run: BacktestRun) -> dict:
+def _build_backtest_run_detail_payload(run: BacktestRun, db=None) -> dict:
     payload = BacktestRunDetailDTO.model_validate(run).model_dump()
     payload["initial_cash"] = (run.input_manifest or {}).get("initial_cash")
+    if db is not None:
+        group = db.get(StrategyGroup, run.group_id)
+        if group:
+            payload["group_name"] = group.name
     return payload
+
+
 @router.post("", response_model=BacktestCreateAcceptedResponse, status_code=202)
 def create_backtest_run(
-    payload: BacktestCreatePayload,
-    db: Session = Depends(get_db),
+        payload: BacktestCreatePayload,
+        db: Session = Depends(get_db),
 ) -> BacktestCreateAcceptedResponse:
     """发起回测（后台异步执行，立即返回 run_id）。"""
     engine = BacktestEngine(db=db)
@@ -85,7 +103,7 @@ def get_backtest_universe_options(db: Session = Depends(get_db)) -> dict:
 def list_backtest_runs(db: Session = Depends(get_db)) -> BacktestRunListResponse:
     """列出所有回测运行记录（按创建时间倒序）。"""
     rows = db.query(BacktestRun).order_by(BacktestRun.created_at.desc()).all()
-    items = [BacktestRunDTO.model_validate(_build_backtest_run_dto_payload(r)) for r in rows]
+    items = [BacktestRunDTO.model_validate(_build_backtest_run_dto_payload(r, db)) for r in rows]
     return BacktestRunListResponse(items=items, total=len(items))
 
 
@@ -95,13 +113,13 @@ def get_backtest_run(run_id: int, db: Session = Depends(get_db)) -> BacktestRunD
     run = db.get(BacktestRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail=f"回测记录 {run_id} 不存在")
-    return BacktestRunDetailDTO.model_validate(_build_backtest_run_detail_payload(run))
+    return BacktestRunDetailDTO.model_validate(_build_backtest_run_detail_payload(run, db))
 
 
 @router.get("/{run_id}/trades", response_model=BacktestTradeListResponse)
 def list_backtest_trades(
-    run_id: int,
-    db: Session = Depends(get_db),
+        run_id: int,
+        db: Session = Depends(get_db),
 ) -> BacktestTradeListResponse:
     """获取指定回测的交易明细列表。"""
     run = db.get(BacktestRun, run_id)
@@ -120,8 +138,8 @@ def list_backtest_trades(
 
 @router.get("/{run_id}/snapshots", response_model=BacktestDailySnapshotListResponse)
 def list_backtest_snapshots(
-    run_id: int,
-    db: Session = Depends(get_db),
+        run_id: int,
+        db: Session = Depends(get_db),
 ) -> BacktestDailySnapshotListResponse:
     """获取指定回测的日净值快照列表（按交易日升序）。"""
     run = db.get(BacktestRun, run_id)
@@ -136,3 +154,33 @@ def list_backtest_snapshots(
     from app.schemas.backtest import BacktestDailySnapshotDTO
     items = [BacktestDailySnapshotDTO.model_validate(s) for s in snapshots]
     return BacktestDailySnapshotListResponse(items=items, total=len(items))
+
+
+@router.delete("/{run_id}", status_code=204)
+def delete_backtest_run(run_id: int, db: Session = Depends(get_db)) -> None:
+    """删除单条回测记录及其所有子表数据。"""
+    run = db.get(BacktestRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"回测记录 {run_id} 不存在")
+
+    db.query(BacktestTrade).filter(BacktestTrade.run_id == run_id).delete(
+        synchronize_session=False
+    )
+    db.query(BacktestDailySnapshot).filter(
+        BacktestDailySnapshot.run_id == run_id
+    ).delete(synchronize_session=False)
+    db.query(DecisionSnapshot).filter(
+        DecisionSnapshot.context_type == "backtest",
+        DecisionSnapshot.context_id == run_id,
+    ).delete(synchronize_session=False)
+    db.query(RunQueryRecord).filter(
+        RunQueryRecord.context_type == "backtest",
+        RunQueryRecord.context_id == run_id,
+    ).delete(synchronize_session=False)
+    db.query(EventScoreSnapshot).filter(
+        EventScoreSnapshot.context_type == "backtest",
+        EventScoreSnapshot.context_id == run_id,
+    ).delete(synchronize_session=False)
+
+    db.delete(run)
+    db.commit()

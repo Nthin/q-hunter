@@ -61,6 +61,37 @@ class StrategyGroupService:
         return self.db.get(StrategyGroup, group_id)
 
     # ------------------------------------------------------------------
+    # 重复检测
+    # ------------------------------------------------------------------
+
+    def _check_duplicate_group(self, payload: StrategyGroupCreatePayload) -> None:
+        """检查是否存在策略成员和核心参数完全相同的策略组，存在则抛出 ValueError。"""
+        new_codes = sorted(m.strategy_code for m in payload.members)
+        if not new_codes:
+            return
+
+        groups = self.db.query(StrategyGroup).all()
+        for group in groups:
+            members = (
+                self.db.query(StrategyGroupMember)
+                .filter(StrategyGroupMember.group_id == group.id)
+                .all()
+            )
+            existing_codes = sorted(m.strategy_code for m in members)
+            if existing_codes != new_codes:
+                continue
+            # 成员相同，再比较核心参数
+            if (
+                group.signal_threshold == payload.signal_threshold
+                and group.max_positions == payload.max_positions
+                and group.max_position_pct == payload.max_position_pct
+                and group.avoid_policy == payload.avoid_policy
+            ):
+                raise ValueError(
+                    f"已存在相同配置的策略组 '{group.name}'（相同的策略成员和核心参数），请修改后重试"
+                )
+
+    # ------------------------------------------------------------------
     # 创建
     # ------------------------------------------------------------------
 
@@ -79,6 +110,9 @@ class StrategyGroupService:
         )
         if existing is not None:
             raise ValueError(f"策略组名称 '{payload.name}' 已存在")
+
+        # 校验成员+参数完全相同的策略组是否已存在
+        self._check_duplicate_group(payload)
 
         # 校验所有成员策略均为 enabled
         for member_input in payload.members:

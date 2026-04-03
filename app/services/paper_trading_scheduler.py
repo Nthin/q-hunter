@@ -1,0 +1,307 @@
+"""模拟交易每日调度器。
+
+每个交易日在执行窗口内自动对所有 active 会话执行 execute_daily。
+重启时自动补执行缺失的交易日（最多回补 max_backfill_days 天）。
+"""
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta, timezone
+from threading import Event, Lock, Thread
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.core.config import settings
+from app.db.engine import SessionLocal
+from app.db.models import PaperDailySnapshot, PaperTradingSession
+from app.services.data.akshare_provider import AkshareProvider
+from app.services.paper_trading_service import PaperTradingService
+
+logger = logging.getLogger("paper_trading.scheduler")
+
+_CST = ZoneInfo("Asia/Shanghai")
+_POLL_INTERVAL_SECONDS = 60
+
+_SCHEDULER: PaperTradingScheduler | None = None
+_SCHEDULER_LOCK = Lock()
+
+
+class PaperTradingScheduler:
+    """模拟交易每日调度器（守护线程）。"""
+
+    def __init__(self) -> None:
+        self._stop_event = Event()
+        self._thread: Thread | None = None
+        self._provider = AkshareProvider()
+        self._trade_calendar_cache: list[str] = []
+        self._calendar_cache_date: str = ""
+        self._today_executed: set[tuple[int, str]] = set()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = Thread(
+            target=self._run_loop, name="paper-trading-scheduler", daemon=True
+        )
+        self._thread.start()
+        logger.info("模拟交易调度器已启动")
+
+    def shutdown(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10)
+            self._thread = None
+        logger.info("模拟交易调度器已关闭")
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    # ------------------------------------------------------------------
+    # 主循环
+    # ------------------------------------------------------------------
+
+    def _run_loop(self) -> None:
+        # 启动时立即做一次重启恢复
+        try:
+            self._recover_missed()
+        except Exception:
+            logger.exception("调度器重启恢复失败")
+
+        while not self._stop_event.is_set():
+            try:
+                self._tick()
+            except Exception:
+                logger.exception("调度器 tick 异常")
+            self._stop_event.wait(_POLL_INTERVAL_SECONDS)
+
+    def _tick(self) -> None:
+        """单次检查：是否在执行窗口内，且有 active 会话待执行。"""
+        now_cst = datetime.now(_CST)
+        today_str = now_cst.date().isoformat()
+
+        # 日期变化时清空当日已执行记录
+        if self._calendar_cache_date != today_str:
+            self._today_executed.clear()
+
+        # 判断当前是否交易日
+        trade_date = self._get_trade_date(today_str)
+        if trade_date is None:
+            return
+
+        # 判断是否在执行窗口
+        if not self._is_in_execute_window(now_cst):
+            return
+
+        # 执行所有 active 会话
+        self._execute_active_sessions(trade_date)
+
+    # ------------------------------------------------------------------
+    # 重启恢复
+    # ------------------------------------------------------------------
+
+    def _recover_missed(self) -> None:
+        """重启恢复：检查 active 会话是否有缺失的交易日未执行，逐日补执行。"""
+        db = SessionLocal()
+        try:
+            active_sessions = (
+                db.query(PaperTradingSession)
+                .filter(PaperTradingSession.status == "active")
+                .all()
+            )
+            if not active_sessions:
+                logger.info("调度器恢复检查：无 active 会话")
+                return
+
+            now_cst = datetime.now(_CST)
+            today_str = now_cst.date().isoformat()
+
+            for session in active_sessions:
+                missed = self._get_missed_dates(db, session, today_str)
+                if not missed:
+                    continue
+                logger.info(
+                    "会话 %d 需补执行 %d 个交易日: %s",
+                    session.id,
+                    len(missed),
+                    missed,
+                )
+                svc = PaperTradingService(db)
+                for td in missed:
+                    try:
+                        result = svc.execute_daily(session.id, td)
+                        logger.info(
+                            "会话 %d 补执行 %s 完成: %s",
+                            session.id,
+                            td,
+                            result,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "会话 %d 补执行 %s 失败", session.id, td
+                        )
+                        break  # 某日失败则停止继续补执行该会话
+        finally:
+            db.close()
+
+    def _get_missed_dates(
+        self,
+        db: Any,
+        session: PaperTradingSession,
+        today_str: str,
+    ) -> list[str]:
+        """计算会话缺失的交易日列表。"""
+        # 确定起始日期
+        if session.last_executed_at is not None:
+            last_exec_cst = session.last_executed_at.astimezone(_CST).date()
+            start = (last_exec_cst + timedelta(days=1)).isoformat()
+        elif session.started_at is not None:
+            start = session.started_at.astimezone(_CST).date().isoformat()
+        else:
+            return []
+
+        if start > today_str:
+            return []
+
+        # 获取交易日历
+        calendar = self._load_trade_calendar(start, today_str)
+        if not calendar:
+            return []
+
+        # 排除今天（今天的执行由正常 tick 处理）和已有 snapshot 的日期
+        existing_dates = {
+            row.trade_date
+            for row in db.query(PaperDailySnapshot.trade_date)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .all()
+        }
+
+        missed = [
+            d for d in calendar if d < today_str and d not in existing_dates
+        ]
+
+        # 限制最大回补天数
+        max_backfill = settings.paper_trading_max_backfill_days
+        if len(missed) > max_backfill:
+            missed = missed[-max_backfill:]
+
+        return missed
+
+    # ------------------------------------------------------------------
+    # 每日执行
+    # ------------------------------------------------------------------
+
+    def _execute_active_sessions(self, trade_date: str) -> None:
+        """执行所有 active 会话的 execute_daily。"""
+        db = SessionLocal()
+        try:
+            active_sessions = (
+                db.query(PaperTradingSession)
+                .filter(PaperTradingSession.status == "active")
+                .all()
+            )
+            if not active_sessions:
+                return
+
+            svc = PaperTradingService(db)
+            for session in active_sessions:
+                key = (session.id, trade_date)
+                if key in self._today_executed:
+                    continue
+
+                # 跳过已有 snapshot 的日期
+                existing = (
+                    db.query(PaperDailySnapshot)
+                    .filter(
+                        PaperDailySnapshot.session_id == session.id,
+                        PaperDailySnapshot.trade_date == trade_date,
+                    )
+                    .first()
+                )
+                if existing is not None:
+                    self._today_executed.add(key)
+                    continue
+
+                try:
+                    result = svc.execute_daily(session.id, trade_date)
+                    self._today_executed.add(key)
+                    logger.info(
+                        "会话 %d 执行 %s 完成: trades=%s",
+                        session.id,
+                        trade_date,
+                        result.get("trades_count", 0),
+                    )
+                except Exception:
+                    logger.exception(
+                        "会话 %d 执行 %s 失败", session.id, trade_date
+                    )
+        finally:
+            db.close()
+
+    # ------------------------------------------------------------------
+    # 辅助
+    # ------------------------------------------------------------------
+
+    def _get_trade_date(self, today_str: str) -> str | None:
+        """如果今天是交易日返回日期字符串，否则返回 None。"""
+        calendar = self._load_trade_calendar(today_str, today_str)
+        if today_str in calendar:
+            return today_str
+        return None
+
+    def _load_trade_calendar(self, start: str, end: str) -> list[str]:
+        """加载交易日历，带日级缓存。"""
+        today_str = datetime.now(_CST).date().isoformat()
+        if self._calendar_cache_date == today_str and self._trade_calendar_cache:
+            # 从缓存中筛选
+            return [d for d in self._trade_calendar_cache if start <= d <= end]
+
+        # 加载全年日历
+        year_start = f"{today_str[:4]}-01-01"
+        year_end = f"{today_str[:4]}-12-31"
+        result = self._provider.get_trade_calendar(year_start, year_end)
+        if result.available and result.data:
+            self._trade_calendar_cache = result.data
+            self._calendar_cache_date = today_str
+            return [d for d in result.data if start <= d <= end]
+
+        logger.warning("交易日历加载失败: %s", result.error_message or result.degrade_reason)
+        return []
+
+    def _is_in_execute_window(self, now_cst: datetime) -> bool:
+        """判断当前 CST 时间是否在执行窗口内。"""
+        target_hour = settings.paper_trading_execute_hour
+        target_minute = settings.paper_trading_execute_minute
+        current_minutes = now_cst.hour * 60 + now_cst.minute
+        target_minutes = target_hour * 60 + target_minute
+        # 窗口：target ~ target + 25 分钟
+        return target_minutes <= current_minutes < target_minutes + 25
+
+
+# ---------------------------------------------------------------------------
+# 模块级启停 API
+# ---------------------------------------------------------------------------
+
+
+def start_paper_trading_scheduler() -> None:
+    global _SCHEDULER
+    if not settings.paper_trading_scheduler_enabled:
+        logger.info("模拟交易调度器未启用 (paper_trading_scheduler_enabled=false)")
+        return
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER is None:
+            _SCHEDULER = PaperTradingScheduler()
+        _SCHEDULER.start()
+
+
+def shutdown_paper_trading_scheduler() -> None:
+    global _SCHEDULER
+    with _SCHEDULER_LOCK:
+        if _SCHEDULER is not None:
+            _SCHEDULER.shutdown()
+            _SCHEDULER = None
+
+
+def get_paper_trading_scheduler() -> PaperTradingScheduler | None:
+    return _SCHEDULER

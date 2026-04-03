@@ -1,10 +1,16 @@
 """策略注册表：17 个内置策略的完整元数据目录。
 
-状态冻结：5 个 enabled，12 个 experimental。
-当前仅保留能力链路已闭环的策略为 enabled，其余保留实现但降为 experimental。
+状态冻结：13 个 enabled，4 个 experimental。
 """
 from __future__ import annotations
 
+from app.domain.strategies.avoid import (
+    FalseBreakoutTrapStrategy,
+    HighDistributionDivergenceStrategy,
+    CrowdedMomentumTerminalStrategy,
+    MachineOscillationHarvestStrategy,
+    RegulatoryRiskSuppressionStrategy,
+)
 from app.domain.strategies.base import (
     StrategyCategory,
     StrategyMeta,
@@ -19,15 +25,8 @@ from app.domain.strategies.hunt import (
     AnnouncementEventStrategy,
     NorthboundFlowStrategy,
     DragonTigerStrategy,
+    SectorLeaderDiffusionStrategy,
 )
-from app.domain.strategies.avoid import (
-    FalseBreakoutTrapStrategy,
-    HighDistributionDivergenceStrategy,
-    CrowdedMomentumTerminalStrategy,
-    MachineOscillationHarvestStrategy,
-    RegulatoryRiskSuppressionStrategy,
-)
-
 
 # ---------------------------------------------------------------------------
 # 17 个内置策略元数据定义
@@ -41,8 +40,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="tail_execution_continuation",
         name="尾盘量价延续",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="分钟线链路未在回测/模拟盘运行时装载，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="识别尾盘量价异动延续信号，基于尾盘量比和 VWAP 偏离度。",
         factor_dependencies=["tail_volume_ratio", "dev_vwap", "gap"],
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="intraday",
@@ -74,8 +73,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="index_rebalance",
         name="指数调仓流入",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="事件链路未在回测/模拟盘运行时装载，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="在指数成分股调整窗口期捕获被动资金流入预期。",
         factor_dependencies=["index_rebalance_score", "northbound_flow", "ret_20"],
         data_dependencies=["daily_bars", "events"],
         holding_period="5-10d",
@@ -85,8 +84,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="announcement_event",
         name="公告事件驱动",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="事件与评分链路尚未在回测/模拟盘闭环，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="通过关键词/LLM 对公告情感评分，识别重大正面催化剂。",
         factor_dependencies=["event_score", "risk_flag", "gap"],
         data_dependencies=["daily_bars", "events"],
         holding_period="1d",
@@ -96,8 +95,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="northbound_flow",
         name="北向资金跟踪",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="北向资金 provider/因子契约尚未统一，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="跟踪北向资金标的级持股变动，识别持续净流入标的。",
         factor_dependencies=["northbound_flow", "ret_20", "ma_20"],
         data_dependencies=["daily_bars", "northbound"],
         holding_period="2-3d",
@@ -107,10 +106,10 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="dragon_tiger",
         name="龙虎榜强势跟踪",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="龙虎榜 provider 输出形态与因子契约未统一，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="龙虎榜上榜后识别机构净买入强度，允许无分钟线时降级运行。",
         factor_dependencies=["dragon_tiger_strength", "turnover_rate", "dev_vwap"],
-        data_dependencies=["daily_bars", "minute_bars", "dragon_tiger"],
+        data_dependencies=["daily_bars", "dragon_tiger"],
         holding_period="1d",
         default_params={"min_net_buy_m": 3000},
     ),
@@ -132,8 +131,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="high_distribution_divergence",
         name="高位出货背离规避",
         category=StrategyCategory.AVOID,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="关键因子 dev_vwap 依赖分钟线，当前运行时未装载，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="识别高位放量出货与量价背离结构，阻止追高建仓。",
         factor_dependencies=["ret_20", "turnover_rate", "dev_vwap"],
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="intraday",
@@ -165,8 +164,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="regulatory_risk_suppression",
         name="监管风险压制规避",
         category=StrategyCategory.AVOID,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="公告与事件评分链路尚未在运行时闭环，暂降为 experimental。",
+        status=StrategyStatus.ENABLED,
+        description="通过关键词/LLM 评分识别监管、处罚等负面事件，强制触发规避。",
         factor_dependencies=["event_score", "risk_flag"],
         data_dependencies=["events"],
         holding_period="5-10d",
@@ -210,14 +209,14 @@ _BUILTIN_METAS: list[StrategyMeta] = [
     ),
     StrategyMeta(
         code="sector_leader_diffusion",
-        name="板块龙头扩散（实验）",
+        name="板块龙头扩散",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="龙头股异动后识别板块内扩散传导路径，捕获补涨机会。模型待标定。",
-        factor_dependencies=["ret_20", "northbound_flow", "dragon_tiger_strength"],
+        status=StrategyStatus.ENABLED,
+        description="龙头股异动后识别板块内扩散传导路径，捕获补涨机会。",
+        factor_dependencies=["ret_20", "northbound_flow", "dragon_tiger_strength", "leader_strength", "sector_breadth"],
         data_dependencies=["daily_bars", "northbound", "dragon_tiger"],
         holding_period="2-3d",
-        default_params={},
+        default_params={"min_breadth": 0.20, "min_leader_strength": 0.15, "max_follower_ret": 0.06},
     ),
     StrategyMeta(
         code="liquidity_toxicity_alert",
@@ -232,7 +231,6 @@ _BUILTIN_METAS: list[StrategyMeta] = [
     ),
 ]
 
-
 # ---------------------------------------------------------------------------
 # 已实现策略工厂映射（含暂时降为 experimental 的策略）
 # ---------------------------------------------------------------------------
@@ -246,6 +244,7 @@ _ENABLED_STRATEGY_FACTORIES: dict[str, type] = {
     "announcement_event": AnnouncementEventStrategy,
     "northbound_flow": NorthboundFlowStrategy,
     "dragon_tiger": DragonTigerStrategy,
+    "sector_leader_diffusion": SectorLeaderDiffusionStrategy,
     # Avoid enabled
     "false_breakout_trap": FalseBreakoutTrapStrategy,
     "high_distribution_divergence": HighDistributionDivergenceStrategy,

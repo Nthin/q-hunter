@@ -252,8 +252,10 @@ body {
 	color: var(--accent-primary);
 	font-weight: 600;
 }
-.sidebar-item .material-symbols-outlined {
-	font-size: 20px;
+.sidebar-item .sidebar-icon {
+	width: 20px;
+	height: 20px;
+	flex-shrink: 0;
 }
 .sidebar-footer {
 	padding: var(--space-lg) var(--space-xl);
@@ -273,11 +275,7 @@ body {
 	padding: var(--space-xl) var(--space-2xl);
 	background: var(--bg-primary);
 }
-.page-view {
-	max-width: 1200px;
-	display: grid;
-	gap: var(--space-xl);
-}
+/* (page-view styled in Page Transition Animation section below) */
 
 /* ═══ Page Header ═══ */
 .page-header {
@@ -352,15 +350,7 @@ body {
 }
 
 /* ═══ Panels ═══ */
-.panel {
-	background: var(--bg-surface);
-	border: 1px solid var(--border-default);
-	border-radius: var(--radius-lg);
-	padding: var(--space-xl);
-	box-shadow: var(--shadow-sm);
-	display: grid;
-	gap: var(--space-lg);
-}
+/* ═══ Panels (styled in Enhanced Shadow Hierarchy section below) ═══ */
 
 /* ═══ Section Headers ═══ */
 .detail-section-header {
@@ -588,6 +578,44 @@ button:disabled {
 	display: flex;
 	flex-wrap: wrap;
 	gap: var(--space-xs);
+}
+
+/* Strategy Group P&L indicator (A-share: red=profit, green=loss) */
+.group-card--profit {
+	border-left: 3px solid #dc2626;
+}
+.group-card--loss {
+	border-left: 3px solid #16a34a;
+}
+.group-pnl-strip {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: 6px 10px;
+	border-radius: var(--radius-md);
+	font-size: 13px;
+}
+.group-pnl-strip--profit {
+	background: #fef2f2;
+}
+.group-pnl-strip--loss {
+	background: #f0fdf4;
+}
+.group-pnl-value {
+	font-family: var(--font-mono);
+	font-weight: 700;
+	font-size: 15px;
+}
+.group-pnl-strip--profit .group-pnl-value {
+	color: #dc2626;
+}
+.group-pnl-strip--loss .group-pnl-value {
+	color: #16a34a;
+}
+.group-pnl-label {
+	font-size: 12px;
+	color: var(--text-muted);
+	font-family: var(--font-mono);
 }
 
 /* Badges */
@@ -1505,13 +1533,176 @@ textarea {
 }
 
 /* ═══════════════════════════════════════════════════════════
+   Detail Slide-Over Panel (Backtest & Session)
+   ═══════════════════════════════════════════════════════════ */
+.slideout-backdrop {
+	position: fixed;
+	inset: 0;
+	background: rgba(15, 23, 42, 0.35);
+	backdrop-filter: blur(3px);
+	z-index: 90;
+	opacity: 0;
+	transition: opacity 0.25s ease;
+	pointer-events: none;
+}
+.slideout-backdrop.is-open {
+	opacity: 1;
+	pointer-events: auto;
+}
+.detail-slideout {
+	position: fixed;
+	top: 0;
+	right: 0;
+	bottom: 0;
+	width: min(72vw, 960px);
+	background: var(--bg-surface);
+	border-left: 1px solid var(--border-default);
+	box-shadow: var(--shadow-xl), 0 0 60px rgba(0, 0, 0, 0.08);
+	z-index: 91;
+	display: flex;
+	flex-direction: column;
+	overflow: hidden;
+	transform: translateX(100%);
+	transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.detail-slideout.is-open {
+	transform: translateX(0);
+}
+.slideout-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	padding: var(--space-lg) var(--space-xl);
+	border-bottom: 1px solid var(--border-default);
+	background: var(--bg-surface);
+	flex-shrink: 0;
+}
+.slideout-header h4 {
+	font-size: 16px;
+	font-weight: 700;
+	color: var(--slate-800);
+}
+.slideout-body {
+	flex: 1;
+	overflow-y: auto;
+	padding: var(--space-xl);
+	display: flex;
+	flex-direction: column;
+	gap: 0;
+}
+.slideout-body > * {
+	margin-top: var(--space-sm);
+}
+.slideout-body > *:first-child {
+	margin-top: 0;
+}
+.slideout-body > .detail-section-header {
+	margin-top: var(--space-xl);
+	margin-bottom: 0;
+	padding-bottom: var(--space-xs);
+	border-bottom: 1px solid var(--border-default);
+}
+.slideout-body > .detail-section-header + * {
+	margin-top: var(--space-sm);
+}
+
+/* ═══════════════════════════════════════════════════════════
+   Collapsible Panels
+   ═══════════════════════════════════════════════════════════ */
+.panel-collapsible .detail-section-header {
+	cursor: pointer;
+	user-select: none;
+	transition: background 0.15s ease;
+	padding: var(--space-sm);
+	margin: calc(-1 * var(--space-sm));
+	border-radius: var(--radius-md);
+}
+.panel-collapsible .detail-section-header:hover {
+	background: var(--slate-50);
+}
+.panel-collapse-icon {
+	width: 20px;
+	height: 20px;
+	flex-shrink: 0;
+	color: var(--text-muted);
+	transition: transform 0.25s ease, color 0.15s ease;
+}
+.panel-collapsible.is-collapsed .panel-collapse-icon {
+	transform: rotate(-90deg);
+}
+.panel-collapsible .detail-section-header:hover .panel-collapse-icon {
+	color: var(--text-secondary);
+}
+.panel-body {
+	overflow: hidden;
+	transition: max-height 0.3s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;
+	max-height: 800px;
+	opacity: 1;
+}
+.panel-collapsible.is-collapsed .panel-body {
+	max-height: 0;
+	opacity: 0;
+}
+
+/* (Strategy card detail now uses slideout panel instead of inline expand) */
+
+/* ═══════════════════════════════════════════════════════════
+   Enhanced Table Styles (only in main content, not slideouts)
+   ═══════════════════════════════════════════════════════════ */
+.events-table tbody tr {
+	position: relative;
+}
+.app-content .events-table tbody tr:nth-child(even) {
+	background: var(--slate-50);
+}
+.app-content .events-table tbody tr:hover {
+	background: var(--accent-primary-light);
+}
+.app-content .events-table tbody tr.is-selected-row {
+	background: var(--accent-primary-light);
+}
+
+/* ═══════════════════════════════════════════════════════════
+   Page Transition Animation
+   ═══════════════════════════════════════════════════════════ */
+.page-view {
+	max-width: 1200px;
+	display: grid;
+	gap: var(--space-xl);
+	opacity: 0;
+	transform: translateY(8px);
+	transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.page-view--active {
+	opacity: 1;
+	transform: translateY(0);
+}
+
+/* ═══════════════════════════════════════════════════════════
+   Enhanced Shadow Hierarchy
+   ═══════════════════════════════════════════════════════════ */
+.panel {
+	background: var(--bg-surface);
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-lg);
+	padding: var(--space-xl);
+	box-shadow: var(--shadow-md);
+	display: grid;
+	gap: var(--space-lg);
+	transition: box-shadow 0.2s ease, border-color 0.2s ease;
+}
+.panel:hover {
+	box-shadow: var(--shadow-lg);
+}
+
+/* ═══════════════════════════════════════════════════════════
    Responsive
    ═══════════════════════════════════════════════════════════ */
 @media (max-width: 1024px) {
 	:root {
 		--sidebar-width: 60px;
 	}
-	.sidebar-item span:not(.material-symbols-outlined) {
+	.sidebar-item span:not(:first-child) {
 		display: none;
 	}
 	.sidebar-item {
@@ -1551,6 +1742,9 @@ textarea {
 		grid-template-columns: 1fr;
 	}
 	.snapshot-drawer {
+		width: 100vw;
+	}
+	.detail-slideout {
 		width: 100vw;
 	}
 }

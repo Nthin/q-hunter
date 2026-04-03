@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import logging
 import multiprocessing
-from concurrent.futures.process import BrokenProcessPool
 from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime, timezone
 from threading import Lock
 from typing import Any
@@ -92,14 +92,14 @@ class BacktestRuntime:
         self._lock = Lock()
 
     def enqueue(
-        self,
-        *,
-        run_id: int,
-        group_id: int,
-        start_date: str,
-        end_date: str,
-        initial_cash: float,
-        universe: dict[str, Any] | None,
+            self,
+            *,
+            run_id: int,
+            group_id: int,
+            start_date: str,
+            end_date: str,
+            initial_cash: float,
+            universe: dict[str, Any] | None,
     ) -> None:
         payload = {
             "run_id": run_id,
@@ -112,7 +112,8 @@ class BacktestRuntime:
         try:
             future = self._submit_with_recovery(payload)
         except Exception as exc:
-            _mark_run_failed_if_needed(run_id, f"回测任务入队失败 | run_id={run_id} | error={type(exc).__name__}: {exc}")
+            _mark_run_failed_if_needed(run_id,
+                                       f"回测任务入队失败 | run_id={run_id} | error={type(exc).__name__}: {exc}")
             raise
 
         with self._lock:
@@ -171,13 +172,13 @@ def get_backtest_runtime() -> BacktestRuntime:
 
 
 def enqueue_backtest_run(
-    *,
-    run_id: int,
-    group_id: int,
-    start_date: str,
-    end_date: str,
-    initial_cash: float,
-    universe: dict[str, Any] | None,
+        *,
+        run_id: int,
+        group_id: int,
+        start_date: str,
+        end_date: str,
+        initial_cash: float,
+        universe: dict[str, Any] | None,
 ) -> None:
     runtime = get_backtest_runtime()
     runtime.enqueue(

@@ -1,11 +1,10 @@
-"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score。"""
+"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth。"""
 from __future__ import annotations
 
 from app.domain.factors.base import (
     FactorContext,
     FactorResult,
     missing,
-    unavailable,
     ok_result,
 )
 
@@ -110,7 +109,7 @@ def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
         rebalance_events = [
             e for e in ctx.events
             if (hasattr(e, "event_type") and e.event_type == "index_rebalance")
-            or (isinstance(e, dict) and e.get("event_type") == "index_rebalance")
+               or (isinstance(e, dict) and e.get("event_type") == "index_rebalance")
         ]
         if not rebalance_events:
             return ok_result("index_rebalance_score", 0.0, {"rebalance_events": 0})
@@ -136,10 +135,54 @@ def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
         return FactorResult(name="index_rebalance_score", status=FactorStatus.ERROR, reason=str(e))
 
 
+def compute_leader_strength(ctx: FactorContext) -> FactorResult:
+    """
+    板块龙头强度因子（0~1）。
+    从 sector_data 中提取当前标的所在板块的龙头综合强度。
+    依赖：sector_data（由回测服务逐日预计算注入）
+    """
+    if ctx.sector_data is None:
+        return missing("leader_strength", "sector_data 未加载")
+    try:
+        leader = ctx.sector_data.get("sector_leader")
+        if leader is None:
+            return ok_result("leader_strength", 0.0, {"note": "无板块龙头"})
+        strength = float(leader.get("strength", 0.0))
+        return ok_result("leader_strength", strength, {
+            "leader_symbol": leader.get("symbol"),
+            "leader_ret": leader.get("ret"),
+        })
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+        return FactorResult(name="leader_strength", status=FactorStatus.ERROR, reason=str(e))
+
+
+def compute_sector_breadth(ctx: FactorContext) -> FactorResult:
+    """
+    板块扩散度因子（0~1）：板块内满足上涨阈值的股票占比。
+    依赖：sector_data（由回测服务逐日预计算注入）
+    """
+    if ctx.sector_data is None:
+        return missing("sector_breadth", "sector_data 未加载")
+    try:
+        breadth = ctx.sector_data.get("sector_breadth")
+        if breadth is None:
+            return missing("sector_breadth", "sector_data 中无 breadth 值")
+        return ok_result("sector_breadth", float(breadth), {
+            "sector_name": ctx.sector_data.get("symbol_sector"),
+            "sector_size": ctx.sector_data.get("sector_size"),
+        })
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+        return FactorResult(name="sector_breadth", status=FactorStatus.ERROR, reason=str(e))
+
+
 # 因子名称到计算函数的注册映射
 REGISTRY: dict[str, object] = {
     "event_score": compute_event_score,
     "risk_flag": compute_risk_flag,
     "dragon_tiger_strength": compute_dragon_tiger_strength,
     "index_rebalance_score": compute_index_rebalance_score,
+    "leader_strength": compute_leader_strength,
+    "sector_breadth": compute_sector_breadth,
 }

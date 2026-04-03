@@ -53,7 +53,7 @@ class StrategyGroup(Base):
     rebalance_schedule: Mapped[str] = mapped_column(
         String(32), nullable=False, default="daily_close"
     )
-    signal_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    signal_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
     risk_budget: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     max_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     max_position_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.2)
@@ -255,8 +255,10 @@ class PaperTradingSession(Base):
     )
     input_manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
 
-    initial_cash: Mapped[float] = mapped_column(Float, nullable=False, default=1_000_000.0)
-    current_cash: Mapped[float] = mapped_column(Float, nullable=False, default=1_000_000.0)
+    initial_cash: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    max_loss_budget: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    baseline_equity: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    current_cash: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
 
@@ -461,5 +463,29 @@ class EventScoreSnapshot(Base):
     )
     frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+# ---------------------------------------------------------------------------
+# 分钟线缓存
+# ---------------------------------------------------------------------------
+
+
+class MinuteBarCache(Base):
+    """BaoStock 分钟线数据的 PostgreSQL 持久缓存。"""
+
+    __tablename__ = "minute_bar_cache"
+    __table_args__ = (
+        UniqueConstraint("symbol", "trade_date", "freq"),
+        Index("ix_mbc_symbol_date", "symbol", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    trade_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    freq: Mapped[str] = mapped_column(String(8), nullable=False, default="5")
+    bar_data: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    cached_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

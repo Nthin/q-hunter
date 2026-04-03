@@ -133,6 +133,7 @@ class OrderRequest(BaseModel):
     order_type: str = "LIMIT"
     requested_quantity: int = 0
     limit_price: float | None = None
+    strategy_id: str | None = None
     policy_hint: str | None = None
     operation_profile: str | None = None
     strategy_template: str | None = None
@@ -243,6 +244,16 @@ def _get_gmtrade_api(
                 status_code=401,
                 detail=f"gmtrade login failed for {account_id}: {exc}",
             ) from exc
+
+        # 尝试设置 strategy_id（若 SDK 支持且配置了值）
+        config, _ = _load_bridge_runtime_config()
+        if config.strategy_id:
+            _set_strategy_id = getattr(gm_api, "set_strategy_id", None)
+            if callable(_set_strategy_id):
+                try:
+                    _set_strategy_id(config.strategy_id)
+                except Exception:
+                    pass  # 不阻断主流程
 
     get_positions = getattr(gm_api, "get_positions", None)
     if get_positions is None:

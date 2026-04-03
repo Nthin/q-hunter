@@ -14,69 +14,69 @@ class ITickProvider:
     provider_name = "itick"
 
     def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
-        adjust: str = "hfq",
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            adjust: str = "hfq",
     ) -> ProviderResult:
         return self._unavailable("daily_bars")
 
     def get_minute_bars(
-        self,
-        symbol: str,
-        trade_date: str,
-        freq: str = "1min",
+            self,
+            symbol: str,
+            trade_date: str,
+            freq: str = "1min",
     ) -> ProviderResult:
         return self._unavailable("minute_bars")
 
     def get_tick_data(
-        self,
-        symbol: str,
-        trade_date: str,
+            self,
+            symbol: str,
+            trade_date: str,
     ) -> ProviderResult:
         """逐笔数据，Phase 1 不可用。"""
         return self._unavailable("tick_data")
 
     def get_order_book_snapshot(
-        self,
-        symbol: str,
-        trade_date: str,
+            self,
+            symbol: str,
+            trade_date: str,
     ) -> ProviderResult:
         """盘口快照，Phase 1 不可用。"""
         return self._unavailable("order_book_snapshot")
 
     def get_northbound_flow(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         return self._unavailable("northbound_flow")
 
     def get_dragon_tiger(
-        self,
-        trade_date: str,
+            self,
+            trade_date: str,
     ) -> ProviderResult:
         return self._unavailable("dragon_tiger")
 
     def get_announcements(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
     ) -> ProviderResult:
         return self._unavailable("announcements")
 
     def get_trade_calendar(
-        self,
-        start_date: str,
-        end_date: str,
-        exchange: str = "SSE",
+            self,
+            start_date: str,
+            end_date: str,
+            exchange: str = "SSE",
     ) -> ProviderResult:
         return self._unavailable("trade_calendar")
 
     def get_sector_stocks(
-        self,
-        sector: str,
+            self,
+            sector: str,
     ) -> ProviderResult:
         return self._unavailable("sector_stocks")
 

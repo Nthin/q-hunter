@@ -1,7 +1,7 @@
 """价量因子：gap / vwap / dev_vwap / tail_volume_ratio。"""
 from __future__ import annotations
 
-from app.domain.factors.base import FactorContext, FactorResult, missing, unavailable, ok_result
+from app.domain.factors.base import FactorContext, FactorResult, missing, ok_result
 
 
 def compute_gap(ctx: FactorContext) -> FactorResult:
@@ -22,7 +22,9 @@ def compute_gap(ctx: FactorContext) -> FactorResult:
         value = (today_open - prev_close) / prev_close
         return ok_result("gap", value, {"prev_close": prev_close, "today_open": today_open})
     except Exception as e:
-        return FactorResult(name="gap", status=__import__("app.domain.factors.base", fromlist=["FactorStatus"]).FactorStatus.ERROR, reason=str(e))
+        return FactorResult(name="gap",
+                            status=__import__("app.domain.factors.base", fromlist=["FactorStatus"]).FactorStatus.ERROR,
+                            reason=str(e))
 
 
 def compute_vwap(ctx: FactorContext) -> FactorResult:

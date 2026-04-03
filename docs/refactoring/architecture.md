@@ -14,24 +14,24 @@
 
 - **不支持**用户自定义策略（初期），仅提供内置策略
 - **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
-- **不依赖**本地存储交易数据，回测时按需从外部 API 实时查询
+- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线通过 BaoStock 拉取后缓存到 PostgreSQL
 
 ---
 
 ## 2. 术语对照表
 
-| 系统术语 | 量化专业术语 | 说明 |
-|---------|-----------|------|
-| **因子 (Factor)** | Alpha Factor / Risk Factor | 可复用的量化计算单元，如量比(VR)、VWAP偏离度、主动买卖比(ABR)等 |
-| **策略 (Strategy)** | Trading Strategy / Signal Model | 基于一组因子的触发条件，产生买入/卖出信号的完整规则集 |
-| **Hunt 策略** | Alpha-seeking Strategy | 追踪获利型策略，识别市场机会并产生交易信号 |
-| **Avoid 策略** | Risk Filter / Guard | 风险规避型策略，作为硬过滤器阻止在危险条件下开仓 |
-| **策略组 (Strategy Group)** | Strategy Portfolio / Ensemble | 多个策略的组合，avoid 作为前置过滤，hunt 加权评分后决策 |
-| **信号 (Signal)** | Trading Signal | 因子达到阈值后策略产生的买/卖/持有建议 |
-| **回测 (Backtest)** | Historical Backtesting | 用历史数据模拟策略组的表现，评估收益和风险 |
-| **模拟交易 (Paper Trading)** | Paper Trading / Simulated Trading | 在模拟环境中实时运行策略组，追踪虚拟持仓和盈亏 |
-| **标的池 (Universe)** | Stock Universe | 策略扫描的股票范围，默认沪深主板（排除创业板等） |
-| **持仓周期 (Horizon)** | Holding Period | 策略预期的持仓时间范围 |
+| 系统术语                     | 量化专业术语                            | 说明                                     |
+|--------------------------|-----------------------------------|----------------------------------------|
+| **因子 (Factor)**          | Alpha Factor / Risk Factor        | 可复用的量化计算单元，如量比(VR)、VWAP偏离度、主动买卖比(ABR)等 |
+| **策略 (Strategy)**        | Trading Strategy / Signal Model   | 基于一组因子的触发条件，产生买入/卖出信号的完整规则集            |
+| **Hunt 策略**              | Alpha-seeking Strategy            | 追踪获利型策略，识别市场机会并产生交易信号                  |
+| **Avoid 策略**             | Risk Filter / Guard               | 风险规避型策略，作为硬过滤器阻止在危险条件下开仓               |
+| **策略组 (Strategy Group)** | Strategy Portfolio / Ensemble     | 多个策略的组合，avoid 作为前置过滤，hunt 加权评分后决策      |
+| **信号 (Signal)**          | Trading Signal                    | 因子达到阈值后策略产生的买/卖/持有建议                   |
+| **回测 (Backtest)**        | Historical Backtesting            | 用历史数据模拟策略组的表现，评估收益和风险                  |
+| **模拟交易 (Paper Trading)** | Paper Trading / Simulated Trading | 在模拟环境中实时运行策略组，追踪虚拟持仓和盈亏                |
+| **标的池 (Universe)**       | Stock Universe                    | 策略扫描的股票范围，默认沪深主板（排除创业板等）               |
+| **持仓周期 (Horizon)**       | Holding Period                    | 策略预期的持仓时间范围                            |
 
 ---
 
@@ -62,9 +62,15 @@
 ┌───────────────────────────▼───────────────────────────────────┐
 │                      Data Layer                                │
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
-│  │ AkShare        │  │ iTick          │  │ Event          │   │
+│  │ AkShare        │  │ BaoStock       │  │ Cninfo         │   │
 │  │ Provider       │  │ Provider       │  │ Provider       │   │
-│  │ (L1行情+历史)  │  │ (L2盘口,预留)  │  │ (新闻+公告+LLM)│   │
+│  │ (日线+北向+龙虎│  │ (5m历史分钟线) │  │ (巨潮公告API) │   │
+│  │ +行业板块成分) │  │                │  │                │   │
+│  └────────────────┘  └────────────────┘  └────────────────┘   │
+│  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
+│  │ Event          │  │ LLM Scorer     │  │ iTick          │   │
+│  │ Provider       │  │ (OpenAI兼容)   │  │ Provider       │   │
+│  │ (分类+评分引擎)│  │ (事件精判+冻结)│  │ (L2盘口,预留)  │   │
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
 │                                                                │
 │  ┌──────────────────────────────────────────────────────────┐  │
@@ -108,16 +114,13 @@ app/
 │   │   ├── hunt/                        # Hunt 策略实现 (11个)
 │   │   │   ├── __init__.py
 │   │   │   ├── tail_execution.py        # 尾盘执行残留延续
-│   │   │   ├── impact_sweep_recovery.py # 冲击扫单后回补
-│   │   │   ├── liquidity_crash.py       # 流动性踩踏恢复
+│   │   │   ├── opening_auction.py       # 开盘竞价承接延续
 │   │   │   ├── hidden_accumulation.py   # 隐性吸筹波段
 │   │   │   ├── index_rebalance.py       # 指数/ETF调仓流跟随
 │   │   │   ├── announcement_event.py    # 公告事件驱动
 │   │   │   ├── northbound_flow.py       # 北向资金追踪
 │   │   │   ├── dragon_tiger.py          # 龙虎榜机构席位追踪
-│   │   │   ├── opening_auction.py       # 开盘竞价承接延续
-│   │   │   ├── intraday_execution.py    # 盘中未完成执行跟随
-│   │   │   └── sector_leader.py         # 龙头带动板块扩散
+│   │   │   └── sector_leader_diffusion.py # 龙头带动板块扩散
 │   │   └── avoid/                       # Avoid 策略实现 (6个)
 │   │       ├── __init__.py
 │   │       ├── false_breakout.py        # 假突破陷阱
@@ -139,9 +142,13 @@ app/
 │   ├── data/
 │   │   ├── __init__.py
 │   │   ├── provider_base.py             # 数据提供者抽象接口
-│   │   ├── akshare_provider.py          # AkShare 实现 (L1 + 历史数据)
+│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向标的级+龙虎榜+指数成分+行业板块)
+│   │   ├── baostock_provider.py         # BaoStock 实现 (5分钟线历史数据+PostgreSQL缓存)
+│   │   ├── cninfo_provider.py           # 巨潮资讯网公告 API
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
-│   │   └── event_provider.py            # 事件数据采集 + LLM 分析
+│   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM评分 + 冻结
+│   │   ├── llm_scorer.py                # LLM 事件评分器（OpenAI 兼容协议）
+│   │   └── cache.py                     # 磁盘缓存工具
 │   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
 │   ├── backtest_service.py              # 回测引擎
 │   └── paper_trading_service.py         # 模拟交易管理
@@ -165,14 +172,14 @@ app/
 ```python
 @dataclass
 class StrategyMeta:
-    id: str                    # 唯一标识，如 "tail_execution_continuation"
-    name: str                  # 显示名称，如 "尾盘执行残留延续"
-    category: StrategyCategory # hunt | avoid
-    horizon: str               # 持仓周期描述，如 "T+1 到 T+5"
-    description: str           # 策略逻辑说明
+    id: str  # 唯一标识，如 "tail_execution_continuation"
+    name: str  # 显示名称，如 "尾盘执行残留延续"
+    category: StrategyCategory  # hunt | avoid
+    horizon: str  # 持仓周期描述，如 "T+1 到 T+5"
+    description: str  # 策略逻辑说明
     data_requirements: list[str]  # 所需数据类型，如 ["1m_kline", "vwap", "tick"]
-    factor_dependencies: list[str] # 依赖的因子ID列表
-    default_params: dict       # 默认参数（阈值等）
+    factor_dependencies: list[str]  # 依赖的因子ID列表
+    default_params: dict  # 默认参数（阈值等）
 ```
 
 ### 5.2 数据库模型
@@ -345,7 +352,8 @@ Phase 1 允许用户调整的仅有：
 
 #### 存储落位
 
-- `backtest_run` / `paper_trading_session`：保存 `group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`
+- `backtest_run` / `paper_trading_session`：保存 `group_snapshot`、`strategy_fingerprints`、`provider_manifest`、
+  `action_policy_snapshot`、`input_manifest`
 - `decision_snapshot`：保存单次决策的多策略聚合上下文
 - `run_query_record`：保存 provider 查询明细
 - `event_score_snapshot`：保存 run 内冻结后的事件评分
@@ -364,30 +372,30 @@ Phase 1 允许用户调整的仅有：
 
 ### 6.1 Hunt 策略（追踪获利，11 个）
 
-| ID | 名称 | 持仓周期 | 核心因子 | 来源文档 |
-|----|------|---------|---------|---------|
-| `tail_execution_continuation` | 尾盘执行残留延续 | T+1~T+5 | TailVolRatio, DevVWAP, ABR_30m | claude-3, gemini-5.1, gpt-3 |
-| `impact_sweep_recovery` | 冲击扫单后回补 | T+1~T+3 | OFI, DevVWAP, V_5min | claude-2, gemini-5.2, gpt-4(部分) |
-| `liquidity_crash_recovery` | 流动性踩踏恢复 | T+1~T+10 | MaxDrawdown_30m, LR, VR, Spread | claude-6, gemini-5.4, gpt-4 |
-| `hidden_accumulation` | 隐性吸筹/派发波段 | 5~20日 | Amp_5, TurnoverRate, MA_20, DevVWAP | claude-5, grok-5, gpt-5 |
-| `index_rebalance` | 指数/ETF调仓流跟随 | 生效日前后1~10日 | IndexAddProb, TailVolRatio, RelRet | claude-7, gemini-5.6, gpt-7, grok-3 |
-| `announcement_event` | 公告事件驱动 | T~T+10 | EventScore, SentimentScore, Gap, ABR | claude-11, gemini-5.5(部分), gpt-6 |
-| `northbound_flow` | 北向资金实时追踪 | 日内~5日 | NorthFlow累计, 时段流入速率 | claude-10 |
-| `dragon_tiger` | 龙虎榜机构席位追踪 | 3~10日 | InstitScore, Turnover | claude-12 |
-| `opening_auction_continuation` | 开盘竞价承接延续 | T~T+2 | Gap, MA_5, MA_20 | gpt-1 |
-| `intraday_execution_follow` | 盘中未完成执行跟随 | 当日尾盘~T+3 | ABR_5m连续, DevVWAP, VR | gpt-2 |
-| `sector_leader_diffusion` | 龙头带动板块扩散 | T~T+7 | LeaderStrength, Breadth, Ret差异 | gpt-8 |
+| ID                             | 名称          | 持仓周期       | 核心因子                                 | 来源文档                                |
+|--------------------------------|-------------|------------|--------------------------------------|-------------------------------------|
+| `tail_execution_continuation`  | 尾盘执行残留延续    | T+1~T+5    | TailVolRatio, DevVWAP, ABR_30m       | claude-3, gemini-5.1, gpt-3         |
+| `impact_sweep_recovery`        | 冲击扫单后回补     | T+1~T+3    | OFI, DevVWAP, V_5min                 | claude-2, gemini-5.2, gpt-4(部分)     |
+| `liquidity_crash_recovery`     | 流动性踩踏恢复     | T+1~T+10   | MaxDrawdown_30m, LR, VR, Spread      | claude-6, gemini-5.4, gpt-4         |
+| `hidden_accumulation`          | 隐性吸筹/派发波段   | 5~20日      | Amp_5, TurnoverRate, MA_20, DevVWAP  | claude-5, grok-5, gpt-5             |
+| `index_rebalance`              | 指数/ETF调仓流跟随 | 生效日前后1~10日 | IndexAddProb, TailVolRatio, RelRet   | claude-7, gemini-5.6, gpt-7, grok-3 |
+| `announcement_event`           | 公告事件驱动      | T~T+10     | EventScore, SentimentScore, Gap, ABR | claude-11, gemini-5.5(部分), gpt-6    |
+| `northbound_flow`              | 北向资金实时追踪    | 日内~5日      | NorthFlow累计, 时段流入速率                  | claude-10                           |
+| `dragon_tiger`                 | 龙虎榜机构席位追踪   | 3~10日      | InstitScore, Turnover                | claude-12                           |
+| `opening_auction_continuation` | 开盘竞价承接延续    | T~T+2      | Gap, MA_5, MA_20                     | gpt-1                               |
+| `intraday_execution_follow`    | 盘中未完成执行跟随   | 当日尾盘~T+3   | ABR_5m连续, DevVWAP, VR                | gpt-2                               |
+| `sector_leader_diffusion`      | 龙头带动板块扩散    | T~T+7      | LeaderStrength, Breadth, Ret差异       | gpt-8                               |
 
 ### 6.2 Avoid 策略（风险规避，6 个）
 
-| ID | 名称 | 生效周期 | 核心因子 | 来源文档 |
-|----|------|---------|---------|---------|
-| `false_breakout_trap` | 假突破陷阱 | 短期 | HHV20Prev, Gap, RSI_14 | gpt-9 |
-| `high_distribution_divergence` | 高位派发/量价背离 | 中期 | Ret20, VR, CP, UR | gpt-10 |
-| `crowded_momentum_terminal` | 拥挤动量末端 | 中长期 | Ret20, Turnover比, RSI, Amp比 | claude-4+9, gpt-11 |
-| `machine_oscillation_harvest` | 机器震荡收割日 | 短期 | Amp_5, TurnoverRate, DevVWAP | gpt-12 |
-| `regulatory_risk_suppression` | 监管/问询/风险提示压制 | 短中期 | RiskFlag, Ret_3, ABR | gpt-13 |
-| `liquidity_toxicity_alert` | 流动性毒性升高 | 短中期 | Spread比, 波动率, OFI反转频率 | claude-1+9, gemini-5.3, gpt-14 |
+| ID                             | 名称           | 生效周期 | 核心因子                         | 来源文档                           |
+|--------------------------------|--------------|------|------------------------------|--------------------------------|
+| `false_breakout_trap`          | 假突破陷阱        | 短期   | HHV20Prev, Gap, RSI_14       | gpt-9                          |
+| `high_distribution_divergence` | 高位派发/量价背离    | 中期   | Ret20, VR, CP, UR            | gpt-10                         |
+| `crowded_momentum_terminal`    | 拥挤动量末端       | 中长期  | Ret20, Turnover比, RSI, Amp比  | claude-4+9, gpt-11             |
+| `machine_oscillation_harvest`  | 机器震荡收割日      | 短期   | Amp_5, TurnoverRate, DevVWAP | gpt-12                         |
+| `regulatory_risk_suppression`  | 监管/问询/风险提示压制 | 短中期  | RiskFlag, Ret_3, ABR         | gpt-13                         |
+| `liquidity_toxicity_alert`     | 流动性毒性升高      | 短中期  | Spread比, 波动率, OFI反转频率        | claude-1+9, gemini-5.3, gpt-14 |
 
 ---
 
@@ -397,60 +405,60 @@ Phase 1 允许用户调整的仅有：
 
 ### 7.1 量价因子 (price_volume)
 
-| 因子ID | 名称 | 公式 | 所需数据 |
-|--------|------|------|---------|
-| `VR` | 量比 | `V / VOLMA_20` | 日线 |
-| `VWAP` | 成交量加权均价 | `Amt(开盘→t) / V(开盘→t)` | 分钟线 |
-| `DevVWAP` | VWAP偏离度 | `(C - VWAP) / VWAP` | 分钟线 |
-| `CP` | 收盘相对位置 | `(C-L) / (H-L+ε)` | K线 |
-| `UR` | 上影线占比 | `(H-max(O,C)) / (H-L+ε)` | K线 |
-| `LR` | 下影线占比 | `(min(O,C)-L) / (H-L+ε)` | K线 |
-| `Gap` | 缺口幅度 | `O / REF(C,1) - 1` | 日线 |
-| `TailVolRatio` | 尾盘量比 | `V(14:30→15:00) / AVG[V(14:30→15:00), 5日]` | 分钟线 |
+| 因子ID           | 名称      | 公式                                         | 所需数据 |
+|----------------|---------|--------------------------------------------|------|
+| `VR`           | 量比      | `V / VOLMA_20`                             | 日线   |
+| `VWAP`         | 成交量加权均价 | `Amt(开盘→t) / V(开盘→t)`                      | 分钟线  |
+| `DevVWAP`      | VWAP偏离度 | `(C - VWAP) / VWAP`                        | 分钟线  |
+| `CP`           | 收盘相对位置  | `(C-L) / (H-L+ε)`                          | K线   |
+| `UR`           | 上影线占比   | `(H-max(O,C)) / (H-L+ε)`                   | K线   |
+| `LR`           | 下影线占比   | `(min(O,C)-L) / (H-L+ε)`                   | K线   |
+| `Gap`          | 缺口幅度    | `O / REF(C,1) - 1`                         | 日线   |
+| `TailVolRatio` | 尾盘量比    | `V(14:30→15:00) / AVG[V(14:30→15:00), 5日]` | 分钟线  |
 
 ### 7.2 订单流因子 (order_flow)
 
-| 因子ID | 名称 | 公式 | 所需数据 |
-|--------|------|------|---------|
-| `ABR` | 主动买卖比 | `主动买入额 / (主动买入额 + 主动卖出额)` | 逐笔成交/分钟线 |
-| `OFI` | 订单流失衡 | `(V_buy - V_sell) / (V_buy + V_sell)` | 逐笔成交 |
-| `VPIN` | 订单流毒性 | `Σ|V_buy_i - V_sell_i| / (n * V_avg)` | 逐笔成交 |
-| `DepthImb` | 盘口深度失衡 | `(Σ买1-5量 - Σ卖1-5量) / (Σ买1-5量 + Σ卖1-5量)` | L2盘口 |
-| `Spread` | 买卖价差 | `(卖一 - 买一) / 中间价` | L2盘口 |
-| `BSR` | 主动买卖笔数比 | `Σ主动买笔 / Σ主动卖笔` | 逐笔成交 |
+| 因子ID       | 名称      | 公式                                      | 所需数据               |
+|------------|---------|-----------------------------------------|--------------------|
+| `ABR`      | 主动买卖比   | `主动买入额 / (主动买入额 + 主动卖出额)`               | 逐笔成交/分钟线           |
+| `OFI`      | 订单流失衡   | `(V_buy - V_sell) / (V_buy + V_sell)`   | 逐笔成交               |
+| `VPIN`     | 订单流毒性   | `Σ                                      | V_buy_i - V_sell_i | / (n * V_avg)` | 逐笔成交 |
+| `DepthImb` | 盘口深度失衡  | `(Σ买1-5量 - Σ卖1-5量) / (Σ买1-5量 + Σ卖1-5量)` | L2盘口               |
+| `Spread`   | 买卖价差    | `(卖一 - 买一) / 中间价`                       | L2盘口               |
+| `BSR`      | 主动买卖笔数比 | `Σ主动买笔 / Σ主动卖笔`                         | 逐笔成交               |
 
 ### 7.3 动量因子 (momentum)
 
-| 因子ID | 名称 | 公式 | 所需数据 |
-|--------|------|------|---------|
-| `RSI` | 相对强弱指标 | 标准RSI公式，默认14周期 | 日线 |
-| `Ret_x` | x日收益率 | `P_t / P_{t-x} - 1` | 日线 |
-| `FactorCrowding` | 因子拥挤度 | `同向涨跌股数 / N_sector` | 板块数据 |
-| `Turnover` | 换手率 | 来自数据源 | 日线 |
+| 因子ID             | 名称     | 公式                  | 所需数据 |
+|------------------|--------|---------------------|------|
+| `RSI`            | 相对强弱指标 | 标准RSI公式，默认14周期      | 日线   |
+| `Ret_x`          | x日收益率  | `P_t / P_{t-x} - 1` | 日线   |
+| `FactorCrowding` | 因子拥挤度  | `同向涨跌股数 / N_sector` | 板块数据 |
+| `Turnover`       | 换手率    | 来自数据源               | 日线   |
 
 ### 7.4 技术因子 (technical)
 
-| 因子ID | 名称 | 公式 | 所需数据 |
-|--------|------|------|---------|
-| `MA_n` | n日均线 | 简单移动平均 | 日线 |
-| `VOLMA_n` | n日均量 | 成交量简单移动平均 | 日线 |
-| `Amp` | 振幅 | `(H-L) / REF(C,1)` | 日线 |
-| `HHV_n` | n日最高价 | `MAX(H, n)` | 日线 |
-| `LLV_n` | n日最低价 | `MIN(L, n)` | 日线 |
-| `Drawdown_n` | n日回撤 | `(HHV_n - C) / HHV_n` | 日线 |
+| 因子ID         | 名称    | 公式                    | 所需数据 |
+|--------------|-------|-----------------------|------|
+| `MA_n`       | n日均线  | 简单移动平均                | 日线   |
+| `VOLMA_n`    | n日均量  | 成交量简单移动平均             | 日线   |
+| `Amp`        | 振幅    | `(H-L) / REF(C,1)`    | 日线   |
+| `HHV_n`      | n日最高价 | `MAX(H, n)`           | 日线   |
+| `LLV_n`      | n日最低价 | `MIN(L, n)`           | 日线   |
+| `Drawdown_n` | n日回撤  | `(HHV_n - C) / HHV_n` | 日线   |
 
 ### 7.5 事件因子 (event)
 
-| 因子ID | 名称 | 说明 | 数据来源 |
-|--------|------|------|---------|
-| `EventScore` | 事件评分 | LLM 对公告/新闻的综合评分 | 巨潮/东财公告 + LLM |
-| `SentimentScore` | 情绪评分 | NLP 正负面词频比 | 新闻/股吧 + LLM |
-| `RiskFlag` | 风险标记 | 监管函/问询/ST/减持等 | 公告解析 |
-| `IndexAddProb` | 指数调入概率 | 基于财务因子的预测 | 中证指数公告 |
-| `NorthFlow` | 北向资金累计 | 沪深港通当日累计净买入 | AkShare实时 |
-| `InstitScore` | 机构席位评分 | 龙虎榜机构净买入占比 | AkShare龙虎榜 |
-| `LeaderStrength` | 龙头强度 | 板块龙头涨幅与量能 | 板块数据 |
-| `Breadth` | 板块扩散度 | 板块内上涨股票占比 | 板块数据 |
+| 因子ID             | 名称     | 说明              | 数据来源                |
+|------------------|--------|-----------------|---------------------|
+| `EventScore`     | 事件评分   | LLM 对公告/新闻的综合评分 | 巨潮/东财公告 + LLM       |
+| `SentimentScore` | 情绪评分   | NLP 正负面词频比      | 新闻/股吧 + LLM         |
+| `RiskFlag`       | 风险标记   | 监管函/问询/ST/减持等   | 公告解析                |
+| `IndexAddProb`   | 指数调入概率 | 基于财务因子的预测       | 中证指数公告              |
+| `NorthFlow`      | 北向资金累计 | 沪深港通当日累计净买入     | AkShare实时           |
+| `InstitScore`    | 机构席位评分 | 龙虎榜机构净买入占比      | AkShare龙虎榜          |
+| `LeaderStrength` | 龙头强度   | 板块龙头涨幅与量能       | AkShare 行业板块+龙虎榜+北向 |
+| `Breadth`        | 板块扩散度  | 板块内上涨股票占比       | AkShare 行业板块成分+日线   |
 
 ---
 
@@ -563,18 +571,19 @@ Phase 1 默认预算：
 为了避免实现时各自发明“先筛谁、怎么入池”，Phase 1 固定采用以下粗筛规则：
 
 1. **基础可交易过滤（全策略共享）**
-   - 仅保留 `main_board_a_share`
-   - 当前已实现排除：创业板、科创板、北交所、ST
-   - 停牌、退市整理过滤尚未在当前候选池实现中落地
+    - 仅保留 `main_board_a_share`
+    - 当前已实现排除：创业板、科创板、北交所、ST
+    - 停牌、退市整理过滤尚未在当前候选池实现中落地
 2. **当前实现：统一候选池粗筛**
-   - 直接加载 A 股股票列表
-   - 仅保留主板 A 股
-   - 排除：创业板、科创板、北交所、ST
+    - 直接加载 A 股股票列表
+    - 仅保留主板 A 股
+    - 排除：创业板、科创板、北交所、ST
 3. **排序与截断**
 
 - 当前实现按代码去重并排序后，固定截断为前 300 只
 - 尚未实现按 enabled 策略类型补充候选，也未落地 `strategy_coarse_score`
-- Backtest 若传入 `universe`，会改走 `_resolve_universe_symbols()`，按范围解析结果返回，不走默认 300 截断；Paper 目前仍仅支持统一主板候选池粗筛
+- Backtest 若传入 `universe`，会改走 `_resolve_universe_symbols()`，按范围解析结果返回，不走默认 300 截断；Paper
+  目前仍仅支持统一主板候选池粗筛
 
 > 如需恢复“策略驱动入池 / `strategy_coarse_score`”方案，应视为后续功能补充，而不是当前已实现行为。
 
@@ -596,9 +605,10 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
     ↓
 按调度点逐步回放:
     ↓
-  ┌─ AkShare API → 获取当日行情数据(日线/分钟线) ─┐
-  │  EventProvider → 获取当日事件数据(若有缓存)     │
-  └────────────────────┬───────────────────────────┘
+  ┌─ AkShare API → 日线(预拉取) + 北向标的级 + 龙虎榜 ──┐
+  │  BaoStock API → 历史5分钟线(按需, PostgreSQL缓存) │
+  │  巨潮 API → 当日公告 → 关键词分类 → 事件评分        │
+  └────────────────────┬───────────────────────────────┘
                        ↓
               Factor Engine 计算因子值
                        ↓
@@ -666,13 +676,15 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 
 #### 事件评分冻结
 
-同一 `run` 内，事件类因子（如 `EventScore`、`SentimentScore`、`RiskFlag`）必须在第一次生成后冻结到运行快照中，避免因 LLM 模型更新或外部文本变化导致同一回测重复运行得到不同结论。
+同一 `run` 内，事件类因子（如 `EventScore`、`SentimentScore`、`RiskFlag`）必须在第一次生成后冻结到运行快照中，避免因 LLM
+模型更新或外部文本变化导致同一回测重复运行得到不同结论。
 
 #### 稳定存储规则
 
 Phase 1 统一采用以下落位：
 
-- `backtest_run` / `paper_trading_session`：存放聚合级 JSON 快照（`group_snapshot`、`strategy_fingerprints`、`provider_manifest`、`action_policy_snapshot`、`input_manifest`）
+- `backtest_run` / `paper_trading_session`：存放聚合级 JSON 快照（`group_snapshot`、`strategy_fingerprints`、
+  `provider_manifest`、`action_policy_snapshot`、`input_manifest`）
 - `run_query_record`：一条关键查询一条记录
 - `event_score_snapshot`：一条事件评分结果一条记录
 
@@ -703,9 +715,10 @@ Phase 1 统一采用以下落位：
 #### 写接口
 
 - `place_order(intent)`：提交订单
-  - 必须包含 `idempotency_key`
-  - `intent` 最少包含：`session_id`、`symbol`、`side`、`quantity`、`price_mode`、`limit_price(optional)`、`source_decision_id`
-  - 返回 `bridge_order_id`、接单状态、错误信息
+    - 必须包含 `idempotency_key`
+    - `intent` 最少包含：`session_id`、`symbol`、`side`、`quantity`、`price_mode`、`limit_price(optional)`、
+      `source_decision_id`
+    - 返回 `bridge_order_id`、接单状态、错误信息
 
 #### 读接口
 
@@ -731,7 +744,8 @@ bridge 返回状态统一映射为：
 - 只有当 `idempotency_key` 相同且 bridge 明确确认“上一笔未受理”时，才允许安全重试
 - session 失效导致的写失败，默认在本地记为 **submission result = `submission_unknown`**，进入人工/后续对账，而不是自动再次发单
 
-> `submission_unknown` 不是订单终态，而是本地桥接层的提交结果状态；订单终态仍只允许 `pending` / `partially_filled` / `filled` / `cancelled` / `rejected` / `expired`。
+> `submission_unknown` 不是订单终态，而是本地桥接层的提交结果状态；订单终态仍只允许 `pending` / `partially_filled` /
+`filled` / `cancelled` / `rejected` / `expired`。
 
 #### 对账节奏
 
@@ -745,32 +759,34 @@ bridge 返回状态统一映射为：
 
 ## 10. 技术栈
 
-| 层级 | 技术选型 | 说明 |
-|------|---------|------|
-| Web框架 | FastAPI | 保持不变 |
-| ORM | SQLAlchemy 2.0 | 保持不变，使用 Mapped 风格 |
-| 数据库 | SQLite | 保持不变，轻量足够 |
-| 行情数据 | AkShare | L1 + 历史数据，免费 |
-| L2数据 | iTick API | 预留接口，初期可选 |
-| 事件数据 | AkShare + 爬虫 | 公告、新闻、北向资金、龙虎榜 |
-| LLM集成 | OpenAI API / 本地模型 | 事件分析、情绪评分 |
-| 数值计算 | pandas + numpy | 因子计算 |
-| 定时任务 | APScheduler | 模拟交易定时执行 |
-| 模拟交易执行 | gmtrade_bridge | 保持现有实现，通过 HTTP 接口对接 |
+| 层级     | 技术选型                     | 说明                                        |
+|--------|--------------------------|-------------------------------------------|
+| Web框架  | FastAPI                  | 保持不变                                      |
+| ORM    | SQLAlchemy 2.0           | 保持不变，使用 Mapped 风格                         |
+| 数据库    | PostgreSQL               | psycopg 驱动，分钟线缓存表也在此库                     |
+| 行情数据   | AkShare                  | 日线、北向标的级、龙虎榜、交易日历                         |
+| 历史分钟线  | BaoStock                 | 5 分钟线历史数据，PostgreSQL 持久缓存                 |
+| 公告数据   | 巨潮资讯网 HTTP API + AkShare | 巨潮首选，AkShare 降级                           |
+| L2数据   | iTick API                | 预留接口，初期可选                                 |
+| 事件分类   | 关键词规则引擎 + LLM 精判         | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结     |
+| LLM集成  | OpenAI 兼容协议              | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API |
+| 数值计算   | pandas + numpy           | 因子计算                                      |
+| 定时任务   | APScheduler              | 模拟交易定时执行                                  |
+| 模拟交易执行 | gmtrade_bridge           | 保持现有实现，通过 HTTP 接口对接                       |
 
 ---
 
 ## 11. 与旧系统的对比
 
-| 维度 | 旧系统 | 新系统 |
-|------|--------|--------|
-| 数据模型 | 1400+ 行，20+ 表 | 精简核心表 + 审计/快照表 |
-| 策略定义 | JSON配置 + 编译器 + 版本控制 | Python类 + 注册表 |
-| 服务层 | 18个服务文件 | 5个服务文件 |
-| API | 8个路由模块 | 4个路由模块 |
-| 执行流 | 状态机 + 编排器 + 人工审核 | 简单的信号聚合 + 直接执行 |
-| 数据存储 | 本地缓存所有交易数据 | 按需API查询，不缓存行情 |
-| 策略创建 | 用户可自定义 | 仅内置策略组合 |
+| 维度   | 旧系统                 | 新系统            |
+|------|---------------------|----------------|
+| 数据模型 | 1400+ 行，20+ 表       | 精简核心表 + 审计/快照表 |
+| 策略定义 | JSON配置 + 编译器 + 版本控制 | Python类 + 注册表  |
+| 服务层  | 18个服务文件             | 5个服务文件         |
+| API  | 8个路由模块              | 4个路由模块         |
+| 执行流  | 状态机 + 编排器 + 人工审核    | 简单的信号聚合 + 直接执行 |
+| 数据存储 | 本地缓存所有交易数据          | 按需API查询，不缓存行情  |
+| 策略创建 | 用户可自定义              | 仅内置策略组合        |
 
 ---
 
@@ -796,11 +812,15 @@ bridge 返回状态统一映射为：
 
 以下类型整体退出：
 
-- 策略编译与版本控制：`strategy_compiler_service.py`、`strategy_registry_service.py`、`strategy_service.py`、`strategy_seed_service.py`
-- 编排/状态机/人工审核：`orchestration_service.py`、`execution_orchestrator_service.py`、`manual_review_service.py`、`guard_engine_service.py`、`income_engine_service.py`、`decision_engine_service.py`
+- 策略编译与版本控制：`strategy_compiler_service.py`、`strategy_registry_service.py`、`strategy_service.py`、
+  `strategy_seed_service.py`
+- 编排/状态机/人工审核：`orchestration_service.py`、`execution_orchestrator_service.py`、`manual_review_service.py`、
+  `guard_engine_service.py`、`income_engine_service.py`、`decision_engine_service.py`
 - 本地实时循环与同步：`realtime_loop_service.py`、`data_ingest.py`、`pipeline_runner.py`、`myquant_status_poller.py`
-- 旧执行控制：`execution_intent_service.py`、`execution_sync_service.py`、`execution_control_service.py`、`order_plan_service.py`、`auto_trade_dispatcher.py`
-- 历史评估桥接层：`historical_strategy_adapter.py`、`event_backtest_bridge.py`、`historical_replay_service.py`、`historical_eval_view_service.py`
+- 旧执行控制：`execution_intent_service.py`、`execution_sync_service.py`、`execution_control_service.py`、
+  `order_plan_service.py`、`auto_trade_dispatcher.py`
+- 历史评估桥接层：`historical_strategy_adapter.py`、`event_backtest_bridge.py`、`historical_replay_service.py`、
+  `historical_eval_view_service.py`
 
 ### 12.3 旧数据模型
 
@@ -821,7 +841,11 @@ bridge 返回状态统一映射为：
 
 ## 13. Phase 1 Enable Matrix（冻结基线）
 
-为同时满足“覆盖文档中的策略实现思路”和“Phase 1 可落地”，当前冻结基线采用 **17 个全量注册，其中 5 个 enabled、12 个 experimental** 的方案。
+为同时满足”覆盖文档中的策略实现思路”和”Phase 1 可落地”，当前冻结基线采用 **17 个全量注册，其中 13 个 enabled、4 个
+experimental** 的方案。
+
+> **2026-04-04 更新**：Wave 1~5 + 板块龙头扩散链路全部打通，8 个策略从 experimental 升级为 enabled。详见
+> `strategy-enablement-analysis.md`。
 
 ### 13.1 全量注册（17 个都在注册表中可见）
 
@@ -829,43 +853,37 @@ bridge 返回状态统一映射为：
 - API 可查询完整策略目录
 - Phase 1 仅允许 `enabled=true` 的策略加入任何可保存的策略组；`experimental` 只在策略目录中可见，不允许入组
 
-### 13.2 Phase 1 首批启用（当前固定为 5 个）
+### 13.2 当前启用状态（13 个 enabled）
 
-| 策略ID | 类别 | 主要依赖 | Phase 1 状态 |
-|--------|------|---------|--------------|
-| `tail_execution_continuation` | hunt | AkShare 分钟线 | experimental |
-| `opening_auction_continuation` | hunt | AkShare 日线 | enabled |
-| `hidden_accumulation` | hunt | 日线 | enabled |
-| `index_rebalance` | hunt | 指数公告/事件 | experimental |
-| `announcement_event` | hunt | 公告 + LLM | experimental |
-| `northbound_flow` | hunt | 北向资金 | experimental |
-| `dragon_tiger` | hunt | 龙虎榜 | experimental |
-| `false_breakout_trap` | avoid | 日线 | enabled |
-| `high_distribution_divergence` | avoid | 日线 + 分钟线偏离 | experimental |
-| `crowded_momentum_terminal` | avoid | 日线/板块热度 | enabled |
-| `machine_oscillation_harvest` | avoid | 日线 | enabled |
-| `regulatory_risk_suppression` | avoid | 公告 + LLM/规则 | experimental |
-| `impact_sweep_recovery` | hunt | 逐笔 / OFI | experimental |
-| `liquidity_crash_recovery` | hunt | 盘口/分钟线/事件 | experimental |
-| `intraday_execution_follow` | hunt | 连续 ABR / 分钟线 | experimental |
-| `sector_leader_diffusion` | hunt | 板块联动/广度 | experimental |
-| `liquidity_toxicity_alert` | avoid | L2 / VPIN / Spread | experimental |
+| 策略ID                           | 类别    | 主要依赖               | 当前状态         |
+|--------------------------------|-------|--------------------|--------------|
+| `opening_auction_continuation` | hunt  | 日线                 | enabled      |
+| `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）       | enabled      |
+| `tail_execution_continuation`  | hunt  | BaoStock 5 分钟线     | enabled      |
+| `announcement_event`           | hunt  | 巨潮公告 + LLM 评分      | enabled      |
+| `northbound_flow`              | hunt  | 北向标的级              | enabled      |
+| `index_rebalance`              | hunt  | 巨潮事件 + 北向          | enabled      |
+| `dragon_tiger`                 | hunt  | 龙虎榜（分钟线降级）         | enabled      |
+| `sector_leader_diffusion`      | hunt  | 行业板块成分 + 龙虎榜 + 北向  | enabled      |
+| `false_breakout_trap`          | avoid | 日线                 | enabled      |
+| `high_distribution_divergence` | avoid | BaoStock 5 分钟线     | enabled      |
+| `crowded_momentum_terminal`    | avoid | 日线/板块热度            | enabled      |
+| `machine_oscillation_harvest`  | avoid | 日线（分钟线降级可运行）       | enabled      |
+| `regulatory_risk_suppression`  | avoid | 巨潮公告 + LLM 评分      | enabled      |
+| `impact_sweep_recovery`        | hunt  | 逐笔 / OFI           | experimental |
+| `liquidity_crash_recovery`     | hunt  | 盘口/分钟线/事件          | experimental |
+| `intraday_execution_follow`    | hunt  | 连续 ABR / 分钟线       | experimental |
+| `liquidity_toxicity_alert`     | avoid | L2 / VPIN / Spread | experimental |
 
-> `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表；除 L2 / 逐笔 / 板块联动外，也包括分钟线、事件、北向、龙虎榜等运行时链路尚未闭环的策略。
+> `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表。当前 4 个 experimental 均依赖
+> tick_data（Phase 3）。
 
-### 13.3 Phase 2 进入条件
+### 13.3 后续进入条件
 
-以下任一条件满足后，再推进 experimental 策略转正：
+以下条件满足后，推进剩余 4 个 experimental 策略转正：
 
-- 免费或低成本逐笔/L2 数据源接入稳定（如 iTick）
-- 板块级广度/龙头强度数据可稳定获取
-- 事件与 LLM 评分的冻结机制已在回测中跑通
+- 免费或低成本逐笔/L2 数据源接入稳定（如 iTick / QMT）
+- 实现 `abr`（主动买入比）因子
+- 编写 4 个策略评估逻辑
 
 ---
-
-## 14. 实施原则
-
-- **大重写，不做兼容层**：除 `gmtrade_bridge` 外，不保留双系统并行运行路径
-- **先定义契约，再写实现**：先落 Strategy / Factor / Action / Provider / Runtime Contract，再落服务与 API
-- **先做可运行闭环，再扩展高依赖策略**：优先完成可用的回测 + 模拟交易闭环
-- **所有历史结果必须可解释**：哪怕不做全量本地存储，也必须保留运行输入与降级痕迹

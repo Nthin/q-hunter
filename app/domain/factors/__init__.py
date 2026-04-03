@@ -4,9 +4,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import cast
 
-from app.domain.factors.base import FactorContext, FactorResult, unavailable
-
 from app.domain.factors import price_volume, order_flow, momentum, technical, event
+from app.domain.factors.base import FactorContext, FactorResult, unavailable
 
 # 全局因子注册表：factor_name -> compute_fn
 _REGISTRY: dict[str, Callable[[FactorContext], FactorResult]] = {}

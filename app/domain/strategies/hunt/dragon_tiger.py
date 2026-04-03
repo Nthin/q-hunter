@@ -42,13 +42,13 @@ class DragonTigerStrategy:
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.NOT_TRIGGERED,
-                score=dt_strength,
+                score=min(1.0, dt_strength),
                 reason=f"龙虎榜强度 {dt_strength:.3f} 低于阈值 {min_strength:.3f}",
                 detail={"dragon_tiger_strength": dt_strength, "turnover_rate": turnover, "dev_vwap": dev_vwap},
             )
 
-        # 量价共振加分
-        score = dt_strength
+        # 量价共振加分（基础分限制在 [0, 1]）
+        score = min(1.0, dt_strength)
         if turnover is not None and turnover >= 0.03:
             score = min(1.0, score + 0.1)
         if dev_vwap is not None and dev_vwap >= 0:

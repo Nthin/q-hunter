@@ -46,11 +46,11 @@ class MarketDataDiskCache:
         return self._daily_bars_dir / f"{safe_symbol}_{adjust}.parquet"
 
     def get_daily_bars(
-        self,
-        symbol: str,
-        start_date: str,
-        end_date: str,
-        adjust: str = "hfq",
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            adjust: str = "hfq",
     ) -> pd.DataFrame | None:
         """从磁盘缓存读取日线数据。
 
@@ -78,9 +78,9 @@ class MarketDataDiskCache:
             return None
 
     def get_daily_bars_cached_range(
-        self,
-        symbol: str,
-        adjust: str = "hfq",
+            self,
+            symbol: str,
+            adjust: str = "hfq",
     ) -> tuple[str, str] | None:
         """返回已缓存的日期范围 (min_date, max_date)，无缓存返回 None。"""
         path = self._daily_bars_path(symbol, adjust)
@@ -95,10 +95,10 @@ class MarketDataDiskCache:
             return None
 
     def put_daily_bars(
-        self,
-        symbol: str,
-        adjust: str,
-        df: pd.DataFrame,
+            self,
+            symbol: str,
+            adjust: str,
+            df: pd.DataFrame,
     ) -> None:
         """将日线数据写入磁盘缓存。
 

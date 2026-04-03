@@ -1,7 +1,7 @@
 """动量因子：ret_20 / turnover_rate / crowding_score。"""
 from __future__ import annotations
 
-from app.domain.factors.base import FactorContext, FactorResult, missing, unavailable, ok_result
+from app.domain.factors.base import FactorContext, FactorResult, missing, ok_result
 
 
 def compute_ret_20(ctx: FactorContext) -> FactorResult:

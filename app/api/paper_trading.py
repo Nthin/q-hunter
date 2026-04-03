@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_db
-from app.db.models import PaperDailySnapshot, PaperPosition, PaperTrade, PaperTradingSession
+from app.db.models import PaperDailySnapshot, PaperPosition, PaperTrade, PaperTradingSession, StrategyGroup
 from app.schemas.paper_trading import (
     PaperDailySnapshotDTO,
     PaperDailySnapshotListResponse,
@@ -26,6 +26,14 @@ router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 logger = logging.getLogger(__name__)
 
 
+def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradingSessionDTO:
+    data = PaperTradingSessionDTO.model_validate(session).model_dump()
+    group = db.get(StrategyGroup, session.group_id)
+    if group:
+        data["group_name"] = group.name
+    return PaperTradingSessionDTO.model_validate(data)
+
+
 # ---------------------------------------------------------------------------
 # 会话 CRUD
 # ---------------------------------------------------------------------------
@@ -33,15 +41,15 @@ logger = logging.getLogger(__name__)
 
 @router.post("/sessions", response_model=PaperTradingSessionDTO, status_code=201)
 def create_session(
-    payload: PaperTradingCreatePayload,
-    db: Session = Depends(get_db),
+        payload: PaperTradingCreatePayload,
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """创建模拟交易会话。"""
     svc = PaperTradingService(db)
     try:
         session = svc.create_session(
             group_id=payload.group_id,
-            initial_cash=payload.initial_cash,
+            max_loss_budget=payload.max_loss_budget,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -65,12 +73,12 @@ def create_session(
         db.commit()
         db.refresh(session)
 
-    return PaperTradingSessionDTO.model_validate(session)
+    return _session_dto_with_group_name(session, db)
 
 
 @router.get("/sessions", response_model=PaperTradingSessionListResponse)
 def list_sessions(
-    db: Session = Depends(get_db),
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionListResponse:
     """列出所有模拟交易会话。"""
     rows = (
@@ -78,14 +86,14 @@ def list_sessions(
         .order_by(PaperTradingSession.created_at.desc())
         .all()
     )
-    items = [PaperTradingSessionDTO.model_validate(r) for r in rows]
+    items = [_session_dto_with_group_name(r, db) for r in rows]
     return PaperTradingSessionListResponse(items=items, total=len(items))
 
 
 @router.get("/sessions/{session_id}", response_model=PaperTradingSessionDetailDTO)
 def get_session(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionDetailDTO:
     """获取模拟交易会话详情（含运行快照）。"""
     session = db.get(PaperTradingSession, session_id)
@@ -101,8 +109,8 @@ def get_session(
 
 @router.post("/sessions/{session_id}/pause", response_model=PaperTradingSessionDTO)
 def pause_session(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """暂停会话。"""
     svc = PaperTradingService(db)
@@ -115,8 +123,8 @@ def pause_session(
 
 @router.post("/sessions/{session_id}/resume", response_model=PaperTradingSessionDTO)
 def resume_session(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """恢复会话。"""
     svc = PaperTradingService(db)
@@ -129,8 +137,8 @@ def resume_session(
 
 @router.post("/sessions/{session_id}/close", response_model=PaperTradingSessionDTO)
 def close_session(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """关闭会话。"""
     svc = PaperTradingService(db)
@@ -148,9 +156,9 @@ def close_session(
 
 @router.post("/sessions/{session_id}/execute-daily")
 def execute_daily(
-    session_id: int,
-    payload: PaperTradingExecuteDailyPayload,
-    db: Session = Depends(get_db),
+        session_id: int,
+        payload: PaperTradingExecuteDailyPayload,
+        db: Session = Depends(get_db),
 ) -> dict:
     """执行单日模拟交易。"""
     svc = PaperTradingService(db)
@@ -165,8 +173,8 @@ def execute_daily(
 
 @router.post("/sessions/{session_id}/sync")
 def sync_positions(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> dict:
     """从 bridge 同步持仓。"""
     svc = PaperTradingService(db)
@@ -179,8 +187,8 @@ def sync_positions(
 
 @router.post("/sessions/{session_id}/reconcile")
 def reconcile_orders(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> dict:
     """对账：更新未终态订单状态。"""
     svc = PaperTradingService(db)
@@ -198,8 +206,8 @@ def reconcile_orders(
 
 @router.get("/sessions/{session_id}/trades", response_model=PaperTradeListResponse)
 def list_trades(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperTradeListResponse:
     """查询会话交易记录。"""
     rows = (
@@ -216,8 +224,8 @@ def list_trades(
     "/sessions/{session_id}/positions", response_model=PaperPositionListResponse
 )
 def list_positions(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperPositionListResponse:
     """查询会话持仓。"""
     rows = (
@@ -234,8 +242,8 @@ def list_positions(
     response_model=PaperDailySnapshotListResponse,
 )
 def list_daily_snapshots(
-    session_id: int,
-    db: Session = Depends(get_db),
+        session_id: int,
+        db: Session = Depends(get_db),
 ) -> PaperDailySnapshotListResponse:
     """查询会话日快照。"""
     rows = (

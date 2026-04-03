@@ -14,22 +14,22 @@ from app.domain.factors.base import FactorContext, FactorCache
 
 
 class StrategyCategory(str, Enum):
-    HUNT = "hunt"    # 主动寻机策略
+    HUNT = "hunt"  # 主动寻机策略
     AVOID = "avoid"  # 风险规避策略
 
 
 class StrategyStatus(str, Enum):
-    ENABLED = "enabled"           # Phase 1 正式启用
-    EXPERIMENTAL = "experimental" # 实验性，不参与正式执行
-    DISABLED = "disabled"         # 已关闭
+    ENABLED = "enabled"  # Phase 1 正式启用
+    EXPERIMENTAL = "experimental"  # 实验性，不参与正式执行
+    DISABLED = "disabled"  # 已关闭
 
 
 class StrategyResultStatus(str, Enum):
-    TRIGGERED = "triggered"         # 信号触发
-    NOT_TRIGGERED = "not_triggered" # 条件不满足，未触发
-    MISSING_DATA = "missing_data"   # 依赖数据缺失
-    UNAVAILABLE = "unavailable"     # 策略当前不可用（experimental 或未实现）
-    ERROR = "error"                 # 计算过程出错
+    TRIGGERED = "triggered"  # 信号触发
+    NOT_TRIGGERED = "not_triggered"  # 条件不满足，未触发
+    MISSING_DATA = "missing_data"  # 依赖数据缺失
+    UNAVAILABLE = "unavailable"  # 策略当前不可用（experimental 或未实现）
+    ERROR = "error"  # 计算过程出错
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ class StrategyMeta:
     description: str
     factor_dependencies: list[str] = field(default_factory=list)
     data_dependencies: list[str] = field(default_factory=list)
-    holding_period: str = "intraday"    # intraday | 1d | 2-3d | 5-10d
+    holding_period: str = "intraday"  # intraday | 1d | 2-3d | 5-10d
     default_params: dict[str, Any] = field(default_factory=dict)
 
 
@@ -90,7 +90,7 @@ class StrategyResult:
     symbol: str
     trade_date: str
     status: StrategyResultStatus
-    score: float | None = None         # hunt: 触发信号强度 0-1；avoid: 风险强度 0-1
+    score: float | None = None  # hunt: 触发信号强度 0-1；avoid: 风险强度 0-1
     reason: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
 

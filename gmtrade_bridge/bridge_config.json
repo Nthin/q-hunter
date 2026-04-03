@@ -1,7 +1,7 @@
 {
   "terminal_enabled": false,
   "serv_addr": null,
-  "strategy_id": null,
+  "strategy_id": "4864d584-28cb-11f1-bcdd-5254003db0a5",
   "terminal_mode": "remote",
   "quote_cache_ttl_seconds": 3.0,
   "quote_timeout_seconds": 5.0,

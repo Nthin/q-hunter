@@ -3,16 +3,15 @@ from urllib.parse import quote_plus, urlsplit, urlunsplit
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build_default_postgres_url(
-    host: str,
-    port: int,
-    name: str,
-    user: str,
-    password: str,
+        host: str,
+        port: int,
+        name: str,
+        user: str,
+        password: str,
 ) -> str:
     quoted_user = quote_plus(user)
     quoted_password = quote_plus(password)
@@ -61,27 +60,32 @@ class Settings(BaseSettings):
     database_pool_recycle: int = 1800
     database_connect_timeout: int = 30
 
-    # ---------- AkShare ----------
-    akshare_cache_to_local: bool = True
-
-    # ---------- 事件 provider ----------
-    event_provider_type: str = "akshare"  # akshare | itick | mock
-
-    # ---------- LLM provider ----------
+    # ---------- LLM (OpenAI 兼容协议) ----------
     llm_provider_type: str = "disabled"  # openai | disabled
     llm_api_key: str | None = None
     llm_base_url: str | None = None
     llm_model: str = "gpt-4o-mini"
+    llm_temperature: float = 0.1
+    llm_max_tokens: int = 512
+    llm_timeout: int = 30
 
-    # ---------- Scheduler ----------
-    scheduler_enabled: bool = False
-    scheduler_timezone: str = "Asia/Shanghai"
+    # ---------- AkShare ----------
+    akshare_cache_to_local: bool = True
+
+    # ---------- 巨潮公告 ----------
+    cninfo_request_interval: float = 0.5
 
     # ---------- gmtrade_bridge ----------
-    gmtrade_bridge_base_url: str = "http://47.103.113.160:44000"
-    gmtrade_bridge_bearer_token: str = "0a5b3df23c0adb054a538b1c4efb7f337f9aa493"
-    gmtrade_bridge_account_id: str = "83c287fd-2669-11f1-8180-00163e022aa6"
-    gmtrade_bridge_strategy_id: str = "4864d584-28cb-11f1-bcdd-5254003db0a5"
+    gmtrade_bridge_base_url: str = "http://127.0.0.1:44000"
+    gmtrade_bridge_bearer_token: str = ""
+    gmtrade_bridge_account_id: str = ""
+    gmtrade_bridge_strategy_id: str = ""
+
+    # ---------- 模拟交易调度器 ----------
+    paper_trading_scheduler_enabled: bool = True
+    paper_trading_execute_hour: int = 15
+    paper_trading_execute_minute: int = 5
+    paper_trading_max_backfill_days: int = 5
 
     @property
     def resolved_database_url(self) -> str:
@@ -94,6 +98,10 @@ class Settings(BaseSettings):
             user=self.database_user,
             password=self.database_password,
         )
+
+    @property
+    def llm_enabled(self) -> bool:
+        return self.llm_provider_type == "openai" and bool(self.llm_api_key)
 
     @property
     def database_backend(self) -> str:
@@ -117,7 +125,7 @@ class Settings(BaseSettings):
         return database_name or None
 
     model_config = SettingsConfigDict(
-        env_file=(PROJECT_ROOT / "config" / "postgresql.env", PROJECT_ROOT / ".env"),
+        env_file=(PROJECT_ROOT / ".env",),
         env_file_encoding="utf-8",
         extra="ignore",
     )

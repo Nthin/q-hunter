@@ -59,7 +59,13 @@ class HiddenAccumulationStrategy:
         high_turnover = turnover >= turnover_min
 
         if low_amp and high_turnover and trend_ok:
-            score = min(1.0, (1 - amp / amp_max) * 0.5 + min(1.0, turnover / (turnover_min * 3)) * 0.5)
+            # 振幅越低越好，换手越高越好，2x 最低门槛满分
+            amp_score = 1 - amp / amp_max
+            vol_score = min(1.0, turnover / (turnover_min * 2))
+            # 基础分 0.4 + 量价因子 0.4 + 趋势加分 0.2
+            base = 0.4 + 0.4 * (amp_score * 0.5 + vol_score * 0.5)
+            trend_bonus = 0.2 if trend_ok else 0.0
+            score = min(1.0, base + trend_bonus)
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,

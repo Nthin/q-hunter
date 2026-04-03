@@ -13,10 +13,10 @@ from typing import Any
 
 class FactorStatus(str, Enum):
     OK = "ok"
-    UNAVAILABLE = "unavailable"        # provider 不可用（Phase 1 暂不支持的因子）
-    MISSING_DATA = "missing_data"      # 依赖数据缺失，拒绝静默填默认值
-    EXPERIMENTAL = "experimental"      # 计算逻辑未稳定，仅供参考
-    ERROR = "error"                    # 计算过程抛出异常
+    UNAVAILABLE = "unavailable"  # provider 不可用（Phase 1 暂不支持的因子）
+    MISSING_DATA = "missing_data"  # 依赖数据缺失，拒绝静默填默认值
+    EXPERIMENTAL = "experimental"  # 计算逻辑未稳定，仅供参考
+    ERROR = "error"  # 计算过程抛出异常
 
 
 # ---------------------------------------------------------------------------
@@ -29,9 +29,9 @@ class FactorResult:
     """单个因子的计算结果。"""
     name: str
     status: FactorStatus
-    value: Any = None            # 数值/布尔/字符串，None 表示无值
+    value: Any = None  # 数值/布尔/字符串，None 表示无值
     meta: dict[str, Any] = field(default_factory=dict)
-    reason: str | None = None    # 当 status != ok 时说明原因
+    reason: str | None = None  # 当 status != ok 时说明原因
 
     @property
     def ok(self) -> bool:
@@ -80,12 +80,13 @@ class FactorContext:
     """
     symbol: str
     trade_date: str
-    daily_bars: Any = None      # pd.DataFrame | None
-    minute_bars: Any = None     # pd.DataFrame | None
-    northbound: Any = None      # dict | None
-    dragon_tiger: Any = None    # list | None
+    daily_bars: Any = None  # pd.DataFrame | None
+    minute_bars: Any = None  # pd.DataFrame | None
+    northbound: Any = None  # dict | None
+    dragon_tiger: Any = None  # list | None
     events: list[Any] = field(default_factory=list)
     event_scores: dict[str, Any] = field(default_factory=dict)
+    sector_data: dict[str, Any] | None = None  # 板块扩散策略所需
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -107,9 +108,9 @@ class FactorCache:
         self._cache[result.name] = result
 
     def get_or_compute(
-        self,
-        name: str,
-        compute_fn: Any,  # Callable[[], FactorResult]
+            self,
+            name: str,
+            compute_fn: Any,  # Callable[[], FactorResult]
     ) -> FactorResult:
         if name in self._cache:
             return self._cache[name]

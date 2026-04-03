@@ -47,6 +47,7 @@ class StrategyGroupDTO(BaseModel):
     avoid_policy: str
     execution_constraints: dict = Field(default_factory=dict)
     action_policy: dict = Field(default_factory=dict)
+    member_codes: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 
@@ -103,7 +104,7 @@ class StrategyGroupCreatePayload(BaseModel):
     universe_scope: str = "main_board_a_share"
     selection_filters: dict = Field(default_factory=dict)
     rebalance_schedule: str = "daily_close"
-    signal_threshold: float = 1.0
+    signal_threshold: float = 0.5
     risk_budget: dict = Field(default_factory=dict)
     max_positions: int = 10
     max_position_pct: float = 0.2

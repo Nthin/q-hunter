@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 class BacktestRunDTO(BaseModel):
     id: int
     group_id: int
+    group_name: str | None = None
     initial_cash: float | None = None
     status: str
     stage: str | None = None
@@ -86,8 +87,8 @@ class BacktestUniversePayload(BaseModel):
 class BacktestCreatePayload(BaseModel):
     """发起回测的请求体。"""
     group_id: int
-    start_date: str   # "2024-01-01"
-    end_date: str     # "2024-12-31"
+    start_date: str  # "2024-01-01"
+    end_date: str  # "2024-12-31"
     initial_cash: float = 1_000_000.0
     universe: BacktestUniversePayload | None = None
 
