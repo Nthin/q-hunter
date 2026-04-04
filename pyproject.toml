@@ -16,4 +16,5 @@ dependencies = [
     "baostock",
     "requests",
     "openai",
+    "redis",
 ]

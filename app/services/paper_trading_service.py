@@ -96,6 +96,13 @@ def _validate_price_limit(
     return True, ""
 
 
+def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
+    """是否应计入当日下单/资金占用统计。"""
+    if trade is None:
+        return False
+    return trade.order_status in {"submitted", "pending", "pending_new", "partially_filled", "filled"}
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -127,6 +134,14 @@ class PaperTradingService:
             from app.services.data.baostock_provider import BaostockProvider
             self._baostock_provider = BaostockProvider()
         return self._baostock_provider
+
+    def predownload_minute_bars_for_session(self, session_id: int, trade_date: str) -> None:
+        """为指定会话预下载当日候选池分钟线。"""
+        self._get_session(session_id)
+        candidates = self._get_coarse_candidates()
+        if not candidates:
+            return
+        self._get_baostock_provider().predownload_minute_bars(candidates, trade_date, freq="5")
 
     # ------------------------------------------------------------------
     # 会话生命周期
@@ -280,6 +295,28 @@ class PaperTradingService:
         6. 同步 bridge 账户状态
         7. 保存 PaperDailySnapshot
         """
+        existing_snapshot = (
+            self.db.query(PaperDailySnapshot)
+            .filter(
+                PaperDailySnapshot.session_id == session_id,
+                PaperDailySnapshot.trade_date == trade_date,
+            )
+            .first()
+        )
+        if existing_snapshot is not None:
+            return {
+                "trades_count": 0,
+                "open_count": 0,
+                "exit_count": 0,
+                "already_executed": True,
+                "snapshot": {
+                    "trade_date": existing_snapshot.trade_date,
+                    "portfolio_value": existing_snapshot.portfolio_value,
+                    "cash": existing_snapshot.cash,
+                    "daily_return": existing_snapshot.daily_return,
+                },
+            }
+
         session = self._get_session(session_id)
         if session.status != "active":
             raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
@@ -527,35 +564,47 @@ class PaperTradingService:
 
             # DecisionSnapshot
             decision_time = datetime.fromisoformat(f"{trade_date}T15:00:00+00:00")
-            snap = DecisionSnapshot(
-                context_type="paper_trading",
-                context_id=session.id,
-                symbol=symbol,
-                decision_time=decision_time,
-                hunt_signals=[
-                    {
-                        "strategy_code": r.strategy_code,
-                        "status": r.status.value,
-                        "score": r.score,
-                        "reason": r.reason,
-                    }
-                    for r in hunt_results
-                ],
-                avoid_hits=[
-                    {
-                        "strategy_code": r.strategy_code,
-                        "status": r.status.value,
-                        "score": r.score,
-                        "reason": r.reason,
-                    }
-                    for r in aggregated.avoid_hits
-                ],
-                final_action=aggregated.verdict.value,
-                final_score=aggregated.hunt_score,
-                reason_summary=aggregated.reason_summary,
-                extra=aggregated.detail,
+            snap = (
+                self.db.query(DecisionSnapshot)
+                .filter(
+                    DecisionSnapshot.context_type == "paper_trading",
+                    DecisionSnapshot.context_id == session.id,
+                    DecisionSnapshot.symbol == symbol,
+                    DecisionSnapshot.decision_time == decision_time,
+                )
+                .first()
             )
-            self.db.add(snap)
+            if snap is None:
+                snap = DecisionSnapshot(
+                    context_type="paper_trading",
+                    context_id=session.id,
+                    symbol=symbol,
+                    decision_time=decision_time,
+                )
+                self.db.add(snap)
+
+            snap.hunt_signals = [
+                {
+                    "strategy_code": r.strategy_code,
+                    "status": r.status.value,
+                    "score": r.score,
+                    "reason": r.reason,
+                }
+                for r in hunt_results
+            ]
+            snap.avoid_hits = [
+                {
+                    "strategy_code": r.strategy_code,
+                    "status": r.status.value,
+                    "score": r.score,
+                    "reason": r.reason,
+                }
+                for r in aggregated.avoid_hits
+            ]
+            snap.final_action = aggregated.verdict.value
+            snap.final_score = aggregated.hunt_score
+            snap.reason_summary = aggregated.reason_summary
+            snap.extra = aggregated.detail
 
             if aggregated.verdict == ActionVerdict.OPEN:
                 trigger_code = (
@@ -581,15 +630,16 @@ class PaperTradingService:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
                 continue
+            prev_close = self._get_prev_close(symbol, trade_date)
             trade = self._place_sell_order(
                 session=session,
                 symbol=symbol,
                 quantity=pos.quantity,
                 trade_date=trade_date,
                 trigger_code="exit_signal",
-                prev_close=pos.avg_cost,
+                prev_close=prev_close,
             )
-            if trade is not None:
+            if _counts_as_effective_order(trade):
                 exit_count += 1
 
         # 5. 执行买入（按分数排序）
@@ -601,15 +651,15 @@ class PaperTradingService:
         available_cash = session.current_cash
         if bridge_snap is not None:
             available_cash = float(bridge_snap.get("available_cash", available_cash))
+        active_positions = sum(
+            1 for p in local_positions.values() if p.quantity > 0
+        )
 
         for symbol, hunt_score, trigger_code in open_signals:
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 continue
 
             # 持仓数上限
-            active_positions = sum(
-                1 for p in local_positions.values() if p.quantity > 0
-            )
             if active_positions >= group.max_positions:
                 break
 
@@ -645,9 +695,10 @@ class PaperTradingService:
                 trigger_code=trigger_code,
                 prev_close=prev_close,
             )
-            if trade is not None:
+            if _counts_as_effective_order(trade):
                 open_count += 1
                 available_cash -= qty * price  # 粗估扣减
+                active_positions += 1
 
         # 6. 同步 bridge 账户状态
         self.sync_positions(session_id)
@@ -1067,6 +1118,13 @@ class PaperTradingService:
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。"""
         idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_buy"
+        existing_trade = (
+            self.db.query(PaperTrade)
+            .filter(PaperTrade.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing_trade is not None:
+            return existing_trade
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -1151,6 +1209,13 @@ class PaperTradingService:
             return None
 
         idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_sell"
+        existing_trade = (
+            self.db.query(PaperTrade)
+            .filter(PaperTrade.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing_trade is not None:
+            return existing_trade
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -1272,6 +1337,7 @@ class PaperTradingService:
 
         snap = PaperDailySnapshot(
             session_id=session.id,
+            time=datetime.fromisoformat(trade_date).replace(tzinfo=timezone.utc),
             trade_date=trade_date,
             portfolio_value=portfolio_value,
             cash=cash,

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Float,
@@ -17,6 +18,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    PrimaryKeyConstraint,
     String,
     Text,
     UniqueConstraint,
@@ -204,15 +206,20 @@ class BacktestDailySnapshot(Base):
 
     __tablename__ = "backtest_daily_snapshots"
     __table_args__ = (
-        UniqueConstraint("run_id", "trade_date"),
+        PrimaryKeyConstraint("id", "time"),  # TimescaleDB hypertable 要求主键包含分区列
+        UniqueConstraint("run_id", "trade_date", "time"),
         Index("ix_bds_run_date", "run_id", "trade_date"),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
     run_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("backtest_runs.id"), nullable=False, index=True
     )
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    # TimescaleDB hypertable 分区键（兼容原有 trade_date 字符串）
+    time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, nullable=False)
     daily_return: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -351,15 +358,20 @@ class PaperDailySnapshot(Base):
 
     __tablename__ = "paper_daily_snapshots"
     __table_args__ = (
-        UniqueConstraint("session_id", "trade_date"),
+        PrimaryKeyConstraint("id", "time"),  # TimescaleDB hypertable 要求主键包含分区列
+        UniqueConstraint("session_id", "trade_date", "time"),
         Index("ix_pds_session_date", "session_id", "trade_date"),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
     session_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("paper_trading_sessions.id"), nullable=False, index=True
     )
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    # TimescaleDB hypertable 分区键（兼容原有 trade_date 字符串）
+    time: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
     portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, nullable=False)
     daily_return: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -467,25 +479,26 @@ class EventScoreSnapshot(Base):
     )
 
 
-# ---------------------------------------------------------------------------
-# 分钟线缓存
-# ---------------------------------------------------------------------------
+class MinuteBar(Base):
+    """分钟线按行存储表（TimescaleDB hypertable）。"""
 
-
-class MinuteBarCache(Base):
-    """BaoStock 分钟线数据的 PostgreSQL 持久缓存。"""
-
-    __tablename__ = "minute_bar_cache"
+    __tablename__ = "minute_bars"
     __table_args__ = (
-        UniqueConstraint("symbol", "trade_date", "freq"),
-        Index("ix_mbc_symbol_date", "symbol", "trade_date"),
+        PrimaryKeyConstraint("symbol", "bar_time", "freq"),
+        Index("ix_minute_bars_symbol_trade_date", "symbol", "trade_date", "freq"),
+        Index("ix_minute_bars_symbol_bar_time", "symbol", "bar_time"),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    symbol: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    symbol: Mapped[str] = mapped_column(String(16), nullable=False)
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    bar_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     freq: Mapped[str] = mapped_column(String(8), nullable=False, default="5")
-    bar_data: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    open: Mapped[float | None] = mapped_column(Float, nullable=True)
+    high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    volume: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     cached_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

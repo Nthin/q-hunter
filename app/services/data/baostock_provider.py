@@ -1,23 +1,26 @@
 """BaoStock 分钟线数据 provider。
 
 提供 5 分钟线历史数据，用于 dev_vwap / tail_volume_ratio 等因子计算。
-查询链路：PostgreSQL 缓存 → BaoStock API → 写回缓存。
+查询链路：TimescaleDB minute_bars → BaoStock API → 写回 minute_bars。
 """
 from __future__ import annotations
 
-import json
 import logging
 import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
+from sqlalchemy import text
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.baostock")
+_CST = ZoneInfo("Asia/Shanghai")
 
 
 class BaostockProvider:
-    """BaoStock 5 分钟线 provider，带 PostgreSQL 持久缓存。"""
+    """BaoStock 5 分钟线 provider，带 TimescaleDB 持久缓存。"""
 
     provider_name = "baostock"
 
@@ -32,6 +35,7 @@ class BaostockProvider:
             if self._logged_in:
                 return
             import baostock as bs
+
             lg = bs.login()
             if lg.error_code != "0":
                 logger.warning("BaoStock 登录失败: %s %s", lg.error_code, lg.error_msg)
@@ -46,25 +50,92 @@ class BaostockProvider:
             return f"sh.{code}"
         return f"sz.{code}"
 
+    @staticmethod
+    def _parse_bar_time(value: object, trade_date: str) -> datetime:
+        if isinstance(value, pd.Timestamp):
+            dt = value.to_pydatetime()
+            if dt.tzinfo is not None:
+                return dt.astimezone(_CST).replace(tzinfo=None)
+            return dt
+        if isinstance(value, datetime):
+            if value.tzinfo is not None:
+                return value.astimezone(_CST).replace(tzinfo=None)
+            return value
+        raw = str(value or "").strip()
+        if raw.isdigit() and len(raw) >= 14:
+            raw = raw[:14]
+            return datetime.strptime(raw, "%Y%m%d%H%M%S")
+        if "-" in raw and len(raw) >= 16:
+            normalized = raw.replace("T", " ")
+            if len(normalized) == 16:
+                normalized += ":00"
+            return datetime.fromisoformat(normalized)
+        hhmm = raw[:5] if ":" in raw else "00:00"
+        return datetime.fromisoformat(f"{trade_date} {hhmm}:00")
+
+    @staticmethod
+    def _to_storage_bar_time(value: object, trade_date: str) -> datetime | None:
+        if value is None or pd.isna(value):
+            return None
+        if isinstance(value, str):
+            dt = BaostockProvider._parse_bar_time(value, trade_date)
+        elif isinstance(value, pd.Timestamp):
+            dt = value.to_pydatetime()
+        elif isinstance(value, datetime):
+            dt = value
+        else:
+            dt = pd.Timestamp(str(value)).to_pydatetime()
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=_CST)
+        return dt.astimezone(_CST)
+
+    def _normalize_df(self, df: pd.DataFrame, trade_date: str, symbol: str) -> pd.DataFrame:
+        normalized = df.copy()
+        for col in ["open", "high", "low", "close", "volume", "amount"]:
+            if col in normalized.columns:
+                normalized[col] = pd.to_numeric(normalized[col], errors="coerce")
+        if "time" in normalized.columns:
+            normalized["time"] = [self._parse_bar_time(v, trade_date) for v in normalized["time"]]
+        elif "bar_time" in normalized.columns:
+            normalized["time"] = [self._parse_bar_time(v, trade_date) for v in normalized["bar_time"]]
+        else:
+            normalized["time"] = pd.NaT
+        normalized["date"] = trade_date
+        normalized["code"] = self._to_bs_code(symbol)
+        normalized = normalized.sort_values("time").reset_index(drop=True)
+        return normalized
+
     def _read_cache(self, symbol: str, trade_date: str, freq: str) -> pd.DataFrame | None:
-        """从 PostgreSQL 读取缓存的分钟线。"""
+        """从 minute_bars 读取缓存的分钟线。"""
         try:
             from app.db.engine import SessionLocal
-            from app.db.models import MinuteBarCache
+
             db = SessionLocal()
             try:
-                row = (
-                    db.query(MinuteBarCache)
-                    .filter(
-                        MinuteBarCache.symbol == symbol,
-                        MinuteBarCache.trade_date == trade_date,
-                        MinuteBarCache.freq == freq,
-                    )
-                    .first()
-                )
-                if row is not None and row.bar_data:
-                    return pd.DataFrame(row.bar_data)
-                return None
+                rows = db.execute(
+                    text(
+                        """
+                        SELECT
+                            trade_date AS date,
+                            (bar_time AT TIME ZONE 'Asia/Shanghai') AS time,
+                            open,
+                            high,
+                            low,
+                            close,
+                            volume,
+                            amount
+                        FROM minute_bars
+                        WHERE symbol = :symbol
+                          AND trade_date = :trade_date
+                          AND freq = :freq
+                        ORDER BY bar_time
+                        """
+                    ),
+                    {"symbol": symbol, "trade_date": trade_date, "freq": freq},
+                ).mappings().all()
+                if not rows:
+                    return None
+                return self._normalize_df(pd.DataFrame(rows), trade_date, symbol)
             finally:
                 db.close()
         except Exception:
@@ -72,31 +143,78 @@ class BaostockProvider:
             return None
 
     def _write_cache(self, symbol: str, trade_date: str, freq: str, df: pd.DataFrame) -> None:
-        """将分钟线写入 PostgreSQL 缓存。"""
+        """将分钟线写入 minute_bars。"""
         try:
             from app.db.engine import SessionLocal
-            from app.db.models import MinuteBarCache
-            bar_data = json.loads(df.to_json(orient="records", date_format="iso"))
+
+            normalized = self._normalize_df(df, trade_date, symbol)
+            if normalized.empty:
+                return
+
+            payload = []
+            for _, row in normalized.iterrows():
+                bar_time = row.get("time")
+                storage_bar_time = self._to_storage_bar_time(bar_time, trade_date)
+                if storage_bar_time is None:
+                    continue
+                payload.append(
+                    {
+                        "symbol": symbol,
+                        "trade_date": trade_date,
+                        "bar_time": storage_bar_time,
+                        "freq": freq,
+                        "open": None if pd.isna(row.get("open")) else float(row.get("open")),
+                        "high": None if pd.isna(row.get("high")) else float(row.get("high")),
+                        "low": None if pd.isna(row.get("low")) else float(row.get("low")),
+                        "close": None if pd.isna(row.get("close")) else float(row.get("close")),
+                        "volume": None if pd.isna(row.get("volume")) else int(float(row.get("volume"))),
+                        "amount": None if pd.isna(row.get("amount")) else float(row.get("amount")),
+                    }
+                )
+            if not payload:
+                return
+
             db = SessionLocal()
             try:
-                existing = (
-                    db.query(MinuteBarCache)
-                    .filter(
-                        MinuteBarCache.symbol == symbol,
-                        MinuteBarCache.trade_date == trade_date,
-                        MinuteBarCache.freq == freq,
-                    )
-                    .first()
+                db.execute(
+                    text(
+                        """
+                        INSERT INTO minute_bars (
+                            symbol,
+                            trade_date,
+                            bar_time,
+                            freq,
+                            open,
+                            high,
+                            low,
+                            close,
+                            volume,
+                            amount
+                        ) VALUES (
+                            :symbol,
+                            :trade_date,
+                            :bar_time,
+                            :freq,
+                            :open,
+                            :high,
+                            :low,
+                            :close,
+                            :volume,
+                            :amount
+                        )
+                        ON CONFLICT (symbol, bar_time, freq) DO UPDATE SET
+                            trade_date = EXCLUDED.trade_date,
+                            open = EXCLUDED.open,
+                            high = EXCLUDED.high,
+                            low = EXCLUDED.low,
+                            close = EXCLUDED.close,
+                            volume = EXCLUDED.volume,
+                            amount = EXCLUDED.amount,
+                            cached_at = NOW()
+                        """
+                    ),
+                    payload,
                 )
-                if existing is not None:
-                    existing.bar_data = bar_data
-                else:
-                    db.add(MinuteBarCache(
-                        symbol=symbol,
-                        trade_date=trade_date,
-                        freq=freq,
-                        bar_data=bar_data,
-                    ))
                 db.commit()
             except Exception:
                 db.rollback()
@@ -107,19 +225,12 @@ class BaostockProvider:
             logger.debug("分钟线缓存写入异常", exc_info=True)
 
     def get_minute_bars(
-            self,
-            symbol: str,
-            trade_date: str,
-            freq: str = "5",
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "5",
     ) -> ProviderResult:
-        """获取历史分钟线数据（默认 5 分钟线）。
-
-        Parameters
-        ----------
-        symbol : 6 位股票代码
-        trade_date : YYYY-MM-DD
-        freq : "5" / "15" / "30" / "60"
-        """
+        """获取历史分钟线数据（默认 5 分钟线）。"""
         code6 = str(symbol).strip().zfill(6)
         query_info = {
             "provider": self.provider_name,
@@ -128,16 +239,14 @@ class BaostockProvider:
             "freq": freq,
         }
 
-        # 1. 查 PostgreSQL 缓存
         cached_df = self._read_cache(code6, trade_date, freq)
         if cached_df is not None and not cached_df.empty:
             return ProviderResult(
                 status=ProviderStatus.OK,
                 data=cached_df,
-                query_info={**query_info, "source": "pg_cache"},
+                query_info={**query_info, "source": "minute_bars"},
             )
 
-        # 2. 调用 BaoStock API
         try:
             self._ensure_login()
             import baostock as bs
@@ -149,7 +258,7 @@ class BaostockProvider:
                 start_date=trade_date,
                 end_date=trade_date,
                 frequency=freq,
-                adjustflag="2",  # 前复权
+                adjustflag="2",
             )
             if rs.error_code != "0":
                 return ProviderResult(
@@ -169,12 +278,7 @@ class BaostockProvider:
                 )
 
             df = pd.DataFrame(rows, columns=rs.fields)
-            # 转换数值类型
-            for col in ["open", "high", "low", "close", "volume", "amount"]:
-                if col in df.columns:
-                    df[col] = pd.to_numeric(df[col], errors="coerce")
-
-            # 3. 写入 PostgreSQL 缓存
+            df = self._normalize_df(df, trade_date, code6)
             self._write_cache(code6, trade_date, freq, df)
 
             return ProviderResult(
@@ -188,3 +292,11 @@ class BaostockProvider:
                 query_info=query_info,
                 error_message=f"BaoStock 调用异常: {e}",
             )
+
+    def predownload_minute_bars(self, symbols: list[str], trade_date: str, freq: str = "5") -> None:
+        """预下载当日候选池分钟线，写入 minute_bars。"""
+        for symbol in symbols:
+            try:
+                self.get_minute_bars(symbol, trade_date, freq=freq)
+            except Exception:
+                logger.debug("分钟线预下载失败 | symbol=%s trade_date=%s", symbol, trade_date, exc_info=True)

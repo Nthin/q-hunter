@@ -16,11 +16,11 @@
 ### 1. 内置策略库
 
 - 策略注册表：`app/domain/strategies/registry.py`
-- 当前共 17 个内置策略，状态冻结为 12 个 enabled + 5 个 experimental
+- 当前共 17 个内置策略，状态冻结为 13 个 enabled + 4 个 experimental
 - 策略分为两大类：
   - **Hunt（猎机）**：捕获交易机会，包括尾盘量价延续、竞价延续、隐蔽吸筹、指数调仓流入、公告事件驱动、北向资金跟踪、龙虎榜强势跟踪
   - **Avoid（规避）**：识别并规避风险，包括假突破陷阱规避、高位出货背离规避、拥挤动量末端规避、机器震荡收割规避、监管风险压制规避
-- 5 个 experimental 策略（冲击清扫恢复、流动性崩溃恢复、日内执行跟随、板块龙头扩散、情绪过热反转规避）当前为占位实现，Phase 1 不可用
+- 4 个 experimental 策略（冲击清扫恢复、流动性崩溃恢复、日内执行跟随、流动性毒性警报）当前仍依赖 `tick_data`，尚未启用
 - 策略基类与实现：`app/domain/strategies/base.py`、`app/domain/strategies/hunt/`、`app/domain/strategies/avoid/`
 
 ### 2. 因子体系
@@ -58,9 +58,11 @@
 ### 6. 数据服务
 
 - Provider 基类：`app/services/data/provider_base.py`
-- AkShare 数据源：`app/services/data/akshare_provider.py`（A 股日线、分钟线等）
+- AkShare 数据源：`app/services/data/akshare_provider.py`（A 股日线、交易日历、北向资金、龙虎榜、指数成分、行业板块）
+- BaoStock 数据源：`app/services/data/baostock_provider.py`（5 分钟线历史数据，写入 TimescaleDB `minute_bars`）
 - iTick 数据源：`app/services/data/itick_provider.py`
-- 事件数据源：`app/services/data/event_provider.py`（公告、龙虎榜、北向资金等）
+- 事件数据源：`app/services/data/event_provider.py`（公告采集、关键词分类、LLM 批量评分、冻结持久化）
+- 缓存层：内存 dict + Redis 优先 + 磁盘降级 + TimescaleDB 分钟线持久化
 - 事件 Provider 类型可通过配置切换：`akshare | itick | mock`
 
 ### 7. 审计与快照
@@ -93,18 +95,25 @@
 
 - Python：`>=3.13`
 - 依赖管理：`uv` + `uv.lock`
-- 主要依赖：`fastapi`、`uvicorn`、`sqlalchemy`、`psycopg`、`pydantic`、`pydantic-settings`、`akshare`
-- 默认数据库：PostgreSQL（默认连接 `127.0.0.1:5432/q_hunter`）
+- 主要依赖：`fastapi`、`uvicorn`、`sqlalchemy`、`psycopg`、`pydantic`、`pydantic-settings`、`akshare`、`redis`
+- 默认数据库：TimescaleDB（PostgreSQL 协议兼容，默认连接 `127.0.0.1:5432/q_hunter`）
+- 默认缓存服务：Redis（默认连接 `127.0.0.1:6379/0`）
 - 可通过项目根目录 `.env` 或 `config/postgresql.env` 覆盖数据库连接配置
 
 ### 启动服务
 
 ```bash
+docker compose up -d
 uv sync
 uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-启动时会自动初始化数据库表结构并启动回测后台运行时。
+启动时会自动：
+
+- 初始化数据库表结构
+- 确保 TimescaleDB 扩展与默认 hypertable 结构就绪
+- 启动回测后台运行时
+- 启动模拟盘 scheduler
 
 启动后可访问：
 
@@ -163,7 +172,7 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 ## 目录速览
 
-- `app/main.py`：FastAPI 主入口，启动时初始化数据库与回测运行时
+- `app/main.py`：FastAPI 主入口，启动时初始化数据库并启动后台运行时
 - `app/api/`：HTTP API 路由（strategies、strategy_groups、backtest、paper_trading）
 - `app/core/`：配置与依赖注入
 - `app/db/`：数据库引擎与 ORM 模型

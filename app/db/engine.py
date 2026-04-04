@@ -1,6 +1,6 @@
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
@@ -41,7 +41,28 @@ def get_db_session() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    """建表（仅新系统表，不干扰旧表）。"""
+    """初始化默认 TimescaleDB 表结构。"""
     # 导入模型以触发 mapper 注册
     import app.db.models  # noqa: F401
+
+    with engine.begin() as conn:
+        conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb"))
+
     Base.metadata.create_all(bind=engine)
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "SELECT create_hypertable('backtest_daily_snapshots', 'time', if_not_exists => TRUE)"
+            )
+        )
+        conn.execute(
+            text(
+                "SELECT create_hypertable('paper_daily_snapshots', 'time', if_not_exists => TRUE)"
+            )
+        )
+        conn.execute(
+            text(
+                "SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE)"
+            )
+        )

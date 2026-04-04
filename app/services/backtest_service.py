@@ -529,6 +529,7 @@ class BacktestEngine:
                 # 保存日快照（延迟批量提交）
                 snap = BacktestDailySnapshot(
                     run_id=run.id,
+                    time=datetime.fromisoformat(trade_date).replace(tzinfo=timezone.utc),
                     trade_date=trade_date,
                     portfolio_value=portfolio_value,
                     cash=cash,

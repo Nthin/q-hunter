@@ -60,6 +60,14 @@ class Settings(BaseSettings):
     database_pool_recycle: int = 1800
     database_connect_timeout: int = 30
 
+    # ---------- Redis ----------
+    redis_host: str = "127.0.0.1"
+    redis_port: int = 6379
+    redis_db: int = 0
+    redis_password: str | None = None
+    redis_ttl_daily_bars: int = 7 * 24 * 60 * 60
+    redis_ttl_static: int = 24 * 60 * 60
+
     # ---------- LLM (OpenAI 兼容协议) ----------
     llm_provider_type: str = "disabled"  # openai | disabled
     llm_api_key: str | None = None

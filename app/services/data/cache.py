@@ -1,8 +1,7 @@
-"""磁盘级市场数据缓存。
+"""市场数据缓存（Redis 优先，磁盘降级）。
 
-使用 Parquet 格式按 symbol 存储日线数据，支持增量更新。
-缓存目录默认为 {PROJECT_ROOT}/data/cache/daily_bars/。
-静态数据（股票列表、交易日历）使用 JSON 格式存储。
+日线数据优先使用 Redis Hash 缓存，磁盘 Parquet 作为降级方案。
+静态数据优先使用 Redis String 缓存，磁盘 JSON 作为降级方案。
 """
 from __future__ import annotations
 
@@ -15,7 +14,8 @@ from typing import Any
 
 import pandas as pd
 
-from app.core.config import PROJECT_ROOT
+from app.core.config import PROJECT_ROOT, settings
+from app.services.data.redis_cache import MarketDataRedisCache
 
 logger = logging.getLogger("data.cache")
 
@@ -23,10 +23,11 @@ _DEFAULT_CACHE_DIR = PROJECT_ROOT / "data" / "cache"
 
 
 class MarketDataDiskCache:
-    """磁盘级市场数据缓存。
+    """市场数据缓存。
 
-    日线数据按 symbol 存储为 Parquet 文件，支持增量更新。
-    静态数据（股票列表、交易日历）存储为带 TTL 的 JSON 文件。
+    对外保持历史接口不变：
+    - Redis 可用时优先读写 Redis
+    - Redis 不可用时自动降级磁盘缓存
     """
 
     def __init__(self, cache_dir: Path | None = None) -> None:
@@ -35,6 +36,14 @@ class MarketDataDiskCache:
         self._static_dir = self._cache_dir / "static"
         self._daily_bars_dir.mkdir(parents=True, exist_ok=True)
         self._static_dir.mkdir(parents=True, exist_ok=True)
+        self._redis_cache = MarketDataRedisCache(
+            host=settings.redis_host,
+            port=settings.redis_port,
+            db=settings.redis_db,
+            password=settings.redis_password,
+            ttl_daily_bars=settings.redis_ttl_daily_bars,
+            ttl_static=settings.redis_ttl_static,
+        )
 
     # ------------------------------------------------------------------
     # 日线数据缓存（Parquet）
@@ -44,6 +53,61 @@ class MarketDataDiskCache:
         """日线缓存文件路径：data/cache/daily_bars/{symbol}_{adjust}.parquet"""
         safe_symbol = symbol.replace("/", "_").replace(".", "_")
         return self._daily_bars_dir / f"{safe_symbol}_{adjust}.parquet"
+
+    @staticmethod
+    def _prepare_daily_bars_df(df: pd.DataFrame) -> pd.DataFrame:
+        prepared = df.copy()
+        if prepared.empty:
+            return prepared
+        if "date" in prepared.columns:
+            date_keys = prepared["date"].astype(str).str.slice(0, 10)
+            if "__bt_date_key" in prepared.columns:
+                bt_keys = prepared["__bt_date_key"].astype("string").fillna("")
+                missing_mask = bt_keys.str.strip().eq("")
+                prepared["__bt_date_key"] = bt_keys
+                if missing_mask.any():
+                    prepared.loc[missing_mask, "__bt_date_key"] = date_keys.loc[missing_mask]
+            else:
+                prepared["__bt_date_key"] = date_keys
+        if "__bt_date_key" in prepared.columns:
+            prepared["__bt_date_key"] = prepared["__bt_date_key"].astype(str).str.slice(0, 10)
+            prepared = prepared[prepared["__bt_date_key"] != ""].reset_index(drop=True)
+        return prepared
+
+    def get_daily_bars_partial(
+            self,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            adjust: str = "hfq",
+    ) -> pd.DataFrame | None:
+        """读取请求区间内已缓存的日线数据，允许不完整命中。"""
+        path = self._daily_bars_path(symbol, adjust)
+        redis_df = self._redis_cache.get_daily_bars_partial(symbol, start_date, end_date, adjust)
+        disk_df: pd.DataFrame | None = None
+        if path.exists():
+            try:
+                df = self._prepare_daily_bars_df(pd.read_parquet(path))
+                if not df.empty and "__bt_date_key" in df.columns:
+                    sd = start_date[:10]
+                    ed = end_date[:10]
+                    mask = (df["__bt_date_key"] >= sd) & (df["__bt_date_key"] <= ed)
+                    disk_df = df[mask].reset_index(drop=True)
+                    if disk_df.empty:
+                        disk_df = None
+            except Exception:
+                logger.debug("日线缓存部分读取失败 | symbol=%s adjust=%s", symbol, adjust, exc_info=True)
+
+        if redis_df is not None and not redis_df.empty:
+            if disk_df is None or len(redis_df.index) >= len(disk_df.index):
+                return redis_df
+        if disk_df is None:
+            return None
+        try:
+            self._redis_cache.put_daily_bars(symbol, adjust, disk_df)
+        except Exception:
+            logger.debug("日线缓存部分回填 Redis 失败 | symbol=%s adjust=%s", symbol, adjust, exc_info=True)
+        return disk_df
 
     def get_daily_bars(
             self,
@@ -57,25 +121,16 @@ class MarketDataDiskCache:
         返回覆盖 [start_date, end_date] 范围的 DataFrame，
         如果缓存不存在或范围不足则返回 None。
         """
-        path = self._daily_bars_path(symbol, adjust)
-        if not path.exists():
+        result = self.get_daily_bars_partial(symbol, start_date, end_date, adjust)
+        if result is None or result.empty:
             return None
-        try:
-            df = pd.read_parquet(path)
-            if df.empty or "__bt_date_key" not in df.columns:
-                return None
-            # 检查缓存是否覆盖请求范围
-            cached_min = df["__bt_date_key"].min()
-            cached_max = df["__bt_date_key"].max()
-            sd = start_date[:10]
-            ed = end_date[:10]
-            if cached_min <= sd and cached_max >= ed:
-                mask = (df["__bt_date_key"] >= sd) & (df["__bt_date_key"] <= ed)
-                return df[mask].reset_index(drop=True)
-            return None
-        except Exception:
-            logger.debug("日线缓存读取失败 | symbol=%s adjust=%s", symbol, adjust, exc_info=True)
-            return None
+        sd = start_date[:10]
+        ed = end_date[:10]
+        cached_min = result["__bt_date_key"].min()
+        cached_max = result["__bt_date_key"].max()
+        if cached_min <= sd and cached_max >= ed:
+            return result
+        return None
 
     def get_daily_bars_cached_range(
             self,
@@ -83,11 +138,15 @@ class MarketDataDiskCache:
             adjust: str = "hfq",
     ) -> tuple[str, str] | None:
         """返回已缓存的日期范围 (min_date, max_date)，无缓存返回 None。"""
+        redis_range = self._redis_cache.get_daily_bars_cached_range(symbol, adjust)
+        if redis_range is not None:
+            return redis_range
+
         path = self._daily_bars_path(symbol, adjust)
         if not path.exists():
             return None
         try:
-            df = pd.read_parquet(path, columns=["__bt_date_key"])
+            df = self._prepare_daily_bars_df(pd.read_parquet(path, columns=["__bt_date_key"]))
             if df.empty:
                 return None
             return (str(df["__bt_date_key"].min()), str(df["__bt_date_key"].max()))
@@ -106,18 +165,18 @@ class MarketDataDiskCache:
         """
         if df is None or df.empty:
             return
+
+        self._redis_cache.put_daily_bars(symbol, adjust, df)
+
         path = self._daily_bars_path(symbol, adjust)
         try:
             # 确保有 __bt_date_key 列
-            new_df = df.copy()
-            if "__bt_date_key" not in new_df.columns and "date" in new_df.columns:
-                new_df["__bt_date_key"] = new_df["date"].astype(str).str.slice(0, 10)
-
+            new_df = self._prepare_daily_bars_df(df)
             if "__bt_date_key" not in new_df.columns:
                 return
 
             if path.exists():
-                existing = pd.read_parquet(path)
+                existing = self._prepare_daily_bars_df(pd.read_parquet(path))
                 if not existing.empty and "__bt_date_key" in existing.columns:
                     # 合并：新数据覆盖旧数据（按日期去重）
                     combined = pd.concat([existing, new_df], ignore_index=True)
@@ -141,6 +200,10 @@ class MarketDataDiskCache:
 
     def get_static(self, key: str, ttl_seconds: int) -> Any | None:
         """读取静态数据缓存，超过 TTL 返回 None。"""
+        redis_data = self._redis_cache.get_static(key, ttl_seconds)
+        if redis_data is not None:
+            return redis_data
+
         path = self._static_path(key)
         if not path.exists():
             return None
@@ -149,13 +212,17 @@ class MarketDataDiskCache:
             if time.time() - mtime > ttl_seconds:
                 return None
             with open(path, encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                self._redis_cache.put_static(key, data)
+                return data
         except Exception:
             logger.debug("静态缓存读取失败 | key=%s", key, exc_info=True)
             return None
 
     def put_static(self, key: str, data: Any) -> None:
         """写入静态数据缓存。"""
+        self._redis_cache.put_static(key, data)
+
         path = self._static_path(key)
         try:
             with open(path, "w", encoding="utf-8") as f:
@@ -170,6 +237,8 @@ class MarketDataDiskCache:
     def clear_all(self) -> None:
         """清除所有缓存。"""
         import shutil
+
+        self._redis_cache.clear_all()
         for d in (self._daily_bars_dir, self._static_dir):
             if d.exists():
                 shutil.rmtree(d)
@@ -184,11 +253,13 @@ class MarketDataDiskCache:
             for f in self._cache_dir.rglob("*")
             if f.is_file()
         )
+        redis_stats = self._redis_cache.get_cache_stats()
         return {
             "daily_bars_files": daily_count,
             "static_files": static_count,
             "total_size_mb": round(total_size / 1024 / 1024, 2),
             "cache_dir": str(self._cache_dir),
+            "redis": redis_stats,
         }
 
 

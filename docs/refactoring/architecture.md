@@ -14,7 +14,7 @@
 
 - **不支持**用户自定义策略（初期），仅提供内置策略
 - **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
-- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线通过 BaoStock 拉取后缓存到 PostgreSQL
+- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线通过 BaoStock 拉取后落到 TimescaleDB `minute_bars`，并由 scheduler 预下载热点数据
 
 ---
 
@@ -143,12 +143,13 @@ app/
 │   │   ├── __init__.py
 │   │   ├── provider_base.py             # 数据提供者抽象接口
 │   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向标的级+龙虎榜+指数成分+行业板块)
-│   │   ├── baostock_provider.py         # BaoStock 实现 (5分钟线历史数据+PostgreSQL缓存)
+│   │   ├── baostock_provider.py         # BaoStock 实现 (5分钟线历史数据+TimescaleDB minute_bars)
 │   │   ├── cninfo_provider.py           # 巨潮资讯网公告 API
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
-│   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM评分 + 冻结
-│   │   ├── llm_scorer.py                # LLM 事件评分器（OpenAI 兼容协议）
-│   │   └── cache.py                     # 磁盘缓存工具
+│   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM批量评分 + 冻结
+│   │   ├── llm_scorer.py                # LLM 事件批量评分器（OpenAI 兼容协议）
+│   │   ├── cache.py                     # Redis优先/磁盘降级的日线缓存协调
+│   │   └── redis_cache.py               # Redis 日线/静态数据缓存
 │   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
 │   ├── backtest_service.py              # 回测引擎
 │   └── paper_trading_service.py         # 模拟交易管理
@@ -562,7 +563,7 @@ Phase 1 默认预算：
 
 - 单次调度最大候选股票数：`300`
 - 单只股票分钟线最大回看窗口：`20` 个交易日
-- 单次 run 内允许轻量内存缓存，run 结束即释放
+- 单次 run 内允许轻量内存缓存；跨进程/重启共享依赖 Redis + 磁盘降级缓存
 
 当粗筛结果超过预算时，按“最近成交额、换手、策略粗触发分”排序截断到上限。
 
@@ -606,7 +607,7 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 按调度点逐步回放:
     ↓
   ┌─ AkShare API → 日线(预拉取) + 北向标的级 + 龙虎榜 ──┐
-  │  BaoStock API → 历史5分钟线(按需, PostgreSQL缓存) │
+  │  BaoStock API → 历史5分钟线(按需, TimescaleDB minute_bars / 预下载缓存) │
   │  巨潮 API → 当日公告 → 关键词分类 → 事件评分        │
   └────────────────────┬───────────────────────────────┘
                        ↓
@@ -763,9 +764,10 @@ bridge 返回状态统一映射为：
 |--------|--------------------------|-------------------------------------------|
 | Web框架  | FastAPI                  | 保持不变                                      |
 | ORM    | SQLAlchemy 2.0           | 保持不变，使用 Mapped 风格                         |
-| 数据库    | PostgreSQL               | psycopg 驱动，分钟线缓存表也在此库                     |
+| 数据库    | TimescaleDB（PostgreSQL 协议兼容） | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化 |
 | 行情数据   | AkShare                  | 日线、北向标的级、龙虎榜、交易日历                         |
-| 历史分钟线  | BaoStock                 | 5 分钟线历史数据，PostgreSQL 持久缓存                 |
+| 历史分钟线  | BaoStock + TimescaleDB   | 5 分钟线历史数据；TimescaleDB `minute_bars` 持久化 + 预下载 |
+| 缓存层    | 内存 dict + Redis + 磁盘降级 | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存           |
 | 公告数据   | 巨潮资讯网 HTTP API + AkShare | 巨潮首选，AkShare 降级                           |
 | L2数据   | iTick API                | 预留接口，初期可选                                 |
 | 事件分类   | 关键词规则引擎 + LLM 精判         | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结     |
@@ -785,7 +787,7 @@ bridge 返回状态统一映射为：
 | 服务层  | 18个服务文件             | 5个服务文件         |
 | API  | 8个路由模块              | 4个路由模块         |
 | 执行流  | 状态机 + 编排器 + 人工审核    | 简单的信号聚合 + 直接执行 |
-| 数据存储 | 本地缓存所有交易数据          | 按需API查询，不缓存行情  |
+| 数据存储 | 本地缓存所有交易数据          | 按需 API 查询 + Redis/TimescaleDB 持久缓存核心数据 |
 | 策略创建 | 用户可自定义              | 仅内置策略组合        |
 
 ---

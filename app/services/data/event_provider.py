@@ -208,52 +208,66 @@ class EventDataProvider:
             score_results: list[tuple[EventScoreResult, str]],
             context_type: str | None = None,
             context_id: int | None = None,
-    ) -> None:
+    ) -> set[str]:
         """批量将评分结果持久化到 event_score_snapshots 表（单次事务）。"""
         if not score_results:
-            return
+            return set()
         try:
             from app.db.engine import SessionLocal
             from app.db.models import EventScoreSnapshot
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
             db = SessionLocal()
             try:
-                # 批量查已有 fingerprints
-                fps = [sr.event_fingerprint for sr, _ in score_results]
-                existing_fps = set(
-                    row[0] for row in
-                    db.query(EventScoreSnapshot.event_fingerprint)
-                    .filter(EventScoreSnapshot.event_fingerprint.in_(fps))
-                    .all()
-                )
-                new_rows = []
+                deduped_results: dict[str, tuple[EventScoreResult, str]] = {}
                 for score_result, raw_text in score_results:
-                    if score_result.event_fingerprint in existing_fps:
-                        continue
-                    new_rows.append(EventScoreSnapshot(
-                        context_type=context_type,
-                        context_id=context_id,
-                        event_fingerprint=score_result.event_fingerprint,
-                        symbol=score_result.symbol,
-                        event_type=score_result.event_type,
-                        raw_text=raw_text,
-                        score=score_result.score,
-                        llm_model=score_result.llm_model,
-                        llm_response={
+                    deduped_results[score_result.event_fingerprint] = (score_result, raw_text)
+
+                fps = list(deduped_results.keys())
+                payloads = []
+                for score_result, raw_text in deduped_results.values():
+                    payloads.append({
+                        "context_type": context_type,
+                        "context_id": context_id,
+                        "event_fingerprint": score_result.event_fingerprint,
+                        "symbol": score_result.symbol,
+                        "event_type": score_result.event_type,
+                        "raw_text": raw_text,
+                        "score": score_result.score,
+                        "llm_model": score_result.llm_model,
+                        "llm_response": {
                             **(score_result.llm_response or {}),
                             "risk_flag": score_result.risk_flag,
                         },
-                        frozen=True,
-                    ))
-                if new_rows:
-                    db.add_all(new_rows)
+                        "frozen": True,
+                    })
+
+                if payloads:
+                    stmt = pg_insert(EventScoreSnapshot).values(payloads)
+                    stmt = stmt.on_conflict_do_nothing(
+                        index_elements=["event_fingerprint"],
+                    )
+                    db.execute(stmt)
                     db.commit()
+
+                frozen_fps = set(
+                    row[0] for row in
+                    db.query(EventScoreSnapshot.event_fingerprint)
+                    .filter(
+                        EventScoreSnapshot.event_fingerprint.in_(fps),
+                        EventScoreSnapshot.frozen.is_(True),
+                    )
+                    .all()
+                )
+                return frozen_fps
             except Exception:
                 db.rollback()
                 logger.debug("批量评分持久化失败", exc_info=True)
+                return set()
             finally:
                 db.close()
         except Exception:
             logger.debug("批量评分持久化异常", exc_info=True)
+            return set()
 
     # ------------------------------------------------------------------
     # 事件抓取
@@ -438,7 +452,32 @@ class EventDataProvider:
 
         to_persist: list[tuple[EventScoreResult, str]] = []
 
-        for event in events_to_score:
+        llm_candidates: list[tuple[int, RawEventItem]] = []
+        llm_batch_results: dict[int, dict[str, Any]] = {}
+
+        if llm_enabled and scorer is not None:
+            for idx, event in enumerate(events_to_score):
+                if event.event_type not in _LLM_WORTHY_TYPES:
+                    continue
+                llm_candidates.append((idx, event))
+
+            if llm_candidates:
+                try:
+                    llm_batch_results = scorer.score_batch([
+                        {
+                            "index": idx,
+                            "symbol": event.symbol,
+                            "title": event.raw_text,
+                            "event_type": event.event_type,
+                            "fingerprint": event.event_fingerprint,
+                        }
+                        for idx, event in llm_candidates
+                    ])
+                except Exception:
+                    logger.debug("LLM 批量评分异常，回落关键词评分", exc_info=True)
+                    llm_batch_results = {}
+
+        for idx, event in enumerate(events_to_score):
             # 关键词粗分
             _, kw_score, kw_risk_flag = _classify_event(event.raw_text)
 
@@ -449,11 +488,7 @@ class EventDataProvider:
 
             # LLM 精判：仅对非 neutral 事件调用
             if llm_enabled and scorer is not None and event.event_type in _LLM_WORTHY_TYPES:
-                llm_result = scorer.score(
-                    symbol=event.symbol,
-                    title=event.raw_text,
-                    event_type=event.event_type,
-                )
+                llm_result = llm_batch_results.get(idx)
                 if llm_result is not None:
                     score = llm_result["score"]
                     risk_flag = llm_result["risk_flag"]
@@ -477,14 +512,21 @@ class EventDataProvider:
                 risk_flag=risk_flag,
                 llm_model=llm_model,
                 llm_response=llm_response,
-                frozen=True,
+                frozen=False,
                 scored_at=datetime.now(timezone.utc).isoformat(),
             )
             scores[event.event_fingerprint] = result
             to_persist.append((result, event.raw_text))
 
         # 3. 批量持久化冻结（单次事务）
-        self._persist_scores_batch(to_persist, context_type=context_type, context_id=context_id)
+        persisted_fps = self._persist_scores_batch(
+            to_persist,
+            context_type=context_type,
+            context_id=context_id,
+        )
+        for fp in persisted_fps:
+            if fp in scores:
+                scores[fp].frozen = True
 
         logger.debug(
             "事件评分完成 | requested=%d from_cache=%d newly_scored=%d",

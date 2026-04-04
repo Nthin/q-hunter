@@ -1,6 +1,6 @@
 # Provider 能力遗留说明
 
-更新时间：2026-04-04
+更新时间：2026-04-05
 
 ## 历史已处理
 
@@ -9,6 +9,7 @@
 - 回测与模拟盘统一只加载 `StrategyStatus.ENABLED` 的正式策略
 - `data_dependencies` 改按"策略实现可能访问到的原始数据"维护；凡实现会读取 `dev_vwap` 等分钟线派生因子，即使缺失时可降级运行，也显式标注
   `minute_bars`
+- AkShare 日线已支持 partial cache + 增量补缺：优先读 Redis/磁盘缓存，再只拉缺失交易日区间
 
 ## 已闭环的数据链路
 
@@ -37,7 +38,8 @@
 ### 4. 分钟线链路 ✅
 
 - `baostock_provider.py`：BaoStock 5 分钟线历史数据
-- 查询链路：PostgreSQL 缓存表 `minute_bar_cache` → BaoStock API → 写回缓存
+- 查询链路：TimescaleDB `minute_bars` → BaoStock API → upsert 回 `minute_bars`
+- `paper_trading_scheduler.py` 已接入收盘后预下载：对当日候选池预热当日分钟线
 - 按需加载（仅当策略组包含 `_MINUTE_BAR_STRATEGIES` 中的策略时）
 - 支撑策略：`tail_execution_continuation`、`high_distribution_divergence`
 - 降级运行：`hidden_accumulation`、`machine_oscillation_harvest`、`dragon_tiger`
@@ -59,9 +61,9 @@
 ### 7. LLM 事件评分精判 ✅
 
 - `llm_scorer.py`：OpenAI 兼容协议（openai SDK），兼容 OpenRouter/DeepSeek/通义千问等
-- prompt 针对 A 股公告场景：system 角色"A 股公告分析专家"，输出 `{score, risk_flag, reasoning}` JSON
-- 评分链路：关键词粗分 → LLM 精判（仅非 neutral 事件调用，节省 ~80% API 调用）→ 批量冻结
-- 评分冻结机制：同一 `event_fingerprint` 只评分一次，持久化到 `event_score_snapshots` 表
+- prompt 针对 A 股公告场景：支持单条与批量 JSON 输出
+- 评分链路：关键词粗分 → LLM 批量精判（仅非 neutral 事件调用）→ 批量冻结
+- 评分冻结机制：`event_score_snapshots` 使用 PostgreSQL `ON CONFLICT DO NOTHING` 去重写入；返回值 `frozen` 与数据库中真实 `frozen=True` 状态保持一致
 - 配置项统一到 `.env`：`LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` / `LLM_TEMPERATURE` 等
 
 ### 8. 模拟盘数据装载对齐 ✅
@@ -69,7 +71,7 @@
 - `paper_trading_service.py` 的 `execute_daily()` 已对齐回测服务的完整数据装载逻辑
 - 预加载市场级数据：事件（巨潮+LLM评分）、北向资金标的级、龙虎榜、行业板块成分
 - 按标的填充 `FactorContext`：`events` / `event_scores` / `northbound` / `dragon_tiger` / `sector_data` / `minute_bars`
-- 分钟线：BaoStock 历史线按需加载（仅当策略组包含分钟线依赖策略时）
+- 分钟线：优先读 `minute_bars`，未命中再走 BaoStock；scheduler 在收盘后预下载当日候选池的当日分钟线
 - 板块统计：通过 AkShare 实时行情 `stock_zh_a_spot_em()` 获取当日涨跌幅，计算扩散度和龙头识别
 - `provider_manifest` 更新为 `akshare/baostock/cninfo/event_provider: active`
 

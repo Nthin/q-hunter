@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Callable
 
 import akshare as ak
@@ -80,6 +80,54 @@ class AkshareProvider:
             f"{key}={self._safe_repr(value)}"
             for key, value in query.items()
         )
+
+    @staticmethod
+    def _prepare_daily_bars_df(df: pd.DataFrame | None) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
+        prepared = df.copy()
+        if "date" in prepared.columns:
+            prepared["date"] = prepared["date"].astype(str).str.slice(0, 10)
+            if "__bt_date_key" in prepared.columns:
+                bt_keys = prepared["__bt_date_key"].astype("string").fillna("")
+                missing_mask = bt_keys.str.strip().eq("")
+                prepared["__bt_date_key"] = bt_keys
+                if missing_mask.any():
+                    prepared.loc[missing_mask, "__bt_date_key"] = prepared.loc[missing_mask, "date"]
+            else:
+                prepared["__bt_date_key"] = prepared["date"]
+        if "__bt_date_key" in prepared.columns:
+            prepared["__bt_date_key"] = prepared["__bt_date_key"].astype(str).str.slice(0, 10)
+            prepared = prepared[prepared["__bt_date_key"] != ""].reset_index(drop=True)
+        return prepared
+
+    def _get_expected_trade_dates(self, start_date: str, end_date: str) -> list[str] | None:
+        calendar_result = self.get_trade_calendar(start_date, end_date)
+        if calendar_result.available and calendar_result.data is not None:
+            return [str(d)[:10] for d in calendar_result.data]
+        return None
+
+    @staticmethod
+    def _build_missing_trade_ranges(
+            expected_dates: list[str],
+            actual_dates: set[str],
+    ) -> list[tuple[str, str]]:
+        missing_ranges: list[tuple[str, str]] = []
+        start: str | None = None
+        previous: str | None = None
+        for trade_date in expected_dates:
+            if trade_date in actual_dates:
+                if start is not None and previous is not None:
+                    missing_ranges.append((start, previous))
+                    start = None
+                    previous = None
+                continue
+            if start is None:
+                start = trade_date
+            previous = trade_date
+        if start is not None and previous is not None:
+            missing_ranges.append((start, previous))
+        return missing_ranges
 
     def _build_error_message(
             self,
@@ -218,17 +266,114 @@ class AkshareProvider:
         if cached is not None:
             return cached
 
-        # 尝试磁盘缓存
         disk_cache = self._get_disk_cache()
-        disk_df = disk_cache.get_daily_bars(symbol_6, start_date, end_date, adjust)
-        if disk_df is not None and not disk_df.empty:
+        req_sd = start_date[:10]
+        req_ed = end_date[:10]
+        expected_trade_dates = self._get_expected_trade_dates(start_date, end_date)
+        partial_disk_df = self._prepare_daily_bars_df(
+            disk_cache.get_daily_bars_partial(symbol_6, start_date, end_date, adjust)
+        )
+        actual_cached_dates = set()
+        if not partial_disk_df.empty and "__bt_date_key" in partial_disk_df.columns:
+            actual_cached_dates = set(partial_disk_df["__bt_date_key"].astype(str).tolist())
+
+        if (
+                not partial_disk_df.empty
+                and expected_trade_dates is not None
+                and set(expected_trade_dates).issubset(actual_cached_dates)
+        ):
             result = ProviderResult(
                 status=ProviderStatus.OK,
-                data=disk_df,
+                data=partial_disk_df,
                 query_info={**query, "source": "disk_cache"},
             )
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
             return result
+
+        cached_range = disk_cache.get_daily_bars_cached_range(symbol_6, adjust)
+        if cached_range is not None or not partial_disk_df.empty:
+            frames: list[pd.DataFrame] = []
+            if not partial_disk_df.empty:
+                frames.append(partial_disk_df)
+
+            missing_ranges: list[tuple[str, str]] = []
+            if expected_trade_dates is not None:
+                missing_ranges = self._build_missing_trade_ranges(expected_trade_dates, actual_cached_dates)
+            elif cached_range is not None:
+                cached_min, cached_max = cached_range
+                try:
+                    req_sd_date = date.fromisoformat(req_sd)
+                    req_ed_date = date.fromisoformat(req_ed)
+                    cached_min_date = date.fromisoformat(cached_min)
+                    cached_max_date = date.fromisoformat(cached_max)
+                except Exception:
+                    req_sd_date = None
+                    req_ed_date = None
+                    cached_min_date = None
+                    cached_max_date = None
+
+                if (
+                        req_sd_date is not None
+                        and req_ed_date is not None
+                        and cached_min_date is not None
+                        and cached_max_date is not None
+                ):
+                    if req_sd_date < cached_min_date:
+                        left_ed_date = min(req_ed_date, cached_min_date - timedelta(days=1))
+                        if req_sd_date <= left_ed_date:
+                            missing_ranges.append((req_sd_date.isoformat(), left_ed_date.isoformat()))
+                    if req_ed_date > cached_max_date:
+                        right_sd_date = max(req_sd_date, cached_max_date + timedelta(days=1))
+                        if right_sd_date <= req_ed_date:
+                            missing_ranges.append((right_sd_date.isoformat(), req_ed_date.isoformat()))
+
+            for range_start, range_end in missing_ranges:
+                fetch_result = self._fetch_daily_bars_sina(
+                    symbol_6,
+                    range_start.replace("-", ""),
+                    range_end.replace("-", ""),
+                    adjust,
+                    query,
+                )
+                if fetch_result.status == ProviderStatus.ERROR:
+                    return fetch_result
+                fetched_df = self._prepare_daily_bars_df(fetch_result.data)
+                if not fetched_df.empty:
+                    frames.append(fetched_df)
+
+            if frames:
+                merged_df = self._prepare_daily_bars_df(pd.concat(frames, ignore_index=True))
+                if "__bt_date_key" in merged_df.columns:
+                    merged_df = (
+                        merged_df
+                        .drop_duplicates(subset=["__bt_date_key"], keep="last")
+                        .sort_values("__bt_date_key")
+                        .reset_index(drop=True)
+                    )
+                if "date" in merged_df.columns:
+                    merged_df = merged_df[
+                        (merged_df["date"] >= req_sd) & (merged_df["date"] <= req_ed)
+                    ].reset_index(drop=True)
+
+                if not merged_df.empty:
+                    final_dates = set(merged_df.get("__bt_date_key", pd.Series(dtype=str)).astype(str).tolist())
+                    status = ProviderStatus.OK
+                    degrade_reason = None
+                    if expected_trade_dates is not None and not set(expected_trade_dates).issubset(final_dates):
+                        status = ProviderStatus.DEGRADED
+                        degrade_reason = "增量拉取后仍存在缺失交易日数据"
+                    result = ProviderResult(
+                        status=status,
+                        data=merged_df,
+                        query_info={**query, "source": "disk_cache+akshare_incremental"},
+                        degrade_reason=degrade_reason,
+                    )
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                    try:
+                        disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
+                    except Exception:
+                        logger.debug("日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True)
+                    return result
 
         # akshare 要求 YYYYMMDD 格式
         _sd = start_date.replace("-", "")

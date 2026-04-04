@@ -1,6 +1,6 @@
 # 12 个 Experimental 策略启用差距分析
 
-更新时间：2026-04-04
+更新时间：2026-04-05
 
 > 本文档结合代码实现与 `provider-capability-gaps.md`，逐一分析 12 个 experimental 策略距可启用（`ENABLED`）状态还缺什么，按*
 *从简单到复杂**排序。各策略的启用所需工作聚焦于**需求层面的决策项**（数据源选择、业务模型定义等），代码实现在决策落定后推进。
@@ -40,7 +40,7 @@
 - 重写 `event_provider.py`：巨潮 API 首选 + AkShare `stock_notice_report` 降级备选
 - 基于公告标题的关键词规则事件分类：`regulatory` / `announcement_positive` / `announcement_negative` /
   `index_rebalance` / `neutral`
-- 分类后自动生成 `EventScoreResult`（规则评分，不依赖 LLM），预留 LLM 精判扩展接口
+- 分类后先做关键词粗分，再对非 neutral 事件做 LLM 批量精判，结果冻结到 `event_score_snapshots`
 - 回测服务逐交易日调用 `fetch_market_events()` → 按标的过滤 → 填入 `FactorContext.events` + `event_scores`
 
 **Firecrawl 可行性测试结论**：firecrawl 可抓取巨潮搜索/列表页，但公告正文是 PDF 嵌入无法提取。巨潮自身的 HTTP API 更高效，
@@ -68,8 +68,8 @@
 **实现方案**：
 
 - 新建 `baostock_provider.py`：通过 BaoStock `query_history_k_data_plus` 获取 5 分钟线历史数据
-- 查询链路：PostgreSQL 缓存表 `minute_bar_cache` → BaoStock API → 写回缓存
-- 新增 `MinuteBarCache` 数据库模型（`symbol, trade_date, freq, bar_data(JSON)`）
+- 查询链路：TimescaleDB `minute_bars` → BaoStock API → upsert 回 `minute_bars`
+- 模拟盘 scheduler 已接入收盘后预下载：对当日候选池预热当日分钟线
 - 回测服务按需加载（仅当策略组包含依赖分钟线的策略时才调用 BaoStock）
 
 ### Wave 5：龙虎榜链路 — `dragon_tiger` ✅
@@ -142,8 +142,7 @@
 | **Tushare Pro**   | 1 分钟线历史、速度快           | 需积分/付费（高频数据需 5000+ 积分）   | 高频回测需求  |
 | **通联 DataAPI**    | 专业级、多周期               | 企业付费                     | 生产级部署   |
 
-**建议**：当前 BaoStock + PostgreSQL 缓存的方案足以支撑回测，模拟盘使用 AkShare 实时接口补充当日数据。若回测速度成为瓶颈，可考虑
-Tushare Pro 替代。
+**建议**：当前 BaoStock + TimescaleDB `minute_bars` 行存储 + scheduler 预下载的方案足以支撑回测与模拟盘。若分钟线拉取仍成为瓶颈，可再评估 Tushare Pro。
 
 ### 公告/事件数据源
 
@@ -185,8 +184,8 @@ Tushare Pro 替代。
 
 ### D3 — 分钟线历史数据源选择 ✅ 已落地
 
-**决策**：BaoStock 5 分钟线，预下载缓存到 PostgreSQL
-**实现**：`baostock_provider.py` + `MinuteBarCache` 模型
+**决策**：BaoStock 5 分钟线，落库到 TimescaleDB `minute_bars`，并在收盘后预下载当日候选池当日分钟线
+**实现**：`baostock_provider.py` + `MinuteBar` 模型 + `paper_trading_scheduler.py` 预下载接入
 
 ### D4 — 龙虎榜数据消费方式 ✅ 已落地
 

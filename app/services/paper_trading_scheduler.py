@@ -138,6 +138,7 @@ class PaperTradingScheduler:
                             result,
                         )
                     except Exception:
+                        db.rollback()
                         logger.exception(
                             "会话 %d 补执行 %s 失败", session.id, td
                         )
@@ -225,6 +226,12 @@ class PaperTradingScheduler:
 
                 try:
                     result = svc.execute_daily(session.id, trade_date)
+                    try:
+                        svc.predownload_minute_bars_for_session(session.id, trade_date)
+                    except Exception:
+                        logger.exception(
+                            "会话 %d 预下载 %s 分钟线失败", session.id, trade_date
+                        )
                     self._today_executed.add(key)
                     logger.info(
                         "会话 %d 执行 %s 完成: trades=%s",
@@ -233,6 +240,7 @@ class PaperTradingScheduler:
                         result.get("trades_count", 0),
                     )
                 except Exception:
+                    db.rollback()
                     logger.exception(
                         "会话 %d 执行 %s 失败", session.id, trade_date
                     )
