@@ -1,6 +1,7 @@
 """模拟交易接口（T9 完整实现）。"""
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -24,6 +25,7 @@ from app.services.paper_trading_service import PaperTradingService
 
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 logger = logging.getLogger(__name__)
+_CST = ZoneInfo("Asia/Shanghai")
 
 
 def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradingSessionDTO:
@@ -55,7 +57,7 @@ def create_session(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 创建后立即执行一次日任务；失败不影响 session 创建
-    trade_date = datetime.now(timezone.utc).date().isoformat()
+    trade_date = datetime.now(_CST).date().isoformat()
     try:
         svc.execute_daily(session.id, trade_date)
         db.refresh(session)

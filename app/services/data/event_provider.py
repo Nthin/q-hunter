@@ -462,20 +462,40 @@ class EventDataProvider:
                 llm_candidates.append((idx, event))
 
             if llm_candidates:
-                try:
-                    llm_batch_results = scorer.score_batch([
-                        {
-                            "index": idx,
-                            "symbol": event.symbol,
-                            "title": event.raw_text,
-                            "event_type": event.event_type,
-                            "fingerprint": event.event_fingerprint,
-                        }
-                        for idx, event in llm_candidates
-                    ])
-                except Exception:
-                    logger.debug("LLM 批量评分异常，回落关键词评分", exc_info=True)
-                    llm_batch_results = {}
+                llm_batch_size = max(1, settings.llm_batch_size)
+                llm_requests = [
+                    {
+                        "index": idx,
+                        "symbol": event.symbol,
+                        "title": event.raw_text,
+                        "event_type": event.event_type,
+                        "fingerprint": event.event_fingerprint,
+                    }
+                    for idx, event in llm_candidates
+                ]
+                total_batches = (len(llm_requests) + llm_batch_size - 1) // llm_batch_size
+                for batch_no, start in enumerate(range(0, len(llm_requests), llm_batch_size), start=1):
+                    batch = llm_requests[start:start + llm_batch_size]
+                    try:
+                        batch_results = scorer.score_batch(batch)
+                        llm_batch_results.update(batch_results)
+                        if len(batch_results) < len(batch):
+                            logger.warning(
+                                "LLM 批量评分分片结果不完整 | batch=%d/%d returned=%d requested=%d",
+                                batch_no,
+                                total_batches,
+                                len(batch_results),
+                                len(batch),
+                            )
+                    except Exception:
+                        logger.debug(
+                            "LLM 批量评分分片异常，回落关键词评分 | batch=%d/%d batch_size=%d",
+                            batch_no,
+                            total_batches,
+                            len(batch),
+                            exc_info=True,
+                        )
+                        continue
 
         for idx, event in enumerate(events_to_score):
             # 关键词粗分

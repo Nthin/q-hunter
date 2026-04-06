@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Any
 
 logger = logging.getLogger("data.llm_scorer")
@@ -60,12 +61,69 @@ _BATCH_SYSTEM_PROMPT = """\
   其他情况为 false
 
 你必须且只能输出一个 JSON 数组，不要输出任何其他文字。
-数组中每个对象格式为：{"index": <int>, "score": <float>, "risk_flag": <bool>, "reasoning": "<一句话理由>"}"""
+数组中每个对象格式为：{"index": <int>, "score": <float>, "risk_flag": <bool>, "reasoning": "<不超过20字的一句话理由>"}"""
 
 _BATCH_USER_TEMPLATE = """\
 请分析以下公告列表并输出 JSON 数组：
 {items_json}
+严格只输出 JSON 数组，不要补充说明。
 """
+
+_JSON_BLOCK_PATTERN = re.compile(r"```(?:json)?\s*([\s\S]*?)```")
+
+
+def _preview_text(text: str, limit: int = 200) -> str:
+    return text[:limit].replace("\n", "\\n")
+
+
+def _extract_balanced_json_segments(text: str, opener: str, closer: str) -> list[str]:
+    segments: list[str] = []
+    depth = 0
+    start: int | None = None
+    in_string = False
+    escape = False
+
+    for idx, char in enumerate(text):
+        if in_string:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+            continue
+
+        if char == opener:
+            if depth == 0:
+                start = idx
+            depth += 1
+            continue
+
+        if char == closer and depth > 0:
+            depth -= 1
+            if depth == 0 and start is not None:
+                segments.append(text[start:idx + 1])
+                start = None
+
+    return segments
+
+
+def _parse_risk_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "y"}:
+            return True
+        if normalized in {"false", "0", "no", "n", ""}:
+            return False
+    return False
 
 
 class LLMEventScorer:
@@ -142,6 +200,7 @@ class LLMEventScorer:
         user_msg = _BATCH_USER_TEMPLATE.format(
             items_json=json.dumps(request_items, ensure_ascii=False),
         )
+        max_completion_tokens = min(max(settings.llm_max_tokens, 256 + 72 * len(request_items)), 4096)
 
         try:
             response = client.chat.completions.create(
@@ -151,7 +210,7 @@ class LLMEventScorer:
                     {"role": "user", "content": user_msg},
                 ],
                 temperature=settings.llm_temperature,
-                max_completion_tokens=settings.llm_max_tokens,
+                max_completion_tokens=max_completion_tokens,
             )
             raw_text = response.choices[0].message.content or ""
             parsed = self._parse_batch_response(raw_text)
@@ -160,41 +219,92 @@ class LLMEventScorer:
                 item["raw_response"] = raw_text
             return parsed
         except Exception:
-            logger.warning("LLM 批量评分调用失败 | count=%d", len(events), exc_info=True)
+            logger.warning(
+                "LLM 批量评分调用失败 | model=%s count=%d max_completion_tokens=%d",
+                settings.llm_model,
+                len(events),
+                max_completion_tokens,
+                exc_info=True,
+            )
             return {}
+
+    @staticmethod
+    def _strip_code_block(raw: str) -> str:
+        text = raw.strip()
+        if not text.startswith("```"):
+            return text
+
+        blocks = [block.strip() for block in _JSON_BLOCK_PATTERN.findall(text) if block.strip()]
+        if blocks:
+            return blocks[0]
+
+        lines = text.split("\n")
+        json_lines = [line for line in lines if not line.startswith("```")]
+        return "\n".join(json_lines).strip()
+
+    @staticmethod
+    def _json_candidates(raw: str) -> list[str]:
+        candidates: list[str] = []
+
+        def _append(candidate: str) -> None:
+            candidate = candidate.strip()
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+
+        text = raw.strip()
+        _append(text)
+
+        stripped = LLMEventScorer._strip_code_block(text)
+        _append(stripped)
+
+        for candidate in _extract_balanced_json_segments(stripped, "[", "]"):
+            _append(candidate)
+        for candidate in _extract_balanced_json_segments(stripped, "{", "}"):
+            _append(candidate)
+
+        return candidates
+
+    @staticmethod
+    def _load_json_candidate(raw: str) -> Any | None:
+        for candidate in LLMEventScorer._json_candidates(raw):
+            try:
+                return json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+        return None
+
+    @staticmethod
+    def _normalize_batch_payload(data: Any) -> list[Any] | None:
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            if isinstance(data.get("results"), list):
+                return data["results"]
+            if isinstance(data.get("data"), list):
+                return data["data"]
+            if isinstance(data.get("items"), list):
+                return data["items"]
+            if {"index", "score"}.issubset(data.keys()):
+                return [data]
+        return None
 
     @staticmethod
     def _parse_response(raw: str) -> dict[str, Any] | None:
         """从 LLM 响应中提取 JSON。"""
-        text = raw.strip()
-        # 处理 markdown code block
-        if text.startswith("```"):
-            lines = text.split("\n")
-            json_lines = [l for l in lines if not l.startswith("```")]
-            text = "\n".join(json_lines).strip()
-
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            # 尝试从文本中提取 JSON
-            import re
-            match = re.search(r'\{[^}]+\}', text, re.DOTALL)
-            if match:
-                try:
-                    data = json.loads(match.group())
-                except json.JSONDecodeError:
-                    logger.warning("LLM 响应 JSON 解析失败: %s", text[:200])
-                    return None
-            else:
-                logger.warning("LLM 响应中无 JSON: %s", text[:200])
-                return None
+        data = LLMEventScorer._load_json_candidate(raw)
+        if data is None:
+            logger.warning("LLM 响应中无 JSON | raw_len=%d preview=%s", len(raw), _preview_text(raw))
+            return None
+        if not isinstance(data, dict):
+            logger.warning("LLM 响应 JSON 类型错误 | type=%s preview=%s", type(data).__name__, _preview_text(raw))
+            return None
 
         score = data.get("score")
         if score is None or not isinstance(score, (int, float)):
             return None
         score = max(-1.0, min(1.0, float(score)))
 
-        risk_flag = bool(data.get("risk_flag", False))
+        risk_flag = _parse_risk_flag(data.get("risk_flag", False))
         reasoning = str(data.get("reasoning", ""))
 
         return {
@@ -206,33 +316,23 @@ class LLMEventScorer:
     @staticmethod
     def _parse_batch_response(raw: str) -> dict[int, dict[str, Any]]:
         """从 LLM 响应中提取批量 JSON 数组。"""
-        text = raw.strip()
-        if text.startswith("```"):
-            lines = text.split("\n")
-            json_lines = [l for l in lines if not l.startswith("```")]
-            text = "\n".join(json_lines).strip()
+        data = LLMEventScorer._load_json_candidate(raw)
+        if data is None:
+            logger.warning("LLM 批量响应中无可解析 JSON | raw_len=%d preview=%s", len(raw), _preview_text(raw))
+            return {}
 
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            import re
-            match = re.search(r'\[[\s\S]*\]', text)
-            if not match:
-                logger.warning("LLM 批量响应中无 JSON 数组: %s", text[:200])
-                return {}
-            try:
-                data = json.loads(match.group())
-            except json.JSONDecodeError:
-                logger.warning("LLM 批量响应 JSON 解析失败: %s", text[:200])
-                return {}
-
-        if isinstance(data, dict):
-            data = data.get("results", [])
-        if not isinstance(data, list):
+        normalized = LLMEventScorer._normalize_batch_payload(data)
+        if normalized is None:
+            logger.warning(
+                "LLM 批量响应 JSON 类型不符合预期 | type=%s raw_len=%d preview=%s",
+                type(data).__name__,
+                len(raw),
+                _preview_text(raw),
+            )
             return {}
 
         result: dict[int, dict[str, Any]] = {}
-        for item in data:
+        for item in normalized:
             if not isinstance(item, dict):
                 continue
             index = item.get("index")
@@ -241,7 +341,15 @@ class LLMEventScorer:
                 continue
             result[index] = {
                 "score": max(-1.0, min(1.0, float(score))),
-                "risk_flag": bool(item.get("risk_flag", False)),
+                "risk_flag": _parse_risk_flag(item.get("risk_flag", False)),
                 "reasoning": str(item.get("reasoning", "")),
             }
+
+        if not result:
+            logger.warning(
+                "LLM 批量响应缺少有效评分项 | item_count=%d raw_len=%d preview=%s",
+                len(normalized),
+                len(raw),
+                _preview_text(raw),
+            )
         return result

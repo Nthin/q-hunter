@@ -1356,10 +1356,7 @@ const BOARD_LABELS = {
 };
 
 function getBacktestUniverseMode() {
-	return (
-		document.querySelector('input[name="bt-universe-mode"]:checked')?.value ||
-		"none"
-	);
+	return "custom";
 }
 
 function getSelectedBoardValues() {
@@ -1426,10 +1423,7 @@ function renderBacktestStockSearchResults() {
 }
 
 function syncBacktestUniverseModeUI() {
-	const customPanel = document.getElementById("bt-universe-custom");
-	if (!customPanel) return;
-	customPanel.style.display =
-		getBacktestUniverseMode() === "custom" ? "" : "none";
+	// no-op: universe custom panel is always visible
 }
 
 async function ensureBacktestUniverseCatalog() {
@@ -1445,12 +1439,8 @@ async function ensureBacktestUniverseCatalog() {
 }
 
 function resetBacktestUniverseUI() {
-	const noneRadio = document.querySelector(
-		'input[name="bt-universe-mode"][value="none"]',
-	);
-	if (noneRadio) noneRadio.checked = true;
 	document.querySelectorAll("[data-bt-board]").forEach((el) => {
-		el.checked = false;
+		el.checked = el.value === "sh_main" || el.value === "sz_main";
 	});
 	const searchInput = document.getElementById("bt-stock-search");
 	const searchResults = document.getElementById("bt-stock-search-results");
@@ -1458,20 +1448,13 @@ function resetBacktestUniverseUI() {
 	if (searchResults) searchResults.innerHTML = "";
 	state.backtestSelectedStocks = [];
 	renderBacktestSelectedStocks();
-	syncBacktestUniverseModeUI();
 }
 
 function buildBacktestUniversePayload() {
-	const mode = getBacktestUniverseMode();
-	if (mode === "none") return null;
-	if (mode === "all") {
-		return { scope: "all", boards: [], stocks: [] };
-	}
-
 	const boards = getSelectedBoardValues();
 	const stocks = state.backtestSelectedStocks.map((item) => item.code);
 	if (!boards.length && !stocks.length) {
-		alert("自定义范围请至少选择一个板块或个股");
+		alert("请至少选择一个市场板块或个股");
 		return null;
 	}
 	return { scope: "custom", boards, stocks };
@@ -1509,7 +1492,6 @@ async function submitBacktest() {
 	const endDate = document.getElementById("bt-end-date").value;
 	const initialCash =
 		parseFloat(document.getElementById("bt-initial-cash").value) || 1000000;
-	const mode = getBacktestUniverseMode();
 	const universe = buildBacktestUniversePayload();
 
 	if (!groupId || !startDate || !endDate) {
@@ -1517,7 +1499,7 @@ async function submitBacktest() {
 		return;
 	}
 
-	if (mode === "custom" && !universe) {
+	if (!universe) {
 		return;
 	}
 
@@ -1532,10 +1514,8 @@ async function submitBacktest() {
 			start_date: startDate,
 			end_date: endDate,
 			initial_cash: Number(initialCash),
+			universe,
 		};
-		if (universe) {
-			payload.universe = universe;
-		}
 		await API.post("/backtests", payload);
 		showToast("回测任务已提交", "success");
 		closeBacktestDialog();
@@ -2026,9 +2006,6 @@ document.addEventListener("DOMContentLoaded", () => {
 	document
 		.getElementById("bt-dialog-submit")
 		?.addEventListener("click", submitBacktest);
-	document.querySelectorAll('input[name="bt-universe-mode"]').forEach((el) => {
-		el.addEventListener("change", syncBacktestUniverseModeUI);
-	});
 	document
 		.getElementById("bt-stock-search")
 		?.addEventListener("input", renderBacktestStockSearchResults);

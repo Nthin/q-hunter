@@ -74,7 +74,8 @@ class Settings(BaseSettings):
     llm_base_url: str | None = None
     llm_model: str = "gpt-4o-mini"
     llm_temperature: float = 0.1
-    llm_max_tokens: int = 512
+    llm_max_tokens: int = 2048
+    llm_batch_size: int = 20
     llm_timeout: int = 30
 
     # ---------- AkShare ----------
@@ -84,7 +85,7 @@ class Settings(BaseSettings):
     cninfo_request_interval: float = 0.5
 
     # ---------- gmtrade_bridge ----------
-    gmtrade_bridge_base_url: str = "http://127.0.0.1:44000"
+    gmtrade_bridge_base_url: str = "http://127.0.0.1:4400"
     gmtrade_bridge_bearer_token: str = ""
     gmtrade_bridge_account_id: str = ""
     gmtrade_bridge_strategy_id: str = ""
@@ -94,6 +95,11 @@ class Settings(BaseSettings):
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5
     paper_trading_max_backfill_days: int = 5
+
+    # ---------- 缓存增量调度器 ----------
+    cache_scheduler_enabled: bool = True
+    cache_scheduler_hour: int = 15
+    cache_scheduler_minute: int = 35
 
     @property
     def resolved_database_url(self) -> str:

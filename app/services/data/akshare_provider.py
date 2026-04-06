@@ -7,8 +7,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
@@ -16,6 +17,7 @@ import pandas as pd
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.akshare")
+_CST = ZoneInfo("Asia/Shanghai")
 
 
 class AkshareProvider:
@@ -415,7 +417,7 @@ class AkshareProvider:
         }
 
         # 判断请求日期是否为今天
-        today_str = date.today().strftime("%Y-%m-%d")
+        today_str = datetime.now(_CST).date().isoformat()
         # 统一 trade_date 格式为 YYYY-MM-DD（兼容 YYYYMMDD）
         td = trade_date.replace("-", "")
         today_td = today_str.replace("-", "")
@@ -556,6 +558,7 @@ class AkshareProvider:
 
         调用 ak.stock_lhb_detail_em(start_date, end_date)。
         日期格式需为 YYYYMMDD。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
         """
         query = {"provider": self.provider_name, "trade_date": trade_date}
         # 将 YYYY-MM-DD 转为 YYYYMMDD
@@ -564,6 +567,24 @@ class AkshareProvider:
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # 磁盘缓存（历史数据不变，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"dragon_tiger_{td_plain}"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+        if disk_data is not None and isinstance(disk_data, list):
+            try:
+                df = pd.DataFrame(disk_data)
+                if not df.empty:
+                    result = ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "disk_cache"},
+                    )
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                    return result
+            except Exception:
+                logger.debug("龙虎榜磁盘缓存反序列化失败 | trade_date=%s", trade_date, exc_info=True)
 
         try:
             df = self._call_with_retry(
@@ -579,6 +600,11 @@ class AkshareProvider:
                 )
                 self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                 return result
+            # 写入磁盘缓存
+            try:
+                disk_cache.put_static(disk_key, df.to_dict(orient="records"))
+            except Exception:
+                logger.debug("龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=df,
@@ -814,12 +840,26 @@ class AkshareProvider:
         """获取沪/深股通标的级持股变动数据。
 
         调用 ak.stock_hsgt_stock_statistics_em，返回标的级净买入 dict。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
         """
         query = {"provider": self.provider_name, "trade_date": trade_date, "indicator": indicator}
         cache_key = ("northbound_stock_stats", trade_date, indicator)
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # 磁盘缓存（历史数据不变，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+        if disk_data is not None and isinstance(disk_data, dict):
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=disk_data,
+                query_info={**query, "source": "disk_cache", "stock_count": len(disk_data)},
+            )
+            self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
+            return result
 
         result_data: dict[str, float] = {}
         for market in ["北向资金增持排行", "北向资金减持排行"]:
@@ -860,6 +900,12 @@ class AkshareProvider:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
             return result
 
+        # 写入磁盘缓存
+        try:
+            disk_cache.put_static(disk_key, result_data)
+        except Exception:
+            logger.debug("北向标的级磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
+
         result = ProviderResult(
             status=ProviderStatus.OK,
             data=result_data,
@@ -878,7 +924,7 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取指数历史成分股变更（调入/调出）。
 
-        调用 ak.index_stock_cons_csindex_em。
+        调用 ak.index_stock_cons_csindex。
         """
         query = {"provider": self.provider_name, "index_code": index_code}
         cache_key = ("index_cons_change", index_code)
@@ -887,7 +933,7 @@ class AkshareProvider:
             return cached
 
         try:
-            df = self._call_with_retry(ak.index_stock_cons_csindex_em, symbol=index_code)
+            df = self._call_with_retry(ak.index_stock_cons_csindex, symbol=index_code)
             if df is None or df.empty:
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
@@ -907,7 +953,7 @@ class AkshareProvider:
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
-                    "get_index_constituents_change(index_stock_cons_csindex_em)",
+                    "get_index_constituents_change(index_stock_cons_csindex)",
                     query,
                     e,
                 ),
@@ -998,6 +1044,22 @@ class AkshareProvider:
         if cached is not None:
             return cached
 
+        # 磁盘缓存（TTL 24 小时）
+        disk_cache = self._get_disk_cache()
+        disk_key = "industry_board_map"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=24 * 60 * 60)
+        if disk_data is not None and isinstance(disk_data, dict):
+            s2i = disk_data.get("symbol_to_industry")
+            i2s = disk_data.get("industry_to_symbols")
+            if s2i and i2s:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=disk_data,
+                    query_info={**query, "source": "disk_cache", "board_count": len(i2s), "symbol_count": len(s2i)},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+
         try:
             boards_df = self._call_with_retry(ak.stock_board_industry_name_em)
             if boards_df is None or boards_df.empty:
@@ -1057,12 +1119,19 @@ class AkshareProvider:
                     degrade_reason="所有行业板块成分股获取失败",
                 )
 
+            data = {
+                "symbol_to_industry": symbol_to_industry,
+                "industry_to_symbols": industry_to_symbols,
+            }
+            # 写入磁盘缓存
+            try:
+                disk_cache.put_static(disk_key, data)
+            except Exception:
+                logger.debug("行业板块映射磁盘缓存写入失败", exc_info=True)
+
             result = ProviderResult(
                 status=ProviderStatus.OK,
-                data={
-                    "symbol_to_industry": symbol_to_industry,
-                    "industry_to_symbols": industry_to_symbols,
-                },
+                data=data,
                 query_info={
                     **query,
                     "board_count": len(industry_to_symbols),

@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.router import api_router
 from app.db.engine import init_db
 from app.services.backtest_runtime import shutdown_backtest_runtime, start_backtest_runtime
+from app.services.cache_warmup_service import shutdown_cache_scheduler, start_cache_scheduler
 from app.services.paper_trading_scheduler import (
     shutdown_paper_trading_scheduler,
     start_paper_trading_scheduler,
@@ -21,9 +22,11 @@ async def lifespan(_app: FastAPI):
     init_db()
     start_backtest_runtime()
     start_paper_trading_scheduler()
+    start_cache_scheduler()
     try:
         yield
     finally:
+        shutdown_cache_scheduler()
         shutdown_paper_trading_scheduler()
         shutdown_backtest_runtime()
 

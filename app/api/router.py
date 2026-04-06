@@ -5,6 +5,7 @@ import time
 from fastapi import APIRouter
 
 from app.api.backtest import router as backtest_router
+from app.api.cache_warmup import router as cache_warmup_router
 from app.api.paper_trading import router as paper_trading_router
 from app.api.strategies import router as strategies_router
 from app.api.strategy_groups import router as strategy_groups_router
@@ -20,6 +21,7 @@ api_router.include_router(strategies_router)
 api_router.include_router(strategy_groups_router)
 api_router.include_router(backtest_router)
 api_router.include_router(paper_trading_router)
+api_router.include_router(cache_warmup_router)
 
 
 @api_router.get("/system/config")
@@ -42,7 +44,7 @@ def get_system_config() -> dict:
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
         "paper_trading_scheduler_enabled": settings.paper_trading_scheduler_enabled,
         "paper_trading_scheduler_running": scheduler.is_running if scheduler else False,
-        "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} CST",
+        "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} GMT+8",
     }
 
 

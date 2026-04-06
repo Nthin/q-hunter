@@ -838,29 +838,19 @@
             <section class="bt-universe-section">
                 <div class="bt-universe-header">
                     <h4>标的范围</h4>
-                    <small>未选择时沿用当前默认范围</small>
+                    <small>选择市场板块，可额外添加个股</small>
                 </div>
-                <div class="bt-universe-mode">
-                    <label><input checked name="bt-universe-mode" type="radio" value="none"> 默认</label>
-                    <label><input name="bt-universe-mode" type="radio" value="all"> 全市场</label>
-                    <label><input name="bt-universe-mode" type="radio" value="custom"> 自定义</label>
+                <div class="bt-board-grid">
+                    <label><input checked data-bt-board type="checkbox" value="sh_main"> 沪主板</label>
+                    <label><input checked data-bt-board type="checkbox" value="sz_main"> 深主板</label>
                 </div>
-                <div class="bt-universe-custom" id="bt-universe-custom" style="display:none">
-                    <div class="bt-board-grid">
-                        <label><input data-bt-board type="checkbox" value="sh_main"> 沪主板</label>
-                        <label><input data-bt-board type="checkbox" value="sz_main"> 深主板</label>
-                        <label><input data-bt-board type="checkbox" value="chinext"> 创业板</label>
-                        <label><input data-bt-board type="checkbox" value="star"> 科创板</label>
-                        <label><input data-bt-board type="checkbox" value="bse"> 北交所</label>
-                    </div>
-                    <div class="bt-stock-search">
-                        <input id="bt-stock-search" placeholder="搜索个股代码/名称，如 600519 或 贵州茅台" type="text">
-                        <div class="bt-stock-search-results" id="bt-stock-search-results"></div>
-                    </div>
-                    <div class="bt-selected-stocks">
-                        <div class="bt-selected-title">已选个股</div>
-                        <div class="bt-selected-list" id="bt-selected-stocks"></div>
-                    </div>
+                <div class="bt-stock-search">
+                    <input id="bt-stock-search" placeholder="搜索个股代码/名称，如 600519 或 贵州茅台" type="text">
+                    <div class="bt-stock-search-results" id="bt-stock-search-results"></div>
+                </div>
+                <div class="bt-selected-stocks">
+                    <div class="bt-selected-title">已选个股</div>
+                    <div class="bt-selected-list" id="bt-selected-stocks"></div>
                 </div>
             </section>
         </div>
