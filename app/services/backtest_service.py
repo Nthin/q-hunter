@@ -29,6 +29,7 @@ from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
+from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
 
 # ---------------------------------------------------------------------------
@@ -419,11 +420,7 @@ class BacktestEngine:
             prev_portfolio_value = initial_cash
             # 粗筛候选池仅在本次回测开始时获取一次，避免逐日重复拉取全量股票列表
             try:
-                coarse_candidates = self._get_coarse_candidates(
-                    group,
-                    members,
-                    universe=universe,
-                )
+                coarse_candidates = self._get_coarse_candidates(group, universe=universe)
             except Exception as exc:
                 raise RuntimeError(
                     self._format_stage_exception(
@@ -486,9 +483,9 @@ class BacktestEngine:
                         cash=cash,
                         positions=positions,
                         strategies=strategies,
-                        prev_portfolio_value=prev_portfolio_value,
+                        
                         industry_map=industry_map,
-                        progress_callback=lambda chunk_done, chunk_total, day_index=idx: self._update_progress(
+                        progress_callback=lambda chunk_done, _chunk_total, day_index=idx: self._update_progress(
                             run,
                             stage="evaluating",
                             progress_pct=25.0
@@ -529,7 +526,7 @@ class BacktestEngine:
                 # 保存日快照（延迟批量提交）
                 snap = BacktestDailySnapshot(
                     run_id=run.id,
-                    time=datetime.fromisoformat(trade_date).replace(tzinfo=timezone.utc),
+                    time=trade_datetime_cst(trade_date, 0, 0, 0),
                     trade_date=trade_date,
                     portfolio_value=portfolio_value,
                     cash=cash,
@@ -920,7 +917,6 @@ class BacktestEngine:
     def _get_coarse_candidates(
             self,
             group: StrategyGroup,
-            members: list[StrategyGroupMember],
             universe: dict[str, Any] | None = None,
     ) -> list[str]:
         """粗筛候选池（Phase 1 冻结规则）。
@@ -1090,7 +1086,6 @@ class BacktestEngine:
             cash: float,
             positions: dict[str, dict[str, Any]],
             strategies: dict[str, Any],
-            prev_portfolio_value: float,
             progress_callback: Callable[[int, int], None] | None = None,
             date_index: dict[str, Any] | None = None,
             industry_map: dict[str, Any] | None = None,
@@ -1216,6 +1211,9 @@ class BacktestEngine:
         if day_decision_snaps:
             self.db.add_all(day_decision_snaps)
 
+        decision_snap_map = {snap.symbol: snap for snap in day_decision_snaps}
+        pending_snapshot_trade_links: list[tuple[DecisionSnapshot, BacktestTrade]] = []
+
         # 3. 执行卖出（先卖再买，T+1 约束）
         for symbol in list(exit_signals):
             if symbol not in positions:
@@ -1246,6 +1244,9 @@ class BacktestEngine:
             )
             if trade is not None:
                 all_trades.append(trade)
+                matched_snapshot = decision_snap_map.get(symbol)
+                if matched_snapshot is not None:
+                    pending_snapshot_trade_links.append((matched_snapshot, trade))
 
         # 4. 执行买入（按 hunt_score 排序，资金和持仓数量限制）
         open_signals.sort(key=lambda x: x[1], reverse=True)
@@ -1258,7 +1259,7 @@ class BacktestEngine:
         )
         portfolio_value = cash + current_positions_value
 
-        for symbol, hunt_score, trigger_code in open_signals:
+        for symbol, _hunt_score, trigger_code in open_signals:
             # 已有持仓则跳过（避免重复买入）
             if symbol in positions:
                 continue
@@ -1290,9 +1291,16 @@ class BacktestEngine:
             )
             if trade is not None:
                 all_trades.append(trade)
+                matched_snapshot = decision_snap_map.get(symbol)
+                if matched_snapshot is not None:
+                    pending_snapshot_trade_links.append((matched_snapshot, trade))
 
         if all_trades:
             self.db.add_all(all_trades)
+            self.db.flush()
+            for snapshot, trade in pending_snapshot_trade_links:
+                if snapshot.linked_trade_id is None:
+                    snapshot.linked_trade_id = trade.id
 
         return cash, positions, all_trades, close_price_map
 
@@ -1444,13 +1452,14 @@ class BacktestEngine:
                         context_type="backtest",
                         context_id=run.id,
                         symbol=symbol,
-                        decision_time=datetime.fromisoformat(f"{trade_date}T15:00:00+00:00"),
+                        decision_time=trade_datetime_cst(trade_date, 15, 0, 0),
                         hunt_signals=[
                             {
                                 "strategy_code": r.strategy_code,
                                 "status": r.status.value,
                                 "score": r.score,
                                 "reason": r.reason,
+                                "detail": r.detail or {},
                             }
                             for r in hunt_results
                         ],
@@ -1460,6 +1469,7 @@ class BacktestEngine:
                                 "status": r.status.value,
                                 "score": r.score,
                                 "reason": r.reason,
+                                "detail": r.detail or {},
                             }
                             for r in aggregated.avoid_hits
                         ],
@@ -1546,7 +1556,7 @@ class BacktestEngine:
             run_id=run_id,
             symbol=symbol,
             direction="buy",
-            entry_time=datetime.fromisoformat(f"{trade_date}T09:30:00+00:00"),
+            entry_time=trade_datetime_cst(trade_date, 9, 30, 0),
             entry_price=exec_price,
             quantity=qty,
             commission=commission,
@@ -1601,7 +1611,7 @@ class BacktestEngine:
             run_id=run_id,
             symbol=symbol,
             direction="sell",
-            exit_time=datetime.fromisoformat(f"{trade_date}T15:00:00+00:00"),
+            exit_time=trade_datetime_cst(trade_date, 15, 0, 0),
             exit_price=exec_price,
             quantity=qty,
             gross_pnl=gross_pnl,

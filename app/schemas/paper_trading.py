@@ -67,6 +67,26 @@ class PaperTradeListResponse(BaseModel):
     total: int
 
 
+class PaperDecisionSignalSnapshotDTO(BaseModel):
+    strategy_code: str
+    status: str | None = None
+    score: float | None = None
+    reason: str | None = None
+    detail: dict = Field(default_factory=dict)
+
+
+class PaperTradeDecisionSnapshotDTO(BaseModel):
+    trade_id: int
+    symbol: str
+    decision_time: datetime
+    final_action: str
+    final_score: float | None = None
+    reason_summary: str | None = None
+    detail: dict = Field(default_factory=dict)
+    hunt_signals: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
+    avoid_hits: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
+
+
 class PaperPositionDTO(BaseModel):
     id: int
     session_id: int

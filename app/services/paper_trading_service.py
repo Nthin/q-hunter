@@ -30,6 +30,7 @@ from app.domain.strategies.base import StrategyCategory, StrategyContext, Strate
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
 from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
+from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
 
 logger = logging.getLogger(__name__)
@@ -452,20 +453,15 @@ class PaperTradingService:
             except Exception:
                 logger.debug("模拟盘行业板块映射加载失败", exc_info=True)
 
-        # 是否需要分钟线
-        need_minute = bool(set(strategies.keys()) & _MINUTE_BAR_STRATEGIES)
-
-        # 是否需要分钟线
-        need_minute = bool(set(strategies.keys()) & _MINUTE_BAR_STRATEGIES)
-
         # 板块统计预计算（需要候选股当日涨跌幅）
         if need_sector and industry_map is not None:
             day_sector_stats = self._compute_sector_stats_simple(
-                trade_date=trade_date,
                 industry_map=industry_map,
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
             )
+
+        need_minute = bool(set(strategies.keys()) & _MINUTE_BAR_STRATEGIES)
 
         open_signals: list[tuple[str, float, str]] = []
         exit_signals: set[str] = set()
@@ -563,7 +559,7 @@ class PaperTradingService:
             )
 
             # DecisionSnapshot
-            decision_time = datetime.fromisoformat(f"{trade_date}T15:00:00+00:00")
+            decision_time = trade_datetime_cst(trade_date, 15, 0, 0)
             snap = (
                 self.db.query(DecisionSnapshot)
                 .filter(
@@ -589,6 +585,7 @@ class PaperTradingService:
                     "status": r.status.value,
                     "score": r.score,
                     "reason": r.reason,
+                    "detail": r.detail or {},
                 }
                 for r in hunt_results
             ]
@@ -598,6 +595,7 @@ class PaperTradingService:
                     "status": r.status.value,
                     "score": r.score,
                     "reason": r.reason,
+                    "detail": r.detail or {},
                 }
                 for r in aggregated.avoid_hits
             ]
@@ -639,8 +637,9 @@ class PaperTradingService:
                 trigger_code="exit_signal",
                 prev_close=prev_close,
             )
-            if _counts_as_effective_order(trade):
+            if trade is not None and _counts_as_effective_order(trade):
                 exit_count += 1
+                self._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
         # 5. 执行买入（按分数排序）
         open_signals.sort(key=lambda x: x[1], reverse=True)
@@ -655,7 +654,7 @@ class PaperTradingService:
             1 for p in local_positions.values() if p.quantity > 0
         )
 
-        for symbol, hunt_score, trigger_code in open_signals:
+        for symbol, _hunt_score, trigger_code in open_signals:
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 continue
 
@@ -695,10 +694,11 @@ class PaperTradingService:
                 trigger_code=trigger_code,
                 prev_close=prev_close,
             )
-            if _counts_as_effective_order(trade):
+            if trade is not None and _counts_as_effective_order(trade):
                 open_count += 1
                 available_cash -= qty * price  # 粗估扣减
                 active_positions += 1
+                self._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
         # 6. 同步 bridge 账户状态
         self.sync_positions(session_id)
@@ -986,7 +986,6 @@ class PaperTradingService:
 
     def _compute_sector_stats_simple(
         self,
-        trade_date: str,
         industry_map: dict[str, Any],
         day_northbound: dict[str, float],
         day_dragon_tiger: list[dict[str, Any]],
@@ -1337,7 +1336,7 @@ class PaperTradingService:
 
         snap = PaperDailySnapshot(
             session_id=session.id,
-            time=datetime.fromisoformat(trade_date).replace(tzinfo=timezone.utc),
+            time=trade_datetime_cst(trade_date, 0, 0, 0),
             trade_date=trade_date,
             portfolio_value=portfolio_value,
             cash=cash,
@@ -1354,6 +1353,32 @@ class PaperTradingService:
             "cash": cash,
             "daily_return": daily_return,
         }
+
+    def _link_decision_snapshot_to_trade(
+        self,
+        session_id: int,
+        trade: PaperTrade,
+        trade_date: str,
+    ) -> None:
+        """将新生成交易记录回填到同标的当日决策快照 linked_trade_id。"""
+        day_start = trade_datetime_cst(trade_date, 0, 0, 0)
+        day_end = day_start + timedelta(days=1)
+        decision = (
+            self.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.symbol == trade.symbol,
+                DecisionSnapshot.decision_time >= day_start,
+                DecisionSnapshot.decision_time < day_end,
+                DecisionSnapshot.linked_trade_id.is_(None),
+            )
+            .order_by(DecisionSnapshot.decision_time.desc())
+            .first()
+        )
+        if decision is not None:
+            decision.linked_trade_id = trade.id
+            self.db.commit()
 
     @staticmethod
     def _from_gm_symbol(gm_symbol: str) -> str:

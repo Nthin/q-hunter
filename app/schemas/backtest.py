@@ -117,3 +117,22 @@ class BacktestTradeListResponse(BaseModel):
 class BacktestDailySnapshotListResponse(BaseModel):
     items: list[BacktestDailySnapshotDTO]
     total: int
+
+
+class DecisionSignalSnapshotDTO(BaseModel):
+    strategy_code: str
+    status: str | None = None
+    score: float | None = None
+    reason: str | None = None
+    detail: dict = Field(default_factory=dict)
+
+
+class BacktestDecisionSnapshotDTO(BaseModel):
+    trade_id: int
+    symbol: str
+    decision_time: datetime
+    final_action: str
+    final_score: float | None = None
+    reason_summary: str | None = None
+    hunt_signals: list[DecisionSignalSnapshotDTO] = Field(default_factory=list)
+    avoid_hits: list[DecisionSignalSnapshotDTO] = Field(default_factory=list)

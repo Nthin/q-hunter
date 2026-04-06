@@ -9,17 +9,23 @@ from sqlalchemy.orm import Session
 from app.core.dependencies import get_db
 from app.db.models import PaperDailySnapshot, PaperPosition, PaperTrade, PaperTradingSession, StrategyGroup
 from app.schemas.paper_trading import (
+    PaperDecisionSignalSnapshotDTO,
     PaperDailySnapshotDTO,
     PaperDailySnapshotListResponse,
     PaperPositionDTO,
     PaperPositionListResponse,
     PaperTradeDTO,
+    PaperTradeDecisionSnapshotDTO,
     PaperTradeListResponse,
     PaperTradingCreatePayload,
     PaperTradingExecuteDailyPayload,
     PaperTradingSessionDTO,
     PaperTradingSessionDetailDTO,
     PaperTradingSessionListResponse,
+)
+from app.services.decision_snapshot_helper import (
+    build_decision_snapshot_payload,
+    find_trade_decision_snapshot,
 )
 from app.services.paper_trading_service import PaperTradingService
 
@@ -220,6 +226,54 @@ def list_trades(
     )
     items = [PaperTradeDTO.model_validate(r) for r in rows]
     return PaperTradeListResponse(items=items, total=len(items))
+
+
+@router.get(
+    "/sessions/{session_id}/trades/{trade_id}/decision-snapshot",
+    response_model=PaperTradeDecisionSnapshotDTO,
+)
+def get_trade_decision_snapshot(
+        session_id: int,
+        trade_id: int,
+        db: Session = Depends(get_db),
+) -> PaperTradeDecisionSnapshotDTO:
+    """获取单笔模拟交易决策快照。优先 linked_trade_id，历史数据回退按 symbol+交易日匹配。"""
+    session = db.get(PaperTradingSession, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
+
+    trade = (
+        db.query(PaperTrade)
+        .filter(
+            PaperTrade.id == trade_id,
+            PaperTrade.session_id == session_id,
+        )
+        .first()
+    )
+    if trade is None:
+        raise HTTPException(status_code=404, detail=f"交易记录 {trade_id} 不存在")
+
+    decision = find_trade_decision_snapshot(
+        db,
+        context_type="paper_trading",
+        context_id=session_id,
+        trade_id=trade_id,
+        symbol=trade.symbol,
+        trade_time_candidates=[trade.submitted_at, trade.filled_at, trade.created_at],
+    )
+
+    if decision is None:
+        raise HTTPException(status_code=404, detail="未找到该交易对应的决策快照")
+
+    payload = build_decision_snapshot_payload(
+        decision,
+        signal_dto_cls=PaperDecisionSignalSnapshotDTO,
+        include_detail=True,
+    )
+    return PaperTradeDecisionSnapshotDTO(
+        trade_id=trade.id,
+        **payload,
+    )
 
 
 @router.get(

@@ -177,14 +177,15 @@ CREATE TABLE backtest_daily_snapshots (
     id SERIAL NOT NULL,
     run_id INTEGER NOT NULL,
     trade_date VARCHAR(16) NOT NULL,
+    time TIMESTAMP WITH TIME ZONE NOT NULL,
     portfolio_value FLOAT NOT NULL,
     cash FLOAT NOT NULL,
     daily_return FLOAT,
     drawdown FLOAT,
     position_snapshot JSON NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
-    PRIMARY KEY (id),
-    UNIQUE (run_id, trade_date),
+    PRIMARY KEY (id, time),
+    UNIQUE (run_id, trade_date, time),
     FOREIGN KEY(run_id) REFERENCES backtest_runs (id)
 );
 
@@ -220,19 +221,39 @@ CREATE TABLE paper_daily_snapshots (
     id SERIAL NOT NULL,
     session_id INTEGER NOT NULL,
     trade_date VARCHAR(16) NOT NULL,
+    time TIMESTAMP WITH TIME ZONE NOT NULL,
     portfolio_value FLOAT NOT NULL,
     cash FLOAT NOT NULL,
     daily_return FLOAT,
     drawdown FLOAT,
     position_snapshot JSON NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
-    PRIMARY KEY (id),
-    UNIQUE (session_id, trade_date),
+    PRIMARY KEY (id, time),
+    UNIQUE (session_id, trade_date, time),
     FOREIGN KEY(session_id) REFERENCES paper_trading_sessions (id)
 );
 
 CREATE INDEX ix_pds_session_date ON paper_daily_snapshots (session_id, trade_date);
 CREATE INDEX ix_paper_daily_snapshots_session_id ON paper_daily_snapshots (session_id);
+
+CREATE TABLE minute_bars (
+    symbol VARCHAR(16) NOT NULL,
+    trade_date VARCHAR(16) NOT NULL,
+    bar_time TIMESTAMP WITH TIME ZONE NOT NULL,
+    freq VARCHAR(8) NOT NULL,
+    open FLOAT,
+    high FLOAT,
+    low FLOAT,
+    close FLOAT,
+    volume BIGINT,
+    amount FLOAT,
+    cached_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    PRIMARY KEY (symbol, bar_time, freq)
+);
+
+CREATE INDEX ix_minute_bars_trade_date ON minute_bars (trade_date);
+CREATE INDEX ix_minute_bars_symbol_trade_date ON minute_bars (symbol, trade_date, freq);
+CREATE INDEX ix_minute_bars_symbol_bar_time ON minute_bars (symbol, bar_time);
 
 CREATE TABLE paper_positions (
     id SERIAL NOT NULL,

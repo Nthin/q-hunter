@@ -5,6 +5,7 @@ POST   /backtests                  — 发起回测（异步后台执行）
 GET    /backtests                  — 列表
 GET    /backtests/{id}             — 详情（含运行快照字段）
 GET    /backtests/{id}/trades      — 交易明细
+GET    /backtests/{id}/trades/{trade_id}/decision-snapshot — 单笔交易决策快照
 GET    /backtests/{id}/snapshots   — 日净值快照
 """
 from fastapi import APIRouter, Depends, HTTPException
@@ -24,13 +25,19 @@ from app.schemas.backtest import (
     BacktestCreateAcceptedResponse,
     BacktestCreatePayload,
     BacktestDailySnapshotListResponse,
+    BacktestDecisionSnapshotDTO,
     BacktestRunDetailDTO,
     BacktestRunDTO,
     BacktestRunListResponse,
     BacktestTradeListResponse,
+    DecisionSignalSnapshotDTO,
 )
 from app.services.backtest_runtime import enqueue_backtest_run
 from app.services.backtest_service import BacktestEngine
+from app.services.decision_snapshot_helper import (
+    build_decision_snapshot_payload,
+    find_trade_decision_snapshot,
+)
 
 router = APIRouter(prefix="/backtests", tags=["backtests"])
 
@@ -134,6 +141,55 @@ def list_backtest_trades(
     from app.schemas.backtest import BacktestTradeDTO
     items = [BacktestTradeDTO.model_validate(t) for t in trades]
     return BacktestTradeListResponse(items=items, total=len(items))
+
+
+@router.get("/{run_id}/trades/{trade_id}/decision-snapshot", response_model=BacktestDecisionSnapshotDTO)
+def get_backtest_trade_decision_snapshot(
+        run_id: int,
+        trade_id: int,
+        db: Session = Depends(get_db),
+) -> BacktestDecisionSnapshotDTO:
+    """获取单笔回测交易对应的决策快照。优先 linked_trade_id，历史数据回退按 symbol+交易日匹配。"""
+    run = db.get(BacktestRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"回测记录 {run_id} 不存在")
+
+    trade = (
+        db.query(BacktestTrade)
+        .filter(
+            BacktestTrade.id == trade_id,
+            BacktestTrade.run_id == run_id,
+        )
+        .first()
+    )
+    if trade is None:
+        raise HTTPException(status_code=404, detail=f"交易记录 {trade_id} 不存在")
+
+    if trade.direction == "sell":
+        trade_time_candidates = [trade.exit_time, trade.entry_time, trade.created_at]
+    else:
+        trade_time_candidates = [trade.entry_time, trade.exit_time, trade.created_at]
+
+    decision = find_trade_decision_snapshot(
+        db,
+        context_type="backtest",
+        context_id=run_id,
+        trade_id=trade_id,
+        symbol=trade.symbol,
+        trade_time_candidates=trade_time_candidates,
+    )
+
+    if decision is None:
+        raise HTTPException(status_code=404, detail="未找到该交易对应的决策快照")
+
+    payload = build_decision_snapshot_payload(
+        decision,
+        signal_dto_cls=DecisionSignalSnapshotDTO,
+    )
+    return BacktestDecisionSnapshotDTO(
+        trade_id=trade.id,
+        **payload,
+    )
 
 
 @router.get("/{run_id}/snapshots", response_model=BacktestDailySnapshotListResponse)

@@ -985,7 +985,43 @@ textarea {
 	font-size: 12px;
 	font-family: var(--font-mono);
 	color: var(--text-secondary);
-	line-height: 1.8;
+	line-height: 1.6;
+}
+.snapshot-factor-row {
+	display: grid;
+	grid-template-columns: 180px 1fr minmax(120px, auto);
+	gap: var(--space-md);
+	align-items: start;
+	padding: 6px var(--space-sm);
+	border-radius: var(--radius-sm);
+}
+.snapshot-factor-row:nth-child(even) {
+	background: var(--slate-50);
+}
+.snapshot-factor-row--head {
+	font-family: var(--font-sans);
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: var(--text-muted);
+	padding-top: 2px;
+	padding-bottom: var(--space-sm);
+	border-bottom: 1px solid var(--border-default);
+	border-radius: 0;
+}
+.factor-strategy {
+	color: var(--slate-700);
+	word-break: break-word;
+}
+.factor-name {
+	color: var(--text-secondary);
+	word-break: break-word;
+}
+.factor-value {
+	text-align: right;
+	color: var(--text-primary);
+	word-break: break-word;
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -1563,12 +1599,15 @@ textarea {
 	flex-direction: column;
 	overflow: hidden;
 	transform: translateX(100%);
-	transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+	transition:
+		transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
 		box-shadow 0.3s ease;
 }
 .detail-slideout.is-open {
 	transform: translateX(0);
-	box-shadow: var(--shadow-xl), 0 0 60px rgba(0, 0, 0, 0.08);
+	box-shadow:
+		var(--shadow-xl),
+		0 0 60px rgba(0, 0, 0, 0.08);
 }
 .slideout-header {
 	display: flex;
@@ -1627,7 +1666,9 @@ textarea {
 	height: 20px;
 	flex-shrink: 0;
 	color: var(--text-muted);
-	transition: transform 0.25s ease, color 0.15s ease;
+	transition:
+		transform 0.25s ease,
+		color 0.15s ease;
 }
 .panel-collapsible.is-collapsed .panel-collapse-icon {
 	transform: rotate(-90deg);
@@ -1637,7 +1678,9 @@ textarea {
 }
 .panel-body {
 	overflow: hidden;
-	transition: max-height 0.3s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.25s ease;
+	transition:
+		max-height 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+		opacity 0.25s ease;
 	max-height: 800px;
 	opacity: 1;
 }
@@ -1673,7 +1716,9 @@ textarea {
 	gap: var(--space-xl);
 	opacity: 0;
 	transform: translateY(8px);
-	transition: opacity 0.25s ease, transform 0.25s ease;
+	transition:
+		opacity 0.25s ease,
+		transform 0.25s ease;
 }
 .page-view--active {
 	opacity: 1;
@@ -1691,7 +1736,9 @@ textarea {
 	box-shadow: var(--shadow-md);
 	display: grid;
 	gap: var(--space-lg);
-	transition: box-shadow 0.2s ease, border-color 0.2s ease;
+	transition:
+		box-shadow 0.2s ease,
+		border-color 0.2s ease;
 }
 .panel:hover {
 	box-shadow: var(--shadow-lg);
