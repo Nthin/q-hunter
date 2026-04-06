@@ -20,6 +20,8 @@ from app.schemas.paper_trading import (
     PaperTradingCreatePayload,
     PaperTradingExecuteDailyPayload,
     PaperTradingExecuteIntradayPayload,
+    PaperTradingIntradayRuntimeDTO,
+    PaperTradingIntradayRuntimePayload,
     PaperTradingSessionDTO,
     PaperTradingSessionDetailDTO,
     PaperTradingSessionListResponse,
@@ -27,6 +29,10 @@ from app.schemas.paper_trading import (
 from app.services.decision_snapshot_helper import (
     build_decision_snapshot_payload,
     find_trade_decision_snapshot,
+)
+from app.services.paper_trading_scheduler import (
+    get_paper_trading_scheduler,
+    set_paper_trading_intraday_enabled,
 )
 from app.services.paper_trading_service import PaperTradingService
 
@@ -215,6 +221,57 @@ def execute_intraday(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return result
+
+
+@router.get("/intraday/runtime", response_model=PaperTradingIntradayRuntimeDTO)
+def get_intraday_runtime() -> PaperTradingIntradayRuntimeDTO:
+    scheduler = get_paper_trading_scheduler()
+    runtime_enabled = scheduler.intraday_enabled if scheduler else False
+    from app.core.config import settings
+
+    return PaperTradingIntradayRuntimeDTO(
+        runtime_enabled=runtime_enabled,
+        config_enabled=settings.paper_trading_intraday_enabled,
+        interval_seconds=settings.paper_trading_intraday_interval_seconds,
+    )
+
+
+@router.post("/intraday/runtime", response_model=PaperTradingIntradayRuntimeDTO)
+def set_intraday_runtime(
+        payload: PaperTradingIntradayRuntimePayload,
+) -> PaperTradingIntradayRuntimeDTO:
+    from app.core.config import settings
+
+    runtime_enabled = set_paper_trading_intraday_enabled(payload.enabled)
+    return PaperTradingIntradayRuntimeDTO(
+        runtime_enabled=runtime_enabled,
+        config_enabled=settings.paper_trading_intraday_enabled,
+        interval_seconds=settings.paper_trading_intraday_interval_seconds,
+    )
+
+
+@router.post("/intraday/execute")
+def execute_intraday_active_session(
+        payload: PaperTradingExecuteIntradayPayload,
+        db: Session = Depends(get_db),
+) -> dict:
+    active_sessions = (
+        db.query(PaperTradingSession)
+        .filter(PaperTradingSession.status == "active")
+        .order_by(PaperTradingSession.created_at.asc())
+        .all()
+    )
+    if not active_sessions:
+        raise HTTPException(status_code=400, detail="当前无 active 模拟交易会话")
+    if len(active_sessions) > 1:
+        raise HTTPException(status_code=400, detail="存在多个 active 模拟交易会话，请先收敛为单 active 会话")
+    svc = PaperTradingService(db)
+    try:
+        return svc.execute_intraday(active_sessions[0].id, force=payload.force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.post("/sessions/{session_id}/sync")

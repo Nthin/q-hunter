@@ -114,6 +114,10 @@ function fmtNumber(value, digits = 2) {
 	return Number(value).toFixed(digits);
 }
 
+function statusInline(text, tone = "inactive") {
+	return `<span class="status-inline"><span class="status-dot ${tone}"></span>${text}</span>`;
+}
+
 function showToast(msg, type = "info") {
 	let c = document.querySelector(".toast-container");
 	if (!c) {
@@ -623,6 +627,12 @@ function renderSessionList(sessions) {
 async function loadSettings() {
 	try {
 		const config = await API.get("/system/config");
+		let bridge = null;
+		try {
+			bridge = await API.get("/bridge/health");
+		} catch {
+			bridge = null;
+		}
 		state.systemConfig = config;
 		document.getElementById("cfg-app-name").textContent = fmt(config.app_name);
 		document.getElementById("cfg-app-version").textContent = fmt(
@@ -643,8 +653,91 @@ async function loadSettings() {
 				: config.paper_trading_scheduler_enabled
 					? "已启用 (待启动)"
 					: "未启用";
+
+		const intradayRuntimeEnabled =
+			config.paper_trading_intraday_runtime_enabled ??
+			config.paper_trading_intraday_enabled;
+		document.getElementById("cfg-intraday-status").innerHTML =
+			intradayRuntimeEnabled
+				? statusInline("运行中", "ok")
+				: statusInline("已停用", "inactive");
+		document.getElementById("cfg-intraday-status-note").textContent =
+			config.paper_trading_intraday_enabled
+				? "runtime.env 默认启用"
+				: "runtime.env 默认关闭";
+		document.getElementById("cfg-intraday-interval").textContent =
+			`${fmt(config.paper_trading_intraday_interval_seconds)}s`;
+		document.getElementById("cfg-intraday-windows").textContent =
+			`${fmt(config.paper_trading_intraday_entry_window)} / ${fmt(config.paper_trading_intraday_exit_window)}`;
+		document.getElementById("cfg-pytdx-status").innerHTML = config.pytdx_enabled
+			? statusInline("已启用", "ok")
+			: statusInline("未启用", "inactive");
+		document.getElementById("cfg-pytdx-note").textContent =
+			config.pytdx_hosts_configured ? "已配置主站地址" : "未配置 hosts";
+		const terminalStatus = bridge?.terminal?.status || "unknown";
+		const terminalTone =
+			terminalStatus === "ok"
+				? "ok"
+				: terminalStatus === "disabled"
+					? "inactive"
+					: "error";
+		const terminalText =
+			terminalStatus === "ok"
+				? "在线"
+				: terminalStatus === "disabled"
+					? "未启用"
+					: terminalStatus === "degraded"
+						? "降级"
+						: "未知";
+		document.getElementById("cfg-terminal-status").innerHTML = statusInline(
+			terminalText,
+			terminalTone,
+		);
+		document.getElementById("cfg-terminal-note").textContent =
+			bridge?.terminal?.message ||
+			bridge?.terminal?.terminal?.message ||
+			bridge?.terminal?.quote_context?.symbol ||
+			"依赖 gmtrade_bridge terminal quote";
+		document.getElementById("cfg-intraday-default").textContent =
+			config.paper_trading_intraday_enabled ? "默认开" : "默认关";
+		const toggleBtn = document.getElementById("btn-toggle-intraday");
+		if (toggleBtn) {
+			toggleBtn.textContent = intradayRuntimeEnabled
+				? "停用盘中调度"
+				: "启用盘中调度";
+		}
 	} catch (err) {
 		console.error("Settings load error:", err);
+	}
+}
+
+async function toggleIntradayRuntime() {
+	if (!state.systemConfig) await loadSettings();
+	const enabled = !Boolean(
+		state.systemConfig?.paper_trading_intraday_runtime_enabled ??
+			state.systemConfig?.paper_trading_intraday_enabled,
+	);
+	try {
+		await API.post("/paper-trading/intraday/runtime", { enabled });
+		showToast(enabled ? "已启用盘中调度" : "已停用盘中调度", "success");
+		await loadSettings();
+	} catch (err) {
+		showToast(`切换失败: ${err.message}`, "error");
+	}
+}
+
+async function triggerIntradayExecution() {
+	try {
+		const result = await API.post("/paper-trading/intraday/execute", {
+			force: false,
+		});
+		showToast(
+			`盘中评估完成：开仓 ${result.open_count || 0}，平仓 ${result.exit_count || 0}`,
+			"success",
+		);
+		await Promise.all([loadSettings(), loadSessions(), loadBridgeStatus()]);
+	} catch (err) {
+		showToast(`执行失败: ${err.message}`, "error");
 	}
 }
 
@@ -2003,7 +2096,17 @@ async function checkHealth() {
 		document.getElementById("health-api-status").textContent =
 			data.status === "ok" ? "正常" : "异常";
 		document.getElementById("health-db-status").textContent = "正常";
-		document.getElementById("health-bridge-status").textContent = "待配置";
+		try {
+			const bridge = await API.get("/bridge/health");
+			document.getElementById("health-bridge-status").textContent =
+				bridge.status === "ok"
+					? "正常"
+					: bridge.status === "error"
+						? "异常"
+						: fmt(bridge.status);
+		} catch {
+			document.getElementById("health-bridge-status").textContent = "异常";
+		}
 	} catch {
 		document.getElementById("health-dot").classList.remove("ok");
 		document.getElementById("health-text").textContent = "系统状态：异常";
@@ -2278,6 +2381,12 @@ document.addEventListener("DOMContentLoaded", () => {
 	document
 		.getElementById("btn-check-health")
 		?.addEventListener("click", checkHealth);
+	document
+		.getElementById("btn-toggle-intraday")
+		?.addEventListener("click", toggleIntradayRuntime);
+	document
+		.getElementById("btn-trigger-intraday")
+		?.addEventListener("click", triggerIntradayExecution);
 
 	// Filters
 	setupFilters();

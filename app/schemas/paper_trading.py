@@ -140,3 +140,13 @@ class PaperTradingExecuteDailyPayload(BaseModel):
 
 class PaperTradingExecuteIntradayPayload(BaseModel):
     force: bool = False
+
+
+class PaperTradingIntradayRuntimePayload(BaseModel):
+    enabled: bool
+
+
+class PaperTradingIntradayRuntimeDTO(BaseModel):
+    runtime_enabled: bool
+    config_enabled: bool
+    interval_seconds: int

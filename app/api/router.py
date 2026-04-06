@@ -46,6 +46,9 @@ def get_system_config() -> dict:
         "paper_trading_scheduler_running": scheduler.is_running if scheduler else False,
         "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} GMT+8",
         "paper_trading_intraday_enabled": settings.paper_trading_intraday_enabled,
+        "paper_trading_intraday_runtime_enabled": (
+            scheduler.intraday_enabled if scheduler else settings.paper_trading_intraday_enabled
+        ),
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
             f"{settings.paper_trading_intraday_entry_start}-{settings.paper_trading_intraday_entry_end}"

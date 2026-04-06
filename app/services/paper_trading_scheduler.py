@@ -37,6 +37,7 @@ class PaperTradingScheduler:
         self._calendar_cache_date: str = ""
         self._today_executed: set[tuple[int, str]] = set()
         self._intraday_executed: set[tuple[int, str]] = set()
+        self._intraday_runtime_enabled = settings.paper_trading_intraday_enabled
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -58,6 +59,14 @@ class PaperTradingScheduler:
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def intraday_enabled(self) -> bool:
+        return self._intraday_runtime_enabled
+
+    def set_intraday_enabled(self, enabled: bool) -> bool:
+        self._intraday_runtime_enabled = bool(enabled)
+        return self._intraday_runtime_enabled
 
     # ------------------------------------------------------------------
     # 主循环
@@ -93,7 +102,7 @@ class PaperTradingScheduler:
             return
 
         # 判断是否在执行窗口
-        if settings.paper_trading_intraday_enabled and self._is_in_intraday_session(now_cst):
+        if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
             self._execute_active_sessions_intraday(trade_date, now_cst)
 
         if not self._is_in_execute_window(now_cst):
@@ -346,7 +355,7 @@ class PaperTradingScheduler:
         return in_morning or in_afternoon
 
     def _sleep_interval_seconds(self) -> int:
-        if settings.paper_trading_intraday_enabled:
+        if self._intraday_runtime_enabled:
             return max(1, settings.paper_trading_intraday_interval_seconds)
         return _POLL_INTERVAL_SECONDS
 
@@ -377,3 +386,10 @@ def shutdown_paper_trading_scheduler() -> None:
 
 def get_paper_trading_scheduler() -> PaperTradingScheduler | None:
     return _SCHEDULER
+
+
+def set_paper_trading_intraday_enabled(enabled: bool) -> bool:
+    scheduler = get_paper_trading_scheduler()
+    if scheduler is None:
+        return bool(enabled)
+    return scheduler.set_intraday_enabled(enabled)

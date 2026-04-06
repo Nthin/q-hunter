@@ -209,6 +209,25 @@ body {
 .status-dot.ok {
 	background: var(--success);
 }
+.status-inline {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+}
+.status-inline .status-dot {
+	margin-right: 0;
+}
+.status-dot.inactive {
+	background: var(--slate-400);
+}
+.status-dot.error {
+	background: var(--error);
+}
+.settings-action-row {
+	display: flex;
+	gap: var(--space-sm);
+	flex-wrap: wrap;
+}
 
 /* ═══ Sidebar ═══ */
 .app-sidebar {
