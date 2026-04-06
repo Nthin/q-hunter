@@ -759,6 +759,14 @@ def _build_flat_quote_snapshot_result(
     ask_vol_1: float | None,
     last_px: float | None,
     last_vol: float | None,
+    open_px: float | None,
+    high_px: float | None,
+    low_px: float | None,
+    prev_close_px: float | None,
+    total_volume: float | None,
+    total_amount: float | None,
+    upper_limit_px: float | None,
+    lower_limit_px: float | None,
 ) -> dict[str, Any]:
     return {
         "quote_validation_status": status,
@@ -772,6 +780,14 @@ def _build_flat_quote_snapshot_result(
         "ask_vol_1": ask_vol_1,
         "last_px": last_px,
         "last_vol": last_vol,
+        "open_px": open_px,
+        "high_px": high_px,
+        "low_px": low_px,
+        "prev_close_px": prev_close_px,
+        "total_volume": total_volume,
+        "total_amount": total_amount,
+        "upper_limit_px": upper_limit_px,
+        "lower_limit_px": lower_limit_px,
     }
 
 
@@ -810,6 +826,39 @@ def _fetch_flat_quote_snapshot(
             snapshot, ("last_vol", "volume", "last_volume", "trade_volume")
         )
     )
+    open_px = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("open", "open_px", "open_price", "today_open"))
+    )
+    high_px = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("high", "high_px", "high_price", "day_high"))
+    )
+    low_px = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("low", "low_px", "low_price", "day_low"))
+    )
+    prev_close_px = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot,
+            ("pre_close", "prev_close", "last_close", "yclose", "preclose"),
+        )
+    )
+    total_volume = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot,
+            ("cum_volume", "total_volume", "volume", "vol", "business_amount"),
+        )
+    )
+    total_amount = _coerce_optional_float(
+        _extract_snapshot_value(
+            snapshot,
+            ("cum_amount", "total_amount", "amount", "turnover", "business_balance"),
+        )
+    )
+    upper_limit_px = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("upper_limit", "upper_limit_price"))
+    )
+    lower_limit_px = _coerce_optional_float(
+        _extract_snapshot_value(snapshot, ("lower_limit", "lower_limit_price"))
+    )
 
     missing_fields: list[str] = []
     if ts is None:
@@ -844,6 +893,14 @@ def _fetch_flat_quote_snapshot(
         ask_vol_1=ask_vol_1,
         last_px=last_px,
         last_vol=last_vol,
+        open_px=open_px,
+        high_px=high_px,
+        low_px=low_px,
+        prev_close_px=prev_close_px,
+        total_volume=total_volume,
+        total_amount=total_amount,
+        upper_limit_px=upper_limit_px,
+        lower_limit_px=lower_limit_px,
     )
 
 

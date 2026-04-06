@@ -136,3 +136,7 @@ class PaperTradingCreatePayload(BaseModel):
 
 class PaperTradingExecuteDailyPayload(BaseModel):
     trade_date: str  # YYYY-MM-DD
+
+
+class PaperTradingExecuteIntradayPayload(BaseModel):
+    force: bool = False

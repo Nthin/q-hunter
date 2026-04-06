@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from threading import Lock
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -36,6 +37,8 @@ from app.services.data.akshare_provider import AkshareProvider
 logger = logging.getLogger(__name__)
 
 _LOT_SIZE = 100
+_EXECUTION_LOCKS_GUARD = Lock()
+_EXECUTION_LOCKS: dict[tuple[str, int], Lock] = {}
 
 # 依赖分钟线数据的策略代码集合
 _MINUTE_BAR_STRATEGIES = {
@@ -108,6 +111,16 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _get_execution_lock(mode: str, session_id: int) -> Lock:
+    key = (mode, session_id)
+    with _EXECUTION_LOCKS_GUARD:
+        lock = _EXECUTION_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            _EXECUTION_LOCKS[key] = lock
+        return lock
+
+
 class PaperTradingService:
     """模拟交易服务。"""
 
@@ -123,6 +136,7 @@ class PaperTradingService:
         )
         self._event_provider = None
         self._baostock_provider = None
+        self._realtime_market_provider = None
 
     def _get_event_provider(self):
         if self._event_provider is None:
@@ -136,6 +150,45 @@ class PaperTradingService:
             self._baostock_provider = BaostockProvider()
         return self._baostock_provider
 
+    def _get_realtime_market_provider(self):
+        if self._realtime_market_provider is None:
+            from app.services.data.realtime_market import RealtimeMarketDataProvider
+
+            self._realtime_market_provider = RealtimeMarketDataProvider(
+                bridge=self.bridge,
+                akshare_provider=self.provider,
+                baostock_factory=self._get_baostock_provider,
+            )
+        return self._realtime_market_provider
+
+    @staticmethod
+    def _strategy_group_model():
+        return StrategyGroup
+
+    @staticmethod
+    def _strategy_group_member_model():
+        return StrategyGroupMember
+
+    @staticmethod
+    def _lot_size() -> int:
+        return _LOT_SIZE
+
+    @staticmethod
+    def _utc_now() -> datetime:
+        return _utc_now()
+
+    @staticmethod
+    def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
+        return _counts_as_effective_order(trade)
+
+    @staticmethod
+    def _intraday_minute_strategies() -> set[str]:
+        return {
+            "hidden_accumulation",
+            "high_distribution_divergence",
+            "machine_oscillation_harvest",
+        }
+
     def predownload_minute_bars_for_session(self, session_id: int, trade_date: str) -> None:
         """为指定会话预下载当日候选池分钟线。"""
         self._get_session(session_id)
@@ -143,6 +196,41 @@ class PaperTradingService:
         if not candidates:
             return
         self._get_baostock_provider().predownload_minute_bars(candidates, trade_date, freq="5")
+
+    def execute_intraday(
+        self,
+        session_id: int,
+        now_cst: datetime | None = None,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        from app.services.paper_trading_intraday import execute_intraday
+        lock = _get_execution_lock("intraday", session_id)
+        acquired = lock.acquire(blocking=False)
+        if not acquired:
+            return {
+                "trades_count": 0,
+                "open_count": 0,
+                "exit_count": 0,
+                "skipped": True,
+                "reason": "该会话已有盘中执行任务进行中",
+            }
+        try:
+            another_active = (
+                self.db.query(PaperTradingSession)
+                .filter(
+                    PaperTradingSession.status == "active",
+                    PaperTradingSession.id != session_id,
+                )
+                .first()
+            )
+            if another_active is not None:
+                raise ValueError(
+                    f"当前已有另一 active 会话 {another_active.id}，盘中执行仅允许单 active 会话"
+                )
+            return execute_intraday(self, session_id, now_cst=now_cst, force=force)
+        finally:
+            lock.release()
 
     # ------------------------------------------------------------------
     # 会话生命周期
@@ -159,6 +247,16 @@ class PaperTradingService:
         group = self.db.get(StrategyGroup, group_id)
         if group is None:
             raise ValueError(f"策略组 {group_id} 不存在")
+
+        existing_active = (
+            self.db.query(PaperTradingSession)
+            .filter(PaperTradingSession.status == "active")
+            .first()
+        )
+        if existing_active is not None:
+            raise ValueError(
+                f"当前已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再创建新的会话"
+            )
 
         members = (
             self.db.query(StrategyGroupMember)
@@ -229,6 +327,20 @@ class PaperTradingService:
         session = self._get_session(session_id)
         if session.status != "paused":
             raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法恢复")
+
+        existing_active = (
+            self.db.query(PaperTradingSession)
+            .filter(
+                PaperTradingSession.status == "active",
+                PaperTradingSession.id != session_id,
+            )
+            .first()
+        )
+        if existing_active is not None:
+            raise ValueError(
+                f"当前已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再恢复该会话"
+            )
+
         session.status = "active"
         self.db.commit()
         self.db.refresh(session)
@@ -927,12 +1039,14 @@ class PaperTradingService:
             "cninfo": "active",
             "event_provider": "active",
             "itick": "unavailable",
+            "pytdx": "active" if settings.pytdx_enabled else "disabled",
         }
         action_policy_snapshot = group.action_policy or {}
         input_manifest = {
             "max_loss_budget": max_loss_budget,
             "group_id": group.id,
             "mode": "paper_trading",
+            "intraday_enabled": settings.paper_trading_intraday_enabled,
         }
 
         return {
@@ -1201,9 +1315,10 @@ class PaperTradingService:
         trade_date: str,
         trigger_code: str,
         prev_close: float | None = None,
+        price: float | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下卖单并记录本地 PaperTrade。"""
-        price = self._get_close_price(symbol, trade_date)
+        price = price if price is not None else self._get_close_price(symbol, trade_date)
         if price is None or price <= 0:
             return None
 

@@ -13,6 +13,7 @@ import requests
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = 30  # seconds
+_QUOTE_TIMEOUT = 5  # seconds
 
 # 掘金 SDK order status 整数枚举 → 可读字符串
 _GM_ORDER_STATUS_MAP: dict[int, str] = {
@@ -99,6 +100,20 @@ class BridgeAdapter:
         )
         resp.raise_for_status()
         return resp.json()
+
+    def terminal_health(self) -> dict[str, Any] | None:
+        """GET /terminal/health — 失败时返回 None。"""
+        try:
+            resp = requests.get(
+                f"{self.base_url}/terminal/health",
+                headers=self._headers,
+                timeout=_QUOTE_TIMEOUT,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            logger.warning("bridge terminal_health failed: %s", exc)
+            return None
 
     # ------------------------------------------------------------------
     # 写接口
@@ -235,4 +250,19 @@ class BridgeAdapter:
             return resp.json()
         except Exception as exc:
             logger.warning("bridge get_account_snapshot failed: %s", exc)
+            return None
+
+    def get_quote_snapshot(self, symbol: str) -> dict[str, Any] | None:
+        """GET /quotes/snapshot?symbol=X — 获取单标的实时快照。"""
+        try:
+            resp = requests.get(
+                f"{self.base_url}/quotes/snapshot",
+                params={"symbol": _to_gm_symbol(symbol)},
+                headers=self._headers,
+                timeout=_QUOTE_TIMEOUT,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            logger.warning("bridge get_quote_snapshot failed: %s", exc)
             return None

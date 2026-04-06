@@ -19,6 +19,7 @@ from app.schemas.paper_trading import (
     PaperTradeListResponse,
     PaperTradingCreatePayload,
     PaperTradingExecuteDailyPayload,
+    PaperTradingExecuteIntradayPayload,
     PaperTradingSessionDTO,
     PaperTradingSessionDetailDTO,
     PaperTradingSessionListResponse,
@@ -32,6 +33,17 @@ from app.services.paper_trading_service import PaperTradingService
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 logger = logging.getLogger(__name__)
 _CST = ZoneInfo("Asia/Shanghai")
+
+
+def _is_market_session(now_cst: datetime) -> bool:
+    current = now_cst.timetz().replace(tzinfo=None)
+    return (
+        (current.hour > 9 or (current.hour == 9 and current.minute >= 30))
+        and (current.hour < 11 or (current.hour == 11 and current.minute <= 30))
+    ) or (
+        (current.hour > 13 or (current.hour == 13 and current.minute >= 0))
+        and (current.hour < 15 or (current.hour == 15 and current.minute == 0))
+    )
 
 
 def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradingSessionDTO:
@@ -64,22 +76,31 @@ def create_session(
 
     # 创建后立即执行一次日任务；失败不影响 session 创建
     trade_date = datetime.now(_CST).date().isoformat()
-    try:
-        svc.execute_daily(session.id, trade_date)
-        db.refresh(session)
-    except Exception as exc:
-        logger.exception(
-            "paper session initial execute_daily failed: session_id=%s trade_date=%s err=%s",
-            session.id,
-            trade_date,
-            exc,
-        )
+    now_cst = datetime.now(_CST)
+    if _is_market_session(now_cst):
         input_manifest = dict(session.input_manifest or {})
-        input_manifest["initial_execute_error"] = str(exc)
+        input_manifest["initial_execute_skipped_reason"] = "盘中创建会话，跳过自动 execute_daily"
         input_manifest["initial_execute_trade_date"] = trade_date
         session.input_manifest = input_manifest
         db.commit()
         db.refresh(session)
+    else:
+        try:
+            svc.execute_daily(session.id, trade_date)
+            db.refresh(session)
+        except Exception as exc:
+            logger.exception(
+                "paper session initial execute_daily failed: session_id=%s trade_date=%s err=%s",
+                session.id,
+                trade_date,
+                exc,
+            )
+            input_manifest = dict(session.input_manifest or {})
+            input_manifest["initial_execute_error"] = str(exc)
+            input_manifest["initial_execute_trade_date"] = trade_date
+            session.input_manifest = input_manifest
+            db.commit()
+            db.refresh(session)
 
     return _session_dto_with_group_name(session, db)
 
@@ -172,6 +193,23 @@ def execute_daily(
     svc = PaperTradingService(db)
     try:
         result = svc.execute_daily(session_id, payload.trade_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return result
+
+
+@router.post("/sessions/{session_id}/execute-intraday")
+def execute_intraday(
+        session_id: int,
+        payload: PaperTradingExecuteIntradayPayload,
+        db: Session = Depends(get_db),
+) -> dict:
+    """执行一次盘中模拟交易评估。"""
+    svc = PaperTradingService(db)
+    try:
+        result = svc.execute_intraday(session_id, force=payload.force)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

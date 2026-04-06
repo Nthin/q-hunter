@@ -45,6 +45,16 @@ def get_system_config() -> dict:
         "paper_trading_scheduler_enabled": settings.paper_trading_scheduler_enabled,
         "paper_trading_scheduler_running": scheduler.is_running if scheduler else False,
         "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} GMT+8",
+        "paper_trading_intraday_enabled": settings.paper_trading_intraday_enabled,
+        "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
+        "paper_trading_intraday_entry_window": (
+            f"{settings.paper_trading_intraday_entry_start}-{settings.paper_trading_intraday_entry_end}"
+        ),
+        "paper_trading_intraday_exit_window": (
+            f"{settings.paper_trading_intraday_exit_start}-{settings.paper_trading_intraday_exit_end}"
+        ),
+        "pytdx_enabled": settings.pytdx_enabled,
+        "pytdx_hosts_configured": bool(settings.pytdx_hosts.strip()),
     }
 
 
@@ -86,6 +96,12 @@ def bridge_health_proxy() -> dict:
                 }
         except Exception as acct_exc:
             logger.warning("bridge account snapshot failed: %s", acct_exc)
+        try:
+            terminal = adapter.terminal_health()
+            if terminal is not None:
+                result["terminal"] = terminal
+        except Exception as terminal_exc:
+            logger.warning("bridge terminal health failed: %s", terminal_exc)
         return result
     except Exception as exc:
         latency_ms = max(1, round((time.monotonic() - start) * 1000))
