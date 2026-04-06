@@ -1,0 +1,229 @@
+"""PyTDX 行情 provider。
+
+作为盘中行情的备选数据源，提供：
+- L1 快照
+- 最近 1/5 分钟 K 线
+"""
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from typing import Any
+
+import pandas as pd
+
+from app.core.config import settings
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+logger = logging.getLogger("data.pytdx")
+
+_MARKET_SH = 1
+_MARKET_SZ = 0
+_FREQ_TO_CATEGORY = {
+    "1": 8,
+    "1min": 8,
+    "5": 0,
+    "5min": 0,
+}
+
+
+def _coerce_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        value = text
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _market_for_symbol(symbol: str) -> int:
+    code = str(symbol).strip().zfill(6)
+    if code.startswith(("5", "6", "9")):
+        return _MARKET_SH
+    return _MARKET_SZ
+
+
+class PytdxProvider:
+    provider_name = "pytdx"
+
+    def __init__(self) -> None:
+        self._api = None
+        self._connected_host: tuple[str, int] | None = None
+
+    def is_enabled(self) -> bool:
+        return settings.pytdx_enabled and bool(settings.pytdx_hosts.strip())
+
+    def _parse_hosts(self) -> list[tuple[str, int]]:
+        hosts: list[tuple[str, int]] = []
+        for raw in settings.pytdx_hosts.split(","):
+            item = raw.strip()
+            if not item or ":" not in item:
+                continue
+            host, port_str = item.rsplit(":", 1)
+            try:
+                hosts.append((host.strip(), int(port_str.strip())))
+            except ValueError:
+                logger.warning("忽略非法 PyTDX 地址: %s", item)
+        return hosts
+
+    def _ensure_client(self):
+        if not self.is_enabled():
+            return None
+        if self._api is not None:
+            return self._api
+        try:
+            from pytdx.hq import TdxHq_API
+        except Exception as exc:
+            logger.warning("导入 pytdx 失败: %s", exc)
+            return None
+
+        for host, port in self._parse_hosts():
+            api = TdxHq_API(heartbeat=True, auto_retry=True, raise_exception=False)
+            try:
+                if api.connect(host, port):
+                    self._api = api
+                    self._connected_host = (host, port)
+                    return self._api
+            except Exception as exc:
+                logger.warning("连接 PyTDX 失败 %s:%s err=%s", host, port, exc)
+        return None
+
+    def _normalize_quote_row(self, row: dict[str, Any], symbol: str) -> dict[str, Any]:
+        return {
+            "symbol": str(symbol).strip().zfill(6),
+            "last_price": _coerce_float(row.get("price") or row.get("last_price")),
+            "open_price": _coerce_float(row.get("open") or row.get("open_price")),
+            "high_price": _coerce_float(row.get("high") or row.get("high_price")),
+            "low_price": _coerce_float(row.get("low") or row.get("low_price")),
+            "prev_close": _coerce_float(
+                row.get("last_close") or row.get("prev_close") or row.get("pre_close")
+            ),
+            "best_bid_price": _coerce_float(row.get("bid1") or row.get("bid_price1")),
+            "best_ask_price": _coerce_float(row.get("ask1") or row.get("ask_price1")),
+            "best_bid_volume": _coerce_float(row.get("bid_vol1") or row.get("bid1_vol")),
+            "best_ask_volume": _coerce_float(row.get("ask_vol1") or row.get("ask1_vol")),
+            "volume": _coerce_float(row.get("vol") or row.get("volume")),
+            "amount": _coerce_float(row.get("amount") or row.get("turnover")),
+            "quote_ts": datetime.now(timezone.utc).isoformat(),
+            "quote_source": self.provider_name,
+        }
+
+    def get_quote_snapshot(self, symbol: str) -> ProviderResult:
+        query_info = {"provider": self.provider_name, "symbol": str(symbol).strip().zfill(6)}
+        api = self._ensure_client()
+        if api is None:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query_info,
+                degrade_reason="PyTDX 未启用或不可连接",
+            )
+
+        market = _market_for_symbol(symbol)
+        code = str(symbol).strip().zfill(6)
+        try:
+            rows = api.get_security_quotes([(market, code)])
+            if not rows:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query_info,
+                    degrade_reason="PyTDX 未返回 quote 数据",
+                )
+            row = dict(rows[0])
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=self._normalize_quote_row(row, code),
+                query_info={
+                    **query_info,
+                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}" if self._connected_host else None,
+                },
+            )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query_info,
+                error_message=f"PyTDX 获取 quote 失败: {exc}",
+            )
+
+    def get_minute_bars(
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "5",
+        count: int = 120,
+    ) -> ProviderResult:
+        query_info = {
+            "provider": self.provider_name,
+            "symbol": str(symbol).strip().zfill(6),
+            "trade_date": trade_date,
+            "freq": freq,
+        }
+        api = self._ensure_client()
+        if api is None:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query_info,
+                degrade_reason="PyTDX 未启用或不可连接",
+            )
+
+        category = _FREQ_TO_CATEGORY.get(str(freq).lower())
+        if category is None:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query_info,
+                degrade_reason=f"PyTDX 暂不支持 freq={freq}",
+            )
+
+        market = _market_for_symbol(symbol)
+        code = str(symbol).strip().zfill(6)
+        try:
+            rows = api.get_security_bars(category, market, code, 0, count)
+            if not rows:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query_info,
+                    degrade_reason="PyTDX 未返回分钟线数据",
+                )
+            df = api.to_df(rows) if hasattr(api, "to_df") else pd.DataFrame(rows)
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query_info,
+                    degrade_reason="PyTDX 分钟线结果为空",
+                )
+            normalized = df.copy()
+            if "vol" in normalized.columns and "volume" not in normalized.columns:
+                normalized = normalized.rename(columns={"vol": "volume"})
+            if "datetime" in normalized.columns:
+                normalized["time"] = pd.to_datetime(normalized["datetime"])
+            elif "time" in normalized.columns:
+                normalized["time"] = pd.to_datetime(normalized["time"])
+            if "time" in normalized.columns:
+                normalized = normalized[normalized["time"].dt.strftime("%Y-%m-%d") == trade_date]
+                normalized = normalized.sort_values("time").reset_index(drop=True)
+            if normalized.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query_info,
+                    degrade_reason=f"PyTDX 分钟线不含交易日 {trade_date}",
+                )
+            normalized["trade_date"] = trade_date
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=normalized,
+                query_info={
+                    **query_info,
+                    "rows": len(normalized),
+                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}" if self._connected_host else None,
+                },
+            )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query_info,
+                error_message=f"PyTDX 获取分钟线失败: {exc}",
+            )

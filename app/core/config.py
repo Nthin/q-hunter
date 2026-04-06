@@ -96,6 +96,19 @@ class Settings(BaseSettings):
     paper_trading_execute_minute: int = 5
     paper_trading_max_backfill_days: int = 5
 
+    # ---------- 模拟交易盘中执行 ----------
+    paper_trading_intraday_enabled: bool = False
+    paper_trading_intraday_interval_seconds: int = 60
+    paper_trading_intraday_entry_start: str = "09:40"
+    paper_trading_intraday_entry_end: str = "14:50"
+    paper_trading_intraday_exit_start: str = "09:30"
+    paper_trading_intraday_exit_end: str = "14:55"
+    paper_trading_intraday_quote_cache_seconds: int = 15
+
+    # ---------- PyTDX（盘中行情备选） ----------
+    pytdx_enabled: bool = False
+    pytdx_hosts: str = ""
+
     # ---------- 缓存增量调度器 ----------
     cache_scheduler_enabled: bool = True
     cache_scheduler_hour: int = 15

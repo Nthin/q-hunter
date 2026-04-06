@@ -36,6 +36,7 @@ class PaperTradingScheduler:
         self._trade_calendar_cache: list[str] = []
         self._calendar_cache_date: str = ""
         self._today_executed: set[tuple[int, str]] = set()
+        self._intraday_executed: set[tuple[int, str]] = set()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -74,7 +75,7 @@ class PaperTradingScheduler:
                 self._tick()
             except Exception:
                 logger.exception("调度器 tick 异常")
-            self._stop_event.wait(_POLL_INTERVAL_SECONDS)
+            self._stop_event.wait(self._sleep_interval_seconds())
 
     def _tick(self) -> None:
         """单次检查：是否在执行窗口内，且有 active 会话待执行。"""
@@ -84,6 +85,7 @@ class PaperTradingScheduler:
         # 日期变化时清空当日已执行记录
         if self._calendar_cache_date != today_str:
             self._today_executed.clear()
+            self._intraday_executed.clear()
 
         # 判断当前是否交易日
         trade_date = self._get_trade_date(today_str)
@@ -91,6 +93,9 @@ class PaperTradingScheduler:
             return
 
         # 判断是否在执行窗口
+        if settings.paper_trading_intraday_enabled and self._is_in_intraday_session(now_cst):
+            self._execute_active_sessions_intraday(trade_date, now_cst)
+
         if not self._is_in_execute_window(now_cst):
             return
 
@@ -108,8 +113,10 @@ class PaperTradingScheduler:
             active_sessions = (
                 db.query(PaperTradingSession)
                 .filter(PaperTradingSession.status == "active")
+                .order_by(PaperTradingSession.created_at.asc())
                 .all()
             )
+            active_sessions = self._select_runnable_sessions(active_sessions)
             if not active_sessions:
                 logger.info("调度器恢复检查：无 active 会话")
                 return
@@ -200,8 +207,10 @@ class PaperTradingScheduler:
             active_sessions = (
                 db.query(PaperTradingSession)
                 .filter(PaperTradingSession.status == "active")
+                .order_by(PaperTradingSession.created_at.asc())
                 .all()
             )
+            active_sessions = self._select_runnable_sessions(active_sessions)
             if not active_sessions:
                 return
 
@@ -247,6 +256,50 @@ class PaperTradingScheduler:
         finally:
             db.close()
 
+    def _execute_active_sessions_intraday(self, trade_date: str, now_cst: datetime) -> None:
+        """执行所有 active 会话的盘中评估。"""
+        db = SessionLocal()
+        try:
+            active_sessions = (
+                db.query(PaperTradingSession)
+                .filter(PaperTradingSession.status == "active")
+                .order_by(PaperTradingSession.created_at.asc())
+                .all()
+            )
+            active_sessions = self._select_runnable_sessions(active_sessions)
+            if not active_sessions:
+                return
+
+            svc = PaperTradingService(db)
+            slot = now_cst.strftime("%Y-%m-%dT%H:%M")
+            for session in active_sessions:
+                key = (session.id, slot)
+                if key in self._intraday_executed:
+                    continue
+                try:
+                    svc.execute_intraday(session.id, now_cst=now_cst)
+                    self._intraday_executed.add(key)
+                except ValueError:
+                    db.rollback()
+                except Exception:
+                    db.rollback()
+                    logger.exception("会话 %d 盘中执行 %s 失败", session.id, slot)
+        finally:
+            db.close()
+
+    def _select_runnable_sessions(
+        self,
+        active_sessions: list[PaperTradingSession],
+    ) -> list[PaperTradingSession]:
+        if len(active_sessions) <= 1:
+            return active_sessions
+        logger.error(
+            "检测到多个 active 模拟交易会话，共 %d 个。当前版本仅允许单 active 会话执行，已仅保留最早创建的会话 %d",
+            len(active_sessions),
+            active_sessions[0].id,
+        )
+        return active_sessions[:1]
+
     # ------------------------------------------------------------------
     # 辅助
     # ------------------------------------------------------------------
@@ -285,6 +338,17 @@ class PaperTradingScheduler:
         target_minutes = target_hour * 60 + target_minute
         # 窗口：target ~ target + 25 分钟
         return target_minutes <= current_minutes < target_minutes + 25
+
+    def _is_in_intraday_session(self, now_cst: datetime) -> bool:
+        current_minutes = now_cst.hour * 60 + now_cst.minute
+        in_morning = 9 * 60 + 30 <= current_minutes <= 11 * 60 + 30
+        in_afternoon = 13 * 60 <= current_minutes <= 15 * 60
+        return in_morning or in_afternoon
+
+    def _sleep_interval_seconds(self) -> int:
+        if settings.paper_trading_intraday_enabled:
+            return max(1, settings.paper_trading_intraday_interval_seconds)
+        return _POLL_INTERVAL_SECONDS
 
 
 # ---------------------------------------------------------------------------
