@@ -1,6 +1,6 @@
 # Provider 能力遗留说明
 
-更新时间：2026-04-05
+更新时间：2026-04-07
 
 ## 历史已处理
 
@@ -41,16 +41,33 @@
 - 查询链路：TimescaleDB `minute_bars` → BaoStock API → upsert 回 `minute_bars`
 - `paper_trading_scheduler.py` 已接入收盘后预下载：对当日候选池预热当日分钟线
 - 按需加载（仅当策略组包含 `_MINUTE_BAR_STRATEGIES` 中的策略时）
+- 盘中执行通过 PyTDX `get_minute_bars()` 获取实时分钟线，BaoStock 仅作为历史数据与降级来源
 - 支撑策略：`tail_execution_continuation`、`high_distribution_divergence`
 - 降级运行：`hidden_accumulation`、`machine_oscillation_harvest`、`dragon_tiger`
 
-### 5. 指数成分变更 ✅
+### 5. PyTDX 实时行情链路 ✅
+
+- `pytdx_provider.py`：基于通达信公共 HQ 节点的实时行情数据源
+- `batch_get_quote_snapshots(symbols)`：按 50 只分组批量获取实时快照（价格、成交量、买卖盘口）
+- `get_minute_bars(symbol, freq, count)`：获取盘中实时分钟线（1m/5m/15m）
+- 节点自动择优：启动时测速选择最快的公共 HQ 节点
+- 支撑链路：盘中执行的核心实时数据源
+
+### 6. 盘中行情聚合网关 ✅
+
+- `realtime_market.py`：`RealtimeMarketDataProvider` 统一盘中行情入口
+- 三级数据源降级链路：gmtrade_bridge → PyTDX → AkShare
+- `prefetch_snapshots(symbols)`：批量预取并缓存到 `_pytdx_cache`，盘中执行前调用
+- `clear_prefetch_cache()`：每轮盘中执行结束后清理缓存，避免过期数据
+- 支撑链路：`paper_trading_intraday.py` 盘中候选扫描与因子计算
+
+### 7. 指数成分变更 ✅
 
 - `akshare_provider.get_index_constituents_change()`
 - `ak.index_stock_cons_csindex_em` 获取指数历史成分股变更
 - 支撑策略：`index_rebalance`
 
-### 6. 行业板块成分 ✅
+### 8. 行业板块成分 ✅
 
 - `akshare_provider.get_industry_board_map()`
 - `ak.stock_board_industry_name_em()` + `ak.stock_board_industry_cons_em()` 并发获取
@@ -58,7 +75,7 @@
 - 回测服务预加载一次，逐日计算板块统计（扩散度、龙头识别）
 - 支撑策略：`sector_leader_diffusion`
 
-### 7. LLM 事件评分精判 ✅
+### 9. LLM 事件评分精判 ✅
 
 - `llm_scorer.py`：OpenAI 兼容协议（openai SDK），兼容 OpenRouter/DeepSeek/通义千问等
 - prompt 针对 A 股公告场景：支持单条与批量 JSON 输出
@@ -66,7 +83,7 @@
 - 评分冻结机制：`event_score_snapshots` 使用 PostgreSQL `ON CONFLICT DO NOTHING` 去重写入；返回值 `frozen` 与数据库中真实 `frozen=True` 状态保持一致
 - 配置项统一到 `.env`：`LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` / `LLM_TEMPERATURE` 等
 
-### 8. 模拟盘数据装载对齐 ✅
+### 10. 模拟盘数据装载对齐 ✅
 
 - `paper_trading_service.py` 的 `execute_daily()` 已对齐回测服务的完整数据装载逻辑
 - 预加载市场级数据：事件（巨潮+LLM评分）、北向资金标的级、龙虎榜、行业板块成分
@@ -74,6 +91,7 @@
 - 分钟线：优先读 `minute_bars`，未命中再走 BaoStock；scheduler 在收盘后预下载当日候选池的当日分钟线
 - 板块统计：通过 AkShare 实时行情 `stock_zh_a_spot_em()` 获取当日涨跌幅，计算扩散度和龙头识别
 - `provider_manifest` 更新为 `akshare/baostock/cninfo/event_provider: active`
+- 盘中执行：`paper_trading_intraday.py` 通过 `RealtimeMarketDataProvider` 获取实时快照和分钟线，独立于每日收盘决策的数据装载流程
 
 ## 仍待后续补充的能力
 

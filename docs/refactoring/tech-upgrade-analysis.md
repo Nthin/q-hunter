@@ -1,6 +1,6 @@
 # Q Hunter 技术组件选型升级分析
 
-更新时间：2026-04-05
+更新时间：2026-04-07
 
 > 基于当前代码实现与本轮 Phase 2 落地结果，记录各组件的现状、已完成改造、剩余风险与后续建议。
 
@@ -12,6 +12,7 @@
 数据流瓶颈热力图（从高到低）：
 
   外部 API 调用（AkShare/BaoStock/Cninfo）    ████████████ 最大瓶颈
+  PyTDX 盘中批量快照（300只/轮）              ████████     中高（已优化至~37s）
   分钟线拉取（BaoStock 历史查询）              ███████      中等
   日线补缺（增量缓存未命中时）                 █████        中低
   Redis/磁盘缓存协调                          ████         低
@@ -130,6 +131,7 @@ SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE);
 | BaoStock 分钟线   | 按需，~50 只/日         | ~500ms/次 | 1 次 | ~25s/日             |
 | Cninfo 公告      | 每日 1 次             | 500ms    | 3 次 | ~1s                |
 | LLM 评分         | ~10 次/日（非 neutral） | 无        | 1 次 | ~5s                |
+| PyTDX 实时快照   | 300 只/轮（盘中60s间隔） | 50只/批次  | 3 次 | ~37s（批量预取）      |
 
 ### 优化方案
 
@@ -175,9 +177,19 @@ SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE);
 
 ### 现状
 
-- 回测：`ProcessPoolExecutor(max_workers=1)`，单进程串行
-- 模拟盘：APScheduler 定时触发，同步执行
-- 无任务持久化（进程重启后 pending/running 任务丢失）
+- 回测：`BacktestRuntime` 后台线程池异步执行（`ThreadPoolExecutor`）
+- 模拟盘每日执行：自定义 `PaperTradingScheduler` daemon thread，每个交易日 15:00 后触发 `execute_daily()`
+- 模拟盘盘中执行：`PaperTradingScheduler` 在交易时段内每 60s 触发 `execute_intraday()`
+- 调度器健壮性保障（P0-P2 已完成）：
+  - `last_executed_at` 基于 `trade_date 15:00 CST` 写入，避免补执行游标跳错
+  - 运行中 backfill：每日检查一次 `_recover_missed()`，不仅启动时
+  - `execute_daily()` 互斥锁防并发
+  - `shutdown()` 检查线程退出状态
+  - 交易日历跨年加载 + provider 失败降级旧缓存
+  - 盘中下单前 `_is_now_in_market_session()` 二次校验
+  - `except ValueError` 增加 `logger.warning(exc_info=True)`
+  - 盘中执行结束后清理 prefetch cache
+- 无任务持久化（进程重启后 pending/running 任务丢失，但 backfill 可自动恢复遗漏）
 
 ### 可选方案
 
@@ -231,6 +243,9 @@ SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE);
 | P1 | 分钟线按行存储 | ✅ 已完成 | `minute_bars` 为默认运行时读写路径 |
 | P2 | 分钟线后台预下载 | ✅ 已完成 | 当前口径为“收盘后预下载当日候选池当日分钟线” |
 | P2 | LLM 批量合并 | ✅ 已完成 | 批量评分 + ON CONFLICT 去重 + frozen 对齐 |
+| P0 | PyTDX 批量预取 | ✅ 已完成 | `batch_get_quote_snapshots()` 50只/批，300只候选 ~37s |
+| P0 | 盘中实时执行链路 | ✅ 已完成 | `paper_trading_intraday.py` + `RealtimeMarketDataProvider` |
+| P0 | 调度器健壮性修复 | ✅ 已完成 | P0-P2 共 8 项修复，含互斥锁、backfill、边界校验等 |
 
 ### Phase 3（生产级）
 

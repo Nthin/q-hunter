@@ -72,6 +72,12 @@
 │  │ Provider       │  │ (OpenAI兼容)   │  │ Provider       │   │
 │  │ (分类+评分引擎)│  │ (事件精判+冻结)│  │ (L2盘口,预留)  │   │
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
+│  ┌────────────────┐  ┌──────────────────────────────────────┐  │
+│  │ PyTDX          │  │ RealtimeMarket DataProvider          │  │
+│  │ Provider       │  │ (bridge→PyTDX→AkShare 三级降级聚合) │  │
+│  │ (实时快照+分钟线│  │                                      │  │
+│  │ 批量预取)      │  │                                      │  │
+│  └────────────────┘  └──────────────────────────────────────┘  │
 │                                                                │
 │  ┌──────────────────────────────────────────────────────────┐  │
 │  │              Abstract DataProvider Interface              │  │
@@ -148,11 +154,16 @@ app/
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
 │   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM批量评分 + 冻结
 │   │   ├── llm_scorer.py                # LLM 事件批量评分器（OpenAI 兼容协议）
+│   │   ├── pytdx_provider.py            # PyTDX 实时快照+分钟线，批量预取
+│   │   ├── realtime_market.py           # 盘中行情聚合网关，三级数据源降级
 │   │   ├── cache.py                     # Redis优先/磁盘降级的日线缓存协调
 │   │   └── redis_cache.py               # Redis 日线/静态数据缓存
 │   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
 │   ├── backtest_service.py              # 回测引擎
-│   └── paper_trading_service.py         # 模拟交易管理
+│   ├── backtest_runtime.py              # 回测后台运行时（线程池异步执行）
+│   ├── paper_trading_service.py         # 模拟交易管理
+│   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
+│   └── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
 └── api/
     ├── __init__.py
     ├── router.py                        # 路由聚合
@@ -233,12 +244,12 @@ class StrategyMeta:
 │─────────────────────│   │───────────────────│
 │ id (PK)             │   │ id (PK)           │
 │ group_id (FK)       │   │ session_id (FK)   │
-│ name                │   │ stock_code        │
-│ initial_capital     │   │ quantity          │
+│ initial_cash        │   │ stock_code        │
+│ current_cash        │   │ quantity          │
 │ status              │   │ avg_cost          │
-│ config (JSON)       │   │ current_price     │
+│ last_executed_at    │   │ current_price     │
 │ created_at          │   │ unrealized_pnl    │
-│ stopped_at          │   └───────────────────┘
+│ updated_at          │   └───────────────────┘
 └──────┬──────────────┘
        │
        ├──1:N──┐
@@ -256,7 +267,7 @@ class StrategyMeta:
 │ amount       │      └──────────────────────────┘
 │ commission   │
 │ signal_reason│
-│ gm_order_id  │ ← 掘金模拟盘订单ID(可选)
+│ bridge_order_id│ ← 桥接订单ID(可选)
 └──────────────┘
 ```
 
@@ -626,12 +637,17 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 
 ### 9.2 模拟交易数据流
 
+模拟交易分两条执行链路：**每日收盘决策** 和 **盘中实时执行**。
+
+#### 9.2.1 每日收盘决策（Daily Execution）
+
 ```
-定时任务触发 (每个交易日按策略需要的时间点执行)
+PaperTradingScheduler 守护线程 → 每个交易日 15:00 后触发
     ↓
-  ┌─ AkShare API → 实时行情 ─────────────────────┐
-  │  EventProvider → 实时事件(新闻/公告/北向资金)  │
-  └────────────────────┬─────────────────────────┘
+  ┌─ AkShare API → 日线 + 北向标的级 + 龙虎榜 ────────┐
+  │  BaoStock → 分钟线（TimescaleDB minute_bars 缓存）│
+  │  EventProvider → 公告事件 + LLM 评分               │
+  └────────────────────┬───────────────────────────────┘
                        ↓
               Factor Engine 计算因子值
                        ↓
@@ -642,11 +658,37 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
               ┌─ 有交易信号? ─┐
               │ Yes           │ No
               ↓               ↓
-     gmtrade_bridge      记录快照
+     bridge_adapter      记录快照
      发送模拟订单         继续等待
                ↓
      记录本地交易投影
      通过 bridge 账户状态回填持仓投影
+```
+
+#### 9.2.2 盘中实时执行（Intraday Execution）
+
+```
+PaperTradingScheduler → 交易时段内每 60s 触发
+    ↓
+  候选池筛选（主板 A 股 ≤300 只）
+    ↓
+  RealtimeMarketDataProvider 批量预取快照
+  （bridge → PyTDX batch_get_quote_snapshots → AkShare 三级降级）
+    ↓
+  逐候选评估:
+    ├─ 实时快照 → 因子计算（量价+动量）
+    ├─ PyTDX 分钟线 → 分钟级因子（DevVWAP 等）
+    └─ Strategy 逐个评估 → Signal Aggregator 聚合
+    ↓
+  _is_now_in_market_session() 二次校验
+    ↓
+  ┌─ entry/exit 信号? ─┐
+  │ Yes                │ No
+  ↓                    ↓
+  bridge_adapter       跳过
+  发送模拟订单
+    ↓
+  清理 prefetch cache
 ```
 
 ### 9.3 Run Input Manifest / Query Manifest
@@ -773,7 +815,7 @@ bridge 返回状态统一映射为：
 | 事件分类   | 关键词规则引擎 + LLM 精判         | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结     |
 | LLM集成  | OpenAI 兼容协议              | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API |
 | 数值计算   | pandas + numpy           | 因子计算                                      |
-| 定时任务   | APScheduler              | 模拟交易定时执行                                  |
+| 定时任务   | 自定义 daemon thread scheduler | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）            |
 | 模拟交易执行 | gmtrade_bridge           | 保持现有实现，通过 HTTP 接口对接                       |
 
 ---
