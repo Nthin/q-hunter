@@ -2,6 +2,7 @@
 
 优先级：gmtrade quote → PyTDX → AkShare spot。
 """
+
 from __future__ import annotations
 
 import logging
@@ -15,7 +16,7 @@ import pandas as pd
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
-from app.services.data.provider_base import ProviderResult, ProviderStatus
+from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
 
 logger = logging.getLogger("data.realtime_market")
@@ -116,6 +117,7 @@ class RealtimeMarketDataProvider:
         self._akshare_provider = akshare_provider
         self._baostock_factory = baostock_factory
         self._pytdx = PytdxProvider()
+        self._pytdx_cache: dict[str, dict[str, Any]] = {}
         self._spot_df: pd.DataFrame | None = None
         self._spot_expire_at: float = 0.0
 
@@ -123,7 +125,26 @@ class RealtimeMarketDataProvider:
     def pytdx_enabled(self) -> bool:
         return self._pytdx.is_enabled()
 
-    def get_snapshot(self, symbol: str, *, include_bridge: bool = True) -> RealtimeMarketSnapshot | None:
+    def prefetch_snapshots(self, symbols: list[str]) -> None:
+        """批量预加载 PyTDX 行情到缓存，避免逐只 RPC 调用。"""
+        self._pytdx_cache.clear()
+        if not self._pytdx.is_enabled():
+            return
+        codes = [str(s).strip().zfill(6) for s in symbols]
+        self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(codes)
+        logger.info(
+            "prefetch_snapshots: %d symbols requested, %d cached",
+            len(codes),
+            len(self._pytdx_cache),
+        )
+
+    def clear_prefetch_cache(self) -> None:
+        """清除批量预取缓存。"""
+        self._pytdx_cache.clear()
+
+    def get_snapshot(
+        self, symbol: str, *, include_bridge: bool = True
+    ) -> RealtimeMarketSnapshot | None:
         code = str(symbol).strip().zfill(6)
         snapshot = RealtimeMarketSnapshot(symbol=code)
 
@@ -132,16 +153,22 @@ class RealtimeMarketDataProvider:
             snapshot.merge(bridge_payload, "bridge")
 
         if self._pytdx.is_enabled():
-            pytdx_result = self._pytdx.get_quote_snapshot(code)
-            if pytdx_result.available and isinstance(pytdx_result.data, dict):
-                snapshot.merge(pytdx_result.data, "pytdx")
+            if code in self._pytdx_cache:
+                snapshot.merge(self._pytdx_cache[code], "pytdx")
+            else:
+                pytdx_result = self._pytdx.get_quote_snapshot(code)
+                if pytdx_result.available and isinstance(pytdx_result.data, dict):
+                    snapshot.merge(pytdx_result.data, "pytdx")
 
-        ak_payload = self._get_akshare_spot_snapshot(code)
-        snapshot.merge(ak_payload, "akshare")
+        if not snapshot.available:
+            ak_payload = self._get_akshare_spot_snapshot(code)
+            snapshot.merge(ak_payload, "akshare")
 
         return snapshot if snapshot.available else None
 
-    def get_minute_bars(self, symbol: str, trade_date: str, freq: str = "5") -> ProviderResult:
+    def get_minute_bars(
+        self, symbol: str, trade_date: str, freq: str = "5"
+    ) -> ProviderResult:
         code = str(symbol).strip().zfill(6)
         if self._pytdx.is_enabled():
             pytdx_result = self._pytdx.get_minute_bars(code, trade_date, freq=freq)
@@ -156,10 +183,16 @@ class RealtimeMarketDataProvider:
                 df = ak.stock_zh_a_spot_em()
                 if df is not None and not df.empty:
                     self._spot_df = df.copy()
-                    self._spot_expire_at = now + max(1, settings.paper_trading_intraday_quote_cache_seconds)
+                    self._spot_expire_at = now + max(
+                        1, settings.paper_trading_intraday_quote_cache_seconds
+                    )
             except Exception as exc:
                 logger.warning("AkShare 实时行情获取失败: %s", exc)
-                self._spot_expire_at = now + max(1, settings.paper_trading_intraday_quote_cache_seconds)
+                if self._spot_df is None:
+                    self._spot_df = pd.DataFrame()
+                self._spot_expire_at = now + max(
+                    1, settings.paper_trading_intraday_quote_cache_seconds
+                )
         if self._spot_df is None or self._spot_df.empty:
             return None
 
@@ -172,7 +205,10 @@ class RealtimeMarketDataProvider:
         row = rows.iloc[0]
         return {
             "last_price": row.get(self._find_col(self._spot_df, "最新价")),
-            "open_price": row.get(self._find_col(self._spot_df, "今开") or self._find_col(self._spot_df, "开盘")),
+            "open_price": row.get(
+                self._find_col(self._spot_df, "今开")
+                or self._find_col(self._spot_df, "开盘")
+            ),
             "high_price": row.get(self._find_col(self._spot_df, "最高")),
             "low_price": row.get(self._find_col(self._spot_df, "最低")),
             "prev_close": row.get(self._find_col(self._spot_df, "昨收")),

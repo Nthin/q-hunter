@@ -215,7 +215,7 @@ def execute_intraday(
     """执行一次盘中模拟交易评估。"""
     svc = PaperTradingService(db)
     try:
-        result = svc.execute_intraday(session_id, force=payload.force)
+        result = svc.execute_intraday(session_id, force=payload.force, now_cst=payload.now_cst)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -267,7 +267,7 @@ def execute_intraday_active_session(
         raise HTTPException(status_code=400, detail="存在多个 active 模拟交易会话，请先收敛为单 active 会话")
     svc = PaperTradingService(db)
     try:
-        return svc.execute_intraday(active_sessions[0].id, force=payload.force)
+        return svc.execute_intraday(active_sessions[0].id, force=payload.force, now_cst=payload.now_cst)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:

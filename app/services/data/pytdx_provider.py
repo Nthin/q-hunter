@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -54,6 +55,8 @@ class PytdxProvider:
     def __init__(self) -> None:
         self._api = None
         self._connected_host: tuple[str, int] | None = None
+        self._cooldown_until: float = 0.0
+        self._cooldown_reason: str | None = None
 
     def is_enabled(self) -> bool:
         return settings.pytdx_enabled and bool(settings.pytdx_hosts.strip())
@@ -71,8 +74,31 @@ class PytdxProvider:
                 logger.warning("忽略非法 PyTDX 地址: %s", item)
         return hosts
 
+    def _cooldown_seconds(self) -> int:
+        return max(1, settings.paper_trading_intraday_quote_cache_seconds)
+
+    def _in_cooldown(self) -> bool:
+        return time.monotonic() < self._cooldown_until
+
+    def _trip_cooldown(self, reason: str) -> None:
+        self._api = None
+        self._connected_host = None
+        self._cooldown_reason = reason
+        self._cooldown_until = time.monotonic() + self._cooldown_seconds()
+
+    def _clear_cooldown(self) -> None:
+        self._cooldown_until = 0.0
+        self._cooldown_reason = None
+
+    def _cooldown_message(self) -> str:
+        if self._cooldown_reason:
+            return f"PyTDX 冷却中: {self._cooldown_reason}"
+        return "PyTDX 冷却中"
+
     def _ensure_client(self):
         if not self.is_enabled():
+            return None
+        if self._in_cooldown():
             return None
         if self._api is not None:
             return self._api
@@ -88,9 +114,11 @@ class PytdxProvider:
                 if api.connect(host, port):
                     self._api = api
                     self._connected_host = (host, port)
+                    self._clear_cooldown()
                     return self._api
             except Exception as exc:
                 logger.warning("连接 PyTDX 失败 %s:%s err=%s", host, port, exc)
+        self._trip_cooldown("PyTDX 连接失败")
         return None
 
     def _normalize_quote_row(self, row: dict[str, Any], symbol: str) -> dict[str, Any]:
@@ -115,12 +143,18 @@ class PytdxProvider:
 
     def get_quote_snapshot(self, symbol: str) -> ProviderResult:
         query_info = {"provider": self.provider_name, "symbol": str(symbol).strip().zfill(6)}
+        if self._in_cooldown():
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query_info,
+                degrade_reason=self._cooldown_message(),
+            )
         api = self._ensure_client()
         if api is None:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query_info,
-                degrade_reason="PyTDX 未启用或不可连接",
+                degrade_reason=(self._cooldown_message() if self.is_enabled() else "PyTDX 未启用或不可连接"),
             )
 
         market = _market_for_symbol(symbol)
@@ -143,11 +177,44 @@ class PytdxProvider:
                 },
             )
         except Exception as exc:
+            self._trip_cooldown(f"PyTDX 获取 quote 失败: {exc}")
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 query_info=query_info,
                 error_message=f"PyTDX 获取 quote 失败: {exc}",
             )
+
+    def batch_get_quote_snapshots(self, symbols: list[str]) -> dict[str, dict[str, Any]]:
+        """批量获取多只股票 L1 快照，一次 RPC 传多只，大幅减少网络往返。"""
+        if not symbols:
+            return {}
+        if self._in_cooldown():
+            return {}
+        api = self._ensure_client()
+        if api is None:
+            return {}
+
+        requests: list[tuple[int, str]] = []
+        for sym in symbols:
+            code = str(sym).strip().zfill(6)
+            requests.append((_market_for_symbol(code), code))
+
+        result: dict[str, dict[str, Any]] = {}
+        chunk_size = 50
+        for i in range(0, len(requests), chunk_size):
+            chunk = requests[i : i + chunk_size]
+            try:
+                rows = api.get_security_quotes(chunk)
+                if rows:
+                    for row in rows:
+                        row_dict = dict(row)
+                        code = str(row_dict.get("code", "")).zfill(6)
+                        result[code] = self._normalize_quote_row(row_dict, code)
+            except Exception as exc:
+                logger.warning("PyTDX 批量获取 quote 失败(chunk %d): %s", i, exc)
+                self._trip_cooldown(f"PyTDX 批量获取 quote 失败: {exc}")
+                break
+        return result
 
     def get_minute_bars(
         self,
@@ -162,12 +229,18 @@ class PytdxProvider:
             "trade_date": trade_date,
             "freq": freq,
         }
+        if self._in_cooldown():
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query_info,
+                degrade_reason=self._cooldown_message(),
+            )
         api = self._ensure_client()
         if api is None:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query_info,
-                degrade_reason="PyTDX 未启用或不可连接",
+                degrade_reason=(self._cooldown_message() if self.is_enabled() else "PyTDX 未启用或不可连接"),
             )
 
         category = _FREQ_TO_CATEGORY.get(str(freq).lower())
@@ -222,6 +295,7 @@ class PytdxProvider:
                 },
             )
         except Exception as exc:
+            self._trip_cooldown(f"PyTDX 获取分钟线失败: {exc}")
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 query_info=query_info,

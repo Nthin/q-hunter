@@ -11,6 +11,7 @@ import logging
 import time
 from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from sqlalchemy.exc import OperationalError
@@ -152,6 +153,52 @@ class BacktestEngine:
         self.registry = get_registry()
         self._event_provider = None
         self._baostock_provider = None
+
+    def _materialize_frozen_group(
+        self,
+        group_id: int,
+        group_snapshot: dict[str, Any] | None,
+        action_policy_snapshot: dict[str, Any] | None,
+    ) -> Any:
+        snap = group_snapshot or {}
+        return SimpleNamespace(
+            id=group_id,
+            name=snap.get("name", f"group_{group_id}"),
+            universe_scope=snap.get("universe_scope", "main_board_a_share"),
+            selection_filters=snap.get("selection_filters", {}),
+            rebalance_schedule=snap.get("rebalance_schedule", "daily_close"),
+            signal_threshold=float(snap.get("signal_threshold", 0.5)),
+            weight_mode=snap.get("weight_mode", "triggered_relative"),
+            risk_budget=snap.get("risk_budget", {}),
+            max_positions=int(snap.get("max_positions", 10)),
+            max_position_pct=float(snap.get("max_position_pct", 0.2)),
+            cooldown_days=int(snap.get("cooldown_days", 0)),
+            avoid_policy=snap.get("avoid_policy", "block_only"),
+            execution_constraints=snap.get("execution_constraints", {}),
+            action_policy=(action_policy_snapshot or snap.get("action_policy") or {}),
+        )
+
+    def _materialize_frozen_members(
+        self,
+        group_id: int,
+        member_snapshots: list[dict[str, Any]] | None,
+    ) -> list[Any]:
+        result = []
+        for idx, member in enumerate(member_snapshots or []):
+            result.append(
+                SimpleNamespace(
+                    id=None,
+                    group_id=group_id,
+                    strategy_code=member.get("strategy_code", ""),
+                    weight=float(member.get("weight", 1.0)),
+                    params_override=member.get("params_override") or {},
+                    role=member.get("role"),
+                    notes=member.get("notes"),
+                    display_order=int(member.get("display_order", idx * 10)),
+                    enabled=bool(member.get("enabled", True)),
+                )
+            )
+        return result
 
     def _get_event_provider(self):
         if self._event_provider is None:
@@ -300,27 +347,17 @@ class BacktestEngine:
 
         同步执行，返回更新后的 BacktestRun 记录。
         """
-        # 1. 加载策略组 + 成员
-        group = self.db.get(StrategyGroup, group_id)
-        if group is None:
-            raise ValueError(f"策略组 {group_id} 不存在")
-
-        members = (
-            self.db.query(StrategyGroupMember)
-            .filter(
-                StrategyGroupMember.group_id == group_id,
-                StrategyGroupMember.enabled.is_(True),
-            )
-            .all()
-        )
-        if not members:
-            raise ValueError(f"策略组 {group_id} 没有已启用的成员")
-
-        # 2. 获取或创建 BacktestRun，并更新为 running
+        # 1. 获取或创建 BacktestRun，并更新为 running
         if run_id is not None:
             run = self.db.get(BacktestRun, run_id)
             if run is None:
                 raise ValueError(f"回测记录 {run_id} 不存在")
+            group_id = run.group_id
+            frozen_inputs = dict(run.input_manifest or {})
+            start_date = str(run.start_date or frozen_inputs.get("start_date") or start_date)
+            end_date = str(run.end_date or frozen_inputs.get("end_date") or end_date)
+            initial_cash = float(frozen_inputs.get("initial_cash", initial_cash))
+            universe = frozen_inputs.get("universe", universe)
             run.status = "running"
             run.stage = "initializing"
             run.progress_pct = 0.0
@@ -329,7 +366,32 @@ class BacktestEngine:
             run.finished_at = None
             self.db.commit()
             self.db.refresh(run)
+
+            group = self._materialize_frozen_group(
+                group_id,
+                run.group_snapshot,
+                run.action_policy_snapshot,
+            )
+            members = self._materialize_frozen_members(
+                group_id,
+                (run.group_snapshot or {}).get("members", []),
+            )
         else:
+            group = self.db.get(StrategyGroup, group_id)
+            if group is None:
+                raise ValueError(f"策略组 {group_id} 不存在")
+
+            members = (
+                self.db.query(StrategyGroupMember)
+                .filter(
+                    StrategyGroupMember.group_id == group_id,
+                    StrategyGroupMember.enabled.is_(True),
+                )
+                .all()
+            )
+            if not members:
+                raise ValueError(f"策略组 {group_id} 没有已启用的成员")
+
             snapshots = self._build_run_snapshots(
                 group,
                 members,
@@ -846,16 +908,26 @@ class BacktestEngine:
             "id": group.id,
             "name": group.name,
             "universe_scope": group.universe_scope,
+            "selection_filters": group.selection_filters,
             "signal_threshold": group.signal_threshold,
+            "weight_mode": group.weight_mode,
+            "risk_budget": group.risk_budget,
             "max_positions": group.max_positions,
             "max_position_pct": group.max_position_pct,
+            "cooldown_days": group.cooldown_days,
             "avoid_policy": group.avoid_policy,
             "rebalance_schedule": group.rebalance_schedule,
+            "execution_constraints": group.execution_constraints,
+            "action_policy": group.action_policy or {},
             "members": [
                 {
                     "strategy_code": m.strategy_code,
                     "weight": m.weight,
+                    "params_override": m.params_override or {},
                     "role": m.role,
+                    "notes": m.notes,
+                    "display_order": m.display_order,
+                    "enabled": m.enabled,
                 }
                 for m in members
             ],
@@ -872,6 +944,7 @@ class BacktestEngine:
                         "name": meta.name,
                         "status": meta.status,
                         "default_params": meta.default_params,
+                        "params_override": member.params_override or {},
                         "factor_dependencies": meta.factor_dependencies,
                     },
                     sort_keys=True,
@@ -1098,8 +1171,11 @@ class BacktestEngine:
         else:
             close_price_map = {}
 
-        # 构建权重字典（strategy_code → weight）
+        # 构建成员配置字典
         weights = {m.strategy_code: m.weight for m in members}
+        params_overrides = {
+            m.strategy_code: (m.params_override or {}) for m in members
+        }
 
         # ------------------------------------------------------------------
         # 预加载当日市场级数据（所有候选股共享）
@@ -1170,12 +1246,16 @@ class BacktestEngine:
 
         # 2. 对每只候选股票评估
         open_signals: list[tuple[str, float, str]] = []
+        add_signals: list[tuple[str, float, str]] = []
+        reduce_signals: set[str] = set()
         exit_signals: set[str] = set()  # 需要卖出的持仓 symbol
         day_decision_snaps: list[DecisionSnapshot] = []
         total_chunks = len(candidate_chunks)
         for chunk_idx, candidate_chunk in enumerate(candidate_chunks, start=1):
             (
                 batch_open_signals,
+                batch_add_signals,
+                batch_reduce_signals,
                 batch_exit_signals,
                 batch_close_price_map,
                 batch_decision_snaps,
@@ -1185,6 +1265,7 @@ class BacktestEngine:
                 group=group,
                 positions=positions,
                 weights=weights,
+                params_overrides=params_overrides,
                 strategies=strategies,
                 candidates=candidate_chunk,
                 preloaded_daily_bars=preloaded_daily_bars,
@@ -1200,6 +1281,8 @@ class BacktestEngine:
                 industry_map=industry_map,
             )
             open_signals.extend(batch_open_signals)
+            add_signals.extend(batch_add_signals)
+            reduce_signals.update(batch_reduce_signals)
             exit_signals.update(batch_exit_signals)
             close_price_map.update(batch_close_price_map)
             if batch_decision_snaps:
@@ -1248,7 +1331,45 @@ class BacktestEngine:
                 if matched_snapshot is not None:
                     pending_snapshot_trade_links.append((matched_snapshot, trade))
 
-        # 4. 执行买入（按 hunt_score 排序，资金和持仓数量限制）
+        reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
+        for symbol in list(reduce_signals):
+            if symbol not in positions:
+                continue
+            pos = positions[symbol]
+            if pos.get("buy_date") == trade_date:
+                continue
+
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
+            if price is None:
+                continue
+
+            reduce_qty = int(pos["qty"] * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
+            if reduce_qty <= 0:
+                continue
+
+            cash, positions, trade = self._execute_sell(
+                symbol=symbol,
+                price=price,
+                cash=cash,
+                positions=positions,
+                run_id=run.id,
+                trade_date=trade_date,
+                trigger_code="reduce_signal",
+                quantity=reduce_qty,
+            )
+            if trade is not None:
+                all_trades.append(trade)
+                matched_snapshot = decision_snap_map.get(symbol)
+                if matched_snapshot is not None:
+                    pending_snapshot_trade_links.append((matched_snapshot, trade))
+
+        # 4. 执行买入/加仓（按 hunt_score 排序，资金和持仓数量限制）
+        add_signals.sort(key=lambda x: x[1], reverse=True)
         open_signals.sort(key=lambda x: x[1], reverse=True)
 
         current_positions_value = self._calc_positions_value(
@@ -1258,6 +1379,36 @@ class BacktestEngine:
             preloaded_daily_bars=preloaded_daily_bars,
         )
         portfolio_value = cash + current_positions_value
+
+        for symbol, _hunt_score, trigger_code in add_signals:
+            if symbol not in positions:
+                continue
+
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
+            if price is None:
+                continue
+
+            cash, positions, trade = self._execute_buy(
+                symbol=symbol,
+                price=price,
+                cash=cash,
+                positions=positions,
+                group=group,
+                run_id=run.id,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                portfolio_value=portfolio_value,
+            )
+            if trade is not None:
+                all_trades.append(trade)
+                matched_snapshot = decision_snap_map.get(symbol)
+                if matched_snapshot is not None:
+                    pending_snapshot_trade_links.append((matched_snapshot, trade))
 
         for symbol, _hunt_score, trigger_code in open_signals:
             # 已有持仓则跳过（避免重复买入）
@@ -1311,6 +1462,7 @@ class BacktestEngine:
             group: StrategyGroup,
             positions: dict[str, dict[str, Any]],
             weights: dict[str, float],
+            params_overrides: dict[str, dict[str, Any]],
             strategies: dict[str, Any],
             candidates: list[str],
             preloaded_daily_bars: dict[str, Any],
@@ -1326,11 +1478,15 @@ class BacktestEngine:
             industry_map: dict[str, Any] | None = None,
     ) -> tuple[
         list[tuple[str, float, str]],
+        list[tuple[str, float, str]],
+        set[str],
         set[str],
         dict[str, float],
         list[DecisionSnapshot],
     ]:
         open_signals: list[tuple[str, float, str]] = []
+        add_signals: list[tuple[str, float, str]] = []
+        reduce_signals: set[str] = set()
         exit_signals: set[str] = set()
         close_price_map: dict[str, float] = {}
         decision_snaps: list[DecisionSnapshot] = []
@@ -1419,10 +1575,14 @@ class BacktestEngine:
                 if meta is None:
                     continue
 
+                effective_params = {
+                    **meta.default_params,
+                    **params_overrides.get(code, {}),
+                }
                 ctx = StrategyContext(
                     factor_ctx=factor_ctx,
                     factor_cache=factor_cache,
-                    params=meta.default_params,
+                    params=effective_params,
                 )
                 try:
                     result = strategy_instance.evaluate(ctx, symbol)
@@ -1442,6 +1602,9 @@ class BacktestEngine:
                 weights={code: weights.get(code, 1.0) for code in weights},
                 threshold=group.signal_threshold,
                 avoid_policy=group.avoid_policy,
+                weight_mode=group.weight_mode,
+                action_policy=group.action_policy or {},
+                has_position=symbol in positions,
             )
 
             # 仅保存有实际信号的决策快照（OPEN/EXIT/REDUCE/BLOCK），
@@ -1480,21 +1643,28 @@ class BacktestEngine:
                     )
                 )
 
+            trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
+
             if aggregated.verdict == ActionVerdict.OPEN:
-                trigger_code = (
-                    aggregated.hunt_signals[0].strategy_code
-                    if aggregated.hunt_signals
-                    else ""
-                )
                 open_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
 
-            if symbol in positions and aggregated.verdict in (
-                    ActionVerdict.EXIT,
-                    ActionVerdict.REDUCE,
-            ):
+            if aggregated.verdict == ActionVerdict.ADD:
+                add_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
+
+            if symbol in positions and aggregated.verdict == ActionVerdict.EXIT:
                 exit_signals.add(symbol)
 
-        return open_signals, exit_signals, close_price_map, decision_snaps
+            if symbol in positions and aggregated.verdict == ActionVerdict.REDUCE:
+                reduce_signals.add(symbol)
+
+        return (
+            open_signals,
+            add_signals,
+            reduce_signals,
+            exit_signals,
+            close_price_map,
+            decision_snaps,
+        )
 
     # ------------------------------------------------------------------
     # 买入执行
@@ -1519,11 +1689,15 @@ class BacktestEngine:
         # 滑点：买入按略高价成交
         exec_price = price * (1 + _SLIPPAGE_BPS)
 
-        # 单票最大可投金额 = max_position_pct * portfolio_value
+        # 单票最大可投金额 = max_position_pct * portfolio_value；若已有持仓，仅允许补足到上限
         max_invest = group.max_position_pct * portfolio_value
+        current_position_value = 0.0
+        if symbol in positions:
+            current_position_value = positions[symbol].get("qty", 0) * exec_price
+        remaining_invest = max(0.0, max_invest - current_position_value)
 
         # 可买股数（不超过 max_invest 且不超过可用现金）
-        max_by_pct = int(max_invest / exec_price / _LOT_SIZE) * _LOT_SIZE
+        max_by_pct = int(remaining_invest / exec_price / _LOT_SIZE) * _LOT_SIZE
         max_by_cash = int(cash / exec_price / _LOT_SIZE) * _LOT_SIZE
         qty = min(max_by_pct, max_by_cash)
 
@@ -1545,11 +1719,19 @@ class BacktestEngine:
 
         cash -= total_cost
 
-        # 更新持仓
+        # 更新持仓（支持加仓）
+        prev_qty = positions.get(symbol, {}).get("qty", 0)
+        prev_avg_cost = positions.get(symbol, {}).get("avg_cost", exec_price)
+        new_qty = prev_qty + qty
+        new_avg_cost = (
+            (prev_qty * prev_avg_cost + qty * exec_price) / new_qty
+            if new_qty > 0
+            else exec_price
+        )
         positions[symbol] = {
-            "qty": qty,
-            "avg_cost": exec_price,
-            "buy_date": trade_date,
+            "qty": new_qty,
+            "avg_cost": new_avg_cost,
+            "buy_date": positions.get(symbol, {}).get("buy_date", trade_date),
         }
 
         trade = BacktestTrade(
@@ -1562,7 +1744,7 @@ class BacktestEngine:
             commission=commission,
             slippage_bps=_SLIPPAGE_BPS * 10000,
             trigger_strategy_code=trigger_code,
-            extra={"gross_amount": gross_amount},
+            extra={"gross_amount": gross_amount, "post_qty": new_qty},
         )
         return cash, positions, trade
 
@@ -1579,13 +1761,17 @@ class BacktestEngine:
             run_id: int,
             trade_date: str,
             trigger_code: str,
+            quantity: int | None = None,
     ) -> tuple[float, dict[str, Any], BacktestTrade | None]:
-        """模拟卖出（全量卖出持仓，含佣金、印花税、滑点）。"""
+        """模拟卖出（支持全量/部分卖出，含佣金、印花税、滑点）。"""
         if symbol not in positions or price <= 0:
             return cash, positions, None
 
         pos = positions[symbol]
-        qty = pos["qty"]
+        held_qty = pos["qty"]
+        qty = held_qty if quantity is None else min(int(quantity), held_qty)
+        if qty <= 0:
+            return cash, positions, None
         avg_cost = pos["avg_cost"]
 
         # 滑点：卖出按略低价成交
@@ -1604,8 +1790,12 @@ class BacktestEngine:
         gross_pnl = gross_amount - cost_basis
         net_pnl = net_proceed - cost_basis
 
-        # 移除持仓
-        del positions[symbol]
+        # 更新持仓
+        remain_qty = held_qty - qty
+        if remain_qty > 0:
+            positions[symbol]["qty"] = remain_qty
+        else:
+            del positions[symbol]
 
         trade = BacktestTrade(
             run_id=run_id,
@@ -1623,6 +1813,7 @@ class BacktestEngine:
                 "stamp_tax": stamp_tax,
                 "gross_amount": gross_amount,
                 "avg_cost": avg_cost,
+                "remaining_qty": max(0, remain_qty),
             },
         )
         return cash, positions, trade

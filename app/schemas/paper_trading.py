@@ -140,6 +140,7 @@ class PaperTradingExecuteDailyPayload(BaseModel):
 
 class PaperTradingExecuteIntradayPayload(BaseModel):
     force: bool = False
+    now_cst: datetime | None = None
 
 
 class PaperTradingIntradayRuntimePayload(BaseModel):

@@ -16,6 +16,7 @@ class StrategyGroupMemberDTO(BaseModel):
     group_id: int
     strategy_code: str
     weight: float
+    params_override: dict = Field(default_factory=dict)
     role: str | None = None
     notes: str | None = None
     display_order: int
@@ -40,6 +41,7 @@ class StrategyGroupDTO(BaseModel):
     selection_filters: dict = Field(default_factory=dict)
     rebalance_schedule: str
     signal_threshold: float
+    weight_mode: str
     risk_budget: dict = Field(default_factory=dict)
     max_positions: int
     max_position_pct: float
@@ -90,6 +92,7 @@ class MemberInput(BaseModel):
     """创建策略组时的初始成员输入。"""
     strategy_code: str
     weight: float = 1.0
+    params_override: dict = Field(default_factory=dict)
     role: str | None = None
     notes: str | None = None
     display_order: int = 0
@@ -105,6 +108,7 @@ class StrategyGroupCreatePayload(BaseModel):
     selection_filters: dict = Field(default_factory=dict)
     rebalance_schedule: str = "daily_close"
     signal_threshold: float = 0.5
+    weight_mode: str = "triggered_relative"
     risk_budget: dict = Field(default_factory=dict)
     max_positions: int = 10
     max_position_pct: float = 0.2
@@ -124,6 +128,7 @@ class StrategyGroupUpdatePayload(BaseModel):
     selection_filters: dict | None = None
     rebalance_schedule: str | None = None
     signal_threshold: float | None = None
+    weight_mode: str | None = None
     risk_budget: dict | None = None
     max_positions: int | None = None
     max_position_pct: float | None = None
@@ -137,6 +142,7 @@ class MemberAddPayload(BaseModel):
     """添加策略组成员的请求体。"""
     strategy_code: str
     weight: float = 1.0
+    params_override: dict = Field(default_factory=dict)
     role: str | None = None
     notes: str | None = None
     display_order: int = 0
@@ -146,6 +152,7 @@ class MemberAddPayload(BaseModel):
 class MemberUpdatePayload(BaseModel):
     """更新策略组成员属性的请求体（仅允许更新以下字段）。"""
     weight: float | None = None
+    params_override: dict | None = None
     enabled: bool | None = None
     role: str | None = None
     notes: str | None = None

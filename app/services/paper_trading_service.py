@@ -5,6 +5,7 @@
 
 gmtrade_bridge 是执行与账户状态唯一事实源，本服务只做 tracking projection。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +13,9 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
@@ -56,10 +59,10 @@ _SECTOR_DATA_STRATEGIES = {
 
 # 涨跌停比例（按板块分档）
 _PRICE_LIMIT_RATIOS: dict[str, float] = {
-    "gem": 0.20,      # 创业板 3xx
-    "star": 0.20,     # 科创板 688
-    "st": 0.05,       # ST 股
-    "main": 0.10,     # 主板 0xx / 6xx（默认）
+    "gem": 0.20,  # 创业板 3xx
+    "star": 0.20,  # 科创板 688
+    "st": 0.05,  # ST 股
+    "main": 0.10,  # 主板 0xx / 6xx（默认）
 }
 
 
@@ -76,7 +79,10 @@ def _get_price_limit_ratio(symbol: str, name: str = "") -> float:
 
 
 def _validate_price_limit(
-    symbol: str, price: float, prev_close: float | None, name: str = "",
+    symbol: str,
+    price: float,
+    prev_close: float | None,
+    name: str = "",
 ) -> tuple[bool, str]:
     """涨跌停预校验。返回 (is_valid, reason)。
 
@@ -104,7 +110,13 @@ def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
     """是否应计入当日下单/资金占用统计。"""
     if trade is None:
         return False
-    return trade.order_status in {"submitted", "pending", "pending_new", "partially_filled", "filled"}
+    return trade.order_status in {
+        "submitted",
+        "pending",
+        "pending_new",
+        "partially_filled",
+        "filled",
+    }
 
 
 def _utc_now() -> datetime:
@@ -138,15 +150,63 @@ class PaperTradingService:
         self._baostock_provider = None
         self._realtime_market_provider = None
 
+    def _materialize_frozen_group(
+        self,
+        group_id: int,
+        group_snapshot: dict[str, Any] | None,
+        action_policy_snapshot: dict[str, Any] | None,
+    ) -> Any:
+        snap = group_snapshot or {}
+        return SimpleNamespace(
+            id=group_id,
+            name=snap.get("name", f"group_{group_id}"),
+            universe_scope=snap.get("universe_scope", "main_board_a_share"),
+            selection_filters=snap.get("selection_filters", {}),
+            rebalance_schedule=snap.get("rebalance_schedule", "daily_close"),
+            signal_threshold=float(snap.get("signal_threshold", 0.5)),
+            weight_mode=snap.get("weight_mode", "triggered_relative"),
+            risk_budget=snap.get("risk_budget", {}),
+            max_positions=int(snap.get("max_positions", 10)),
+            max_position_pct=float(snap.get("max_position_pct", 0.2)),
+            cooldown_days=int(snap.get("cooldown_days", 0)),
+            avoid_policy=snap.get("avoid_policy", "block_only"),
+            execution_constraints=snap.get("execution_constraints", {}),
+            action_policy=(action_policy_snapshot or snap.get("action_policy") or {}),
+        )
+
+    def _materialize_frozen_members(
+        self,
+        group_id: int,
+        member_snapshots: list[dict[str, Any]] | None,
+    ) -> list[Any]:
+        result = []
+        for idx, member in enumerate(member_snapshots or []):
+            result.append(
+                SimpleNamespace(
+                    id=None,
+                    group_id=group_id,
+                    strategy_code=member.get("strategy_code", ""),
+                    weight=float(member.get("weight", 1.0)),
+                    params_override=member.get("params_override") or {},
+                    role=member.get("role"),
+                    notes=member.get("notes"),
+                    display_order=int(member.get("display_order", idx * 10)),
+                    enabled=bool(member.get("enabled", True)),
+                )
+            )
+        return result
+
     def _get_event_provider(self):
         if self._event_provider is None:
             from app.services.data.event_provider import EventDataProvider
+
             self._event_provider = EventDataProvider()
         return self._event_provider
 
     def _get_baostock_provider(self):
         if self._baostock_provider is None:
             from app.services.data.baostock_provider import BaostockProvider
+
             self._baostock_provider = BaostockProvider()
         return self._baostock_provider
 
@@ -189,13 +249,17 @@ class PaperTradingService:
             "machine_oscillation_harvest",
         }
 
-    def predownload_minute_bars_for_session(self, session_id: int, trade_date: str) -> None:
+    def predownload_minute_bars_for_session(
+        self, session_id: int, trade_date: str
+    ) -> None:
         """为指定会话预下载当日候选池分钟线。"""
         self._get_session(session_id)
         candidates = self._get_coarse_candidates()
         if not candidates:
             return
-        self._get_baostock_provider().predownload_minute_bars(candidates, trade_date, freq="5")
+        self._get_baostock_provider().predownload_minute_bars(
+            candidates, trade_date, freq="5"
+        )
 
     def execute_intraday(
         self,
@@ -205,6 +269,7 @@ class PaperTradingService:
         force: bool = False,
     ) -> dict[str, Any]:
         from app.services.paper_trading_intraday import execute_intraday
+
         lock = _get_execution_lock("intraday", session_id)
         acquired = lock.acquire(blocking=False)
         if not acquired:
@@ -237,7 +302,9 @@ class PaperTradingService:
     # ------------------------------------------------------------------
 
     def create_session(
-        self, group_id: int, max_loss_budget: float = 0.0,
+        self,
+        group_id: int,
+        max_loss_budget: float = 0.0,
     ) -> PaperTradingSession:
         """创建模拟交易会话。
 
@@ -367,8 +434,8 @@ class PaperTradingService:
             )
             if latest_snap is not None:
                 session.total_return = (
-                    (latest_snap.portfolio_value - baseline) / baseline
-                )
+                    latest_snap.portfolio_value - baseline
+                ) / baseline
 
         # 计算 max_drawdown
         snapshots = (
@@ -397,6 +464,20 @@ class PaperTradingService:
     # ------------------------------------------------------------------
 
     def execute_daily(self, session_id: int, trade_date: str) -> dict[str, Any]:
+        lock = _get_execution_lock("daily", session_id)
+        acquired = lock.acquire(blocking=False)
+        if not acquired:
+            return {
+                "trades_count": 0,
+                "skipped": True,
+                "reason": "该会话已有每日执行任务进行中",
+            }
+        try:
+            return self._execute_daily_impl(session_id, trade_date)
+        finally:
+            lock.release()
+
+    def _execute_daily_impl(self, session_id: int, trade_date: str) -> dict[str, Any]:
         """执行单日模拟交易。
 
         流程：
@@ -454,7 +535,9 @@ class PaperTradingService:
                     self.db.refresh(session)
                     logger.warning(
                         "paper session %d auto-paused: loss=%.2f >= budget=%.2f",
-                        session_id, loss, session.max_loss_budget,
+                        session_id,
+                        loss,
+                        session.max_loss_budget,
                     )
                     return {
                         "trades_count": 0,
@@ -464,17 +547,14 @@ class PaperTradingService:
                         "reason": manifest["auto_paused_reason"],
                     }
 
-        group = self.db.get(StrategyGroup, session.group_id)
-        if group is None:
-            raise ValueError(f"策略组 {session.group_id} 不存在")
-
-        members = (
-            self.db.query(StrategyGroupMember)
-            .filter(
-                StrategyGroupMember.group_id == session.group_id,
-                StrategyGroupMember.enabled.is_(True),
-            )
-            .all()
+        group = self._materialize_frozen_group(
+            session.group_id,
+            session.group_snapshot,
+            session.action_policy_snapshot,
+        )
+        members = self._materialize_frozen_members(
+            session.group_id,
+            (session.group_snapshot or {}).get("members", []),
         )
 
         # 加载策略实例
@@ -489,14 +569,20 @@ class PaperTradingService:
             ):
                 strategies[member.strategy_code] = instance
         if not strategies:
-            raise RuntimeError(f"策略组 {session.group_id} 当前没有可执行的正式模拟盘策略")
+            raise RuntimeError(
+                f"策略组 {session.group_id} 当前没有可执行的正式模拟盘策略"
+            )
 
         weights = {m.strategy_code: m.weight for m in members}
+        params_overrides = {m.strategy_code: (m.params_override or {}) for m in members}
+
+        # 先同步 bridge 真相源，再加载本地投影用于后续计算
+        self.sync_positions(session_id)
 
         # 1. 粗筛候选池
         candidates = self._get_coarse_candidates()
 
-        # 2. 加载本地持仓（用于判断 T+1 和 EXIT）
+        # 2. 加载已同步的本地持仓投影
         local_positions = self._load_local_positions(session_id)
 
         # 准备数据
@@ -525,7 +611,9 @@ class PaperTradingService:
                     context_id=session.id,
                 )
         except Exception:
-            logger.debug("模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True)
+            logger.debug(
+                "模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
 
         # 预构建 symbol → events / event_scores 索引
         events_by_symbol: dict[str, list[Any]] = {}
@@ -543,7 +631,9 @@ class PaperTradingService:
             if nb_result.available and nb_result.data:
                 day_northbound = nb_result.data
         except Exception:
-            logger.debug("模拟盘北向资金加载失败 | trade_date=%s", trade_date, exc_info=True)
+            logger.debug(
+                "模拟盘北向资金加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
 
         # 龙虎榜
         try:
@@ -551,7 +641,9 @@ class PaperTradingService:
             if dt_result.available and dt_result.data:
                 day_dragon_tiger = dt_result.data
         except Exception:
-            logger.debug("模拟盘龙虎榜加载失败 | trade_date=%s", trade_date, exc_info=True)
+            logger.debug(
+                "模拟盘龙虎榜加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
 
         # 行业板块映射 + 板块统计
         need_sector = bool(set(strategies.keys()) & _SECTOR_DATA_STRATEGIES)
@@ -576,6 +668,8 @@ class PaperTradingService:
         need_minute = bool(set(strategies.keys()) & _MINUTE_BAR_STRATEGIES)
 
         open_signals: list[tuple[str, float, str]] = []
+        add_signals: list[tuple[str, float, str]] = []
+        reduce_signals: set[str] = set()
         exit_signals: set[str] = set()
 
         # 3. 逐候选股评估
@@ -612,7 +706,9 @@ class PaperTradingService:
                 if sym_industry and sym_industry in day_sector_stats:
                     stats = day_sector_stats[sym_industry]
                     sym_rank = None
-                    for rank_idx, (s, _) in enumerate(stats.get("returns_sorted", []), 1):
+                    for rank_idx, (s, _) in enumerate(
+                        stats.get("returns_sorted", []), 1
+                    ):
                         if s == symbol:
                             sym_rank = rank_idx
                             break
@@ -645,10 +741,14 @@ class PaperTradingService:
                 meta = self.registry.get_meta(code)
                 if meta is None:
                     continue
+                effective_params = {
+                    **meta.default_params,
+                    **params_overrides.get(code, {}),
+                }
                 ctx = StrategyContext(
                     factor_ctx=factor_ctx,
                     factor_cache=factor_cache,
-                    params=meta.default_params,
+                    params=effective_params,
                 )
                 try:
                     result = strategy_instance.evaluate(ctx, symbol)
@@ -668,6 +768,11 @@ class PaperTradingService:
                 weights={code: weights.get(code, 1.0) for code in weights},
                 threshold=group.signal_threshold,
                 avoid_policy=group.avoid_policy,
+                weight_mode=group.weight_mode,
+                action_policy=group.action_policy or {},
+                has_position=(
+                    symbol in local_positions and local_positions[symbol].quantity > 0
+                ),
             )
 
             # DecisionSnapshot
@@ -716,21 +821,21 @@ class PaperTradingService:
             snap.reason_summary = aggregated.reason_summary
             snap.extra = aggregated.detail
 
+            trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
+
             if aggregated.verdict == ActionVerdict.OPEN:
-                trigger_code = (
-                    aggregated.hunt_signals[0].strategy_code
-                    if aggregated.hunt_signals
-                    else ""
-                )
                 open_signals.append(
                     (symbol, aggregated.hunt_score or 0.0, trigger_code)
                 )
 
-            if symbol in local_positions and aggregated.verdict in (
-                ActionVerdict.EXIT,
-                ActionVerdict.REDUCE,
-            ):
+            if aggregated.verdict == ActionVerdict.ADD:
+                add_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
+
+            if symbol in local_positions and aggregated.verdict == ActionVerdict.EXIT:
                 exit_signals.add(symbol)
+
+            if symbol in local_positions and aggregated.verdict == ActionVerdict.REDUCE:
+                reduce_signals.add(symbol)
 
         self.db.commit()
 
@@ -753,7 +858,29 @@ class PaperTradingService:
                 exit_count += 1
                 self._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
-        # 5. 执行买入（按分数排序）
+        reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
+        for symbol in list(reduce_signals):
+            pos = local_positions.get(symbol)
+            if pos is None or pos.quantity <= 0:
+                continue
+            reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
+            if reduce_qty <= 0:
+                continue
+            prev_close = self._get_prev_close(symbol, trade_date)
+            trade = self._place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=reduce_qty,
+                trade_date=trade_date,
+                trigger_code="reduce_signal",
+                prev_close=prev_close,
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                exit_count += 1
+                self._link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+        # 5. 执行买入/加仓（按分数排序）
+        add_signals.sort(key=lambda x: x[1], reverse=True)
         open_signals.sort(key=lambda x: x[1], reverse=True)
         open_count = 0
 
@@ -762,38 +889,61 @@ class PaperTradingService:
         available_cash = session.current_cash
         if bridge_snap is not None:
             available_cash = float(bridge_snap.get("available_cash", available_cash))
-        active_positions = sum(
-            1 for p in local_positions.values() if p.quantity > 0
-        )
+        active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
+
+        def _calc_buy_qty(symbol: str, price: float) -> int:
+            portfolio_value = available_cash + sum(
+                (p.market_value or p.quantity * (p.avg_cost or 0))
+                for p in local_positions.values()
+                if p.quantity > 0
+            )
+            max_invest = group.max_position_pct * portfolio_value
+            current_position_value = 0.0
+            if symbol in local_positions and local_positions[symbol].quantity > 0:
+                current_position_value = local_positions[symbol].quantity * price
+            remaining_invest = max(0.0, max_invest - current_position_value)
+            max_by_pct = int(remaining_invest / price / _LOT_SIZE) * _LOT_SIZE
+            max_by_cash = int(available_cash / price / _LOT_SIZE) * _LOT_SIZE
+            return min(max_by_pct, max_by_cash)
+
+        for symbol, _hunt_score, trigger_code in add_signals:
+            if symbol not in local_positions or local_positions[symbol].quantity <= 0:
+                continue
+            price = self._get_close_price(symbol, trade_date)
+            if price is None or price <= 0:
+                continue
+            prev_close = self._get_prev_close(symbol, trade_date)
+            qty = _calc_buy_qty(symbol, price)
+            if qty <= 0:
+                continue
+
+            trade = self._place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=qty,
+                price=price,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                open_count += 1
+                available_cash -= qty * price
+                self._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
         for symbol, _hunt_score, trigger_code in open_signals:
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 continue
 
-            # 持仓数上限
             if active_positions >= group.max_positions:
                 break
 
-            # 获取当日收盘价
             price = self._get_close_price(symbol, trade_date)
             if price is None or price <= 0:
                 continue
 
-            # 获取前收盘价用于涨跌停预校验
             prev_close = self._get_prev_close(symbol, trade_date)
-
-            # 计算买入股数
-            max_invest = group.max_position_pct * (
-                available_cash
-                + sum(
-                    (p.market_value or p.quantity * (p.avg_cost or 0))
-                    for p in local_positions.values()
-                    if p.quantity > 0
-                )
-            )
-            max_by_pct = int(max_invest / price / _LOT_SIZE) * _LOT_SIZE
-            max_by_cash = int(available_cash / price / _LOT_SIZE) * _LOT_SIZE
-            qty = min(max_by_pct, max_by_cash)
+            qty = _calc_buy_qty(symbol, price)
             if qty <= 0:
                 continue
 
@@ -818,7 +968,12 @@ class PaperTradingService:
         # 7. 保存 PaperDailySnapshot
         snapshot_data = self._create_daily_snapshot(session, trade_date)
 
-        session.last_executed_at = _utc_now()
+        # 写入 trade_date 对应的收盘时间（15:00 CST → UTC），而非当前墙钟时间
+        # 这确保 last_executed_at 语义上代表"已执行到的最新交易日"
+        _trade_dt = datetime.strptime(trade_date, "%Y-%m-%d").replace(
+            hour=15, minute=0, tzinfo=ZoneInfo("Asia/Shanghai")
+        )
+        session.last_executed_at = _trade_dt.astimezone(timezone.utc)
         self.db.commit()
 
         return {
@@ -929,9 +1084,14 @@ class PaperTradingService:
             self.db.query(PaperTrade)
             .filter(
                 PaperTrade.session_id == session_id,
-                PaperTrade.order_status.in_([
-                    "pending", "submitted", "partially_filled", "pending_new",
-                ]),
+                PaperTrade.order_status.in_(
+                    [
+                        "pending",
+                        "submitted",
+                        "partially_filled",
+                        "pending_new",
+                    ]
+                ),
             )
             .all()
         )
@@ -1000,16 +1160,26 @@ class PaperTradingService:
             "id": group.id,
             "name": group.name,
             "universe_scope": group.universe_scope,
+            "selection_filters": group.selection_filters,
             "signal_threshold": group.signal_threshold,
+            "weight_mode": getattr(group, "weight_mode", "triggered_relative"),
+            "risk_budget": group.risk_budget,
             "max_positions": group.max_positions,
             "max_position_pct": group.max_position_pct,
+            "cooldown_days": group.cooldown_days,
             "avoid_policy": group.avoid_policy,
             "rebalance_schedule": group.rebalance_schedule,
+            "execution_constraints": group.execution_constraints,
+            "action_policy": group.action_policy or {},
             "members": [
                 {
                     "strategy_code": m.strategy_code,
                     "weight": m.weight,
+                    "params_override": getattr(m, "params_override", {}) or {},
                     "role": m.role,
+                    "notes": m.notes,
+                    "display_order": m.display_order,
+                    "enabled": m.enabled,
                 }
                 for m in members
             ],
@@ -1025,6 +1195,7 @@ class PaperTradingService:
                         "name": meta.name,
                         "status": meta.status,
                         "default_params": meta.default_params,
+                        "params_override": getattr(member, "params_override", {}) or {},
                         "factor_dependencies": meta.factor_dependencies,
                     },
                     sort_keys=True,
@@ -1061,8 +1232,14 @@ class PaperTradingService:
         """粗筛候选池（与 BacktestEngine 相同逻辑）。"""
         result = self.provider.get_stock_list()
         if not result.available or result.data is None:
-            detail = result.error_message or result.degrade_reason or "A 股列表 provider 不可用"
-            raise RuntimeError(f"模拟盘候选池加载失败 | provider_status={result.status.value} | detail={detail}")
+            detail = (
+                result.error_message
+                or result.degrade_reason
+                or "A 股列表 provider 不可用"
+            )
+            raise RuntimeError(
+                f"模拟盘候选池加载失败 | provider_status={result.status.value} | detail={detail}"
+            )
 
         df = result.data
         code_col = None
@@ -1106,6 +1283,7 @@ class PaperTradingService:
     ) -> dict[str, dict[str, Any]]:
         """简化版板块统计：通过 AkShare 实时行情获取涨跌幅。"""
         import akshare as ak
+
         try:
             df = ak.stock_zh_a_spot_em()
             if df is None or df.empty:
@@ -1137,7 +1315,9 @@ class PaperTradingService:
         dt_lookup: dict[str, float] = {}
         for entry in day_dragon_tiger:
             sym = entry.get("symbol", entry.get("code", ""))
-            dt_lookup[sym] = dt_lookup.get(sym, 0.0) + float(entry.get("net_buy", entry.get("net_buy_amount", 0)))
+            dt_lookup[sym] = dt_lookup.get(sym, 0.0) + float(
+                entry.get("net_buy", entry.get("net_buy_amount", 0))
+            )
 
         industry_to_symbols = industry_map.get("industry_to_symbols", {})
         stats: dict[str, dict[str, Any]] = {}
@@ -1164,21 +1344,23 @@ class PaperTradingService:
                 if score > best_score:
                     best_score = score
                     leader = {
-                        "symbol": sym, "ret": ret,
+                        "symbol": sym,
+                        "ret": ret,
                         "strength": min(1.0, score / 5.0),
                         "has_dragon_tiger": sym in dt_lookup,
-                        "has_northbound": sym in day_northbound and day_northbound[sym] > 0,
+                        "has_northbound": sym in day_northbound
+                        and day_northbound[sym] > 0,
                     }
 
             stats[industry] = {
-                "breadth": breadth, "leader": leader,
-                "size": len(rets), "returns_sorted": rets_sorted,
+                "breadth": breadth,
+                "leader": leader,
+                "size": len(rets),
+                "returns_sorted": rets_sorted,
             }
         return stats
 
-    def _load_local_positions(
-        self, session_id: int
-    ) -> dict[str, PaperPosition]:
+    def _load_local_positions(self, session_id: int) -> dict[str, PaperPosition]:
         """加载本地持仓。"""
         rows = (
             self.db.query(PaperPosition)
@@ -1244,7 +1426,9 @@ class PaperTradingService:
         if not valid:
             logger.warning(
                 "buy order price_rejected: symbol=%s price=%.2f reason=%s",
-                symbol, price, reason,
+                symbol,
+                price,
+                reason,
             )
             trade = PaperTrade(
                 session_id=session.id,
@@ -1318,7 +1502,9 @@ class PaperTradingService:
         price: float | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下卖单并记录本地 PaperTrade。"""
-        price = price if price is not None else self._get_close_price(symbol, trade_date)
+        price = (
+            price if price is not None else self._get_close_price(symbol, trade_date)
+        )
         if price is None or price <= 0:
             return None
 
@@ -1336,7 +1522,9 @@ class PaperTradingService:
         if not valid:
             logger.warning(
                 "sell order price_rejected: symbol=%s price=%.2f reason=%s",
-                symbol, price, reason,
+                symbol,
+                price,
+                reason,
             )
             trade = PaperTrade(
                 session_id=session.id,

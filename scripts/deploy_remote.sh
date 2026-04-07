@@ -7,6 +7,7 @@ REMOTE_HOST="${REMOTE_HOST:-ali}"
 REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/root/services}"
 NETWORK_NAME="${NETWORK_NAME:-q_hunter_net}"
 LOCAL_ENV_FILE="${LOCAL_ENV_FILE:-$ROOT_DIR/.env}"
+SYNC_REMOTE_CONTEXT="${SYNC_REMOTE_CONTEXT:-0}"
 
 QH_SERVICE_NAME="q-hunter"
 QH_CONTAINER_NAME="${QH_CONTAINER_NAME:-q_hunter_app}"
@@ -39,6 +40,15 @@ QH_OPTIONAL_ENV_KEYS=(
     PAPER_TRADING_EXECUTE_HOUR
     PAPER_TRADING_EXECUTE_MINUTE
     PAPER_TRADING_MAX_BACKFILL_DAYS
+    PAPER_TRADING_INTRADAY_ENABLED
+    PAPER_TRADING_INTRADAY_INTERVAL_SECONDS
+    PAPER_TRADING_INTRADAY_ENTRY_START
+    PAPER_TRADING_INTRADAY_ENTRY_END
+    PAPER_TRADING_INTRADAY_EXIT_START
+    PAPER_TRADING_INTRADAY_EXIT_END
+    PAPER_TRADING_INTRADAY_QUOTE_CACHE_SECONDS
+    PYTDX_ENABLED
+    PYTDX_HOSTS
     CACHE_SCHEDULER_ENABLED
     CACHE_SCHEDULER_HOUR
     CACHE_SCHEDULER_MINUTE
@@ -134,6 +144,7 @@ usage() {
 
 可覆盖环境变量:
   REMOTE_HOST REMOTE_BASE_DIR NETWORK_NAME
+  SYNC_REMOTE_CONTEXT(=1 时恢复旧行为：重新打包上传远端 current)
   QH_PORT QM_PORT
   DATABASE_HOST DATABASE_PORT DATABASE_NAME DATABASE_USER DATABASE_PASSWORD
   REDIS_HOST REDIS_PORT REDIS_DB
@@ -200,12 +211,16 @@ prepare_qmtrade_context() {
 }
 
 deploy_qhunter() {
-    local temp_dir
-    temp_dir="$(mktemp -d)"
+    local temp_dir=""
 
-    log "打包 ${QH_SERVICE_NAME} 上传内容"
-    prepare_qhunter_context "$temp_dir"
-    sync_context "$temp_dir" "$QH_REMOTE_DIR/current"
+    if [[ "$SYNC_REMOTE_CONTEXT" == "1" ]]; then
+        temp_dir="$(mktemp -d)"
+        log "打包 ${QH_SERVICE_NAME} 上传内容"
+        prepare_qhunter_context "$temp_dir"
+        sync_context "$temp_dir" "$QH_REMOTE_DIR/current"
+    else
+        log "跳过上传，使用远端现有 ${QH_REMOTE_DIR}/current 重建 ${QH_SERVICE_NAME}"
+    fi
 
     log "部署 ${QH_SERVICE_NAME} 到 ${REMOTE_HOST}"
     ssh "$REMOTE_HOST" \
@@ -217,6 +232,7 @@ deploy_qhunter() {
         bash -s" <<'EOF' || return 1
 set -euo pipefail
 
+[ -d "$QH_REMOTE_DIR/current" ] || { echo "远端目录不存在: $QH_REMOTE_DIR/current" >&2; exit 1; }
 docker build --network host -t "$QH_IMAGE_NAME" "$QH_REMOTE_DIR/current"
 docker rm -f "$QH_CONTAINER_NAME" >/dev/null 2>&1 || true
 docker run -d \
@@ -230,16 +246,22 @@ docker run -d \
 docker ps --filter "name=^/${QH_CONTAINER_NAME}$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 EOF
 
-    rm -rf "$temp_dir"
+    if [[ -n "$temp_dir" ]]; then
+        rm -rf "$temp_dir"
+    fi
 }
 
 deploy_qmtrade() {
-    local temp_dir
-    temp_dir="$(mktemp -d)"
+    local temp_dir=""
 
-    log "打包 ${QM_SERVICE_NAME} 上传内容"
-    prepare_qmtrade_context "$temp_dir"
-    sync_context "$temp_dir" "$QM_REMOTE_DIR/current"
+    if [[ "$SYNC_REMOTE_CONTEXT" == "1" ]]; then
+        temp_dir="$(mktemp -d)"
+        log "打包 ${QM_SERVICE_NAME} 上传内容"
+        prepare_qmtrade_context "$temp_dir"
+        sync_context "$temp_dir" "$QM_REMOTE_DIR/current"
+    else
+        log "跳过上传，使用远端现有 ${QM_REMOTE_DIR}/current 重建 ${QM_SERVICE_NAME}"
+    fi
 
     log "部署 ${QM_SERVICE_NAME} 到 ${REMOTE_HOST}"
     ssh "$REMOTE_HOST" \
@@ -250,6 +272,7 @@ deploy_qmtrade() {
         bash -s" <<'EOF' || return 1
 set -euo pipefail
 
+[ -d "$QM_REMOTE_DIR/current" ] || { echo "远端目录不存在: $QM_REMOTE_DIR/current" >&2; exit 1; }
 docker build --network host -t "$QM_IMAGE_NAME" "$QM_REMOTE_DIR/current"
 docker rm -f "$QM_CONTAINER_NAME" >/dev/null 2>&1 || true
 docker run -d \
@@ -261,7 +284,9 @@ docker run -d \
 docker ps --filter "name=^/${QM_CONTAINER_NAME}$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 EOF
 
-    rm -rf "$temp_dir"
+    if [[ -n "$temp_dir" ]]; then
+        rm -rf "$temp_dir"
+    fi
 }
 
 main() {

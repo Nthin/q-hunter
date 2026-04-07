@@ -53,6 +53,16 @@ def init_db() -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
+                "ALTER TABLE strategy_groups ADD COLUMN IF NOT EXISTS weight_mode VARCHAR(32) NOT NULL DEFAULT 'triggered_relative'"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE strategy_group_members ADD COLUMN IF NOT EXISTS params_override JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+        )
+        conn.execute(
+            text(
                 "SELECT create_hypertable('backtest_daily_snapshots', 'time', if_not_exists => TRUE)"
             )
         )

@@ -1,4 +1,5 @@
 """盘中模拟交易执行逻辑。"""
+
 from __future__ import annotations
 
 from datetime import datetime, time as time_type, timedelta
@@ -15,7 +16,7 @@ from app.domain.strategies.base import StrategyCategory, StrategyContext, Strate
 from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
 
 if TYPE_CHECKING:
-    from app.db.models import PaperTradingSession, StrategyGroup, StrategyGroupMember
+    from app.db.models import PaperTradingSession, StrategyGroupMember
     from app.services.paper_trading_service import PaperTradingService
 
 _CST = ZoneInfo("Asia/Shanghai")
@@ -71,7 +72,7 @@ def execute_intraday(
         )
         .all()
     )
-    strategies, weights = _load_intraday_strategies(service, members)
+    strategies, weights, params_overrides = _load_intraday_strategies(service, members)
     if not strategies:
         return {
             "trade_date": trade_date,
@@ -84,12 +85,16 @@ def execute_intraday(
         }
 
     entry_start, entry_end = _resolve_window(
-        group.execution_constraints.get("entry_time_window") if isinstance(group.execution_constraints, dict) else None,
+        group.execution_constraints.get("entry_time_window")
+        if isinstance(group.execution_constraints, dict)
+        else None,
         settings.paper_trading_intraday_entry_start,
         settings.paper_trading_intraday_entry_end,
     )
     exit_start, exit_end = _resolve_window(
-        group.execution_constraints.get("exit_time_window") if isinstance(group.execution_constraints, dict) else None,
+        group.execution_constraints.get("exit_time_window")
+        if isinstance(group.execution_constraints, dict)
+        else None,
         settings.paper_trading_intraday_exit_start,
         settings.paper_trading_intraday_exit_end,
     )
@@ -100,21 +105,31 @@ def execute_intraday(
 
     gateway = service._get_realtime_market_provider()
     local_positions = service._load_local_positions(session_id)
-    candidates = list(dict.fromkeys([*local_positions.keys(), *service._get_coarse_candidates()]))
+    candidates = list(
+        dict.fromkeys([*local_positions.keys(), *service._get_coarse_candidates()])
+    )
+
+    gateway.prefetch_snapshots(candidates)
     td = now_cst.date()
     lookback_start = (td - timedelta(days=60)).isoformat()
     decision_time = now_cst.replace(second=0, microsecond=0)
     need_minute = bool(set(strategies.keys()) & service._intraday_minute_strategies())
 
     open_signals: list[tuple[str, float, str, Any]] = []
+    add_signals: list[tuple[str, float, str, Any]] = []
+    reduce_signals: list[tuple[str, Any]] = []
     exit_signals: list[tuple[str, Any]] = []
     evaluated_count = 0
 
     for symbol in candidates:
-        snapshot = gateway.get_snapshot(symbol, include_bridge=symbol in local_positions)
+        snapshot = gateway.get_snapshot(
+            symbol, include_bridge=symbol in local_positions
+        )
         if snapshot is None or snapshot.last_price is None:
             continue
-        daily_bars = _build_intraday_daily_bars(service, symbol, lookback_start, trade_date, snapshot)
+        daily_bars = _build_intraday_daily_bars(
+            service, symbol, lookback_start, trade_date, snapshot
+        )
         if daily_bars is None or daily_bars.empty:
             continue
 
@@ -152,10 +167,14 @@ def execute_intraday(
             meta = service.registry.get_meta(code)
             if meta is None:
                 continue
+            effective_params = {
+                **meta.default_params,
+                **params_overrides.get(code, {}),
+            }
             ctx = StrategyContext(
                 factor_ctx=factor_ctx,
                 factor_cache=factor_cache,
-                params=meta.default_params,
+                params=effective_params,
             )
             try:
                 result = strategy_instance.evaluate(ctx, symbol)
@@ -174,6 +193,11 @@ def execute_intraday(
             weights={code: weights.get(code, 1.0) for code in weights},
             threshold=group.signal_threshold,
             avoid_policy=group.avoid_policy,
+            weight_mode=group.weight_mode,
+            action_policy=group.action_policy or {},
+            has_position=(
+                symbol in local_positions and local_positions[symbol].quantity > 0
+            ),
         )
         _upsert_intraday_decision_snapshot(
             service=service,
@@ -185,14 +209,20 @@ def execute_intraday(
         )
         evaluated_count += 1
 
+        trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
         if in_entry_window and aggregated.verdict == ActionVerdict.OPEN:
-            trigger_code = aggregated.hunt_signals[0].strategy_code if aggregated.hunt_signals else ""
-            open_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot))
+            open_signals.append(
+                (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
+            )
+        if in_entry_window and aggregated.verdict == ActionVerdict.ADD:
+            add_signals.append(
+                (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
+            )
         if (
             in_exit_window
             and symbol in local_positions
             and (
-                aggregated.verdict in (ActionVerdict.EXIT, ActionVerdict.REDUCE)
+                aggregated.verdict == ActionVerdict.EXIT
                 or (
                     aggregated.verdict == ActionVerdict.BLOCK_NEW_ENTRY
                     and aggregated.avoid_hits
@@ -200,29 +230,80 @@ def execute_intraday(
             )
         ):
             exit_signals.append((symbol, snapshot))
+        if (
+            in_exit_window
+            and symbol in local_positions
+            and aggregated.verdict == ActionVerdict.REDUCE
+        ):
+            reduce_signals.append((symbol, snapshot))
 
     service.db.commit()
 
     exit_count = 0
-    if in_exit_window:
+    if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
         for symbol, snapshot in exit_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
                 continue
-            priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-            sellable_qty = _estimate_sellable_quantity(service, session.id, symbol, pos.quantity, trade_date)
+            priced_snapshot = (
+                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+            )
+            sellable_qty = _estimate_sellable_quantity(
+                service, session.id, symbol, pos.quantity, trade_date
+            )
             if sellable_qty <= 0:
                 continue
             price = priced_snapshot.best_bid_price or priced_snapshot.last_price
             if price is None or price <= 0:
                 continue
-            prev_close = priced_snapshot.prev_close or service._get_prev_close(symbol, trade_date)
+            prev_close = priced_snapshot.prev_close or service._get_prev_close(
+                symbol, trade_date
+            )
             trade = service._place_sell_order(
                 session=session,
                 symbol=symbol,
                 quantity=sellable_qty,
                 trade_date=trade_date,
                 trigger_code="intraday_exit_signal",
+                prev_close=prev_close,
+                price=price,
+            )
+            if trade is not None and service._counts_as_effective_order(trade):
+                exit_count += 1
+                service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+        reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
+        for symbol, snapshot in reduce_signals:
+            pos = local_positions.get(symbol)
+            if pos is None or pos.quantity <= 0:
+                continue
+            reduce_qty = (
+                int(pos.quantity * reduce_fraction / service._lot_size())
+                * service._lot_size()
+            )
+            if reduce_qty <= 0:
+                continue
+            priced_snapshot = (
+                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+            )
+            sellable_qty = _estimate_sellable_quantity(
+                service, session.id, symbol, pos.quantity, trade_date
+            )
+            sellable_qty = min(sellable_qty, reduce_qty)
+            if sellable_qty <= 0:
+                continue
+            price = priced_snapshot.best_bid_price or priced_snapshot.last_price
+            if price is None or price <= 0:
+                continue
+            prev_close = priced_snapshot.prev_close or service._get_prev_close(
+                symbol, trade_date
+            )
+            trade = service._place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=sellable_qty,
+                trade_date=trade_date,
+                trigger_code="intraday_reduce_signal",
                 prev_close=prev_close,
                 price=price,
             )
@@ -237,18 +318,21 @@ def execute_intraday(
         available_cash = float(bridge_snap.get("available_cash", available_cash))
     active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
 
-    if in_entry_window:
+    if in_entry_window and _is_now_in_market_session(datetime.now(_CST)):
+        add_signals.sort(key=lambda item: item[1], reverse=True)
         open_signals.sort(key=lambda item: item[1], reverse=True)
-        for symbol, _score, trigger_code, snapshot in open_signals:
-            if symbol in local_positions and local_positions[symbol].quantity > 0:
+        for symbol, _score, trigger_code, snapshot in add_signals:
+            if symbol not in local_positions or local_positions[symbol].quantity <= 0:
                 continue
-            if active_positions >= group.max_positions:
-                break
-            priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+            priced_snapshot = (
+                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+            )
             price = priced_snapshot.best_ask_price or priced_snapshot.last_price
             if price is None or price <= 0:
                 continue
-            prev_close = priced_snapshot.prev_close or service._get_prev_close(symbol, trade_date)
+            prev_close = priced_snapshot.prev_close or service._get_prev_close(
+                symbol, trade_date
+            )
             max_invest = group.max_position_pct * (
                 available_cash
                 + sum(
@@ -257,8 +341,60 @@ def execute_intraday(
                     if p.quantity > 0
                 )
             )
-            max_by_pct = int(max_invest / price / service._lot_size()) * service._lot_size()
-            max_by_cash = int(available_cash / price / service._lot_size()) * service._lot_size()
+            current_position_value = local_positions[symbol].quantity * price
+            remaining_invest = max(0.0, max_invest - current_position_value)
+            max_by_pct = (
+                int(remaining_invest / price / service._lot_size())
+                * service._lot_size()
+            )
+            max_by_cash = (
+                int(available_cash / price / service._lot_size()) * service._lot_size()
+            )
+            qty = min(max_by_pct, max_by_cash)
+            if qty <= 0:
+                continue
+            trade = service._place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=qty,
+                price=price,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+            )
+            if trade is not None and service._counts_as_effective_order(trade):
+                open_count += 1
+                available_cash -= qty * price
+                service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+        for symbol, _score, trigger_code, snapshot in open_signals:
+            if symbol in local_positions and local_positions[symbol].quantity > 0:
+                continue
+            if active_positions >= group.max_positions:
+                break
+            priced_snapshot = (
+                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+            )
+            price = priced_snapshot.best_ask_price or priced_snapshot.last_price
+            if price is None or price <= 0:
+                continue
+            prev_close = priced_snapshot.prev_close or service._get_prev_close(
+                symbol, trade_date
+            )
+            max_invest = group.max_position_pct * (
+                available_cash
+                + sum(
+                    (p.market_value or p.quantity * (p.avg_cost or 0))
+                    for p in local_positions.values()
+                    if p.quantity > 0
+                )
+            )
+            max_by_pct = (
+                int(max_invest / price / service._lot_size()) * service._lot_size()
+            )
+            max_by_cash = (
+                int(available_cash / price / service._lot_size()) * service._lot_size()
+            )
             qty = min(max_by_pct, max_by_cash)
             if qty <= 0:
                 continue
@@ -283,30 +419,34 @@ def execute_intraday(
     session.input_manifest = input_manifest
     service.db.commit()
 
-    return {
-        "trade_date": trade_date,
-        "tick_time": now_cst.isoformat(),
-        "evaluated_count": evaluated_count,
-        "trades_count": exit_count + open_count,
-        "open_count": open_count,
-        "exit_count": exit_count,
-        "entry_window_open": in_entry_window,
-        "exit_window_open": in_exit_window,
-        "intraday_strategy_codes": sorted(strategies.keys()),
-        "positions_synced": len(synced_positions),
-    }
+    try:
+        return {
+            "trade_date": trade_date,
+            "tick_time": now_cst.isoformat(),
+            "evaluated_count": evaluated_count,
+            "trades_count": exit_count + open_count,
+            "open_count": open_count,
+            "exit_count": exit_count,
+            "entry_window_open": in_entry_window,
+            "exit_window_open": in_exit_window,
+            "intraday_strategy_codes": sorted(strategies.keys()),
+            "positions_synced": len(synced_positions),
+        }
+    finally:
+        gateway.clear_prefetch_cache()
 
 
 def _load_intraday_strategies(
     service: "PaperTradingService",
     members: list["StrategyGroupMember"],
-) -> tuple[dict[str, Any], dict[str, float]]:
+) -> tuple[dict[str, Any], dict[str, float], dict[str, dict[str, Any]]]:
     allowed_codes = set(_BASE_INTRADAY_STRATEGIES)
     if service._get_realtime_market_provider().pytdx_enabled:
         allowed_codes |= _EXTENDED_INTRADAY_STRATEGIES
 
     strategies: dict[str, Any] = {}
     weights: dict[str, float] = {}
+    params_overrides: dict[str, dict[str, Any]] = {}
     for member in members:
         if member.strategy_code not in allowed_codes:
             continue
@@ -316,7 +456,8 @@ def _load_intraday_strategies(
             continue
         strategies[member.strategy_code] = instance
         weights[member.strategy_code] = member.weight
-    return strategies, weights
+        params_overrides[member.strategy_code] = member.params_override or {}
+    return strategies, weights, params_overrides
 
 
 def _build_intraday_daily_bars(
@@ -352,7 +493,10 @@ def _build_intraday_daily_bars(
             df.at[df.index[-1], key] = value
     elif quote_row["close"] is not None:
         if snapshot.prev_close is not None:
-            quote_row.setdefault("pct_change", (quote_row["close"] - snapshot.prev_close) / snapshot.prev_close)
+            quote_row.setdefault(
+                "pct_change",
+                (quote_row["close"] - snapshot.prev_close) / snapshot.prev_close,
+            )
         df = pd.concat([df, pd.DataFrame([quote_row])], ignore_index=True)
     return df
 
@@ -432,7 +576,9 @@ def _upsert_intraday_decision_snapshot(
     snap.extra = aggregated.detail
 
 
-def _resolve_window(raw: str | None, fallback_start: str, fallback_end: str) -> tuple[time_type, time_type]:
+def _resolve_window(
+    raw: str | None, fallback_start: str, fallback_end: str
+) -> tuple[time_type, time_type]:
     text = raw or f"{fallback_start}-{fallback_end}"
     parts = [p.strip() for p in text.split("-", 1)]
     if len(parts) != 2:
@@ -448,7 +594,9 @@ def _parse_hhmm(text: str) -> time_type:
     return time_type(hour=int(hour_str), minute=int(minute_str))
 
 
-def _is_now_in_custom_window(now_cst: datetime, start: time_type, end: time_type) -> bool:
+def _is_now_in_custom_window(
+    now_cst: datetime, start: time_type, end: time_type
+) -> bool:
     current = now_cst.timetz().replace(tzinfo=None)
     return start <= current <= end
 
@@ -460,13 +608,17 @@ def _is_now_in_market_session(now_cst: datetime) -> bool:
     return in_morning or in_afternoon
 
 
-def _apply_loss_budget(service: "PaperTradingService", session: "PaperTradingSession", session_id: int) -> None:
+def _apply_loss_budget(
+    service: "PaperTradingService", session: "PaperTradingSession", session_id: int
+) -> None:
     if session.max_loss_budget <= 0 or session.baseline_equity <= 0:
         return
     bridge_equity_snap = service.bridge.get_account_snapshot()
     if bridge_equity_snap is None:
         return
-    current_equity = float(bridge_equity_snap.get("total_equity", session.baseline_equity))
+    current_equity = float(
+        bridge_equity_snap.get("total_equity", session.baseline_equity)
+    )
     loss = session.baseline_equity - current_equity
     if loss < session.max_loss_budget:
         return
@@ -479,7 +631,9 @@ def _apply_loss_budget(service: "PaperTradingService", session: "PaperTradingSes
     session.input_manifest = manifest
     service.db.commit()
     service.db.refresh(session)
-    raise ValueError(f"会话 {session_id} 盘中自动暂停：{manifest['auto_paused_reason']}")
+    raise ValueError(
+        f"会话 {session_id} 盘中自动暂停：{manifest['auto_paused_reason']}"
+    )
 
 
 def _estimate_sellable_quantity(

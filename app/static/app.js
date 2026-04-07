@@ -16,7 +16,14 @@ const state = {
 	// Wizard state
 	wizardStep: 1,
 	wizardDraft: null,
-	wizardData: { name: "", description: "", selectedStrategies: [] },
+	wizardData: {
+		name: "",
+		description: "",
+		selectedStrategies: [],
+		memberWeights: {},
+		memberParams: {},
+		groupParams: {},
+	},
 	// Detail panels
 	activeBacktestId: null,
 	activeSessionId: null,
@@ -1187,7 +1194,14 @@ function closeSnapshotDrawer() {
 // ═══════════════════════════════════════════════════════════
 function openWizard() {
 	state.wizardStep = 1;
-	state.wizardData = { name: "", description: "", selectedStrategies: [] };
+	state.wizardData = {
+		name: "",
+		description: "",
+		selectedStrategies: [],
+		memberWeights: {},
+		memberParams: {},
+		groupParams: {},
+	};
 	renderWizardStep();
 	document.getElementById("wizard-dialog").style.display = "";
 	document.getElementById("wizard-backdrop").style.display = "";
@@ -1318,14 +1332,87 @@ function renderWizardStep() {
 function renderWizardParams() {
 	const container = document.getElementById("wiz-params-list");
 	const gp = state.wizardData.groupParams || {};
+	const memberParams = state.wizardData.memberParams || {};
+	const selectedStrategies = state.wizardData.selectedStrategies || [];
+	const memberParamHtml = selectedStrategies
+		.map((code) => {
+			const strategy = state.strategies.find((s) => s.code === code);
+			const defaults = strategy?.default_params || {};
+			const current = memberParams[code] || {};
+			const keys = Object.keys(defaults);
+			if (keys.length === 0) {
+				return `
+					<div class="wizard-selected-item" style="display:block">
+						<div style="margin-bottom:8px"><strong>${strategy?.name || code}</strong><br><small style="color:var(--text-muted);font-family:var(--font-mono)">${code}</small></div>
+						<div style="font-size:12px;color:var(--text-muted)">该策略无可覆盖默认参数</div>
+					</div>
+				`;
+			}
+			const fields = keys
+				.map((key) => {
+					const meta = PARAM_META[key] || {};
+					const defaultValue = defaults[key];
+					const currentValue = current[key] ?? defaultValue;
+					if (typeof defaultValue === "boolean") {
+						return `
+							<label class="wizard-param-row" style="margin-bottom:8px">
+								<span>${meta.label || key} <small style="color:var(--text-muted)">${meta.desc || key}</small></span>
+								<input type="checkbox" class="member-param-input" data-code="${code}" data-param="${key}" data-type="boolean" ${currentValue ? "checked" : ""}>
+							</label>
+						`;
+					}
+					const inputType =
+						typeof defaultValue === "number" ? "number" : "text";
+					const step = typeof defaultValue === "number" ? "any" : undefined;
+					return `
+						<div class="wizard-param-row" style="margin-bottom:8px">
+							<label>${meta.label || key} <small style="color:var(--text-muted)">${meta.desc || key}</small></label>
+							<input type="${inputType}" class="member-param-input" data-code="${code}" data-param="${key}" data-type="${typeof defaultValue}" value="${currentValue}" ${step ? `step="${step}"` : ""}>
+						</div>
+					`;
+				})
+				.join("");
+			return `
+				<div class="wizard-selected-item" style="display:block">
+					<div style="margin-bottom:8px"><strong>${strategy?.name || code}</strong><br><small style="color:var(--text-muted);font-family:var(--font-mono)">${code}</small></div>
+					${fields}
+				</div>
+			`;
+		})
+		.join("");
 	container.innerHTML = `
+		  <div class="wizard-selected-item" style="display:block;margin-bottom:16px">
+			<div style="margin-bottom:8px"><strong>组合级参数</strong></div>
       <div class="wizard-param-row">
-        <label>信号阈值 <small style="color:var(--text-muted)">触发策略平均得分 ≥ 此值时开仓</small></label>
-        <input type="number" id="wiz-gp-threshold" value="${gp.signal_threshold ?? 0.5}" min="0.1" max="1.0" step="0.05">
+	        <label>开仓阈值 <small style="color:var(--text-muted)">无持仓时综合得分 ≥ 此值时开仓</small></label>
+	        <input type="number" id="wiz-gp-threshold" value="${gp.signal_threshold ?? 0.5}" min="0.1" max="1.0" step="0.05">
       </div>
+	      <div class="wizard-param-row">
+	        <label>加权模式</label>
+	        <select id="wiz-gp-weight-mode">
+	          <option value="triggered_relative" ${(gp.weight_mode || "triggered_relative") === "triggered_relative" ? "selected" : ""}>仅触发策略相对加权</option>
+	          <option value="absolute_contribution" ${gp.weight_mode === "absolute_contribution" ? "selected" : ""}>全策略绝对贡献</option>
+	        </select>
+	      </div>
+	      <div class="wizard-param-row">
+	        <label>加仓阈值 <small style="color:var(--text-muted)">已有持仓时综合得分 ≥ 此值时加仓</small></label>
+	        <input type="number" id="wiz-gp-add-threshold" value="${gp.add_threshold ?? 0.72}" min="0.1" max="1.0" step="0.05">
+	      </div>
+	      <div class="wizard-param-row">
+	        <label>减仓阈值 <small style="color:var(--text-muted)">已有持仓时综合得分 ≤ 此值时减仓</small></label>
+	        <input type="number" id="wiz-gp-reduce-threshold" value="${gp.reduce_threshold ?? 0.35}" min="0.0" max="1.0" step="0.05">
+	      </div>
+	      <div class="wizard-param-row">
+	        <label>退出阈值 <small style="color:var(--text-muted)">已有持仓时综合得分 ≤ 此值时退出</small></label>
+	        <input type="number" id="wiz-gp-exit-threshold" value="${gp.exit_threshold ?? 0.2}" min="0.0" max="1.0" step="0.05">
+	      </div>
+	      <div class="wizard-param-row">
+	        <label>减仓比例 <small style="color:var(--text-muted)">REDUCE 时卖出持仓比例</small></label>
+	        <input type="number" id="wiz-gp-reduce-fraction" value="${gp.reduce_fraction ?? 0.5}" min="0.1" max="0.9" step="0.1">
+	      </div>
       <div class="wizard-param-row">
-        <label>最大持仓数</label>
-        <input type="number" id="wiz-gp-max-pos" value="${gp.max_positions ?? 10}" min="1" max="100" step="1">
+	        <label>最大持仓数</label>
+	        <input type="number" id="wiz-gp-max-pos" value="${gp.max_positions ?? 10}" min="1" max="100" step="1">
       </div>
       <div class="wizard-param-row">
         <label>单股最大仓位 <small style="color:var(--text-muted)">占总资金比例，如 0.2 = 20%</small></label>
@@ -1337,11 +1424,16 @@ function renderWizardParams() {
       </div>
       <div class="wizard-param-row">
         <label>规避策略</label>
-        <select id="wiz-gp-avoid-policy">
-          <option value="block_only" ${(gp.avoid_policy || "block_only") === "block_only" ? "selected" : ""}>仅阻止新开仓</option>
-          <option value="force_exit" ${gp.avoid_policy === "force_exit" ? "selected" : ""}>强制平仓</option>
-        </select>
+	        <select id="wiz-gp-avoid-policy">
+	          <option value="block_only" ${(gp.avoid_policy || "block_only") === "block_only" ? "selected" : ""}>仅阻止新开仓</option>
+	          <option value="force_exit" ${gp.avoid_policy === "force_exit" ? "selected" : ""}>强制平仓</option>
+	        </select>
       </div>
+		  </div>
+		  <div class="wizard-selected-item" style="display:block">
+			<div style="margin-bottom:8px"><strong>成员参数覆盖</strong><br><small style="color:var(--text-muted)">不填写时使用策略默认参数</small></div>
+			${memberParamHtml || '<div class="empty-state" style="padding:12px">请先在上一步选择策略</div>'}
+		  </div>
     `;
 }
 
@@ -1356,12 +1448,38 @@ function renderWizardConfirm() {
     <div class="wizard-confirm-item"><span>描述</span><strong>${d.description || "-"}</strong></div>
     <div class="wizard-confirm-item"><span>策略数量</span><strong>${d.selectedStrategies.length}</strong></div>
     <div class="wizard-confirm-item"><span>策略列表</span><strong>${d.selectedStrategies.join(", ") || "-"}</strong></div>
-    <div class="wizard-confirm-item"><span>信号阈值</span><strong>${gp.signal_threshold ?? 0.5}</strong></div>
+	    <div class="wizard-confirm-item"><span>开仓阈值</span><strong>${gp.signal_threshold ?? 0.5}</strong></div>
+	    <div class="wizard-confirm-item"><span>加权模式</span><strong>${gp.weight_mode || "triggered_relative"}</strong></div>
+	    <div class="wizard-confirm-item"><span>加仓 / 减仓 / 退出</span><strong>${gp.add_threshold ?? 0.72} / ${gp.reduce_threshold ?? 0.35} / ${gp.exit_threshold ?? 0.2}</strong></div>
     <div class="wizard-confirm-item"><span>最大持仓数</span><strong>${gp.max_positions ?? 10}</strong></div>
     <div class="wizard-confirm-item"><span>单股最大仓位</span><strong>${((gp.max_position_pct ?? 0.2) * 100).toFixed(0)}%</strong></div>
     <div class="wizard-confirm-item"><span>冷却天数</span><strong>${gp.cooldown_days ?? 0} 天</strong></div>
     <div class="wizard-confirm-item"><span>规避策略</span><strong>${avoidLabel}</strong></div>
-  `;
+	`;
+}
+
+function parseMemberParamInput(el) {
+	const code = el.dataset.code;
+	const key = el.dataset.param;
+	const type = el.dataset.type;
+	if (type === "boolean") {
+		return { ok: true, code, key, value: el.checked };
+	}
+	const raw = (el.value || "").trim();
+	if (!raw) {
+		return { ok: false, message: `策略 ${code} 的参数 ${key} 不能为空` };
+	}
+	if (type === "number") {
+		const parsed = Number(raw);
+		if (!Number.isFinite(parsed)) {
+			return {
+				ok: false,
+				message: `策略 ${code} 的参数 ${key} 必须为有效数字`,
+			};
+		}
+		return { ok: true, code, key, value: parsed };
+	}
+	return { ok: true, code, key, value: raw };
 }
 
 function wizardNext() {
@@ -1384,10 +1502,40 @@ function wizardNext() {
 		state.wizardData.memberWeights = weights;
 	}
 	if (state.wizardStep === 3) {
+		const memberParams = {};
+		document.querySelectorAll(".member-param-input").forEach((el) => {
+			const parsed = parseMemberParamInput(el);
+			if (!parsed.ok) {
+				memberParams.__error = parsed.message;
+				return;
+			}
+			if (!memberParams[parsed.code]) memberParams[parsed.code] = {};
+			memberParams[parsed.code][parsed.key] = parsed.value;
+		});
+		if (memberParams.__error) {
+			alert(memberParams.__error);
+			return;
+		}
+		state.wizardData.memberParams = memberParams;
 		// 保存 step 3 中的组合参数
 		state.wizardData.groupParams = {
 			signal_threshold: parseFloat(
 				document.getElementById("wiz-gp-threshold").value || 0.5,
+			),
+			weight_mode:
+				document.getElementById("wiz-gp-weight-mode").value ||
+				"triggered_relative",
+			add_threshold: parseFloat(
+				document.getElementById("wiz-gp-add-threshold").value || 0.72,
+			),
+			reduce_threshold: parseFloat(
+				document.getElementById("wiz-gp-reduce-threshold").value || 0.35,
+			),
+			exit_threshold: parseFloat(
+				document.getElementById("wiz-gp-exit-threshold").value || 0.2,
+			),
+			reduce_fraction: parseFloat(
+				document.getElementById("wiz-gp-reduce-fraction").value || 0.5,
 			),
 			max_positions: parseInt(
 				document.getElementById("wiz-gp-max-pos").value || 10,
@@ -1428,9 +1576,11 @@ async function wizardSubmit() {
 		return;
 	}
 	const savedWeights = d.memberWeights || {};
+	const savedMemberParams = d.memberParams || {};
 	const members = d.selectedStrategies.map((code) => ({
 		strategy_code: code,
 		weight: savedWeights[code] ?? 1.0,
+		params_override: savedMemberParams[code] || {},
 		role: state.strategies.find((s) => s.code === code)?.category || "hunt",
 	}));
 	const gp = d.groupParams || {};
@@ -1440,10 +1590,18 @@ async function wizardSubmit() {
 			name: d.name,
 			description: d.description,
 			signal_threshold: gp.signal_threshold ?? 0.5,
+			weight_mode: gp.weight_mode || "triggered_relative",
 			max_positions: gp.max_positions ?? 10,
 			max_position_pct: gp.max_position_pct ?? 0.2,
 			cooldown_days: gp.cooldown_days ?? 0,
 			avoid_policy: gp.avoid_policy || "block_only",
+			action_policy: {
+				open_threshold: gp.signal_threshold ?? 0.5,
+				add_threshold: gp.add_threshold ?? 0.72,
+				reduce_threshold: gp.reduce_threshold ?? 0.35,
+				exit_threshold: gp.exit_threshold ?? 0.2,
+				reduce_fraction: gp.reduce_fraction ?? 0.5,
+			},
 			members: members,
 		});
 		closeWizard();
@@ -1997,8 +2155,12 @@ async function showGroupDetail(groupId) {
 
 		const avoidLabel =
 			detail.avoid_policy === "force_exit" ? "强制平仓" : "仅阻止新开仓";
+		const actionPolicy = detail.action_policy || {};
+		const actionThresholdLabel = `${actionPolicy.add_threshold != null ? fmtNumber(actionPolicy.add_threshold, 2) : "-"} / ${actionPolicy.reduce_threshold != null ? fmtNumber(actionPolicy.reduce_threshold, 2) : "-"} / ${actionPolicy.exit_threshold != null ? fmtNumber(actionPolicy.exit_threshold, 2) : "-"}`;
 		document.getElementById("group-detail-params").innerHTML = `
 			<div class="metric-box"><span>信号阈值</span><strong>${fmtNumber(detail.signal_threshold, 2)}</strong></div>
+			<div class="metric-box"><span>加权模式</span><strong>${fmt(detail.weight_mode, "triggered_relative")}</strong></div>
+			<div class="metric-box"><span>加仓 / 减仓 / 退出</span><strong>${actionThresholdLabel}</strong></div>
 			<div class="metric-box"><span>最大持仓数</span><strong>${detail.max_positions}</strong></div>
 			<div class="metric-box"><span>单股最大仓位</span><strong>${fmtPct(detail.max_position_pct, 0)}</strong></div>
 			<div class="metric-box"><span>冷却天数</span><strong>${detail.cooldown_days} 天</strong></div>
@@ -2017,9 +2179,15 @@ async function showGroupDetail(groupId) {
 					const meta = state.strategies.find((s) => s.code === m.strategy_code);
 					const name = meta ? meta.name : m.strategy_code;
 					const category = meta ? meta.category : m.role || "-";
+					const paramOverrides = Object.entries(m.params_override || {})
+						.map(
+							([k, v]) =>
+								`${k}=${typeof v === "boolean" ? (v ? "true" : "false") : v}`,
+						)
+						.join("，");
 					return `
 					<tr>
-						<td><strong>${name}</strong><br><span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">${m.strategy_code}</span></td>
+						<td><strong>${name}</strong><br><span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono)">${m.strategy_code}</span>${paramOverrides ? `<br><small style="color:var(--text-muted)">override: ${paramOverrides}</small>` : ""}</td>
 						<td><span class="badge badge--${category}">${category === "hunt" ? "Hunt" : category === "avoid" ? "Avoid" : category}</span></td>
 						<td class="mono">${fmtNumber(m.weight, 1)}</td>
 						<td>${m.enabled ? '<span class="badge badge--enabled">启用</span>' : '<span class="badge badge--disabled">停用</span>'}</td>

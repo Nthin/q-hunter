@@ -59,6 +59,9 @@ def aggregate_signals(
         weights: dict[str, float] | None = None,
         threshold: float = 1.0,
         avoid_policy: str = "block_only",
+        weight_mode: str = "triggered_relative",
+        action_policy: dict[str, Any] | None = None,
+        has_position: bool = False,
 ) -> AggregatedSignal:
     """
     将多个策略结果聚合为最终动作裁决。
@@ -75,11 +78,15 @@ def aggregate_signals(
     - 对每个 triggered 的 hunt 结果：
       - score_i = result.score * weight_i（weight 默认 1.0）
     - total_score = sum(score_i)
-    - 归一化：norm_score = total_score / sum(triggered hunt 权重)（仅触发的策略参与归一化）
+    - `triggered_relative`：norm_score = total_score / sum(triggered hunt 权重)
+    - `absolute_contribution`：norm_score = total_score / sum(可评估 hunt 权重)
 
     Step 3: 阈值判定
-    - norm_score >= threshold → OPEN
-    - norm_score > 0 but < threshold → HOLD（信号不够强）
+    - 无持仓：norm_score >= open_threshold → OPEN
+    - 有持仓：
+      - norm_score >= add_threshold → ADD
+      - norm_score <= exit_threshold → EXIT
+      - norm_score <= reduce_threshold → REDUCE
     - 无 hunt 触发 → HOLD
 
     Step 4: MISSING_DATA 处理
@@ -87,6 +94,19 @@ def aggregate_signals(
     - hunt 结果中有 MISSING_DATA → 不计入分数，但在 detail 中记录
     """
     _weights = weights or {}
+    _action_policy = action_policy or {}
+
+    open_threshold = float(_action_policy.get("open_threshold", threshold))
+    add_threshold_raw = _action_policy.get("add_threshold")
+    reduce_threshold_raw = _action_policy.get("reduce_threshold")
+    exit_threshold_raw = _action_policy.get("exit_threshold")
+    add_threshold = float(add_threshold_raw) if add_threshold_raw is not None else 1.01
+    reduce_threshold = (
+        float(reduce_threshold_raw) if reduce_threshold_raw is not None else -1.0
+    )
+    exit_threshold = (
+        float(exit_threshold_raw) if exit_threshold_raw is not None else -1.0
+    )
 
     # ------------------------------------------------------------------
     # Step 1: Avoid 阶段
@@ -126,6 +146,14 @@ def aggregate_signals(
             detail={
                 "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
                 "avoid_policy": avoid_policy,
+                "weight_mode": weight_mode,
+                "has_position": has_position,
+                "action_policy": {
+                    "open_threshold": open_threshold,
+                    "add_threshold": add_threshold_raw,
+                    "reduce_threshold": reduce_threshold_raw,
+                    "exit_threshold": exit_threshold_raw,
+                },
             },
         )
 
@@ -143,30 +171,58 @@ def aggregate_signals(
         if r.status == StrategyResultStatus.TRIGGERED and r.score is not None
     ]
 
-    # 仅用 triggered hunt 的权重总和做归一化，
-    # 避免大量 NOT_TRIGGERED 策略稀释分数导致永远无法达到阈值
-    total_weight = sum(_weights.get(r.strategy_code, 1.0) for r in triggered_hunts)
+    available_hunts = [
+        r
+        for r in hunt_results
+        if r.status in (StrategyResultStatus.TRIGGERED, StrategyResultStatus.NOT_TRIGGERED)
+    ]
+
+    if weight_mode == "absolute_contribution":
+        total_weight = sum(_weights.get(r.strategy_code, 1.0) for r in available_hunts)
+    else:
+        # 仅用 triggered hunt 的权重总和做归一化，
+        # 避免大量 NOT_TRIGGERED 策略稀释分数导致永远无法达到阈值
+        total_weight = sum(_weights.get(r.strategy_code, 1.0) for r in triggered_hunts)
 
     # ------------------------------------------------------------------
     # Step 3: 阈值判定
     # ------------------------------------------------------------------
     if not triggered_hunts or total_weight <= 0:
-        # 无有效 hunt 触发，或权重为零
-        reason = "无 hunt 策略触发"
+        # 无有效 hunt 触发，或权重为零。
+        # 对已有持仓，允许按弱信号阈值触发 REDUCE / EXIT；无持仓保持 HOLD。
+        norm_score = 0.0
+        if has_position and 0 <= exit_threshold and norm_score <= exit_threshold:
+            verdict = ActionVerdict.EXIT
+            reason = f"无有效 hunt 触发，且得分 {norm_score:.4f} <= 退出阈值 {exit_threshold}"
+        elif has_position and 0 <= reduce_threshold and norm_score <= reduce_threshold:
+            verdict = ActionVerdict.REDUCE
+            reason = f"无有效 hunt 触发，且得分 {norm_score:.4f} <= 减仓阈值 {reduce_threshold}"
+        else:
+            verdict = ActionVerdict.HOLD
+            reason = "无 hunt 策略触发"
+
         if missing_data_hunts:
             reason += f"；数据缺失策略: {', '.join(r.strategy_code for r in missing_data_hunts)}"
 
         return AggregatedSignal(
             symbol=symbol,
             trade_date=trade_date,
-            verdict=ActionVerdict.HOLD,
-            hunt_score=0.0,
+            verdict=verdict,
+            hunt_score=norm_score,
             hunt_signals=hunt_results,
             avoid_hits=[],
             reason_summary=reason,
             detail={
                 "hunt_missing_data": [r.strategy_code for r in missing_data_hunts],
                 "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
+                "weight_mode": weight_mode,
+                "has_position": has_position,
+                "action_policy": {
+                    "open_threshold": open_threshold,
+                    "add_threshold": add_threshold_raw,
+                    "reduce_threshold": reduce_threshold_raw,
+                    "exit_threshold": exit_threshold_raw,
+                },
             },
         )
 
@@ -177,19 +233,50 @@ def aggregate_signals(
     )
     norm_score = weighted_sum / total_weight
 
+    top_hunt = max(
+        triggered_hunts,
+        key=lambda r: (r.score or 0.0) * _weights.get(r.strategy_code, 1.0),
+    )
+
     # 阈值判定
-    if norm_score >= threshold:
-        verdict = ActionVerdict.OPEN
-        reason = (
-            f"hunt 加权得分 {norm_score:.4f} >= 阈值 {threshold}，"
-            f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
-        )
+    if has_position:
+        if norm_score >= add_threshold:
+            verdict = ActionVerdict.ADD
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} >= 加仓阈值 {add_threshold}，"
+                f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
+        elif 0 <= exit_threshold and norm_score <= exit_threshold:
+            verdict = ActionVerdict.EXIT
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} <= 退出阈值 {exit_threshold}，"
+                f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
+        elif 0 <= reduce_threshold and norm_score <= reduce_threshold:
+            verdict = ActionVerdict.REDUCE
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} <= 减仓阈值 {reduce_threshold}，"
+                f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
+        else:
+            verdict = ActionVerdict.HOLD
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} 未达到加仓阈值 {add_threshold}，"
+                f"且未触发减仓/退出，触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
     else:
-        verdict = ActionVerdict.HOLD
-        reason = (
-            f"hunt 加权得分 {norm_score:.4f} < 阈值 {threshold}，信号不足，"
-            f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
-        )
+        if norm_score >= open_threshold:
+            verdict = ActionVerdict.OPEN
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} >= 开仓阈值 {open_threshold}，"
+                f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
+        else:
+            verdict = ActionVerdict.HOLD
+            reason = (
+                f"hunt 加权得分 {norm_score:.4f} < 开仓阈值 {open_threshold}，信号不足，"
+                f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
+            )
 
     if missing_data_hunts:
         reason += f"；数据缺失策略（未计分）: {', '.join(r.strategy_code for r in missing_data_hunts)}"
@@ -208,6 +295,13 @@ def aggregate_signals(
             "total_weight": total_weight,
             "norm_score": norm_score,
             "threshold": threshold,
+            "open_threshold": open_threshold,
+            "add_threshold": add_threshold_raw,
+            "reduce_threshold": reduce_threshold_raw,
+            "exit_threshold": exit_threshold_raw,
+            "weight_mode": weight_mode,
+            "has_position": has_position,
+            "top_hunt_code": top_hunt.strategy_code,
             "hunt_missing_data": [r.strategy_code for r in missing_data_hunts],
             "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
             "avoid_policy": avoid_policy,

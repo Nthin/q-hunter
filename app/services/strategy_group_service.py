@@ -31,12 +31,153 @@ from app.schemas.strategy import (
 )
 
 
+_SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
+
+
 def _validate_strategy_enabled(code: str) -> None:
     """校验策略 code 在注册表中存在且状态为 enabled，否则抛出 ValueError。"""
     registry = get_registry()
     meta = registry.get_meta(code)
     if meta is None or meta.status != StrategyStatus.ENABLED:
         raise ValueError(f"策略 {code} 不存在或未启用，仅 enabled 策略可加入策略组")
+
+
+def _normalize_params_override(value: dict | None) -> dict:
+    """规范化成员级参数覆盖，避免 None 落库。"""
+    if not value:
+        return {}
+    return dict(value)
+
+
+def _validate_params_override(code: str, params_override: dict | None) -> dict:
+    """校验成员参数覆盖只能覆写策略已定义的 default_params。"""
+    normalized = _normalize_params_override(params_override)
+    if not normalized:
+        return {}
+
+    registry = get_registry()
+    meta = registry.get_meta(code)
+    if meta is None:
+        raise ValueError(f"策略 {code} 不存在")
+
+    allowed_keys = set(meta.default_params.keys())
+    invalid_keys = sorted(set(normalized.keys()) - allowed_keys)
+    if invalid_keys:
+        raise ValueError(
+            f"策略 {code} 不支持以下参数覆盖: {', '.join(invalid_keys)}"
+        )
+
+    coerced: dict[str, object] = {}
+    for key, value in normalized.items():
+        default_value = meta.default_params[key]
+        try:
+            if isinstance(default_value, bool):
+                if isinstance(value, bool):
+                    coerced[key] = value
+                elif isinstance(value, str) and value.lower() in {
+                    "true",
+                    "false",
+                    "1",
+                    "0",
+                }:
+                    coerced[key] = value.lower() in {"true", "1"}
+                else:
+                    raise ValueError
+            elif isinstance(default_value, int) and not isinstance(default_value, bool):
+                if value is None or isinstance(value, bool):
+                    raise ValueError
+                if isinstance(value, int):
+                    coerced[key] = value
+                elif isinstance(value, float):
+                    if not value.is_integer():
+                        raise ValueError
+                    coerced[key] = int(value)
+                elif isinstance(value, str):
+                    stripped = value.strip()
+                    if not stripped:
+                        raise ValueError
+                    if stripped.startswith(("+", "-")):
+                        sign = stripped[0]
+                        digits = stripped[1:]
+                    else:
+                        sign = ""
+                        digits = stripped
+                    if not digits.isdigit():
+                        raise ValueError
+                    coerced[key] = int(f"{sign}{digits}")
+                else:
+                    raise ValueError
+            elif isinstance(default_value, float):
+                if value is None:
+                    raise ValueError
+                coerced[key] = float(value)
+            else:
+                if value is None:
+                    raise ValueError
+                coerced[key] = value
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"策略 {code} 的参数 {key} 值无效，应与默认参数类型一致"
+            ) from exc
+    return coerced
+
+
+def _validate_weight_mode(weight_mode: str) -> None:
+    if weight_mode not in _SUPPORTED_WEIGHT_MODES:
+        raise ValueError(
+            f"不支持的 weight_mode={weight_mode}，仅支持: {', '.join(sorted(_SUPPORTED_WEIGHT_MODES))}"
+        )
+
+
+def _validate_action_policy(
+    action_policy: dict | None,
+    signal_threshold: float,
+) -> None:
+    policy = dict(action_policy or {})
+    threshold_fields = [
+        "open_threshold",
+        "add_threshold",
+        "reduce_threshold",
+        "exit_threshold",
+        "reduce_fraction",
+    ]
+    for field in threshold_fields:
+        if field not in policy:
+            continue
+        try:
+            policy[field] = float(policy[field])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"action_policy.{field} 必须为数字") from exc
+
+    open_threshold = float(policy.get("open_threshold", signal_threshold))
+    add_threshold = policy.get("add_threshold")
+    reduce_threshold = policy.get("reduce_threshold")
+    exit_threshold = policy.get("exit_threshold")
+    reduce_fraction = policy.get("reduce_fraction")
+
+    for name, value in {
+        "open_threshold": open_threshold,
+        "add_threshold": add_threshold,
+        "reduce_threshold": reduce_threshold,
+        "exit_threshold": exit_threshold,
+    }.items():
+        if value is None:
+            continue
+        if not 0.0 <= float(value) <= 1.0:
+            raise ValueError(f"action_policy.{name} 必须在 0~1 之间")
+
+    if add_threshold is not None and float(add_threshold) < open_threshold:
+        raise ValueError("action_policy.add_threshold 不得小于 open_threshold")
+    if reduce_threshold is not None and float(reduce_threshold) >= open_threshold:
+        raise ValueError("action_policy.reduce_threshold 必须小于 open_threshold")
+    if (
+        reduce_threshold is not None
+        and exit_threshold is not None
+        and float(exit_threshold) > float(reduce_threshold)
+    ):
+        raise ValueError("action_policy.exit_threshold 不得大于 reduce_threshold")
+    if reduce_fraction is not None and not 0.0 < float(reduce_fraction) < 1.0:
+        raise ValueError("action_policy.reduce_fraction 必须在 0~1 之间（不含端点）")
 
 
 class StrategyGroupService:
@@ -66,9 +207,24 @@ class StrategyGroupService:
 
     def _check_duplicate_group(self, payload: StrategyGroupCreatePayload) -> None:
         """检查是否存在策略成员和核心参数完全相同的策略组，存在则抛出 ValueError。"""
-        new_codes = sorted(m.strategy_code for m in payload.members)
-        if not new_codes:
+        if not payload.members:
             return
+
+        new_member_signature = sorted(
+            [
+                {
+                    "strategy_code": m.strategy_code,
+                    "weight": m.weight,
+                    "params_override": _normalize_params_override(m.params_override),
+                    "role": m.role,
+                    "notes": m.notes,
+                    "display_order": m.display_order,
+                    "enabled": m.enabled,
+                }
+                for m in payload.members
+            ],
+            key=lambda x: x["strategy_code"],
+        )
 
         groups = self.db.query(StrategyGroup).all()
         for group in groups:
@@ -77,15 +233,31 @@ class StrategyGroupService:
                 .filter(StrategyGroupMember.group_id == group.id)
                 .all()
             )
-            existing_codes = sorted(m.strategy_code for m in members)
-            if existing_codes != new_codes:
+            existing_member_signature = sorted(
+                [
+                    {
+                        "strategy_code": m.strategy_code,
+                        "weight": m.weight,
+                        "params_override": _normalize_params_override(m.params_override),
+                        "role": m.role,
+                        "notes": m.notes,
+                        "display_order": m.display_order,
+                        "enabled": m.enabled,
+                    }
+                    for m in members
+                ],
+                key=lambda x: x["strategy_code"],
+            )
+            if existing_member_signature != new_member_signature:
                 continue
             # 成员相同，再比较核心参数
             if (
                 group.signal_threshold == payload.signal_threshold
+                and group.weight_mode == payload.weight_mode
                 and group.max_positions == payload.max_positions
                 and group.max_position_pct == payload.max_position_pct
                 and group.avoid_policy == payload.avoid_policy
+                and (group.action_policy or {}) == (payload.action_policy or {})
             ):
                 raise ValueError(
                     f"已存在相同配置的策略组 '{group.name}'（相同的策略成员和核心参数），请修改后重试"
@@ -114,9 +286,16 @@ class StrategyGroupService:
         # 校验成员+参数完全相同的策略组是否已存在
         self._check_duplicate_group(payload)
 
+        _validate_weight_mode(payload.weight_mode)
+        _validate_action_policy(payload.action_policy, payload.signal_threshold)
+
         # 校验所有成员策略均为 enabled
         for member_input in payload.members:
             _validate_strategy_enabled(member_input.strategy_code)
+            member_input.params_override = _validate_params_override(
+                member_input.strategy_code,
+                member_input.params_override,
+            )
 
         # 创建策略组主记录
         group = StrategyGroup(
@@ -127,6 +306,7 @@ class StrategyGroupService:
             selection_filters=payload.selection_filters,
             rebalance_schedule=payload.rebalance_schedule,
             signal_threshold=payload.signal_threshold,
+            weight_mode=payload.weight_mode,
             risk_budget=payload.risk_budget,
             max_positions=payload.max_positions,
             max_position_pct=payload.max_position_pct,
@@ -144,6 +324,7 @@ class StrategyGroupService:
                 group_id=group.id,
                 strategy_code=member_input.strategy_code,
                 weight=member_input.weight,
+                params_override=_normalize_params_override(member_input.params_override),
                 role=member_input.role,
                 notes=member_input.notes,
                 display_order=member_input.display_order,
@@ -172,6 +353,14 @@ class StrategyGroupService:
 
         # 仅更新 payload 中非 None 的字段
         update_fields = payload.model_dump(exclude_none=True)
+
+        effective_weight_mode = update_fields.get("weight_mode", group.weight_mode)
+        effective_signal_threshold = update_fields.get(
+            "signal_threshold", group.signal_threshold
+        )
+        effective_action_policy = update_fields.get("action_policy", group.action_policy)
+        _validate_weight_mode(effective_weight_mode)
+        _validate_action_policy(effective_action_policy, effective_signal_threshold)
 
         # 如果更新 name，校验唯一性
         if "name" in update_fields and update_fields["name"] != group.name:
@@ -301,6 +490,10 @@ class StrategyGroupService:
 
         # 校验策略为 enabled
         _validate_strategy_enabled(payload.strategy_code)
+        params_override = _validate_params_override(
+            payload.strategy_code,
+            payload.params_override,
+        )
 
         # 校验组内不重复
         existing_member = (
@@ -320,6 +513,7 @@ class StrategyGroupService:
             group_id=group_id,
             strategy_code=payload.strategy_code,
             weight=payload.weight,
+            params_override=params_override,
             role=payload.role,
             notes=payload.notes,
             display_order=payload.display_order,
@@ -371,6 +565,11 @@ class StrategyGroupService:
             )
 
         update_fields = payload.model_dump(exclude_none=True)
+        if "params_override" in update_fields:
+            update_fields["params_override"] = _validate_params_override(
+                strategy_code,
+                update_fields["params_override"],
+            )
         for field_name, value in update_fields.items():
             setattr(member, field_name, value)
 

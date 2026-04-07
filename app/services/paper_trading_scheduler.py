@@ -3,10 +3,11 @@
 每个交易日在执行窗口内自动对所有 active 会话执行 execute_daily。
 重启时自动补执行缺失的交易日（最多回补 max_backfill_days 天）。
 """
+
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from threading import Event, Lock, Thread
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -38,6 +39,7 @@ class PaperTradingScheduler:
         self._today_executed: set[tuple[int, str]] = set()
         self._intraday_executed: set[tuple[int, str]] = set()
         self._intraday_runtime_enabled = settings.paper_trading_intraday_enabled
+        self._last_recovery_date: str = ""
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -53,7 +55,10 @@ class PaperTradingScheduler:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=10)
-            self._thread = None
+            if self._thread.is_alive():
+                logger.warning("调度器线程未在 10s 内退出，可能存在幽灵线程")
+            else:
+                self._thread = None
         logger.info("模拟交易调度器已关闭")
 
     @property
@@ -101,6 +106,14 @@ class PaperTradingScheduler:
         if trade_date is None:
             return
 
+        # 每日运行一次恢复检查（补执行历史缺失交易日）
+        if self._last_recovery_date != today_str:
+            self._last_recovery_date = today_str
+            try:
+                self._recover_missed()
+            except Exception:
+                logger.exception("运行中恢复检查失败")
+
         # 判断是否在执行窗口
         if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
             self._execute_active_sessions_intraday(trade_date, now_cst)
@@ -134,7 +147,12 @@ class PaperTradingScheduler:
             today_str = now_cst.date().isoformat()
 
             for session in active_sessions:
-                missed = self._get_missed_dates(db, session, today_str)
+                # 如果已过执行窗口，把今天也纳入补执行范围
+                now_cst = datetime.now(_CST)
+                past_window = not self._is_in_execute_window(now_cst)
+                missed = self._get_missed_dates(
+                    db, session, today_str, include_today=past_window
+                )
                 if not missed:
                     continue
                 logger.info(
@@ -155,9 +173,7 @@ class PaperTradingScheduler:
                         )
                     except Exception:
                         db.rollback()
-                        logger.exception(
-                            "会话 %d 补执行 %s 失败", session.id, td
-                        )
+                        logger.exception("会话 %d 补执行 %s 失败", session.id, td)
                         break  # 某日失败则停止继续补执行该会话
         finally:
             db.close()
@@ -167,12 +183,23 @@ class PaperTradingScheduler:
         db: Any,
         session: PaperTradingSession,
         today_str: str,
+        *,
+        include_today: bool = False,
     ) -> list[str]:
         """计算会话缺失的交易日列表。"""
-        # 确定起始日期
-        if session.last_executed_at is not None:
-            last_exec_cst = session.last_executed_at.astimezone(_CST).date()
-            start = (last_exec_cst + timedelta(days=1)).isoformat()
+        # 确定起始日期：优先从已有 snapshot 推断，避免依赖 last_executed_at 的语义
+        latest_snapshot_date = (
+            db.query(PaperDailySnapshot.trade_date)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .order_by(PaperDailySnapshot.trade_date.desc())
+            .limit(1)
+            .scalar()
+        )
+        if latest_snapshot_date is not None:
+            # 从最新 snapshot 的下一天开始
+            start = (
+                date.fromisoformat(latest_snapshot_date) + timedelta(days=1)
+            ).isoformat()
         elif session.started_at is not None:
             start = session.started_at.astimezone(_CST).date().isoformat()
         else:
@@ -194,9 +221,10 @@ class PaperTradingScheduler:
             .all()
         }
 
-        missed = [
-            d for d in calendar if d < today_str and d not in existing_dates
-        ]
+        if include_today:
+            missed = [d for d in calendar if d <= today_str and d not in existing_dates]
+        else:
+            missed = [d for d in calendar if d < today_str and d not in existing_dates]
 
         # 限制最大回补天数
         max_backfill = settings.paper_trading_max_backfill_days
@@ -259,13 +287,13 @@ class PaperTradingScheduler:
                     )
                 except Exception:
                     db.rollback()
-                    logger.exception(
-                        "会话 %d 执行 %s 失败", session.id, trade_date
-                    )
+                    logger.exception("会话 %d 执行 %s 失败", session.id, trade_date)
         finally:
             db.close()
 
-    def _execute_active_sessions_intraday(self, trade_date: str, now_cst: datetime) -> None:
+    def _execute_active_sessions_intraday(
+        self, trade_date: str, now_cst: datetime
+    ) -> None:
         """执行所有 active 会话的盘中评估。"""
         db = SessionLocal()
         try:
@@ -290,6 +318,12 @@ class PaperTradingScheduler:
                     self._intraday_executed.add(key)
                 except ValueError:
                     db.rollback()
+                    logger.warning(
+                        "会话 %d 盘中执行 ValueError: %s",
+                        session.id,
+                        slot,
+                        exc_info=True,
+                    )
                 except Exception:
                     db.rollback()
                     logger.exception("会话 %d 盘中执行 %s 失败", session.id, slot)
@@ -321,22 +355,47 @@ class PaperTradingScheduler:
         return None
 
     def _load_trade_calendar(self, start: str, end: str) -> list[str]:
-        """加载交易日历，带日级缓存。"""
+        """加载交易日历，带日级缓存，支持跨年与降级。"""
         today_str = datetime.now(_CST).date().isoformat()
-        if self._calendar_cache_date == today_str and self._trade_calendar_cache:
-            # 从缓存中筛选
+
+        # 确定需要覆盖的年份范围
+        start_year = start[:4]
+        end_year = end[:4]
+        current_year = today_str[:4]
+        years = sorted(set([start_year, end_year, current_year]))
+
+        # 如果缓存是今天的且覆盖了所需年份，直接用
+        if (
+            self._calendar_cache_date == today_str
+            and self._trade_calendar_cache
+            and all(
+                any(d.startswith(y) for d in self._trade_calendar_cache) for y in years
+            )
+        ):
             return [d for d in self._trade_calendar_cache if start <= d <= end]
 
-        # 加载全年日历
-        year_start = f"{today_str[:4]}-01-01"
-        year_end = f"{today_str[:4]}-12-31"
-        result = self._provider.get_trade_calendar(year_start, year_end)
+        # 重新加载（覆盖所有需要的年份）
+        cal_start = f"{min(years)}-01-01"
+        cal_end = f"{max(years)}-12-31"
+        result = self._provider.get_trade_calendar(cal_start, cal_end)
         if result.available and result.data:
             self._trade_calendar_cache = result.data
             self._calendar_cache_date = today_str
             return [d for d in result.data if start <= d <= end]
 
-        logger.warning("交易日历加载失败: %s", result.error_message or result.degrade_reason)
+        # 降级：复用旧缓存（即使不是今天的）
+        if self._trade_calendar_cache:
+            logger.warning(
+                "交易日历加载失败，降级使用缓存 (cache_date=%s): %s",
+                self._calendar_cache_date,
+                result.error_message or result.degrade_reason,
+            )
+            return [d for d in self._trade_calendar_cache if start <= d <= end]
+
+        logger.warning(
+            "交易日历加载失败且无可用缓存: %s",
+            result.error_message or result.degrade_reason,
+        )
         return []
 
     def _is_in_execute_window(self, now_cst: datetime) -> bool:
@@ -367,8 +426,13 @@ class PaperTradingScheduler:
 
 def start_paper_trading_scheduler() -> None:
     global _SCHEDULER
-    if not settings.paper_trading_scheduler_enabled:
-        logger.info("模拟交易调度器未启用 (paper_trading_scheduler_enabled=false)")
+    if not (
+        settings.paper_trading_scheduler_enabled
+        or settings.paper_trading_intraday_enabled
+    ):
+        logger.info(
+            "模拟交易调度器未启用 (paper_trading_scheduler_enabled=false 且 paper_trading_intraday_enabled=false)"
+        )
         return
     with _SCHEDULER_LOCK:
         if _SCHEDULER is None:
@@ -381,7 +445,8 @@ def shutdown_paper_trading_scheduler() -> None:
     with _SCHEDULER_LOCK:
         if _SCHEDULER is not None:
             _SCHEDULER.shutdown()
-            _SCHEDULER = None
+            if not _SCHEDULER.is_running:
+                _SCHEDULER = None
 
 
 def get_paper_trading_scheduler() -> PaperTradingScheduler | None:

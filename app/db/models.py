@@ -56,6 +56,9 @@ class StrategyGroup(Base):
         String(32), nullable=False, default="daily_close"
     )
     signal_threshold: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    weight_mode: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="triggered_relative"
+    )
     risk_budget: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     max_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     max_position_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.2)
@@ -96,6 +99,9 @@ class StrategyGroupMember(Base):
     )
     strategy_code: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     weight: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    params_override: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     role: Mapped[str | None] = mapped_column(String(64), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(512), nullable=True)
     display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
