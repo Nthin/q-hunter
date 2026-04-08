@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 from types import SimpleNamespace
@@ -40,8 +41,37 @@ from app.services.data.akshare_provider import AkshareProvider
 logger = logging.getLogger(__name__)
 
 _LOT_SIZE = 100
-_EXECUTION_LOCKS_GUARD = Lock()
-_EXECUTION_LOCKS: dict[tuple[str, int], Lock] = {}
+
+
+class _ExecutionGuard:
+    """防死锁执行守卫：超时后自动视为可用。"""
+
+    def __init__(self, timeout_seconds: int = 600) -> None:
+        self._inner = Lock()
+        self._holder_ts: float = 0.0
+        self._timeout = timeout_seconds
+
+    def try_enter(self) -> bool:
+        with self._inner:
+            now = time.monotonic()
+            if self._holder_ts > 0 and (now - self._holder_ts) < self._timeout:
+                return False
+            if self._holder_ts > 0:
+                logger.warning(
+                    "执行锁已超时 (%.0fs > %ds)，强制回收",
+                    now - self._holder_ts,
+                    self._timeout,
+                )
+            self._holder_ts = now
+            return True
+
+    def leave(self) -> None:
+        with self._inner:
+            self._holder_ts = 0.0
+
+
+_EXECUTION_GUARDS_LOCK = Lock()
+_EXECUTION_GUARDS: dict[tuple[str, int], _ExecutionGuard] = {}
 
 # 依赖分钟线数据的策略代码集合
 _MINUTE_BAR_STRATEGIES = {
@@ -123,14 +153,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _get_execution_lock(mode: str, session_id: int) -> Lock:
+def _get_execution_guard(mode: str, session_id: int) -> _ExecutionGuard:
     key = (mode, session_id)
-    with _EXECUTION_LOCKS_GUARD:
-        lock = _EXECUTION_LOCKS.get(key)
-        if lock is None:
-            lock = Lock()
-            _EXECUTION_LOCKS[key] = lock
-        return lock
+    with _EXECUTION_GUARDS_LOCK:
+        guard = _EXECUTION_GUARDS.get(key)
+        if guard is None:
+            guard = _ExecutionGuard()
+            _EXECUTION_GUARDS[key] = guard
+        return guard
 
 
 class PaperTradingService:
@@ -270,9 +300,8 @@ class PaperTradingService:
     ) -> dict[str, Any]:
         from app.services.paper_trading_intraday import execute_intraday
 
-        lock = _get_execution_lock("intraday", session_id)
-        acquired = lock.acquire(blocking=False)
-        if not acquired:
+        guard = _get_execution_guard("intraday", session_id)
+        if not guard.try_enter():
             return {
                 "trades_count": 0,
                 "open_count": 0,
@@ -295,7 +324,7 @@ class PaperTradingService:
                 )
             return execute_intraday(self, session_id, now_cst=now_cst, force=force)
         finally:
-            lock.release()
+            guard.leave()
 
     # ------------------------------------------------------------------
     # 会话生命周期
@@ -464,9 +493,8 @@ class PaperTradingService:
     # ------------------------------------------------------------------
 
     def execute_daily(self, session_id: int, trade_date: str) -> dict[str, Any]:
-        lock = _get_execution_lock("daily", session_id)
-        acquired = lock.acquire(blocking=False)
-        if not acquired:
+        guard = _get_execution_guard("daily", session_id)
+        if not guard.try_enter():
             return {
                 "trades_count": 0,
                 "skipped": True,
@@ -475,7 +503,7 @@ class PaperTradingService:
         try:
             return self._execute_daily_impl(session_id, trade_date)
         finally:
-            lock.release()
+            guard.leave()
 
     def _execute_daily_impl(self, session_id: int, trade_date: str) -> dict[str, Any]:
         """执行单日模拟交易。

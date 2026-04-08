@@ -144,14 +144,15 @@ class AkshareProvider:
         )
 
     def _call_with_retry(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """调用 AkShare 接口，失败重试 2 次（总尝试 3 次）。"""
+        """调用 AkShare 接口，失败重试 2 次（总尝试 3 次），单次超时 30s。"""
         total_attempts = 3
+        per_call_timeout = 30
         last_error: Exception | None = None
         func_name = getattr(func, "__name__", repr(func))
         for attempt in range(total_attempts):
             try:
                 self._throttle_request()
-                return func(*args, **kwargs)
+                return self._invoke_with_timeout(func, per_call_timeout, *args, **kwargs)
             except Exception as exc:  # noqa: PERF203
                 last_error = exc
                 if attempt < total_attempts - 1:
@@ -166,6 +167,23 @@ class AkshareProvider:
             f"args={self._safe_repr(args)} | kwargs={self._safe_repr(kwargs)} | "
             f"last_error={type(last_error).__name__}: {last_error}"
         ) from last_error
+
+    @staticmethod
+    def _invoke_with_timeout(
+        func: Callable[..., Any], timeout: int, *args: Any, **kwargs: Any
+    ) -> Any:
+        """在独立线程中执行函数并限时，防止网络请求无限阻塞。"""
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(func, *args, **kwargs)
+            try:
+                return future.result(timeout=timeout)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                raise TimeoutError(
+                    f"{getattr(func, '__name__', repr(func))} 超时 ({timeout}s)"
+                )
 
     # ------------------------------------------------------------------
     # 内部工具

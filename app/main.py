@@ -1,3 +1,5 @@
+import logging
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -13,6 +15,27 @@ from app.services.paper_trading_scheduler import (
     shutdown_paper_trading_scheduler,
     start_paper_trading_scheduler,
 )
+
+
+def _configure_logging() -> None:
+    """确保应用日志（含调度器守护线程）输出到 stdout。"""
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        root.addHandler(handler)
+    # 应用模块日志级别
+    for name in ("app", "paper_trading"):
+        lg = logging.getLogger(name)
+        lg.setLevel(logging.INFO)
+
+
+_configure_logging()
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 

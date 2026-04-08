@@ -176,11 +176,24 @@ class RealtimeMarketDataProvider:
                 return pytdx_result
         return self._baostock_factory().get_minute_bars(code, trade_date, freq=freq)
 
+    @staticmethod
+    def _fetch_spot_with_timeout(timeout: int = 30) -> pd.DataFrame:
+        """带超时保护的 AkShare 实时行情获取。"""
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(ak.stock_zh_a_spot_em)
+            try:
+                return future.result(timeout=timeout)
+            except concurrent.futures.TimeoutError:
+                future.cancel()
+                raise TimeoutError(f"ak.stock_zh_a_spot_em 超时 ({timeout}s)")
+
     def _get_akshare_spot_snapshot(self, symbol: str) -> dict[str, Any] | None:
         now = time.monotonic()
         if self._spot_df is None or now >= self._spot_expire_at:
             try:
-                df = ak.stock_zh_a_spot_em()
+                df = self._fetch_spot_with_timeout()
                 if df is not None and not df.empty:
                     self._spot_df = df.copy()
                     self._spot_expire_at = now + max(
