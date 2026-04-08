@@ -45,6 +45,7 @@ def execute_intraday(
         now_cst = now_cst.astimezone(_CST)
 
     trade_date = now_cst.date().isoformat()
+    slot_label = now_cst.strftime("%H%M")
     session = service._get_session(session_id)
     if session.status != "active":
         raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
@@ -267,6 +268,7 @@ def execute_intraday(
                 trigger_code="intraday_exit_signal",
                 prev_close=prev_close,
                 price=price,
+                slot_label=slot_label,
             )
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
@@ -306,6 +308,7 @@ def execute_intraday(
                 trigger_code="intraday_reduce_signal",
                 prev_close=prev_close,
                 price=price,
+                slot_label=slot_label,
             )
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
@@ -361,6 +364,7 @@ def execute_intraday(
                 trade_date=trade_date,
                 trigger_code=trigger_code,
                 prev_close=prev_close,
+                slot_label=slot_label,
             )
             if trade is not None and service._counts_as_effective_order(trade):
                 open_count += 1
@@ -406,6 +410,7 @@ def execute_intraday(
                 trade_date=trade_date,
                 trigger_code=trigger_code,
                 prev_close=prev_close,
+                slot_label=slot_label,
             )
             if trade is not None and service._counts_as_effective_order(trade):
                 open_count += 1

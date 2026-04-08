@@ -1446,9 +1446,12 @@ class PaperTradingService:
         trade_date: str,
         trigger_code: str,
         prev_close: float | None = None,
+        slot_label: str | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。"""
         idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_buy"
+        if slot_label:
+            idempotency_key += f"_{slot_label}"
         existing_trade = (
             self.db.query(PaperTrade)
             .filter(PaperTrade.idempotency_key == idempotency_key)
@@ -1540,6 +1543,7 @@ class PaperTradingService:
         trigger_code: str,
         prev_close: float | None = None,
         price: float | None = None,
+        slot_label: str | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下卖单并记录本地 PaperTrade。"""
         price = (
@@ -1549,6 +1553,8 @@ class PaperTradingService:
             return None
 
         idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_sell"
+        if slot_label:
+            idempotency_key += f"_{slot_label}"
         existing_trade = (
             self.db.query(PaperTrade)
             .filter(PaperTrade.idempotency_key == idempotency_key)
