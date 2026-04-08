@@ -447,6 +447,32 @@ class BacktestEngine:
             positions: dict[str, dict[str, Any]] = {}
             # {symbol: {"qty": int, "avg_cost": float, "buy_date": str}}
 
+            # 断点恢复：检查已有 daily snapshots，从最后一个快照恢复状态
+            _checkpoint_snapshot = (
+                self.db.query(BacktestDailySnapshot)
+                .filter(BacktestDailySnapshot.run_id == run.id)
+                .order_by(BacktestDailySnapshot.trade_date.desc())
+                .first()
+            )
+            _resume_from_date: str | None = None
+            if _checkpoint_snapshot is not None:
+                cash = _checkpoint_snapshot.cash
+                positions = {
+                    sym: {
+                        "qty": int(pos_data.get("qty", 0)),
+                        "avg_cost": float(pos_data.get("avg_cost", 0.0)),
+                        "buy_date": str(pos_data.get("buy_date", "")),
+                    }
+                    for sym, pos_data in (_checkpoint_snapshot.position_snapshot or {}).items()
+                    if int(pos_data.get("qty", 0)) > 0
+                }
+                _resume_from_date = _checkpoint_snapshot.trade_date
+                prev_portfolio_value = _checkpoint_snapshot.portfolio_value
+                logger.info(
+                    "回测断点恢复 | run_id=%s | resume_from=%s | cash=%.2f | positions=%d",
+                    run.id, _resume_from_date, cash, len(positions),
+                )
+
             # 加载策略实例（仅使用 enabled 成员对应的已启用策略）
             strategies: dict[str, Any] = {}
             for member in members:
@@ -479,7 +505,8 @@ class BacktestEngine:
                     logger.debug("行业板块映射加载失败，板块策略将降级", exc_info=True)
 
             # 5. 遍历每个交易日
-            prev_portfolio_value = initial_cash
+            if _resume_from_date is None:
+                prev_portfolio_value = initial_cash
             # 粗筛候选池仅在本次回测开始时获取一次，避免逐日重复拉取全量股票列表
             try:
                 coarse_candidates = self._get_coarse_candidates(group, universe=universe)
@@ -532,6 +559,22 @@ class BacktestEngine:
                 (len(coarse_candidates) + _CANDIDATE_CHUNK_SIZE - 1) // _CANDIDATE_CHUNK_SIZE,
             )
             _DB_FLUSH_INTERVAL = 10  # 每 N 个交易日批量提交一次
+
+            # 断点恢复：跳过已完成的交易日
+            if _resume_from_date is not None:
+                trade_dates = [d for d in trade_dates if d > _resume_from_date]
+                if not trade_dates:
+                    logger.info(
+                        "回测断点恢复：所有交易日已完成，直接进入汇总 | run_id=%s",
+                        run.id,
+                    )
+                total_days = max(len(trade_dates), 1)
+                total_chunks = max(
+                    1,
+                    (len(coarse_candidates) + _CANDIDATE_CHUNK_SIZE - 1)
+                    // _CANDIDATE_CHUNK_SIZE,
+                )
+
             for idx, trade_date in enumerate(trade_dates, start=1):
                 try:
                     cash, positions, _day_trades, close_price_map = self._process_trading_day(

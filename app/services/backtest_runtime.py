@@ -59,7 +59,8 @@ def _mark_run_failed_if_needed(run_id: int, error_message: str) -> None:
         db.close()
 
 
-def _reconcile_stale_runs() -> None:
+def _reconcile_stale_runs() -> list[int]:
+    """将服务中断的回测任务恢复为 pending，返回需要重新入队的 run_id 列表。"""
     db = SessionLocal()
     try:
         stale_runs = (
@@ -69,15 +70,17 @@ def _reconcile_stale_runs() -> None:
             .all()
         )
         if not stale_runs:
-            return
+            return []
 
-        finished_at = _utc_now()
+        run_ids: list[int] = []
         for run in stale_runs:
-            run.status = "failed"
-            run.stage = "failed"
-            run.error_message = "回测任务已中断：服务重启后运行时上下文丢失"
-            run.finished_at = finished_at
+            run.status = "pending"
+            run.stage = "queued"
+            run.error_message = None
+            run_ids.append(run.id)
         db.commit()
+        logger.info("回测任务恢复为 pending | run_ids=%s", run_ids)
+        return run_ids
     finally:
         db.close()
 
@@ -154,12 +157,40 @@ class BacktestRuntime:
         )
 
 
+def _re_enqueue_runs(run_ids: list[int]) -> None:
+    """将待恢复的回测任务重新入队到进程池。"""
+    db = SessionLocal()
+    try:
+        for run_id in run_ids:
+            run = db.get(BacktestRun, run_id)
+            if run is None or run.status != "pending":
+                continue
+            inputs = run.input_manifest or {}
+            try:
+                get_backtest_runtime().enqueue(
+                    run_id=run.id,
+                    group_id=run.group_id,
+                    start_date=str(run.start_date or inputs.get("start_date", "")),
+                    end_date=str(run.end_date or inputs.get("end_date", "")),
+                    initial_cash=float(inputs.get("initial_cash", 1_000_000)),
+                    universe=inputs.get("universe"),
+                )
+                logger.info("回测任务已重新入队 | run_id=%s", run.id)
+            except Exception:
+                logger.exception("回测任务重新入队失败 | run_id=%s", run.id)
+                _mark_run_failed_if_needed(run.id, f"回测任务重新入队失败 | run_id={run.id}")
+    finally:
+        db.close()
+
+
 def start_backtest_runtime(max_workers: int = _DEFAULT_MAX_WORKERS) -> BacktestRuntime:
     global _RUNTIME
     with _RUNTIME_LOCK:
-        _reconcile_stale_runs()
+        resumable_ids = _reconcile_stale_runs()
         if _RUNTIME is None:
             _RUNTIME = BacktestRuntime(max_workers=max_workers)
+        if resumable_ids:
+            _re_enqueue_runs(resumable_ids)
         return _RUNTIME
 
 
