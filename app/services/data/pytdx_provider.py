@@ -55,6 +55,8 @@ class PytdxProvider:
     def __init__(self) -> None:
         self._api = None
         self._connected_host: tuple[str, int] | None = None
+        self._hosts: list[tuple[str, int]] | None = None
+        self._failed_hosts: set[tuple[str, int]] = set()
         self._cooldown_until: float = 0.0
         self._cooldown_reason: str | None = None
         # 流通股本缓存: symbol -> (float_shares, expire_monotonic)
@@ -63,21 +65,41 @@ class PytdxProvider:
     def is_enabled(self) -> bool:
         return settings.pytdx_enabled and bool(settings.pytdx_hosts.strip())
 
-    def _parse_hosts(self) -> list[tuple[str, int]]:
-        hosts: list[tuple[str, int]] = []
+    def _all_hosts(self) -> list[tuple[str, int]]:
+        """合并配置 hosts（优先）+ pytdx 内置 hosts，去重。"""
+        seen: set[tuple[str, int]] = set()
+        result: list[tuple[str, int]] = []
         for raw in settings.pytdx_hosts.split(","):
             item = raw.strip()
             if not item or ":" not in item:
                 continue
             host, port_str = item.rsplit(":", 1)
             try:
-                hosts.append((host.strip(), int(port_str.strip())))
+                pair = (host.strip(), int(port_str.strip()))
+                if pair not in seen:
+                    seen.add(pair)
+                    result.append(pair)
             except ValueError:
-                logger.warning("忽略非法 PyTDX 地址: %s", item)
-        return hosts
+                pass
+        try:
+            from pytdx.config.hosts import hq_hosts
+
+            for _name, host, port in hq_hosts:
+                pair = (host, int(port))
+                if pair not in seen:
+                    seen.add(pair)
+                    result.append(pair)
+        except Exception:
+            pass
+        return result
+
+    def _get_hosts(self) -> list[tuple[str, int]]:
+        if self._hosts is None:
+            self._hosts = self._all_hosts()
+        return self._hosts
 
     def _cooldown_seconds(self) -> int:
-        return max(1, settings.paper_trading_intraday_quote_cache_seconds)
+        return 60
 
     def _in_cooldown(self) -> bool:
         return time.monotonic() < self._cooldown_until
@@ -91,6 +113,49 @@ class PytdxProvider:
     def _clear_cooldown(self) -> None:
         self._cooldown_until = 0.0
         self._cooldown_reason = None
+
+    def _reconnect_next(self, reason: str) -> bool:
+        """当前连接失败后尝试切换到其他服务器。全部失败才进冷却。"""
+        if self._connected_host:
+            self._failed_hosts.add(self._connected_host)
+        if self._api is not None:
+            try:
+                self._api.disconnect()
+            except Exception:
+                pass
+        self._api = None
+        self._connected_host = None
+
+        hosts = self._get_hosts()
+        available = [h for h in hosts if h not in self._failed_hosts]
+        if not available:
+            self._failed_hosts.clear()
+            self._trip_cooldown(f"所有 {len(hosts)} 台服务器均不可用: {reason}")
+            return False
+
+        try:
+            from pytdx.hq import TdxHq_API
+        except Exception:
+            self._trip_cooldown("导入 pytdx 失败")
+            return False
+
+        for host, port in available:
+            api = TdxHq_API(heartbeat=True, auto_retry=True, raise_exception=False)
+            try:
+                if api.connect(host, port, time_out=3):
+                    self._api = api
+                    self._connected_host = (host, port)
+                    self._clear_cooldown()
+                    logger.info("PyTDX 切换至 %s:%s (原因: %s)", host, port, reason)
+                    return True
+                else:
+                    self._failed_hosts.add((host, port))
+            except Exception:
+                self._failed_hosts.add((host, port))
+
+        self._failed_hosts.clear()
+        self._trip_cooldown(f"所有服务器均不可用: {reason}")
+        return False
 
     def _cooldown_message(self) -> str:
         if self._cooldown_reason:
@@ -110,12 +175,13 @@ class PytdxProvider:
             logger.warning("导入 pytdx 失败: %s", exc)
             return None
 
-        for host, port in self._parse_hosts():
+        for host, port in self._get_hosts():
             api = TdxHq_API(heartbeat=True, auto_retry=True, raise_exception=False)
             try:
                 if api.connect(host, port):
                     self._api = api
                     self._connected_host = (host, port)
+                    self._failed_hosts.clear()
                     self._clear_cooldown()
                     return self._api
             except Exception as exc:
@@ -194,6 +260,7 @@ class PytdxProvider:
                         fetched += 1
             except Exception as exc:
                 logger.debug("PyTDX batch finance_info 失败 %s: %s", code, exc)
+                self._reconnect_next(f"批量预取流通股本失败: {exc}")
                 break  # 连接断开则停止
         if fetched:
             logger.info("batch_prefetch_float_shares: %d/%d 已缓存", fetched, len(uncached))
@@ -234,7 +301,7 @@ class PytdxProvider:
                 },
             )
         except Exception as exc:
-            self._trip_cooldown(f"PyTDX 获取 quote 失败: {exc}")
+            self._reconnect_next(f"PyTDX 获取 quote 失败: {exc}")
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 query_info=query_info,
@@ -269,8 +336,11 @@ class PytdxProvider:
                         result[code] = self._normalize_quote_row(row_dict, code)
             except Exception as exc:
                 logger.warning("PyTDX 批量获取 quote 失败(chunk %d): %s", i, exc)
-                self._trip_cooldown(f"PyTDX 批量获取 quote 失败: {exc}")
-                break
+                if not self._reconnect_next(f"批量获取 quote 失败: {exc}"):
+                    break
+                api = self._api
+                if api is None:
+                    break
         return result
 
     def get_minute_bars(
@@ -352,7 +422,7 @@ class PytdxProvider:
                 },
             )
         except Exception as exc:
-            self._trip_cooldown(f"PyTDX 获取分钟线失败: {exc}")
+            self._reconnect_next(f"PyTDX 获取分钟线失败: {exc}")
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 query_info=query_info,
