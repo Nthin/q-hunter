@@ -503,7 +503,11 @@ def _build_intraday_daily_bars(
         "close": snapshot.last_price * adj_factor if snapshot.last_price else None,
         "volume": snapshot.volume,
         "amount": snapshot.amount,
-        "turnover_rate": snapshot.turnover_rate,
+        "turnover_rate": snapshot.turnover_rate if snapshot.turnover_rate is not None else (
+            float(df.iloc[-1]["turnover_rate"])
+            if not df.empty and "turnover_rate" in df.columns and pd.notna(df.iloc[-1].get("turnover_rate"))
+            else None
+        ),
     }
     if df["date"].iloc[-1] == trade_date:
         for key, value in quote_row.items():

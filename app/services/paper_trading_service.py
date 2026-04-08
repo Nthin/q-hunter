@@ -1455,7 +1455,11 @@ class PaperTradingService:
             .first()
         )
         if existing_trade is not None:
-            return existing_trade
+            if existing_trade.order_status != "bridge_error":
+                return existing_trade
+            # bridge_error: 删除旧记录，允许重试
+            self.db.delete(existing_trade)
+            self.db.flush()
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -1551,7 +1555,11 @@ class PaperTradingService:
             .first()
         )
         if existing_trade is not None:
-            return existing_trade
+            if existing_trade.order_status != "bridge_error":
+                return existing_trade
+            # bridge_error: 删除旧记录，允许重试
+            self.db.delete(existing_trade)
+            self.db.flush()
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)

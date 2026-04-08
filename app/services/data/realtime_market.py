@@ -172,6 +172,15 @@ class RealtimeMarketDataProvider:
                 len(codes),
                 len(self._pytdx_cache),
             )
+            # 预取流通股本，用于计算盘中换手率
+            self._pytdx.batch_prefetch_float_shares(codes)
+            # 为已有行情的股票计算 turnover_rate
+            for code, data in self._pytdx_cache.items():
+                if data.get("turnover_rate") is None and data.get("volume"):
+                    float_shares = self._pytdx.get_float_shares(code)
+                    if float_shares and float_shares > 0:
+                        tr = data["volume"] / float_shares * 100.0
+                        data["turnover_rate"] = round(tr, 4)
 
         # 通过 ulist.np/get 预取行情，作为 AkShare 实时行情的替代/兜底
         try:
@@ -206,6 +215,13 @@ class RealtimeMarketDataProvider:
                 pytdx_result = self._pytdx.get_quote_snapshot(code)
                 if pytdx_result.available and isinstance(pytdx_result.data, dict):
                     snapshot.merge(pytdx_result.data, "pytdx")
+
+            # 从 pytdx 流通股本计算盘中换手率
+            if snapshot.turnover_rate is None and snapshot.volume is not None:
+                float_shares = self._pytdx.get_float_shares(code)
+                if float_shares and float_shares > 0:
+                    tr = snapshot.volume / float_shares * 100.0
+                    snapshot.turnover_rate = round(tr, 4)
 
         if snapshot.turnover_rate is None:
             ak_payload = self._get_akshare_spot_snapshot(code)

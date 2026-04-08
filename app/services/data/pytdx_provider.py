@@ -57,6 +57,8 @@ class PytdxProvider:
         self._connected_host: tuple[str, int] | None = None
         self._cooldown_until: float = 0.0
         self._cooldown_reason: str | None = None
+        # 流通股本缓存: symbol -> (float_shares, expire_monotonic)
+        self._float_shares_cache: dict[str, tuple[float, float]] = {}
 
     def is_enabled(self) -> bool:
         return settings.pytdx_enabled and bool(settings.pytdx_hosts.strip())
@@ -140,6 +142,61 @@ class PytdxProvider:
             "quote_ts": datetime.now(timezone.utc).isoformat(),
             "quote_source": self.provider_name,
         }
+
+    def get_float_shares(self, symbol: str) -> float | None:
+        """获取流通股本（股），24h 缓存。用于计算实时换手率。"""
+        code = str(symbol).strip().zfill(6)
+        cached = self._float_shares_cache.get(code)
+        if cached and time.monotonic() < cached[1]:
+            return cached[0]
+        api = self._ensure_client()
+        if api is None:
+            return cached[0] if cached else None
+        market = _market_for_symbol(code)
+        try:
+            info = api.get_finance_info(market, code)
+            if info:
+                row = dict(info) if not isinstance(info, dict) else info
+                shares = _coerce_float(row.get("liutongguben"))
+                if shares and shares > 0:
+                    self._float_shares_cache[code] = (shares, time.monotonic() + 86400)
+                    return shares
+        except Exception as exc:
+            logger.debug("PyTDX get_finance_info 失败 %s: %s", code, exc)
+        return cached[0] if cached else None
+
+    def batch_prefetch_float_shares(self, symbols: list[str]) -> None:
+        """批量预取流通股本到缓存（逐只查询，但有 24h 缓存命中）。"""
+        if not symbols:
+            return
+        api = self._ensure_client()
+        if api is None:
+            return
+        now = time.monotonic()
+        uncached = [
+            str(s).strip().zfill(6)
+            for s in symbols
+            if str(s).strip().zfill(6) not in self._float_shares_cache
+            or now >= self._float_shares_cache[str(s).strip().zfill(6)][1]
+        ]
+        if not uncached:
+            return
+        fetched = 0
+        for code in uncached:
+            market = _market_for_symbol(code)
+            try:
+                info = api.get_finance_info(market, code)
+                if info:
+                    row = dict(info) if not isinstance(info, dict) else info
+                    shares = _coerce_float(row.get("liutongguben"))
+                    if shares and shares > 0:
+                        self._float_shares_cache[code] = (shares, now + 86400)
+                        fetched += 1
+            except Exception as exc:
+                logger.debug("PyTDX batch finance_info 失败 %s: %s", code, exc)
+                break  # 连接断开则停止
+        if fetched:
+            logger.info("batch_prefetch_float_shares: %d/%d 已缓存", fetched, len(uncached))
 
     def get_quote_snapshot(self, symbol: str) -> ProviderResult:
         query_info = {"provider": self.provider_name, "symbol": str(symbol).strip().zfill(6)}

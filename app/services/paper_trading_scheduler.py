@@ -147,9 +147,14 @@ class PaperTradingScheduler:
             today_str = now_cst.date().isoformat()
 
             for session in active_sessions:
-                # 如果已过执行窗口，把今天也纳入补执行范围
+                # 仅在执行窗口结束后，才把今天纳入补执行范围
                 now_cst = datetime.now(_CST)
-                past_window = not self._is_in_execute_window(now_cst)
+                target_minutes = (
+                    settings.paper_trading_execute_hour * 60
+                    + settings.paper_trading_execute_minute
+                )
+                current_minutes = now_cst.hour * 60 + now_cst.minute
+                past_window = current_minutes >= target_minutes + 25
                 missed = self._get_missed_dates(
                     db, session, today_str, include_today=past_window
                 )
