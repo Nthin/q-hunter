@@ -467,7 +467,11 @@ def _build_intraday_daily_bars(
     trade_date: str,
     snapshot: Any,
 ) -> pd.DataFrame | None:
-    daily_result = service.provider.get_daily_bars(symbol, start_date, trade_date)
+    # 盘中阶段当天日线尚未收盘，仅请求至前一天；今天的 bar 由快照数据构造并追加
+    from datetime import date as _date
+
+    yesterday = (_date.fromisoformat(trade_date) - timedelta(days=1)).isoformat()
+    daily_result = service.provider.get_daily_bars(symbol, start_date, yesterday)
     if not daily_result.available or daily_result.data is None:
         return None
     df = daily_result.data.copy()
@@ -476,12 +480,26 @@ def _build_intraday_daily_bars(
     if "date" not in df.columns:
         return None
     df["date"] = df["date"].astype(str).str[:10]
+    hfq_prev_close = df.iloc[-1]["close"] if "close" in df.columns else None
+    raw_prev_close = snapshot.prev_close
+    adj_factor = 1.0
+    if (
+        hfq_prev_close is not None
+        and raw_prev_close is not None
+        and hfq_prev_close > 0
+        and raw_prev_close > 0
+    ):
+        adj_factor = hfq_prev_close / raw_prev_close
     quote_row = {
         "date": trade_date,
-        "open": snapshot.open_price,
-        "high": snapshot.high_price or snapshot.last_price,
-        "low": snapshot.low_price or snapshot.last_price,
-        "close": snapshot.last_price,
+        "open": snapshot.open_price * adj_factor if snapshot.open_price else None,
+        "high": (snapshot.high_price or snapshot.last_price) * adj_factor
+        if (snapshot.high_price or snapshot.last_price)
+        else None,
+        "low": (snapshot.low_price or snapshot.last_price) * adj_factor
+        if (snapshot.low_price or snapshot.last_price)
+        else None,
+        "close": snapshot.last_price * adj_factor if snapshot.last_price else None,
         "volume": snapshot.volume,
         "amount": snapshot.amount,
         "turnover_rate": snapshot.turnover_rate,
@@ -492,10 +510,10 @@ def _build_intraday_daily_bars(
                 continue
             df.at[df.index[-1], key] = value
     elif quote_row["close"] is not None:
-        if snapshot.prev_close is not None:
+        if snapshot.prev_close is not None and snapshot.last_price is not None:
             quote_row.setdefault(
                 "pct_change",
-                (quote_row["close"] - snapshot.prev_close) / snapshot.prev_close,
+                (snapshot.last_price - snapshot.prev_close) / snapshot.prev_close,
             )
         df = pd.concat([df, pd.DataFrame([quote_row])], ignore_index=True)
     return df

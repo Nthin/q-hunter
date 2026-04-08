@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -20,6 +21,40 @@ from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
 
 logger = logging.getLogger("data.realtime_market")
+
+
+class _SpotEmCircuitBreaker:
+    """stock_zh_a_spot_em 调用熔断器。连续失败超阈值后进入冷却期，避免重复超时。"""
+
+    def __init__(self, failure_threshold: int = 3, cooldown_seconds: float = 300):
+        self._failures = 0
+        self._threshold = failure_threshold
+        self._cooldown = cooldown_seconds
+        self._last_failure_at = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        """True 表示熔断中，应跳过调用。"""
+        with self._lock:
+            if self._failures < self._threshold:
+                return False
+            if time.monotonic() - self._last_failure_at > self._cooldown:
+                # 冷却结束，半开状态允许一次探测
+                return False
+            return True
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+            self._last_failure_at = time.monotonic()
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+
+
+spot_em_breaker = _SpotEmCircuitBreaker()
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -128,15 +163,27 @@ class RealtimeMarketDataProvider:
     def prefetch_snapshots(self, symbols: list[str]) -> None:
         """批量预加载 PyTDX 行情到缓存，避免逐只 RPC 调用。"""
         self._pytdx_cache.clear()
-        if not self._pytdx.is_enabled():
-            return
         codes = [str(s).strip().zfill(6) for s in symbols]
-        self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(codes)
-        logger.info(
-            "prefetch_snapshots: %d symbols requested, %d cached",
-            len(codes),
-            len(self._pytdx_cache),
-        )
+
+        if self._pytdx.is_enabled():
+            self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(codes)
+            logger.info(
+                "prefetch_snapshots: %d symbols requested, %d pytdx cached",
+                len(codes),
+                len(self._pytdx_cache),
+            )
+
+        # 通过 ulist.np/get 预取行情，作为 AkShare 实时行情的替代/兜底
+        try:
+            df = self._fetch_spot_via_ulist(codes, timeout=15)
+            if df is not None and not df.empty:
+                self._spot_df = df.copy()
+                self._spot_expire_at = time.monotonic() + max(
+                    1, settings.paper_trading_intraday_quote_cache_seconds
+                )
+                logger.info("prefetch_snapshots: ulist 预取 %d 条行情", len(df))
+        except Exception as exc:
+            logger.warning("prefetch_snapshots: ulist 预取失败: %s", exc)
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
@@ -160,7 +207,7 @@ class RealtimeMarketDataProvider:
                 if pytdx_result.available and isinstance(pytdx_result.data, dict):
                     snapshot.merge(pytdx_result.data, "pytdx")
 
-        if not snapshot.available:
+        if snapshot.turnover_rate is None:
             ak_payload = self._get_akshare_spot_snapshot(code)
             snapshot.merge(ak_payload, "akshare")
 
@@ -179,15 +226,79 @@ class RealtimeMarketDataProvider:
     @staticmethod
     def _fetch_spot_with_timeout(timeout: int = 30) -> pd.DataFrame:
         """带超时保护的 AkShare 实时行情获取。"""
+        if spot_em_breaker.is_open:
+            raise RuntimeError("stock_zh_a_spot_em 熔断中，跳过调用")
         import concurrent.futures
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(ak.stock_zh_a_spot_em)
             try:
-                return future.result(timeout=timeout)
+                result = future.result(timeout=timeout)
+                spot_em_breaker.record_success()
+                return result
             except concurrent.futures.TimeoutError:
                 future.cancel()
+                spot_em_breaker.record_failure()
                 raise TimeoutError(f"ak.stock_zh_a_spot_em 超时 ({timeout}s)")
+            except Exception:
+                spot_em_breaker.record_failure()
+                raise
+
+    @staticmethod
+    def _fetch_spot_via_ulist(
+        symbols: list[str], *, batch_size: int = 100, timeout: int = 15
+    ) -> pd.DataFrame:
+        """通过东方财富 ulist.np/get 接口批量获取指定股票的实时行情。
+
+        此接口不受 clist/get 反爬封锁影响。
+        """
+        import requests as _requests
+
+        if not symbols:
+            return pd.DataFrame()
+
+        secids: list[str] = []
+        for s in symbols:
+            code = str(s).strip().zfill(6)
+            market = "1" if code.startswith("6") or code.startswith("9") else "0"
+            secids.append(f"{market}.{code}")
+
+        fields = "f12,f14,f2,f3,f5,f6,f8,f15,f16,f17,f18"
+        all_rows: list[dict] = []
+
+        for i in range(0, len(secids), batch_size):
+            batch = secids[i : i + batch_size]
+            url = (
+                "https://push2.eastmoney.com/api/qt/ulist.np/get"
+                f"?fltt=2&secids={','.join(batch)}&fields={fields}"
+            )
+            try:
+                resp = _requests.get(url, timeout=timeout)
+                resp.raise_for_status()
+                data = resp.json()
+                diff = (data.get("data") or {}).get("diff") or []
+                all_rows.extend(diff)
+            except Exception as exc:
+                logger.warning("ulist.np/get 批次请求失败: %s", exc)
+
+        if not all_rows:
+            return pd.DataFrame()
+
+        col_map = {
+            "f12": "代码",
+            "f14": "名称",
+            "f2": "最新价",
+            "f3": "涨跌幅",
+            "f5": "成交量",
+            "f6": "成交额",
+            "f8": "换手率",
+            "f15": "最高",
+            "f16": "最低",
+            "f17": "今开",
+            "f18": "昨收",
+        }
+        df = pd.DataFrame(all_rows).rename(columns=col_map)
+        return df
 
     def _get_akshare_spot_snapshot(self, symbol: str) -> dict[str, Any] | None:
         now = time.monotonic()
