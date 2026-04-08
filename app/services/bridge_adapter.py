@@ -26,6 +26,7 @@ _GM_ORDER_STATUS_MAP: dict[int, str] = {
     9: "suspended",
     10: "expired",
     11: "pending",
+    12: "pending_cancel",
 }
 
 # 终态集合（不再需要对账更新）

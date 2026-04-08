@@ -414,6 +414,7 @@ def execute_intraday(
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
     synced_positions = service.sync_positions(session_id)
+    service.reconcile_orders(session_id)
     input_manifest = dict(session.input_manifest or {})
     input_manifest["last_intraday_tick_at"] = service._utc_now().isoformat()
     session.input_manifest = input_manifest

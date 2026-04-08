@@ -1218,6 +1218,17 @@ class AkshareProvider:
             return result
         except Exception as e:
             # 降级使用实时行情快照
+            from app.services.data.realtime_market import spot_em_breaker
+
+            if spot_em_breaker.is_open:
+                # 熔断中，直接跳过降级
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"A 股列表主接口失败且 spot_em 熔断中 | primary_error: {type(e).__name__}: {e}",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
             try:
                 df = self._call_with_retry(ak.stock_zh_a_spot_em)
                 if df is None or df.empty:
@@ -1228,6 +1239,7 @@ class AkshareProvider:
                     )
                     self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
                     return result
+                spot_em_breaker.record_success()
                 result = ProviderResult(
                     status=ProviderStatus.DEGRADED,
                     data=df,
@@ -1247,6 +1259,7 @@ class AkshareProvider:
                     logger.debug("股票列表磁盘缓存写入失败（降级）", exc_info=True)
                 return result
             except Exception as e2:
+                spot_em_breaker.record_failure()
                 return ProviderResult(
                     status=ProviderStatus.ERROR,
                     error_message=(

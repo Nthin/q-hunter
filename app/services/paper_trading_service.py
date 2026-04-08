@@ -992,6 +992,7 @@ class PaperTradingService:
 
         # 6. 同步 bridge 账户状态
         self.sync_positions(session_id)
+        self.reconcile_orders(session_id)
 
         # 7. 保存 PaperDailySnapshot
         snapshot_data = self._create_daily_snapshot(session, trade_date)
@@ -1311,12 +1312,19 @@ class PaperTradingService:
     ) -> dict[str, dict[str, Any]]:
         """简化版板块统计：通过 AkShare 实时行情获取涨跌幅。"""
         import akshare as ak
+        from app.services.data.realtime_market import spot_em_breaker
+
+        if spot_em_breaker.is_open:
+            logger.debug("板块统计: stock_zh_a_spot_em 熔断中，跳过")
+            return {}
 
         try:
             df = ak.stock_zh_a_spot_em()
             if df is None or df.empty:
                 return {}
+            spot_em_breaker.record_success()
         except Exception:
+            spot_em_breaker.record_failure()
             logger.debug("板块统计获取实时行情失败", exc_info=True)
             return {}
 
