@@ -25,7 +25,17 @@ from app.schemas.strategy import (
     MemberAddPayload,
     MemberUpdatePayload,
 )
+from app.domain.strategies.registry import get_registry
 from app.services.strategy_group_service import StrategyGroupService
+
+
+def _enrich_member_dto(dto: StrategyGroupMemberDTO) -> StrategyGroupMemberDTO:
+    """从策略注册表填充 strategy_name / strategy_category。"""
+    meta = get_registry().get_meta(dto.strategy_code)
+    if meta is not None:
+        dto.strategy_name = meta.name
+        dto.strategy_category = meta.category.value if hasattr(meta.category, "value") else str(meta.category)
+    return dto
 
 router = APIRouter(prefix="/strategy-groups", tags=["strategy-groups"])
 
@@ -79,7 +89,7 @@ def get_strategy_group(
         raise HTTPException(status_code=404, detail=f"策略组 {group_id} 不存在")
     members = svc.get_members(group_id)
     dto = StrategyGroupDetailDTO.model_validate(group)
-    dto.members = [StrategyGroupMemberDTO.model_validate(m) for m in members]
+    dto.members = [_enrich_member_dto(StrategyGroupMemberDTO.model_validate(m)) for m in members]
     return dto
 
 
@@ -133,7 +143,7 @@ def add_member(
         if "不存在" in detail and "成员" not in detail:
             raise HTTPException(status_code=404, detail=detail) from exc
         raise HTTPException(status_code=400, detail=detail) from exc
-    return StrategyGroupMemberDTO.model_validate(member)
+    return _enrich_member_dto(StrategyGroupMemberDTO.model_validate(member))
 
 
 @router.put(
@@ -152,7 +162,7 @@ def update_member(
         member = svc.update_member(group_id, strategy_code, payload)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    return StrategyGroupMemberDTO.model_validate(member)
+    return _enrich_member_dto(StrategyGroupMemberDTO.model_validate(member))
 
 
 @router.delete("/{group_id}/members/{strategy_code}", status_code=204)

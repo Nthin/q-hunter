@@ -52,6 +52,7 @@ class BacktestTradeDTO(BaseModel):
     commission: float | None = None
     slippage_bps: float | None = None
     trigger_strategy_code: str | None = None
+    trigger_strategy_name: str | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -121,6 +122,7 @@ class BacktestDailySnapshotListResponse(BaseModel):
 
 class DecisionSignalSnapshotDTO(BaseModel):
     strategy_code: str
+    strategy_name: str | None = None
     status: str | None = None
     score: float | None = None
     reason: str | None = None

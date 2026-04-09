@@ -14,6 +14,10 @@ class PaperTradingSessionDTO(BaseModel):
     max_loss_budget: float = 0.0
     baseline_equity: float = 0.0
     current_cash: float
+    current_equity: float | None = None
+    available_cash: float | None = None
+    market_value: float | None = None
+    position_count: int = 0
     total_return: float | None = None
     max_drawdown: float | None = None
     started_at: datetime | None = None
@@ -54,6 +58,7 @@ class PaperTradeDTO(BaseModel):
     gross_pnl: float | None = None
     net_pnl: float | None = None
     trigger_strategy_code: str | None = None
+    trigger_strategy_name: str | None = None
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     created_at: datetime
@@ -69,6 +74,7 @@ class PaperTradeListResponse(BaseModel):
 
 class PaperDecisionSignalSnapshotDTO(BaseModel):
     strategy_code: str
+    strategy_name: str | None = None
     status: str | None = None
     score: float | None = None
     reason: str | None = None

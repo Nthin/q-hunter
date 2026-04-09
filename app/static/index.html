@@ -434,14 +434,13 @@
                         <th>基准资产</th>
                         <th>当前权益</th>
                         <th>收益率</th>
-                        <th>持仓数</th>
                         <th>状态</th>
                         <th>操作</th>
                     </tr>
                     </thead>
                     <tbody id="session-list-body">
                     <tr>
-                        <td class="empty-row" colspan="7">正在加载会话列表…</td>
+                        <td class="empty-row" colspan="6">正在加载会话列表…</td>
                     </tr>
                     </tbody>
                 </table>
@@ -659,6 +658,7 @@
                     <th>时间</th>
                     <th>标的</th>
                     <th>方向</th>
+                    <th>触发策略</th>
                     <th>价格</th>
                     <th>数量</th>
                     <th>收益</th>
@@ -667,7 +667,7 @@
                 </thead>
                 <tbody id="bt-trades-body">
                 <tr>
-                    <td class="empty-row" colspan="7">点击回测记录查看详情</td>
+                    <td class="empty-row" colspan="8">点击回测记录查看详情</td>
                 </tr>
                 </tbody>
             </table>
@@ -692,7 +692,7 @@
             <button class="drawer-close-btn" id="pt-detail-close" type="button">&times;</button>
         </div>
     </div>
-    <div class="slideout-body">
+    <div class="slideout-body session-detail-body">
         <div class="metric-grid metric-grid--four" id="pt-detail-kpis">
             <div class="metric-box"><span>当前权益</span><strong id="pt-kpi-equity">-</strong><small>-</small></div>
             <div class="metric-box"><span>可用资金</span><strong id="pt-kpi-cash">-</strong><small>-</small></div>
@@ -701,15 +701,16 @@
             <div class="metric-box"><span>累计收益</span><strong id="pt-kpi-total-return">-</strong><small>-</small>
             </div>
         </div>
-        <div id="pt-equity-chart" style="width:100%;height:280px"></div>
+        <div id="pt-equity-chart" class="session-equity-chart"></div>
         <div class="detail-section-header">
             <div><p class="section-kicker">持仓</p><h4>当前持仓明细</h4></div>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap session-table-wrap session-table-wrap--positions">
             <table class="events-table">
                 <thead>
                 <tr>
                     <th>标的</th>
+                    <th>名称</th>
                     <th>数量</th>
                     <th>成本价</th>
                     <th>当前价</th>
@@ -718,7 +719,7 @@
                 </thead>
                 <tbody id="pt-positions-body">
                 <tr>
-                    <td class="empty-row" colspan="5">暂无持仓</td>
+                    <td class="empty-row" colspan="6">暂无持仓</td>
                 </tr>
                 </tbody>
             </table>
@@ -726,13 +727,16 @@
         <div class="detail-section-header" style="margin-top:16px">
             <div><p class="section-kicker">交易记录</p><h4>逐笔成交</h4></div>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap session-table-wrap session-table-wrap--trades">
             <table class="events-table">
                 <thead>
                 <tr>
                     <th>时间</th>
                     <th>标的</th>
+                    <th>名称</th>
                     <th>方向</th>
+                    <th>状态</th>
+                    <th>触发策略</th>
                     <th>价格</th>
                     <th>数量</th>
                     <th>收益</th>
@@ -741,7 +745,7 @@
                 </thead>
                 <tbody id="pt-trades-body">
                 <tr>
-                    <td class="empty-row" colspan="7">暂无交易记录</td>
+                    <td class="empty-row" colspan="10">暂无交易记录</td>
                 </tr>
                 </tbody>
             </table>
@@ -782,7 +786,7 @@
         </div>
         <!-- 底层因子区 -->
         <details class="snapshot-factors">
-            <summary>底层因子快照</summary>
+            <summary>补充明细</summary>
             <div id="snapshot-factors-body"></div>
         </details>
     </div>

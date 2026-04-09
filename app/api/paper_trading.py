@@ -30,6 +30,7 @@ from app.services.decision_snapshot_helper import (
     build_decision_snapshot_payload,
     find_trade_decision_snapshot,
 )
+from app.domain.strategies.registry import get_registry
 from app.services.paper_trading_scheduler import (
     get_paper_trading_scheduler,
     set_paper_trading_intraday_enabled,
@@ -39,6 +40,28 @@ from app.services.paper_trading_service import PaperTradingService
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
 logger = logging.getLogger(__name__)
 _CST = ZoneInfo("Asia/Shanghai")
+
+
+def _derive_trade_pnl(trade: PaperTrade, db: Session) -> tuple[float | None, float | None]:
+    if trade.direction != "sell" or trade.order_status != "filled" or not trade.filled_price:
+        return trade.gross_pnl, trade.net_pnl
+    if trade.gross_pnl is not None or trade.net_pnl is not None:
+        return trade.gross_pnl, trade.net_pnl
+    position = (
+        db.query(PaperPosition)
+        .filter(
+            PaperPosition.session_id == trade.session_id,
+            PaperPosition.symbol == trade.symbol,
+        )
+        .first()
+    )
+    if position is None or position.avg_cost is None or position.avg_cost <= 0:
+        return trade.gross_pnl, trade.net_pnl
+    filled_qty = int(trade.filled_quantity or trade.quantity or 0)
+    if filled_qty <= 0:
+        return trade.gross_pnl, trade.net_pnl
+    pnl = round((float(trade.filled_price) - float(position.avg_cost)) * filled_qty, 2)
+    return pnl, pnl
 
 
 def _is_market_session(now_cst: datetime) -> bool:
@@ -57,6 +80,20 @@ def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradi
     group = db.get(StrategyGroup, session.group_id)
     if group:
         data["group_name"] = group.name
+    # 从 positions 表计算持仓市值、当前权益等
+    positions = (
+        db.query(PaperPosition)
+        .filter(
+            PaperPosition.session_id == session.id,
+            PaperPosition.quantity > 0,
+        )
+        .all()
+    )
+    total_market_value = sum(p.market_value or 0 for p in positions)
+    data["market_value"] = total_market_value
+    data["available_cash"] = session.current_cash
+    data["current_equity"] = session.current_cash + total_market_value
+    data["position_count"] = len([p for p in positions if p.quantity > 0])
     return PaperTradingSessionDTO.model_validate(data)
 
 
@@ -134,7 +171,24 @@ def get_session(
     session = db.get(PaperTradingSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
-    return PaperTradingSessionDetailDTO.model_validate(session)
+    data = PaperTradingSessionDetailDTO.model_validate(session).model_dump()
+    group = db.get(StrategyGroup, session.group_id)
+    if group:
+        data["group_name"] = group.name
+    positions = (
+        db.query(PaperPosition)
+        .filter(
+            PaperPosition.session_id == session.id,
+            PaperPosition.quantity > 0,
+        )
+        .all()
+    )
+    total_market_value = sum(p.market_value or 0 for p in positions)
+    data["market_value"] = total_market_value
+    data["available_cash"] = session.current_cash
+    data["current_equity"] = session.current_cash + total_market_value
+    data["position_count"] = len([p for p in positions if p.quantity > 0])
+    return PaperTradingSessionDetailDTO.model_validate(data)
 
 
 # ---------------------------------------------------------------------------
@@ -319,7 +373,19 @@ def list_trades(
         .order_by(PaperTrade.created_at.desc())
         .all()
     )
-    items = [PaperTradeDTO.model_validate(r) for r in rows]
+    items = []
+    registry = get_registry()
+    for trade in rows:
+        data = PaperTradeDTO.model_validate(trade).model_dump()
+        gross_pnl, net_pnl = _derive_trade_pnl(trade, db)
+        data["gross_pnl"] = gross_pnl
+        data["net_pnl"] = net_pnl
+        code = data.get("trigger_strategy_code")
+        if code:
+            meta = registry.get_meta(code)
+            if meta:
+                data["trigger_strategy_name"] = meta.name
+        items.append(PaperTradeDTO.model_validate(data))
     return PaperTradeListResponse(items=items, total=len(items))
 
 
@@ -381,7 +447,10 @@ def list_positions(
     """查询会话持仓。"""
     rows = (
         db.query(PaperPosition)
-        .filter(PaperPosition.session_id == session_id)
+        .filter(
+            PaperPosition.session_id == session_id,
+            PaperPosition.quantity > 0,
+        )
         .all()
     )
     items = [PaperPositionDTO.model_validate(r) for r in rows]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import time as _time_mod
 from datetime import datetime, time as time_type, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -14,10 +16,13 @@ from app.db.models import DecisionSnapshot
 from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
+from app.services.data.provider_base import ProviderStatus
 
 if TYPE_CHECKING:
     from app.db.models import PaperTradingSession, StrategyGroupMember
     from app.services.paper_trading_service import PaperTradingService
+
+logger = logging.getLogger(__name__)
 
 _CST = ZoneInfo("Asia/Shanghai")
 _BASE_INTRADAY_STRATEGIES = {
@@ -29,6 +34,37 @@ _EXTENDED_INTRADAY_STRATEGIES = {
     "high_distribution_divergence",
     "machine_oscillation_harvest",
 }
+_EVENT_INTRADAY_STRATEGIES = {
+    "announcement_event",
+    "regulatory_risk_suppression",
+}
+_NORTHBOUND_INTRADAY_STRATEGIES = {
+    "index_rebalance",
+    "northbound_flow",
+}
+_DRAGON_TIGER_INTRADAY_STRATEGIES = {
+    "dragon_tiger",
+}
+_SECTOR_INTRADAY_STRATEGIES = {
+    "sector_leader_diffusion",
+}
+
+# 模块级按 trade_date 缓存，依赖盘中执行 guard 的串行保证，避免每分钟重复 IO/评分
+_event_cache: dict[str, tuple[list[Any], dict[str, Any]]] = {}
+
+# 北向标的级缓存：trade_date → (data_dict, fetched_monotonic)
+# TTL 30 分钟，由 intraday 自行管理，绕过 provider 的长 TTL 内存/磁盘缓存
+_NORTHBOUND_INTRADAY_TTL = 30 * 60  # 秒
+_northbound_cache: dict[str, tuple[dict[str, float], float]] = {}
+
+# 龙虎榜 T-1 缓存：trade_date → (prev_trade_date, standardized_list)
+# 龙虎榜是盘后数据，盘中取前一交易日数据；静态数据，按 trade_date 维度缓存一天即可
+_dragon_tiger_cache: dict[str, tuple[str, list[Any]]] = {}
+
+# 板块统计缓存：trade_date → (industry_map, day_sector_stats, fetched_monotonic)
+# TTL 15 分钟；仅保留当天 key
+_SECTOR_INTRADAY_TTL = 15 * 60  # 秒
+_sector_cache: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]], float]] = {}
 
 
 def execute_intraday(
@@ -116,6 +152,164 @@ def execute_intraday(
     decision_time = now_cst.replace(second=0, microsecond=0)
     need_minute = bool(set(strategies.keys()) & service._intraday_minute_strategies())
 
+    # ------------------------------------------------------------------
+    # 加载当日事件数据（按 trade_date 缓存，盘中首次 tick 拉取，后续复用）
+    # ------------------------------------------------------------------
+    events_by_symbol: dict[str, list[Any]] = {}
+    scores_by_symbol: dict[str, dict[str, Any]] = {}
+    if _event_cache.get(trade_date) is not None:
+        day_events, day_event_scores = _event_cache[trade_date]
+    else:
+        day_events: list[Any] = []
+        day_event_scores: dict[str, Any] = {}
+        event_cacheable = False
+        try:
+            ep = service._get_event_provider()
+            market_events_result = ep.fetch_market_events(trade_date, page_size=50)
+            if market_events_result.available:
+                day_events = market_events_result.data or []
+                if day_events:
+                    day_event_scores = ep.score_events(
+                        day_events,
+                        context_type="paper_trading",
+                        context_id=session.id,
+                    )
+                event_cacheable = True
+        except Exception:
+            logger.debug(
+                "盘中事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
+        if event_cacheable:
+            # 清除过期日期缓存，仅保留当天；失败场景不写缓存，允许后续 tick 重试
+            _event_cache.clear()
+            _event_cache[trade_date] = (day_events, day_event_scores)
+
+    for e in day_events:
+        sym = getattr(e, "symbol", "")
+        events_by_symbol.setdefault(sym, []).append(e)
+    for fp, score in day_event_scores.items():
+        sym = getattr(score, "symbol", "")
+        scores_by_symbol.setdefault(sym, {})[fp] = score
+
+    # ------------------------------------------------------------------
+    # 加载当日北向资金标的级数据（30 分钟 TTL 缓存，按 trade_date 维护）
+    # ------------------------------------------------------------------
+    day_northbound: dict[str, float] = {}
+    need_northbound = bool(set(strategies.keys()) & _NORTHBOUND_INTRADAY_STRATEGIES)
+    if need_northbound:
+        nb_cached = _northbound_cache.get(trade_date)
+        if nb_cached is not None:
+            nb_data, nb_fetched_at = nb_cached
+            if (_time_mod.monotonic() - nb_fetched_at) < _NORTHBOUND_INTRADAY_TTL:
+                day_northbound = nb_data
+            else:
+                nb_cached = None  # 过期，重新拉取
+
+        if nb_cached is None:
+            try:
+                nb_result = service.provider.get_northbound_stock_statistics(
+                    trade_date, skip_cache=True,
+                )
+                if nb_result.available and nb_result.data:
+                    day_northbound = nb_result.data
+                    _northbound_cache.clear()
+                    _northbound_cache[trade_date] = (
+                        day_northbound,
+                        _time_mod.monotonic(),
+                    )
+                elif nb_result.status == ProviderStatus.MISSING_DATA:
+                    _northbound_cache.clear()
+                    _northbound_cache[trade_date] = ({}, _time_mod.monotonic())
+                else:
+                    # API 返回空/缺失：尝试回退上一次成功缓存
+                    old = _northbound_cache.get(trade_date)
+                    if old is not None:
+                        day_northbound = old[0]
+            except Exception:
+                logger.debug(
+                    "盘中北向资金数据加载失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+                # 拉取异常：回退上一次成功缓存（若有）
+                old = _northbound_cache.get(trade_date)
+                if old is not None:
+                    day_northbound = old[0]
+
+    # ------------------------------------------------------------------
+    # 加载 T-1 龙虎榜数据（静态盘后数据，按 trade_date 缓存一天）
+    # ------------------------------------------------------------------
+    day_dragon_tiger: list[Any] = []
+    need_dragon_tiger = bool(
+        set(strategies.keys()) & _DRAGON_TIGER_INTRADAY_STRATEGIES
+    )
+    if need_dragon_tiger:
+        dt_cached = _dragon_tiger_cache.get(trade_date)
+        if dt_cached is not None:
+            day_dragon_tiger = dt_cached[1]
+        else:
+            try:
+                prev_td = _resolve_prev_trade_date(service, trade_date)
+                if prev_td:
+                    dt_result = service.provider.get_dragon_tiger_standardized(
+                        prev_td,
+                    )
+                    if dt_result.available and dt_result.data:
+                        day_dragon_tiger = dt_result.data
+                    # 无论数据是否为空，只要请求成功即缓存，避免每 tick 重试
+                    _dragon_tiger_cache.clear()
+                    _dragon_tiger_cache[trade_date] = (prev_td, day_dragon_tiger)
+            except Exception:
+                logger.debug(
+                    "盘中龙虎榜 T-1 数据加载失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+
+    # ------------------------------------------------------------------
+    # 加载板块统计数据（15 分钟 TTL 缓存，依赖 northbound + dragon_tiger）
+    # ------------------------------------------------------------------
+    industry_map: dict[str, Any] | None = None
+    day_sector_stats: dict[str, dict[str, Any]] | None = None
+    need_sector = bool(set(strategies.keys()) & _SECTOR_INTRADAY_STRATEGIES)
+    if need_sector:
+        sc_cached = _sector_cache.get(trade_date)
+        if sc_cached is not None:
+            sc_imap, sc_stats, sc_fetched_at = sc_cached
+            if (_time_mod.monotonic() - sc_fetched_at) < _SECTOR_INTRADAY_TTL:
+                industry_map = sc_imap
+                day_sector_stats = sc_stats
+            else:
+                sc_cached = None  # 过期，重新拉取
+
+        if sc_cached is None:
+            try:
+                board_result = service.provider.get_industry_board_map()
+                if board_result.available and board_result.data:
+                    industry_map = board_result.data
+                    day_sector_stats = service._compute_sector_stats_simple(
+                        industry_map=industry_map,
+                        day_northbound=day_northbound,
+                        day_dragon_tiger=day_dragon_tiger,
+                    )
+                    _sector_cache.clear()
+                    _sector_cache[trade_date] = (
+                        industry_map,
+                        day_sector_stats or {},
+                        _time_mod.monotonic(),
+                    )
+            except Exception:
+                logger.debug(
+                    "盘中板块统计加载失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+                # 拉取异常：回退上一次成功缓存（若有）
+                old = _sector_cache.get(trade_date)
+                if old is not None:
+                    industry_map = old[0]
+                    day_sector_stats = old[1]
+
     open_signals: list[tuple[str, float, str, Any]] = []
     add_signals: list[tuple[str, float, str, Any]] = []
     reduce_signals: list[tuple[str, Any]] = []
@@ -140,16 +334,37 @@ def execute_intraday(
             if minute_result.available and minute_result.data is not None:
                 minute_bars = _patch_minute_bars(minute_result.data, snapshot)
 
+        # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
+        sector_data = None
+        if day_sector_stats is not None and industry_map is not None:
+            sym_industry = industry_map.get("symbol_to_industry", {}).get(symbol)
+            if sym_industry and sym_industry in day_sector_stats:
+                stats = day_sector_stats[sym_industry]
+                sym_rank = None
+                for rank_idx, (s, _) in enumerate(
+                    stats.get("returns_sorted", []), 1
+                ):
+                    if s == symbol:
+                        sym_rank = rank_idx
+                        break
+                sector_data = {
+                    "symbol_sector": sym_industry,
+                    "sector_leader": stats.get("leader"),
+                    "sector_breadth": stats.get("breadth", 0.0),
+                    "symbol_sector_rank": sym_rank,
+                    "sector_size": stats.get("size", 0),
+                }
+
         factor_ctx = FactorContext(
             symbol=symbol,
             trade_date=trade_date,
             daily_bars=daily_bars,
             minute_bars=minute_bars,
-            northbound=None,
-            dragon_tiger=[],
-            events=[],
-            event_scores={},
-            sector_data=None,
+            northbound=day_northbound.get(symbol) if day_northbound else None,
+            dragon_tiger=day_dragon_tiger,
+            events=events_by_symbol.get(symbol, []),
+            event_scores=scores_by_symbol.get(symbol, {}),
+            sector_data=sector_data,
             extra={
                 "quote_snapshot": {
                     "last_price": snapshot.last_price,
@@ -446,7 +661,13 @@ def _load_intraday_strategies(
     service: "PaperTradingService",
     members: list["StrategyGroupMember"],
 ) -> tuple[dict[str, Any], dict[str, float], dict[str, dict[str, Any]]]:
-    allowed_codes = set(_BASE_INTRADAY_STRATEGIES)
+    allowed_codes = (
+        set(_BASE_INTRADAY_STRATEGIES)
+        | _EVENT_INTRADAY_STRATEGIES
+        | _NORTHBOUND_INTRADAY_STRATEGIES
+        | _DRAGON_TIGER_INTRADAY_STRATEGIES
+        | _SECTOR_INTRADAY_STRATEGIES
+    )
     if service._get_realtime_market_provider().pytdx_enabled:
         allowed_codes |= _EXTENDED_INTRADAY_STRATEGIES
 
@@ -692,3 +913,30 @@ def _estimate_sellable_quantity(
     )
     sellable = max(0, int(current_qty) - max(0, bought_today - sold_today))
     return sellable
+
+
+def _resolve_prev_trade_date(
+    service: "PaperTradingService", trade_date: str
+) -> str | None:
+    """通过交易日历求 trade_date 的前一交易日。
+
+    向前查最近 30 天交易日历，取 trade_date 之前最近的一天。
+    若交易日历获取失败，降级为 "trade_date 前一自然日"（周末/节假日可能无数据，
+    由上层 dragon_tiger 加载逻辑容忍空结果）。
+    """
+    from datetime import date as _date
+
+    td = _date.fromisoformat(trade_date)
+    cal_start = (td - timedelta(days=30)).isoformat()
+    cal_end = (td - timedelta(days=1)).isoformat()  # 排除 trade_date 当天
+
+    try:
+        cal_result = service.provider.get_trade_calendar(cal_start, cal_end)
+        if cal_result.available and cal_result.data:
+            # 日历已排序，取最后一个即为前一交易日
+            return cal_result.data[-1]
+    except Exception:
+        logger.debug("查询交易日历失败，降级使用自然日", exc_info=True)
+
+    # 降级：前一自然日
+    return cal_end

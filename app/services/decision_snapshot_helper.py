@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db.models import DecisionSnapshot
+from app.domain.strategies.registry import get_registry
 
 _CST = ZoneInfo("Asia/Shanghai")
 
@@ -75,6 +76,16 @@ def find_trade_decision_snapshot(
     )
 
 
+def _enrich_signal(item: dict) -> dict:
+    """为信号 dict 注入 strategy_name（来自 registry）。"""
+    code = item.get("strategy_code")
+    if code:
+        meta = get_registry().get_meta(code)
+        if meta:
+            item = {**item, "strategy_name": meta.name}
+    return item
+
+
 def build_decision_snapshot_payload(
     decision: DecisionSnapshot,
     *,
@@ -89,11 +100,11 @@ def build_decision_snapshot_payload(
         "final_score": decision.final_score,
         "reason_summary": decision.reason_summary,
         "hunt_signals": [
-            signal_dto_cls.model_validate(item)
+            signal_dto_cls.model_validate(_enrich_signal(item))
             for item in (decision.hunt_signals or [])
         ],
         "avoid_hits": [
-            signal_dto_cls.model_validate(item)
+            signal_dto_cls.model_validate(_enrich_signal(item))
             for item in (decision.avoid_hits or [])
         ],
     }

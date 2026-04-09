@@ -849,6 +849,21 @@ class PaperTradingService:
             snap.reason_summary = aggregated.reason_summary
             snap.extra = aggregated.detail
 
+            # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
+            _factor_snapshot: dict[str, Any] = {}
+            for _fn, _fr in factor_cache._cache.items():
+                if _fr.status.value == "ok" and _fr.value is not None:
+                    try:
+                        # 确保值可 JSON 序列化
+                        if isinstance(_fr.value, (int, float, bool, str)):
+                            _factor_snapshot[_fn] = _fr.value
+                        else:
+                            _factor_snapshot[_fn] = str(_fr.value)
+                    except Exception:
+                        pass
+            if _factor_snapshot:
+                snap.extra = {**aggregated.detail, "factor_snapshot": _factor_snapshot}
+
             trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
 
             if aggregated.verdict == ActionVerdict.OPEN:
@@ -1154,6 +1169,12 @@ class PaperTradingService:
                     trade.filled_at = _utc_now()
                     changed = True
 
+            prev_gross_pnl = trade.gross_pnl
+            prev_net_pnl = trade.net_pnl
+            self._apply_trade_pnl_if_possible(trade)
+            if trade.gross_pnl != prev_gross_pnl or trade.net_pnl != prev_net_pnl:
+                changed = True
+
             if changed:
                 updated.append(
                     {
@@ -1167,6 +1188,27 @@ class PaperTradingService:
 
         self.db.commit()
         return updated
+
+    def _apply_trade_pnl_if_possible(self, trade: PaperTrade) -> None:
+        if trade.direction != "sell" or trade.order_status != "filled" or not trade.filled_price:
+            return
+        if trade.gross_pnl is not None or trade.net_pnl is not None:
+            return
+        position = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == trade.session_id,
+                PaperPosition.symbol == trade.symbol,
+            )
+            .first()
+        )
+        if position is None or position.avg_cost is None or position.avg_cost <= 0:
+            return
+        filled_qty = int(trade.filled_quantity or trade.quantity or 0)
+        if filled_qty <= 0:
+            return
+        trade.gross_pnl = round((trade.filled_price - position.avg_cost) * filled_qty, 2)
+        trade.net_pnl = trade.gross_pnl
 
     # ------------------------------------------------------------------
     # 内部方法
@@ -1632,6 +1674,8 @@ class PaperTradingService:
                 "submission_error": resp.get("error", "unknown"),
                 "submission_status": resp.get("submission_status", "rejected"),
             }
+
+        self._apply_trade_pnl_if_possible(trade)
 
         self.db.add(trade)
         self.db.commit()

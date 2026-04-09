@@ -189,9 +189,12 @@ def start_backtest_runtime(max_workers: int = _DEFAULT_MAX_WORKERS) -> BacktestR
         resumable_ids = _reconcile_stale_runs()
         if _RUNTIME is None:
             _RUNTIME = BacktestRuntime(max_workers=max_workers)
-        if resumable_ids:
-            _re_enqueue_runs(resumable_ids)
-        return _RUNTIME
+        runtime = _RUNTIME
+    # _re_enqueue_runs 内部调用 get_backtest_runtime() 需要获取 _RUNTIME_LOCK，
+    # 因此必须在释放锁之后执行，避免死锁。
+    if resumable_ids:
+        _re_enqueue_runs(resumable_ids)
+    return runtime
 
 
 def get_backtest_runtime() -> BacktestRuntime:

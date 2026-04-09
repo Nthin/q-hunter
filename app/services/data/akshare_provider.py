@@ -854,30 +854,37 @@ class AkshareProvider:
             self,
             trade_date: str,
             indicator: str = "今日排行",
+            *,
+            skip_cache: bool = False,
     ) -> ProviderResult:
         """获取沪/深股通标的级持股变动数据。
 
         调用 ak.stock_hsgt_stock_statistics_em，返回标的级净买入 dict。
         查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+
+        当 skip_cache=True 时跳过内存缓存和磁盘缓存，直接请求 API，
+        用于盘中高频刷新场景（由 intraday 模块自行管理短 TTL 缓存）。
         """
         query = {"provider": self.provider_name, "trade_date": trade_date, "indicator": indicator}
         cache_key = ("northbound_stock_stats", trade_date, indicator)
-        cached = self._get_cache(cache_key)
-        if cached is not None:
-            return cached
 
-        # 磁盘缓存（历史数据不变，TTL 7 天）
-        disk_cache = self._get_disk_cache()
-        disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
-        disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
-        if disk_data is not None and isinstance(disk_data, dict):
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data=disk_data,
-                query_info={**query, "source": "disk_cache", "stock_count": len(disk_data)},
-            )
-            self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
-            return result
+        if not skip_cache:
+            cached = self._get_cache(cache_key)
+            if cached is not None:
+                return cached
+
+            # 磁盘缓存（历史数据不变，TTL 7 天）
+            disk_cache = self._get_disk_cache()
+            disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
+            disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+            if disk_data is not None and isinstance(disk_data, dict):
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=disk_data,
+                    query_info={**query, "source": "disk_cache", "stock_count": len(disk_data)},
+                )
+                self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
+                return result
 
         result_data: dict[str, float] = {}
         for market in ["北向资金增持排行", "北向资金减持排行"]:
@@ -915,21 +922,27 @@ class AkshareProvider:
                 query_info=query,
                 degrade_reason=f"北向标的级持股变动在 {trade_date} 无数据",
             )
-            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
             return result
 
-        # 写入磁盘缓存
-        try:
-            disk_cache.put_static(disk_key, result_data)
-        except Exception:
-            logger.debug("北向标的级磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
+        # 写入磁盘缓存（skip_cache 模式跳过，避免盘中半成品数据覆盖收盘后完整快照）
+        if not skip_cache:
+            try:
+                disk_cache = self._get_disk_cache()
+                disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
+                disk_cache.put_static(disk_key, result_data)
+            except Exception:
+                logger.debug("北向标的级磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
 
         result = ProviderResult(
             status=ProviderStatus.OK,
             data=result_data,
             query_info={**query, "stock_count": len(result_data)},
         )
-        self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
+        # skip_cache 模式不写 provider 内存缓存，由调用方自行管理短 TTL
+        if not skip_cache:
+            self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
         return result
 
     # ------------------------------------------------------------------

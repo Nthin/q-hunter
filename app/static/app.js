@@ -121,6 +121,38 @@ function fmtNumber(value, digits = 2) {
 	return Number(value).toFixed(digits);
 }
 
+// 股票名称缓存
+const _stockNameCache = {};
+let _stockNameLoaded = false;
+
+async function ensureStockNameCache() {
+	if (_stockNameLoaded) return;
+	try {
+		const data = await API.get("/backtests/universe/options");
+		const items = data.items || [];
+		items.forEach((item) => {
+			_stockNameCache[item.code] = item.name || "";
+		});
+		_stockNameLoaded = true;
+	} catch {
+		// ignore
+	}
+}
+
+async function ensureStrategiesLoaded() {
+	if (state.strategies.length > 0) return;
+	try {
+		const data = await API.get("/strategies");
+		state.strategies = data.items || [];
+	} catch {
+		// ignore
+	}
+}
+
+function fmtStockName(symbol) {
+	return _stockNameCache[symbol] || "-";
+}
+
 function statusInline(text, tone = "inactive") {
 	return `<span class="status-inline"><span class="status-dot ${tone}"></span>${text}</span>`;
 }
@@ -311,9 +343,10 @@ async function loadOverview() {
 		} else {
 			sessBody.innerHTML = activeSessions
 				.map((s) => {
-					const ret = s.baseline_equity
-						? (s.current_equity - s.baseline_equity) / s.baseline_equity
-						: null;
+					const ret =
+						s.baseline_equity != null && s.baseline_equity > 0
+							? (s.current_equity - s.baseline_equity) / s.baseline_equity
+							: null;
 					return `
           <tr>
             <td>${fmt(s.group_name || `Group #${s.group_id}`)}</td>
@@ -395,9 +428,12 @@ function _getGroupPnl(groupId) {
 		.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
 	if (sess.length === 0) return null;
 	const latest = sess[0];
-	const base = latest.baseline_equity || latest.initial_cash;
+	const base =
+		latest.baseline_equity != null && latest.baseline_equity > 0
+			? latest.baseline_equity
+			: latest.initial_cash;
 	const cur = latest.current_equity;
-	if (!base || !cur) return null;
+	if (!base || cur == null) return null;
 	return { ret: (cur - base) / base, equity: cur, status: latest.status };
 }
 
@@ -600,14 +636,15 @@ function renderSessionList(sessions) {
 	const body = document.getElementById("session-list-body");
 	if (sessions.length === 0) {
 		body.innerHTML =
-			'<tr><td colspan="7" class="empty-row">暂无模拟交易会话</td></tr>';
+			'<tr><td colspan="6" class="empty-row">暂无模拟交易会话</td></tr>';
 		return;
 	}
 	body.innerHTML = sessions
 		.map((s) => {
-			const ret = s.baseline_equity
-				? (s.current_equity - s.baseline_equity) / s.baseline_equity
-				: null;
+			const ret =
+				s.baseline_equity != null && s.baseline_equity > 0
+					? (s.current_equity - s.baseline_equity) / s.baseline_equity
+					: null;
 			const statusClass =
 				s.status === "active"
 					? "active"
@@ -620,7 +657,6 @@ function renderSessionList(sessions) {
         <td>${fmtCurrency(s.baseline_equity)}</td>
         <td>${fmtCurrency(s.current_equity)}</td>
         <td data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
-        <td>${fmt(s.position_count)}</td>
         <td><span class="badge badge--${statusClass}">${fmt(s.status)}</span></td>
         <td>
           <button class="secondary-button" onclick="showSessionDetail(${s.id})">详情</button>
@@ -764,7 +800,7 @@ function renderBacktestTrades(trades, runId) {
 	const tradesBody = document.getElementById("bt-trades-body");
 	if (trades.length === 0) {
 		tradesBody.innerHTML =
-			'<tr><td colspan="7" class="empty-row">暂无交易记录</td></tr>';
+			'<tr><td colspan="8" class="empty-row">暂无交易记录</td></tr>';
 		return;
 	}
 	tradesBody.innerHTML = trades
@@ -774,6 +810,7 @@ function renderBacktestTrades(trades, runId) {
 	      <td>${fmtDateTime(t.exit_time || t.entry_time || t.created_at)}</td>
       <td>${fmt(t.symbol)}</td>
 	      <td>${fmt(t.direction)}</td>
+	      <td>${getTradeTriggerDisplay(t.trigger_strategy_code, t.trigger_strategy_name)}</td>
 	      <td>${fmtNumber(t.exit_price ?? t.entry_price, 2)}</td>
       <td>${fmt(t.quantity)}</td>
 	      <td data-tone="${(t.net_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(t.net_pnl)}</td>
@@ -808,7 +845,7 @@ function updateBacktestStatusPanel(detail, snapshotsCount) {
 		kpiGrid.style.display = "none";
 		chart.style.display = "none";
 		tradesBody.innerHTML =
-			'<tr><td colspan="7" class="empty-row">回测运行中，完成后可查看交易明细</td></tr>';
+			'<tr><td colspan="8" class="empty-row">回测运行中，完成后可查看交易明细</td></tr>';
 
 		const startAt =
 			detail.started_at ||
@@ -947,39 +984,225 @@ async function showBacktestDetail(runId) {
 	}
 }
 
-function renderEquityChart(containerId, snapshots) {
+function extractTradeDateLabel(value) {
+	if (!value) return null;
+	if (typeof value === "string") return value.slice(0, 10);
+	const d = new Date(value);
+	return isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+}
+
+function buildEquityChartPoints(session, snapshots) {
+	const points = (snapshots || [])
+		.filter((item) => item.trade_date && item.portfolio_value != null)
+		.map((item) => ({
+			trade_date: item.trade_date,
+			portfolio_value: Number(item.portfolio_value),
+			isLive: false,
+		}));
+	if (!session || session.current_equity == null) return points;
+	const liveDate =
+		extractTradeDateLabel(session.updated_at) ||
+		extractTradeDateLabel(session.last_executed_at);
+	if (!liveDate) return points;
+	const liveValue = Number(session.current_equity);
+	const lastPoint = points[points.length - 1];
+	if (!lastPoint || lastPoint.trade_date !== liveDate) {
+		points.push({
+			trade_date: liveDate,
+			portfolio_value: liveValue,
+			isLive: true,
+		});
+		return points;
+	}
+	if (Math.abs(Number(lastPoint.portfolio_value) - liveValue) > 0.005) {
+		lastPoint.portfolio_value = liveValue;
+		lastPoint.isLive = true;
+	}
+	return points;
+}
+
+function getEquityAxisBounds(values) {
+	const numericValues = values.filter((value) => Number.isFinite(value));
+	if (numericValues.length === 0) return {};
+	const minValue = Math.min(...numericValues);
+	const maxValue = Math.max(...numericValues);
+	const spread = Math.max(maxValue - minValue, Math.abs(maxValue) * 0.002, 1);
+	const padding = spread * 0.2;
+	return {
+		min: Math.max(0, minValue - padding),
+		max: maxValue + padding,
+	};
+}
+
+function renderEquityChart(containerId, snapshots, session = null) {
 	const container = document.getElementById(containerId);
 	if (!container || !window.echarts) return;
-	const chart = echarts.init(container);
-	const dates = snapshots.map((s) => s.trade_date);
-	const values = snapshots.map((s) => s.portfolio_value || 0);
-	chart.setOption({
-		tooltip: { trigger: "axis" },
-		grid: { left: 60, right: 20, top: 20, bottom: 30 },
-		xAxis: { type: "category", data: dates, axisLabel: { fontSize: 11 } },
-		yAxis: { type: "value", axisLabel: { fontSize: 11 } },
-		series: [
-			{
-				type: "line",
-				data: values,
-				smooth: true,
-				lineStyle: { color: "#3b82f6", width: 2 },
-				areaStyle: {
-					color: {
-						type: "linear",
-						x: 0,
-						y: 0,
-						x2: 0,
-						y2: 1,
-						colorStops: [
-							{ offset: 0, color: "rgba(59,130,246,0.2)" },
-							{ offset: 1, color: "rgba(59,130,246,0)" },
-						],
+	const chart = echarts.getInstanceByDom(container) || echarts.init(container);
+	const points = buildEquityChartPoints(session, snapshots);
+	const dates = points.map((point) => point.trade_date);
+	const values = points.map((point) => point.portfolio_value || 0);
+	const axisBounds = getEquityAxisBounds(values);
+	chart.setOption(
+		{
+			tooltip: {
+				trigger: "axis",
+				formatter(params) {
+					const first = Array.isArray(params) ? params[0] : params;
+					if (!first) return "-";
+					const point = first.data || {};
+					const suffix = point.isLive ? "（当前权益）" : "";
+					return `${first.axisValue}${suffix}<br/>${first.marker}权益：${fmtCurrency(point.value ?? first.value)}`;
+				},
+			},
+			grid: { left: 60, right: 20, top: 20, bottom: 30 },
+			xAxis: { type: "category", data: dates, axisLabel: { fontSize: 11 } },
+			yAxis: {
+				type: "value",
+				scale: true,
+				min: axisBounds.min,
+				max: axisBounds.max,
+				axisLabel: {
+					fontSize: 11,
+					formatter(value) {
+						return Number(value).toLocaleString("zh-CN");
 					},
 				},
 			},
-		],
+			series: [
+				{
+					type: "line",
+					data: points.map((point) => ({
+						value: point.portfolio_value,
+						isLive: point.isLive,
+					})),
+					smooth: true,
+					lineStyle: { color: "#3b82f6", width: 2 },
+					areaStyle: {
+						color: {
+							type: "linear",
+							x: 0,
+							y: 0,
+							x2: 0,
+							y2: 1,
+							colorStops: [
+								{ offset: 0, color: "rgba(59,130,246,0.2)" },
+								{ offset: 1, color: "rgba(59,130,246,0)" },
+							],
+						},
+					},
+				},
+			],
+		},
+		true,
+	);
+	requestAnimationFrame(() => chart.resize());
+	setTimeout(() => {
+		if (container.isConnected) chart.resize();
+	}, 320);
+}
+
+function getOrderStatusDisplay(status) {
+	const statusMap = {
+		filled: "已成交",
+		rejected: "已拒绝",
+		price_rejected: "价格拒单",
+		submitted: "已提交",
+		pending: "待成交",
+		pending_new: "待受理",
+		partially_filled: "部分成交",
+		cancelled: "已撤单",
+		bridge_error: "桥接异常",
+	};
+	if (statusMap[status]) return statusMap[status];
+	if (status && status.startsWith("unknown_")) {
+		return `未知状态(${status.slice("unknown_".length)})`;
+	}
+	return fmt(status);
+}
+
+function getTradeTriggerDisplay(code, name) {
+	if (!code) return "—";
+	if (name) return `${name}（${code}）`;
+	const displayName = getStrategyDisplayName(code);
+	return displayName === code ? code : `${displayName}（${code}）`;
+}
+
+function summarizeSessionTrades(trades) {
+	const groupedRejected = new Map();
+	const rows = [];
+	(trades || []).forEach((trade) => {
+		const isRejected = trade.order_status === "rejected";
+		if (!isRejected) {
+			rows.push({ kind: "single", trade });
+			return;
+		}
+		const key = [
+			trade.symbol,
+			trade.direction,
+			trade.order_status,
+			trade.trigger_strategy_code || "",
+			trade.quantity || 0,
+		].join("|");
+		const existing = groupedRejected.get(key);
+		const submittedPrice =
+			trade.submitted_price != null ? Number(trade.submitted_price) : null;
+		if (!existing) {
+			const summary = {
+				kind: "rejected_group",
+				latestTradeId: trade.id,
+				symbol: trade.symbol,
+				direction: trade.direction,
+				triggerStrategyCode: trade.trigger_strategy_code,
+				triggerStrategyName: trade.trigger_strategy_name,
+				quantity: trade.quantity,
+				count: 1,
+				latestAt: trade.created_at,
+				earliestAt: trade.created_at,
+				minPrice: submittedPrice,
+				maxPrice: submittedPrice,
+			};
+			groupedRejected.set(key, summary);
+			rows.push(summary);
+			return;
+		}
+		existing.count += 1;
+		existing.earliestAt = trade.created_at;
+		if (submittedPrice != null) {
+			existing.minPrice =
+				existing.minPrice == null
+					? submittedPrice
+					: Math.min(existing.minPrice, submittedPrice);
+			existing.maxPrice =
+				existing.maxPrice == null
+					? submittedPrice
+					: Math.max(existing.maxPrice, submittedPrice);
+		}
 	});
+	return rows;
+}
+
+function formatTradePriceDisplay(item) {
+	if (item.kind === "rejected_group") {
+		if (item.minPrice == null && item.maxPrice == null) return "-";
+		if (item.minPrice === item.maxPrice) return fmtNumber(item.maxPrice, 2);
+		return `${fmtNumber(item.minPrice, 2)} ~ ${fmtNumber(item.maxPrice, 2)}`;
+	}
+	const trade = item.trade;
+	return fmtNumber(trade.filled_price ?? trade.submitted_price, 2);
+}
+
+function formatTradeQuantityDisplay(item) {
+	if (item.kind === "rejected_group") {
+		return item.count > 1
+			? `${fmt(item.quantity)} × ${item.count} 次`
+			: fmt(item.quantity);
+	}
+	const trade = item.trade;
+	const displayQty =
+		trade.order_status === "filled"
+			? (trade.filled_quantity ?? trade.quantity)
+			: trade.quantity;
+	return fmt(displayQty);
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1017,44 +1240,82 @@ function updateSessionRefreshInfo() {
 
 function renderSessionDetailTables(sessionId, positions, trades) {
 	const posBody = document.getElementById("pt-positions-body");
-	if (!positions?.length) {
+	const activePositions = (positions || []).filter(
+		(p) => Number(p.quantity || 0) > 0,
+	);
+	if (!activePositions.length) {
 		posBody.innerHTML =
-			'<tr><td colspan="5" class="empty-row">暂无持仓</td></tr>';
+			'<tr><td colspan="6" class="empty-row">暂无持仓</td></tr>';
 	} else {
-		posBody.innerHTML = positions
-			.map(
-				(p) => `
+		posBody.innerHTML = activePositions
+			.map((p) => {
+				const currentPrice =
+					p.market_value != null && p.quantity
+						? p.market_value / p.quantity
+						: null;
+				return `
       <tr>
         <td>${fmt(p.symbol)}</td>
+        <td>${fmtStockName(p.symbol)}</td>
         <td>${fmt(p.quantity)}</td>
-        <td>${fmtNumber(p.cost_price, 2)}</td>
-        <td>${fmtNumber(p.current_price, 2)}</td>
+        <td>${fmtNumber(p.avg_cost, 2)}</td>
+        <td>${fmtNumber(currentPrice, 2)}</td>
         <td data-tone="${(p.unrealized_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(p.unrealized_pnl)}</td>
       </tr>
-    `,
-			)
+    `;
+			})
 			.join("");
 	}
 
 	const tradesBody = document.getElementById("pt-trades-body");
-	if (!trades?.length) {
+	const tradeRows = summarizeSessionTrades(trades || []);
+	if (!tradeRows.length) {
 		tradesBody.innerHTML =
-			'<tr><td colspan="7" class="empty-row">暂无交易记录</td></tr>';
+			'<tr><td colspan="10" class="empty-row">暂无交易记录</td></tr>';
 	} else {
-		tradesBody.innerHTML = trades
-			.map(
-				(t) => `
+		tradesBody.innerHTML = tradeRows
+			.map((item) => {
+				const t = item.trade;
+				const symbol = item.symbol || t?.symbol;
+				const direction = item.direction || t?.direction;
+				const triggerCode =
+					item.triggerStrategyCode || t?.trigger_strategy_code;
+				const triggerName =
+					item.triggerStrategyName || t?.trigger_strategy_name;
+				const dirLabel =
+					direction === "buy"
+						? "买入"
+						: direction === "sell"
+							? "卖出"
+							: fmt(direction);
+				const timeHtml =
+					item.kind === "rejected_group"
+						? `${fmtDateTime(item.latestAt)}<div class="table-cell-sub">首次 ${fmtDateTime(item.earliestAt)} · 共 ${item.count} 次</div>`
+						: fmtDateTime(t.created_at);
+				const statusLabel =
+					item.kind === "rejected_group"
+						? `已拒绝（合并 ${item.count} 次）`
+						: getOrderStatusDisplay(t.order_status);
+				const pnl = item.kind === "rejected_group" ? null : t.net_pnl;
+				const actionHtml =
+					item.kind === "rejected_group"
+						? `<button class="secondary-button" onclick="openSnapshotDrawer(${item.latestTradeId}, 'paper', ${sessionId})">最新决策</button>`
+						: `<button class="secondary-button" onclick="openSnapshotDrawer(${t.id}, 'paper', ${sessionId})">决策</button>`;
+				return `
       <tr>
-        <td>${fmtDateTime(t.created_at)}</td>
-        <td>${fmt(t.symbol)}</td>
-        <td>${fmt(t.side)}</td>
-        <td>${fmtNumber(t.price, 2)}</td>
-        <td>${fmt(t.quantity)}</td>
-        <td data-tone="${(t.pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(t.pnl)}</td>
-        <td><button class="secondary-button" onclick="openSnapshotDrawer(${t.id}, 'paper', ${sessionId})">决策</button></td>
+	        <td>${timeHtml}</td>
+	        <td>${fmt(symbol)}</td>
+	        <td>${fmtStockName(symbol)}</td>
+	        <td>${dirLabel}</td>
+	        <td>${statusLabel}</td>
+	        <td>${getTradeTriggerDisplay(triggerCode, triggerName)}</td>
+	        <td>${formatTradePriceDisplay(item)}</td>
+	        <td>${formatTradeQuantityDisplay(item)}</td>
+	        <td data-tone="${(pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(pnl)}</td>
+	        <td>${actionHtml}</td>
       </tr>
-    `,
-			)
+    `;
+			})
 			.join("");
 	}
 }
@@ -1076,10 +1337,11 @@ async function refreshSessionDetail(sessionId) {
 	document.getElementById("pt-detail-title").textContent =
 		`${session.group_name || `Group #${session.group_id}`} 模拟会话`;
 
-	const ret = session.baseline_equity
-		? (session.current_equity - session.baseline_equity) /
-			session.baseline_equity
-		: null;
+	const ret =
+		session.baseline_equity != null && session.baseline_equity > 0
+			? (session.current_equity - session.baseline_equity) /
+				session.baseline_equity
+			: null;
 	const metricValues = {
 		"pt-kpi-equity": fmtCurrency(session.current_equity),
 		"pt-kpi-cash": fmtCurrency(session.available_cash),
@@ -1104,7 +1366,7 @@ async function refreshSessionDetail(sessionId) {
 		positions.items || [],
 		trades.items || [],
 	);
-	renderEquityChart("pt-equity-chart", snapshots.items || []);
+	renderEquityChart("pt-equity-chart", snapshots.items || [], session);
 	updateSessionRefreshInfo();
 
 	return session;
@@ -1115,6 +1377,9 @@ async function showSessionDetail(sessionId) {
 	state.sessionMetricSnapshot = {};
 	clearSessionPollTimer();
 	openSlideout("session-detail-panel", "pt-slideout-backdrop");
+
+	await ensureStrategiesLoaded();
+	await ensureStockNameCache();
 
 	try {
 		const session = await refreshSessionDetail(sessionId);
@@ -1148,7 +1413,255 @@ async function showSessionDetail(sessionId) {
 // ═══════════════════════════════════════════════════════════
 // Snapshot Drawer
 // ═══════════════════════════════════════════════════════════
-function openSnapshotDrawer(tradeId, sourceType, sourceId) {
+// 策略 code → 中文名 + 描述 映射（从 state.strategies 构建）
+function getStrategyDisplayName(code) {
+	const s = state.strategies.find((x) => x.code === code);
+	return s ? s.name : code;
+}
+
+function getStrategyDescription(code) {
+	const s = state.strategies.find((x) => x.code === code);
+	return s ? s.description : "";
+}
+
+const SNAPSHOT_DETAIL_META = {
+	avoid_missing_data: {
+		label: "Avoid 缺失数据",
+		desc: "仅记录未阻断的缺失项",
+		formatter: formatStrategyCodeList,
+	},
+	hunt_missing_data: {
+		label: "Hunt 缺失数据",
+		desc: "因缺失数据未参与计分",
+		formatter: formatStrategyCodeList,
+	},
+	avoid_policy: {
+		label: "Avoid 处理策略",
+		desc: "Avoid 命中后的执行动作",
+		values: {
+			block_only: "仅阻断开仓",
+			force_exit: "触发后强制退出",
+		},
+	},
+	weight_mode: {
+		label: "权重模式",
+		desc: "Hunt 得分归一化方式",
+		values: {
+			triggered_relative: "按已触发策略归一化",
+			absolute_contribution: "按全部可评估策略归一化",
+		},
+	},
+	has_position: {
+		label: "当前持仓",
+		desc: "生成快照时是否已有仓位",
+	},
+	action_policy: {
+		label: "动作阈值配置",
+		desc: "开仓/加仓/减仓/退出阈值",
+	},
+	weighted_sum: {
+		label: "加权得分和",
+		desc: "触发 Hunt 策略的加权求和",
+		digits: 4,
+	},
+	total_weight: {
+		label: "参与权重合计",
+		desc: "归一化时使用的总权重",
+		digits: 4,
+	},
+	norm_score: {
+		label: "归一化得分",
+		desc: "最终用于决策的 Hunt 综合评分",
+		digits: 4,
+	},
+	threshold: {
+		label: "基础阈值",
+		desc: "策略组默认阈值",
+		digits: 4,
+	},
+	open_threshold: {
+		label: "开仓阈值",
+		desc: "无持仓时达到后开仓",
+		digits: 4,
+	},
+	add_threshold: {
+		label: "加仓阈值",
+		desc: "有持仓时达到后加仓",
+		digits: 4,
+	},
+	reduce_threshold: {
+		label: "减仓阈值",
+		desc: "有持仓时低于后减仓",
+		digits: 4,
+	},
+	exit_threshold: {
+		label: "退出阈值",
+		desc: "有持仓时低于后退出",
+		digits: 4,
+	},
+	top_hunt_code: {
+		label: "主导 Hunt 策略",
+		desc: "本次贡献最高的 Hunt 策略",
+		formatter(value) {
+			if (!value) return "—";
+			return `${getStrategyDisplayName(value)}（${value}）`;
+		},
+	},
+};
+
+function escapeHtml(value) {
+	return String(value)
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#39;");
+}
+
+function isPlainObject(value) {
+	return Object.prototype.toString.call(value) === "[object Object]";
+}
+
+function formatStrategyCodeList(value) {
+	const items = Array.isArray(value) ? value : [value];
+	const formatted = items
+		.filter(Boolean)
+		.map((code) => `${getStrategyDisplayName(code)}（${code}）`);
+	return formatted.length > 0 ? formatted.join("、") : "—";
+}
+
+function formatSnapshotSymbol(symbol) {
+	const name = fmtStockName(symbol);
+	return name && name !== "-" ? `${name}（${symbol}）` : symbol;
+}
+
+function getSnapshotActionLabel(action) {
+	const actionLabels = {
+		PASS: "触发买入",
+		BUY: "买入",
+		OPEN: "开仓",
+		SELL: "卖出",
+		EXIT: "平仓",
+		ADD: "加仓",
+		REDUCE: "减仓",
+		BLOCK: "阻断",
+		BLOCK_NEW_ENTRY: "阻断开仓",
+		HOLD: "持有",
+	};
+	return actionLabels[action] || action || "未知动作";
+}
+
+function buildSnapshotConclusionText(snapshot, action) {
+	const label = getSnapshotActionLabel(action);
+	const avoidNames = (snapshot.avoid_hits || [])
+		.map(
+			(item) =>
+				item.strategy_name || getStrategyDisplayName(item.strategy_code),
+		)
+		.filter(Boolean);
+	if (action === "BLOCK_NEW_ENTRY" && avoidNames.length > 0) {
+		return `${label}：${avoidNames.join("、")}`;
+	}
+	if (snapshot.reason_summary) {
+		return `${label}：${snapshot.reason_summary}`;
+	}
+	return label;
+}
+
+function getHuntSignalStatusMeta(status) {
+	const normalized = (status || "").toLowerCase();
+	if (normalized === "triggered") {
+		return {
+			label: "已触发",
+			badgeClass: "badge--hunt",
+			hint: "已参与综合评分",
+		};
+	}
+	if (normalized === "missing_data") {
+		return {
+			label: "数据缺失",
+			badgeClass: "badge--experimental",
+			hint: "因缺失数据未计分",
+		};
+	}
+	if (normalized === "not_triggered") {
+		return {
+			label: "未触发",
+			badgeClass: "badge--disabled",
+			hint: "已评估，未参与综合评分",
+		};
+	}
+	return {
+		label: "状态未知",
+		badgeClass: "badge--disabled",
+		hint: "未提供状态信息",
+	};
+}
+
+function formatSnapshotValue(key, value, meta = {}) {
+	if (meta.formatter) return meta.formatter(value);
+	if (value == null || value === "") return "—";
+	if (typeof value === "boolean") return value ? "是" : "否";
+	if (typeof value === "number") {
+		const digits = meta.digits ?? 4;
+		return Number(value).toFixed(digits);
+	}
+	if (Array.isArray(value)) {
+		if (value.length === 0) return "—";
+		return value.map((item) => formatSnapshotValue(key, item)).join("、");
+	}
+	if (isPlainObject(value)) {
+		const nested = Object.entries(value)
+			.filter(([, nestedValue]) => nestedValue != null && nestedValue !== "")
+			.map(([nestedKey, nestedValue]) => {
+				const nestedMeta = SNAPSHOT_DETAIL_META[nestedKey] || {};
+				const nestedLabel = nestedMeta.label || nestedKey;
+				return `${nestedLabel}：${formatSnapshotValue(nestedKey, nestedValue, nestedMeta)}`;
+			});
+		return nested.length > 0 ? nested.join("；") : "—";
+	}
+	if (meta.values && meta.values[value] != null) return meta.values[value];
+	return String(value);
+}
+
+function createSnapshotRows(data, metaMap) {
+	return Object.entries(data).map(([key, value]) => {
+		const meta = metaMap[key] || {};
+		const displayValue = formatSnapshotValue(key, value, meta);
+		const isNumericValue = typeof value === "number";
+		return {
+			label: meta.label || key,
+			desc: meta.desc || "—",
+			value: displayValue,
+			valueType: isNumericValue ? "number" : "text",
+		};
+	});
+}
+
+function renderSnapshotDetailGroup(title, leadingLabel, items) {
+	if (items.length === 0) return "";
+	return `<section class="snapshot-subsection">
+		<h6 class="snapshot-subsection-title">${escapeHtml(title)}</h6>
+		<div class="snapshot-factor-table">
+			<div class="snapshot-factor-row snapshot-factor-row--head">
+				<span class="factor-strategy">${escapeHtml(leadingLabel)}</span>
+				<span class="factor-name">说明</span>
+				<span class="factor-value factor-value--text">取值</span>
+			</div>
+			${items
+				.map(
+					(item) => `<div class="snapshot-factor-row">
+					<span class="factor-strategy">${escapeHtml(item.label)}</span>
+					<span class="factor-name">${escapeHtml(item.desc)}</span>
+					<span class="factor-value${item.valueType === "text" ? " factor-value--text" : ""}">${escapeHtml(item.value)}</span>
+				</div>`,
+				)
+				.join("")}
+		</div>
+	</section>`;
+}
+
+async function openSnapshotDrawer(tradeId, sourceType, sourceId) {
 	const drawer = document.getElementById("snapshot-drawer");
 	const backdrop = document.getElementById("snapshot-drawer-backdrop");
 	drawer.style.display = "";
@@ -1166,21 +1679,150 @@ function openSnapshotDrawer(tradeId, sourceType, sourceId) {
 	document.getElementById("snapshot-hunt-list").innerHTML = "";
 	document.getElementById("snapshot-factors-body").innerHTML = "";
 
-	// TODO: Replace with actual API endpoint when available
-	// For now, show placeholder
-	document.getElementById("snapshot-conclusion").classList.add("is-pass");
-	document.getElementById("snapshot-conclusion-icon").textContent = "✅";
-	document.getElementById("snapshot-conclusion-text").textContent =
-		"PASS — 触发买入";
-	document.getElementById("snapshot-conclusion-meta").textContent =
-		`来源: ${sourceType} | 交易 #${tradeId}`;
+	// 确保策略列表已加载（用于名称映射）
+	if (state.strategies.length === 0) {
+		try {
+			const data = await API.get("/strategies");
+			state.strategies = data.items || [];
+		} catch {
+			/* ignore */
+		}
+	}
+	await ensureStockNameCache();
 
-	// Placeholder Hunt scores
-	document.getElementById("snapshot-hunt-list").innerHTML = `
-    <div class="snapshot-hunt-item"><span class="hunt-name">Hidden Accumulation</span><div class="snapshot-hunt-bar"><div class="snapshot-hunt-bar-fill" style="width:72%"></div></div><span class="snapshot-hunt-score">0.72</span></div>
-    <div class="snapshot-hunt-item"><span class="hunt-name">Tail Execution</span><div class="snapshot-hunt-bar"><div class="snapshot-hunt-bar-fill" style="width:45%"></div></div><span class="snapshot-hunt-score">0.45</span></div>
-    <div class="snapshot-hunt-item"><span class="hunt-name">Northbound Flow</span><div class="snapshot-hunt-bar"><div class="snapshot-hunt-bar-fill" style="width:88%"></div></div><span class="snapshot-hunt-score">0.88</span></div>
-  `;
+	// 调用真实决策快照 API
+	let apiPath;
+	if (sourceType === "paper") {
+		apiPath = `/paper-trading/sessions/${sourceId}/trades/${tradeId}/decision-snapshot`;
+	} else {
+		apiPath = `/backtests/${sourceId}/trades/${tradeId}/decision-snapshot`;
+	}
+
+	try {
+		const snapshot = await API.get(apiPath);
+		renderSnapshotData(snapshot, sourceType, tradeId);
+	} catch (err) {
+		document.getElementById("snapshot-conclusion").className =
+			"snapshot-conclusion";
+		document.getElementById("snapshot-conclusion-icon").textContent = "⚠️";
+		document.getElementById("snapshot-conclusion-text").textContent =
+			"未找到决策快照";
+		document.getElementById("snapshot-conclusion-meta").textContent =
+			err.message || "该交易无关联的决策记录";
+	}
+}
+
+function renderSnapshotData(snapshot, sourceType, tradeId) {
+	const conclusion = document.getElementById("snapshot-conclusion");
+	const conclusionIcon = document.getElementById("snapshot-conclusion-icon");
+	const conclusionText = document.getElementById("snapshot-conclusion-text");
+	const conclusionMeta = document.getElementById("snapshot-conclusion-meta");
+
+	// 结论层
+	const action = (snapshot.final_action || "").toUpperCase();
+	const isBuy =
+		action.includes("BUY") || action.includes("OPEN") || action === "PASS";
+	const isBlock =
+		action.includes("BLOCK") ||
+		action.includes("AVOID") ||
+		action.includes("REJECT");
+	conclusion.className = `snapshot-conclusion ${isBlock ? "is-block" : "is-pass"}`;
+	conclusionIcon.textContent = isBlock ? "⛔" : "✅";
+	conclusionText.textContent = buildSnapshotConclusionText(snapshot, action);
+	const scoreText =
+		snapshot.final_score != null
+			? `综合评分: ${Number(snapshot.final_score).toFixed(3)}`
+			: "";
+	const metaParts = [formatSnapshotSymbol(snapshot.symbol)];
+	if (scoreText) metaParts.push(scoreText);
+	metaParts.push(fmtDateTime(snapshot.decision_time));
+	conclusionMeta.textContent = metaParts.join(" | ");
+
+	// Avoid 阻断区
+	const avoidSection = document.getElementById("snapshot-avoid-section");
+	const avoidList = document.getElementById("snapshot-avoid-list");
+	const avoidHits = snapshot.avoid_hits || [];
+	if (avoidHits.length > 0) {
+		avoidSection.style.display = "";
+		avoidList.innerHTML = avoidHits
+			.map((a) => {
+				const name = a.strategy_name || getStrategyDisplayName(a.strategy_code);
+				const desc = getStrategyDescription(a.strategy_code);
+				return `<div class="snapshot-avoid-item">
+					<div class="avoid-header"><strong>${escapeHtml(name)}</strong><span class="badge badge--avoid">触发</span></div>
+					${desc ? `<div class="avoid-desc">${escapeHtml(desc)}</div>` : ""}
+					${a.reason ? `<div class="avoid-reason"><span class="snapshot-inline-label">命中依据</span><span>${escapeHtml(a.reason)}</span></div>` : ""}
+				</div>`;
+			})
+			.join("");
+	} else {
+		avoidSection.style.display = "none";
+	}
+
+	// Hunt 评分区
+	const huntList = document.getElementById("snapshot-hunt-list");
+	const huntSignals = snapshot.hunt_signals || [];
+	if (huntSignals.length > 0) {
+		huntList.innerHTML = `<div class="snapshot-hunt-table">
+			<div class="snapshot-hunt-head">
+				<span>策略</span>
+				<span>状态 / 评分（0~1）</span>
+				<span>信号说明</span>
+			</div>
+			${huntSignals
+				.map((h) => {
+					const name =
+						h.strategy_name || getStrategyDisplayName(h.strategy_code);
+					const desc = getStrategyDescription(h.strategy_code);
+					const statusMeta = getHuntSignalStatusMeta(h.status);
+					const score = h.score != null ? Number(h.score) : null;
+					const pct =
+						score != null ? Math.min(100, Math.max(0, score * 100)) : 0;
+					return `<div class="snapshot-hunt-row">
+					<div class="hunt-col">
+						<span class="hunt-name">${escapeHtml(name)}</span>
+						${desc ? `<div class="hunt-desc">${escapeHtml(desc)}</div>` : ""}
+					</div>
+					<div class="hunt-col hunt-col--score">
+						<div class="hunt-score-line">
+							<span class="badge ${statusMeta.badgeClass}">${statusMeta.label}</span>
+							<span class="hunt-score${score == null ? " hunt-score--muted" : ""}">${score == null ? "—" : score.toFixed(3)}</span>
+						</div>
+						${score != null ? `<div class="snapshot-hunt-bar"><div class="snapshot-hunt-bar-fill" style="width:${pct}%"></div></div>` : ""}
+						<div class="hunt-score-hint">${score != null ? "数值越高，贡献越强" : statusMeta.hint}</div>
+					</div>
+					<div class="hunt-col">
+						<div class="hunt-reason${h.reason ? "" : " hunt-reason--muted"}">${escapeHtml(h.reason || "未提供触发说明")}</div>
+					</div>
+				</div>`;
+				})
+				.join("")}
+		</div>`;
+	} else {
+		huntList.innerHTML =
+			'<div style="font-size:13px;color:var(--text-muted)">无 Hunt 信号</div>';
+	}
+
+	// 补充明细（底层因子 + 决策上下文）
+	const factorsBody = document.getElementById("snapshot-factors-body");
+	const detail = snapshot.detail || {};
+	const factorData = detail.factor_snapshot || detail.factors || {};
+	const contextData = Object.fromEntries(
+		Object.entries(detail).filter(
+			([key]) =>
+				!["factor_snapshot", "factors", "hunt_signals", "avoid_hits"].includes(
+					key,
+				),
+		),
+	);
+	const factorRows = createSnapshotRows(factorData, FACTOR_META);
+	const contextRows = createSnapshotRows(contextData, SNAPSHOT_DETAIL_META);
+	if (factorRows.length > 0 || contextRows.length > 0) {
+		factorsBody.innerHTML = `${renderSnapshotDetailGroup("底层因子", "因子", factorRows)}${renderSnapshotDetailGroup("决策上下文", "字段", contextRows)}`;
+	} else {
+		factorsBody.innerHTML =
+			'<div style="font-size:13px;color:var(--text-muted);padding:8px 0">暂无补充明细</div>';
+	}
 }
 
 function closeSnapshotDrawer() {
@@ -2176,9 +2818,8 @@ async function showGroupDetail(groupId) {
 		} else {
 			membersBody.innerHTML = members
 				.map((m) => {
-					const meta = state.strategies.find((s) => s.code === m.strategy_code);
-					const name = meta ? meta.name : m.strategy_code;
-					const category = meta ? meta.category : m.role || "-";
+					const name = m.strategy_name || m.strategy_code;
+					const category = m.strategy_category || m.role || "-";
 					const paramOverrides = Object.entries(m.params_override || {})
 						.map(
 							([k, v]) =>

@@ -38,6 +38,7 @@ from app.services.decision_snapshot_helper import (
     build_decision_snapshot_payload,
     find_trade_decision_snapshot,
 )
+from app.domain.strategies.registry import get_registry
 
 router = APIRouter(prefix="/backtests", tags=["backtests"])
 
@@ -139,7 +140,16 @@ def list_backtest_trades(
         .all()
     )
     from app.schemas.backtest import BacktestTradeDTO
-    items = [BacktestTradeDTO.model_validate(t) for t in trades]
+    registry = get_registry()
+    items = []
+    for t in trades:
+        data = BacktestTradeDTO.model_validate(t).model_dump()
+        code = data.get("trigger_strategy_code")
+        if code:
+            meta = registry.get_meta(code)
+            if meta:
+                data["trigger_strategy_name"] = meta.name
+        items.append(BacktestTradeDTO.model_validate(data))
     return BacktestTradeListResponse(items=items, total=len(items))
 
 

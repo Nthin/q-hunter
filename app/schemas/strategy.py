@@ -15,6 +15,8 @@ class StrategyGroupMemberDTO(BaseModel):
     id: int
     group_id: int
     strategy_code: str
+    strategy_name: str | None = None
+    strategy_category: str | None = None
     weight: float
     params_override: dict = Field(default_factory=dict)
     role: str | None = None
