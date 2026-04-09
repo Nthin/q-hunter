@@ -20,6 +20,7 @@ from app.services.data.provider_base import ProviderStatus
 
 if TYPE_CHECKING:
     from app.db.models import PaperTradingSession, StrategyGroupMember
+    from app.services.data.event_provider import EventScoreResult, RawEventItem
     from app.services.paper_trading_service import PaperTradingService
 
 logger = logging.getLogger(__name__)
@@ -50,10 +51,11 @@ _SECTOR_INTRADAY_STRATEGIES = {
 }
 
 # 模块级按 trade_date 缓存，依赖盘中执行 guard 的串行保证，避免每分钟重复 IO/评分
-_event_cache: dict[str, tuple[list[Any], dict[str, Any]]] = {}
+_event_cache: dict[str, tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]] = {}
 
 # 北向标的级缓存：trade_date → (data_dict, fetched_monotonic)
-# TTL 30 分钟，由 intraday 自行管理，绕过 provider 的长 TTL 内存/磁盘缓存
+# TTL 30 分钟，由 intraday 自行管理，绕过 provider 的长 TTL 内存/磁盘缓存。
+# 语义：TTL 过期后会触发刷新；若刷新失败，则回退到最近一次成功结果（stale-while-revalidate）。
 _NORTHBOUND_INTRADAY_TTL = 30 * 60  # 秒
 _northbound_cache: dict[str, tuple[dict[str, float], float]] = {}
 
@@ -62,7 +64,8 @@ _northbound_cache: dict[str, tuple[dict[str, float], float]] = {}
 _dragon_tiger_cache: dict[str, tuple[str, list[Any]]] = {}
 
 # 板块统计缓存：trade_date → (industry_map, day_sector_stats, fetched_monotonic)
-# TTL 15 分钟；仅保留当天 key
+# TTL 15 分钟；仅保留当天 key。
+# 语义：TTL 过期后优先刷新；刷新异常时回退到最近一次成功缓存（stale-while-revalidate）。
 _SECTOR_INTRADAY_TTL = 15 * 60  # 秒
 _sector_cache: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]], float]] = {}
 
@@ -160,8 +163,8 @@ def execute_intraday(
     if _event_cache.get(trade_date) is not None:
         day_events, day_event_scores = _event_cache[trade_date]
     else:
-        day_events: list[Any] = []
-        day_event_scores: dict[str, Any] = {}
+        day_events: list["RawEventItem"] = []
+        day_event_scores: dict[str, "EventScoreResult"] = {}
         event_cacheable = False
         try:
             ep = service._get_event_provider()
@@ -921,8 +924,8 @@ def _resolve_prev_trade_date(
     """通过交易日历求 trade_date 的前一交易日。
 
     向前查最近 30 天交易日历，取 trade_date 之前最近的一天。
-    若交易日历获取失败，降级为 "trade_date 前一自然日"（周末/节假日可能无数据，
-    由上层 dragon_tiger 加载逻辑容忍空结果）。
+    若交易日历获取失败，降级为 "trade_date 前最近工作日"（仅跳过周末，不判断法定节假日），
+    由上层 dragon_tiger 加载逻辑容忍空结果。
     """
     from datetime import date as _date
 
@@ -936,7 +939,10 @@ def _resolve_prev_trade_date(
             # 日历已排序，取最后一个即为前一交易日
             return cal_result.data[-1]
     except Exception:
-        logger.debug("查询交易日历失败，降级使用自然日", exc_info=True)
+        logger.debug("查询交易日历失败，降级使用工作日", exc_info=True)
 
-    # 降级：前一自然日
-    return cal_end
+    # 降级：前最近工作日（仅跳过周末，不处理法定节假日）
+    fallback = td - timedelta(days=1)
+    while fallback.weekday() >= 5:
+        fallback -= timedelta(days=1)
+    return fallback.isoformat()

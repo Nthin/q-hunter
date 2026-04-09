@@ -43,6 +43,41 @@ logger = logging.getLogger(__name__)
 _LOT_SIZE = 100
 
 
+def derive_trade_pnl_from_snapshot(
+    trade: PaperTrade,
+) -> tuple[float | None, float | None]:
+    """基于成交时成本快照推导单笔交易 PnL。
+
+    规则：
+    - 仅对 sell + filled 且尚未落库 PnL 的交易尝试计算。
+    - 仅使用 trade.extra 中的成本快照，不再查询/依赖当前持仓 avg_cost。
+    - 对历史数据（无快照）返回现有 gross_pnl/net_pnl，不做不可靠补算。
+    """
+    if trade.direction != "sell" or trade.order_status != "filled" or not trade.filled_price:
+        return trade.gross_pnl, trade.net_pnl
+    if trade.gross_pnl is not None or trade.net_pnl is not None:
+        return trade.gross_pnl, trade.net_pnl
+
+    filled_qty = int(trade.filled_quantity or trade.quantity or 0)
+    if filled_qty <= 0:
+        return trade.gross_pnl, trade.net_pnl
+
+    extra = trade.extra if isinstance(trade.extra, dict) else {}
+    raw_cost_basis = extra.get("cost_basis_at_fill")
+    if raw_cost_basis is None:
+        return trade.gross_pnl, trade.net_pnl
+
+    try:
+        cost_basis = float(raw_cost_basis)
+    except (TypeError, ValueError):
+        return trade.gross_pnl, trade.net_pnl
+    if cost_basis <= 0:
+        return trade.gross_pnl, trade.net_pnl
+
+    pnl = round((float(trade.filled_price) - cost_basis) * filled_qty, 2)
+    return pnl, pnl
+
+
 class _ExecutionGuard:
     """防死锁执行守卫：超时后自动视为可用。"""
 
@@ -851,7 +886,7 @@ class PaperTradingService:
 
             # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
             _factor_snapshot: dict[str, Any] = {}
-            for _fn, _fr in factor_cache._cache.items():
+            for _fn, _fr in factor_cache.items():
                 if _fr.status.value == "ok" and _fr.value is not None:
                     try:
                         # 确保值可 JSON 序列化
@@ -1190,25 +1225,9 @@ class PaperTradingService:
         return updated
 
     def _apply_trade_pnl_if_possible(self, trade: PaperTrade) -> None:
-        if trade.direction != "sell" or trade.order_status != "filled" or not trade.filled_price:
-            return
-        if trade.gross_pnl is not None or trade.net_pnl is not None:
-            return
-        position = (
-            self.db.query(PaperPosition)
-            .filter(
-                PaperPosition.session_id == trade.session_id,
-                PaperPosition.symbol == trade.symbol,
-            )
-            .first()
-        )
-        if position is None or position.avg_cost is None or position.avg_cost <= 0:
-            return
-        filled_qty = int(trade.filled_quantity or trade.quantity or 0)
-        if filled_qty <= 0:
-            return
-        trade.gross_pnl = round((trade.filled_price - position.avg_cost) * filled_qty, 2)
-        trade.net_pnl = trade.gross_pnl
+        gross_pnl, net_pnl = derive_trade_pnl_from_snapshot(trade)
+        trade.gross_pnl = gross_pnl
+        trade.net_pnl = net_pnl
 
     # ------------------------------------------------------------------
     # 内部方法
@@ -1594,6 +1613,22 @@ class PaperTradingService:
         if price is None or price <= 0:
             return None
 
+        cost_basis_at_fill: float | None = None
+        position = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == session.id,
+                PaperPosition.symbol == symbol,
+            )
+            .first()
+        )
+        if position is not None and position.avg_cost is not None and position.avg_cost > 0:
+            cost_basis_at_fill = float(position.avg_cost)
+
+        trade_extra: dict[str, Any] = {}
+        if cost_basis_at_fill is not None:
+            trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
+
         idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_sell"
         if slot_label:
             idempotency_key += f"_{slot_label}"
@@ -1628,7 +1663,7 @@ class PaperTradingService:
                 trigger_strategy_code=trigger_code,
                 submitted_at=_utc_now(),
                 order_status="price_rejected",
-                extra={"rejection_reason": reason, "prev_close": prev_close},
+                extra={**trade_extra, "rejection_reason": reason, "prev_close": prev_close},
             )
             self.db.add(trade)
             self.db.commit()
@@ -1652,6 +1687,7 @@ class PaperTradingService:
             submitted_price=price,
             trigger_strategy_code=trigger_code,
             submitted_at=_utc_now(),
+            extra=trade_extra,
         )
 
         submission = resp.get("submission_status")
@@ -1665,12 +1701,14 @@ class PaperTradingService:
             trade.order_status = "rejected"
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.extra = {
+                **trade_extra,
                 "submission_status": "broker_rejected",
                 "rejection_reason": resp.get("error", "unknown"),
             }
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
+                **trade_extra,
                 "submission_error": resp.get("error", "unknown"),
                 "submission_status": resp.get("submission_status", "rejected"),
             }

@@ -1,6 +1,6 @@
 # Provider 能力遗留说明
 
-更新时间：2026-04-07
+更新时间：2026-04-09
 
 ## 历史已处理
 
@@ -27,6 +27,7 @@
 - 调用 `ak.stock_hsgt_stock_statistics_em`（北向资金增持/减持排行）
 - 标的级 `dict[str, float]`，T+1 延迟
 - 支撑策略：`northbound_flow`、`index_rebalance`
+- 盘中执行已补齐短 TTL 链路：`paper_trading_intraday.py` 通过 `skip_cache=True` 绕过 provider 的 8 小时内存缓存与 7 天磁盘缓存，改由 intraday 模块自行维护 30 分钟缓存
 
 ### 3. 龙虎榜链路 ✅
 
@@ -34,6 +35,7 @@
 - `stock_lhb_detail_em` → 标准 `list[dict]`：`{symbol, code, name, net_buy, ...}`
 - 市场事件聚合（全量传入 `FactorContext.dragon_tiger`）
 - 支撑策略：`dragon_tiger`、`sector_leader_diffusion`
+- 盘中执行使用 T-1 龙虎榜：`paper_trading_intraday.py` 按交易日历解析前一交易日并做日内缓存，避免在盘中误拉取当日尚未发布的龙虎榜
 
 ### 4. 分钟线链路 ✅
 
@@ -74,6 +76,7 @@
 - 双向映射：`symbol_to_industry` / `industry_to_symbols`，24 小时内存缓存
 - 回测服务预加载一次，逐日计算板块统计（扩散度、龙头识别）
 - 支撑策略：`sector_leader_diffusion`
+- 盘中执行已补齐 `sector_data`：复用 `PaperTradingService._compute_sector_stats_simple()`，以 15 分钟 TTL 缓存板块扩散度与龙头识别结果
 
 ### 9. LLM 事件评分精判 ✅
 
@@ -92,6 +95,40 @@
 - 板块统计：通过 AkShare 实时行情 `stock_zh_a_spot_em()` 获取当日涨跌幅，计算扩散度和龙头识别
 - `provider_manifest` 更新为 `akshare/baostock/cninfo/event_provider: active`
 - 盘中执行：`paper_trading_intraday.py` 通过 `RealtimeMarketDataProvider` 获取实时快照和分钟线，独立于每日收盘决策的数据装载流程
+
+### 11. 盘中数据链四阶段补齐 ✅
+
+截至 2026-04-09，盘中执行已按从低风险到高风险的顺序补齐以下 4 个阶段：
+
+1. `events / event_scores`
+   - 盘中首次 tick 复用 `fetch_market_events()` + `score_events()`
+   - intraday 模块按 `trade_date` 做模块级缓存
+   - 放开策略：`announcement_event`、`regulatory_risk_suppression`
+2. `northbound`
+   - provider 新增 `skip_cache=True` 模式，避免盘中半成品数据污染日级缓存
+   - intraday 自管 30 分钟短 TTL 缓存
+   - 放开策略：`index_rebalance`、`northbound_flow`
+3. `dragon_tiger`
+   - 盘中固定消费 T-1 龙虎榜
+   - 按 `trade_date -> prev_trade_date` 做整天缓存
+   - 放开策略：`dragon_tiger`
+4. `sector_data`
+   - 复用 `_compute_sector_stats_simple()` 计算板块扩散度与龙头
+   - intraday 自管 15 分钟短 TTL 缓存
+   - 放开策略：`sector_leader_diffusion`
+
+这四阶段完成后，除了依赖 `tick_data` 的 4 个 EXPERIMENTAL 策略，其他 ENABLED 策略已经全部具备对应的数据装载链路。
+
+### 12. 模拟盘查询/展示口径对齐 ✅
+
+本轮同时补齐了查询 API 与前端展示侧的几个历史口径问题：
+
+- `paper_trading` / `backtest` 的交易明细响应新增 `trigger_strategy_name`
+- 决策快照 payload 中的 `hunt_signals` / `avoid_hits` 新增 `strategy_name`
+- 模拟交易会话与详情响应统一返回 `current_equity`、`available_cash`、`market_value`、`position_count`
+- `positions` 接口只返回 `quantity > 0` 的活跃持仓，避免零仓记录污染详情页
+- 对已成交卖出单补算 `gross_pnl` / `net_pnl`，避免逐笔交易收益列长期为空
+- 会话详情前端把历史日快照与 `current_equity` 合并显示，避免 KPI 已变化但权益曲线不动
 
 ## 仍待后续补充的能力
 

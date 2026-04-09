@@ -1,9 +1,10 @@
-# 12 个 Experimental 策略启用差距分析
+# 策略启用与盘中接入差距分析
 
-更新时间：2026-04-05
+更新时间：2026-04-09
 
-> 本文档结合代码实现与 `provider-capability-gaps.md`，逐一分析 12 个 experimental 策略距可启用（`ENABLED`）状态还缺什么，按*
-*从简单到复杂**排序。各策略的启用所需工作聚焦于**需求层面的决策项**（数据源选择、业务模型定义等），代码实现在决策落定后推进。
+> 本文档结合代码实现与 `provider-capability-gaps.md`，记录两类差距：
+> 1. 策略从 `EXPERIMENTAL` 到 `ENABLED` 还缺什么
+> 2. 已经 `ENABLED` 的策略，盘中执行链路是否已经真正补齐
 
 ---
 
@@ -26,7 +27,29 @@
 | 11 | `intraday_execution_follow`    | 日内执行跟随   | 分钟线 + tick_data + 无实现 | ⭐⭐⭐⭐⭐ | ❌   | EXPERIMENTAL |
 | 11 | `liquidity_toxicity_alert`     | 流动性毒性警报  | 分钟线 + tick_data + 无实现 | ⭐⭐⭐⭐⭐ | ❌   | EXPERIMENTAL |
 
-> **2026-04-04 更新**：Wave 1~5 + 板块龙头扩散全部完成，注册表 13 个 ENABLED、4 个 EXPERIMENTAL。
+> **2026-04-09 更新**：Wave 1~6 之外，盘中执行的 4 个补齐阶段（events、northbound、dragon_tiger、sector_data）也已完成并部署；除 `tick_data` 依赖策略外，其余 ENABLED 策略均已具备对应数据链路。
+
+## 盘中执行可用性（2026-04-09）
+
+下表用于回答一个更现实的问题：某策略即使已经 `ENABLED`，是否已经在 `paper_trading_intraday.py` 中真正拿到了所需数据。
+
+| 策略 code | 状态 | 盘中是否可执行 | 盘中数据来源说明 |
+|---|---|---|---|
+| `opening_auction_continuation` | ENABLED | ✅ | 日线 + 实时快照 |
+| `hidden_accumulation` | ENABLED | ✅ | 日线 + 实时分钟线 |
+| `false_breakout_trap` | ENABLED | ✅ | 日线 + 实时快照 |
+| `high_distribution_divergence` | ENABLED | ✅ | 日线 + 实时分钟线 |
+| `machine_oscillation_harvest` | ENABLED | ✅ | 日线 + 实时分钟线 |
+| `announcement_event` | ENABLED | ✅ | 盘中公告抓取 + LLM 评分缓存 |
+| `regulatory_risk_suppression` | ENABLED | ✅ | 盘中公告抓取 + LLM 评分缓存 |
+| `index_rebalance` | ENABLED | ✅ | 事件链路 + 北向短 TTL 缓存 |
+| `northbound_flow` | ENABLED | ✅ | 北向标的级短 TTL 缓存 |
+| `dragon_tiger` | ENABLED | ✅ | T-1 龙虎榜缓存 |
+| `sector_leader_diffusion` | ENABLED | ✅ | 行业映射 + 15 分钟板块统计缓存 |
+| `tail_execution_continuation` | ENABLED | ⚠️ 有条件 | 依赖实时分钟线，语义更偏尾盘时段 |
+| `crowded_momentum_terminal` | ENABLED | ⚠️ 未纳入白名单 | 主要是慢变量风控，当前仍不在盘中白名单 |
+
+其中，`tail_execution_continuation` 虽然已在当前 active 组的最新快照中进入盘中评估列表，但它更偏尾盘完成态策略，是否长期保留在盘中白名单仍取决于后续实盘表现。
 
 ---
 
@@ -197,6 +220,17 @@
 **决策**：完整实现（行业板块成分数据接入 + 策略逻辑编写）
 **实现**：`akshare_provider.get_industry_board_map()` + `sector_leader_diffusion.py` + `leader_strength` /
 `sector_breadth` 因子
+
+### D5.1 — 板块龙头扩散的盘中接入 ✅ 已落地
+
+**决策**：直接在 intraday 复用 `PaperTradingService._compute_sector_stats_simple()`，不提前抽共享 helper。
+
+**实现**：
+
+- `paper_trading_intraday.py` 新增 `_SECTOR_INTRADAY_STRATEGIES = {"sector_leader_diffusion"}`
+- 新增 15 分钟 `_sector_cache`
+- 在 northbound / dragon_tiger 之后加载 `industry_map + day_sector_stats`
+- 按 symbol 组装 `sector_data` 注入 `FactorContext`
 
 ### D6 — 逐笔数据（tick_data）基础设施选型
 

@@ -1024,6 +1024,14 @@ function buildEquityChartPoints(session, snapshots) {
 function getEquityAxisBounds(values) {
 	const numericValues = values.filter((value) => Number.isFinite(value));
 	if (numericValues.length === 0) return {};
+	if (numericValues.length === 1) {
+		const singleValue = numericValues[0];
+		const padding = Math.max(Math.abs(singleValue) * 0.02, 500);
+		return {
+			min: Math.max(0, singleValue - padding),
+			max: singleValue + padding,
+		};
+	}
 	const minValue = Math.min(...numericValues);
 	const maxValue = Math.max(...numericValues);
 	const spread = Math.max(maxValue - minValue, Math.abs(maxValue) * 0.002, 1);
@@ -1127,6 +1135,20 @@ function getTradeTriggerDisplay(code, name) {
 	return displayName === code ? code : `${displayName}（${code}）`;
 }
 
+function getTradeRejectReason(trade) {
+	if (!trade || typeof trade !== "object") return "";
+	if (trade.rejection_reason) return String(trade.rejection_reason);
+	if (trade.reject_reason) return String(trade.reject_reason);
+	if (
+		trade.extra &&
+		typeof trade.extra === "object" &&
+		trade.extra.rejection_reason
+	) {
+		return String(trade.extra.rejection_reason);
+	}
+	return "";
+}
+
 function summarizeSessionTrades(trades) {
 	const groupedRejected = new Map();
 	const rows = [];
@@ -1142,10 +1164,12 @@ function summarizeSessionTrades(trades) {
 			trade.order_status,
 			trade.trigger_strategy_code || "",
 			trade.quantity || 0,
+			getTradeRejectReason(trade),
 		].join("|");
 		const existing = groupedRejected.get(key);
 		const submittedPrice =
 			trade.submitted_price != null ? Number(trade.submitted_price) : null;
+		const rejectReason = getTradeRejectReason(trade);
 		if (!existing) {
 			const summary = {
 				kind: "rejected_group",
@@ -1160,6 +1184,7 @@ function summarizeSessionTrades(trades) {
 				earliestAt: trade.created_at,
 				minPrice: submittedPrice,
 				maxPrice: submittedPrice,
+				rejectReason,
 			};
 			groupedRejected.set(key, summary);
 			rows.push(summary);
@@ -1294,7 +1319,7 @@ function renderSessionDetailTables(sessionId, positions, trades) {
 						: fmtDateTime(t.created_at);
 				const statusLabel =
 					item.kind === "rejected_group"
-						? `已拒绝（合并 ${item.count} 次）`
+						? `已拒绝（合并 ${item.count} 次）${item.rejectReason ? `<div class="table-cell-sub">原因：${escapeHtml(item.rejectReason)}</div>` : ""}`
 						: getOrderStatusDisplay(t.order_status);
 				const pnl = item.kind === "rejected_group" ? null : t.net_pnl;
 				const actionHtml =
@@ -1680,14 +1705,7 @@ async function openSnapshotDrawer(tradeId, sourceType, sourceId) {
 	document.getElementById("snapshot-factors-body").innerHTML = "";
 
 	// 确保策略列表已加载（用于名称映射）
-	if (state.strategies.length === 0) {
-		try {
-			const data = await API.get("/strategies");
-			state.strategies = data.items || [];
-		} catch {
-			/* ignore */
-		}
-	}
+	await ensureStrategiesLoaded();
 	await ensureStockNameCache();
 
 	// 调用真实决策快照 API

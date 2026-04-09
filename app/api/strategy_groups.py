@@ -33,8 +33,14 @@ def _enrich_member_dto(dto: StrategyGroupMemberDTO) -> StrategyGroupMemberDTO:
     """从策略注册表填充 strategy_name / strategy_category。"""
     meta = get_registry().get_meta(dto.strategy_code)
     if meta is not None:
-        dto.strategy_name = meta.name
-        dto.strategy_category = meta.category.value if hasattr(meta.category, "value") else str(meta.category)
+        return dto.model_copy(
+            update={
+                "strategy_name": meta.name,
+                "strategy_category": (
+                    meta.category.value if hasattr(meta.category, "value") else str(meta.category)
+                ),
+            }
+        )
     return dto
 
 router = APIRouter(prefix="/strategy-groups", tags=["strategy-groups"])

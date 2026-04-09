@@ -120,3 +120,11 @@ class FactorCache:
 
     def clear(self) -> None:
         self._cache.clear()
+
+    def items(self):
+        """只读遍历缓存项。"""
+        return self._cache.items()
+
+    def snapshot(self) -> dict[str, FactorResult]:
+        """返回缓存快照（浅拷贝）。"""
+        return dict(self._cache)
