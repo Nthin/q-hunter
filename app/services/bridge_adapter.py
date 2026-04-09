@@ -159,6 +159,13 @@ class BridgeAdapter:
             )
             if resp.status_code >= 400:
                 error_detail = resp.text[:500]
+                error_code: Any = None
+                try:
+                    err_json = resp.json()
+                    if isinstance(err_json, dict):
+                        error_code = err_json.get("error_code")
+                except Exception:
+                    error_code = None
                 logger.warning(
                     "bridge place_order failed: status=%d body=%s",
                     resp.status_code,
@@ -167,24 +174,35 @@ class BridgeAdapter:
                 return {
                     "submission_status": "rejected",
                     "order_status": "bridge_error",
+                    "ord_rej_reason": None,
+                    "ord_rej_reason_detail": None,
                     "error": f"HTTP {resp.status_code}: {error_detail}",
+                    "error_code": error_code if error_code is not None else resp.status_code,
                 }
             data = resp.json()
+            if not isinstance(data, dict):
+                data = {}
 
             # 标准化 order_status
             raw_status = data.get("order_status")
-            normalized = _normalize_order_status(raw_status)
+            normalized = _normalize_order_status(raw_status) if raw_status is not None else None
             data["order_status"] = normalized
+            data["ord_rej_reason"] = data.get("ord_rej_reason")
+            data["ord_rej_reason_detail"] = data.get("ord_rej_reason_detail")
+            data["error"] = data.get("error")
+            data["error_code"] = data.get("error_code")
 
             # 检测 broker 拒单（HTTP 200 但 broker 拒绝）
-            reject_detail = data.get("ord_rej_reason_detail") or ""
+            reject_detail = data.get("ord_rej_reason_detail")
+            reject_reason = data.get("ord_rej_reason")
             if normalized == "rejected" or data.get("ord_rej_reason"):
                 data["submission_status"] = "broker_rejected"
-                data["error"] = reject_detail or f"broker rejected (status={raw_status})"
+                if data.get("error") is None:
+                    data["error"] = reject_detail or reject_reason
                 logger.warning(
                     "bridge place_order broker_rejected: symbol=%s reason=%s",
                     gm_symbol,
-                    reject_detail,
+                    reject_detail or reject_reason,
                 )
             else:
                 data["submission_status"] = "accepted"
@@ -195,7 +213,10 @@ class BridgeAdapter:
             return {
                 "submission_status": "rejected",
                 "order_status": "bridge_error",
+                "ord_rej_reason": None,
+                "ord_rej_reason_detail": None,
                 "error": str(exc),
+                "error_code": None,
             }
 
     # ------------------------------------------------------------------

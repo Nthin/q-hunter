@@ -38,6 +38,7 @@ from app.services.paper_trading_scheduler import (
 from app.services.paper_trading_service import (
     PaperTradingService,
     derive_trade_pnl_from_snapshot,
+    extract_trade_execution_outcome,
 )
 
 router = APIRouter(prefix="/paper-trading", tags=["paper-trading"])
@@ -47,6 +48,14 @@ _CST = ZoneInfo("Asia/Shanghai")
 
 def _derive_trade_pnl(trade: PaperTrade) -> tuple[float | None, float | None]:
     return derive_trade_pnl_from_snapshot(trade)
+
+
+def _extract_trade_rejection_reason(trade: PaperTrade) -> str | None:
+    extra = trade.extra if isinstance(trade.extra, dict) else {}
+    return (
+        extra.get("rejection_reason")
+        or extra.get("submission_error")
+    )
 
 
 def _is_market_session(now_cst: datetime) -> bool:
@@ -61,12 +70,12 @@ def _is_market_session(now_cst: datetime) -> bool:
 
 
 def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradingSessionDTO:
-    data = PaperTradingSessionDTO.model_validate(session).model_dump()
+    dto = PaperTradingSessionDTO.model_validate(session)
+    updates = _build_session_equity_metrics(session, db)
     group = db.get(StrategyGroup, session.group_id)
     if group:
-        data["group_name"] = group.name
-    data.update(_build_session_equity_metrics(session, db))
-    return PaperTradingSessionDTO.model_validate(data)
+        return dto.model_copy(update={**updates, "group_name": group.name})
+    return dto.model_copy(update=updates)
 
 
 def _build_session_equity_metrics(
@@ -165,12 +174,12 @@ def get_session(
     session = db.get(PaperTradingSession, session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
-    data = PaperTradingSessionDetailDTO.model_validate(session).model_dump()
+    dto = PaperTradingSessionDetailDTO.model_validate(session)
+    updates = _build_session_equity_metrics(session, db)
     group = db.get(StrategyGroup, session.group_id)
     if group:
-        data["group_name"] = group.name
-    data.update(_build_session_equity_metrics(session, db))
-    return PaperTradingSessionDetailDTO.model_validate(data)
+        return dto.model_copy(update={**updates, "group_name": group.name})
+    return dto.model_copy(update=updates)
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +198,7 @@ def pause_session(
         session = svc.pause_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return PaperTradingSessionDTO.model_validate(session)
+    return _session_dto_with_group_name(session, db)
 
 
 @router.post("/sessions/{session_id}/resume", response_model=PaperTradingSessionDTO)
@@ -203,7 +212,7 @@ def resume_session(
         session = svc.resume_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return PaperTradingSessionDTO.model_validate(session)
+    return _session_dto_with_group_name(session, db)
 
 
 @router.post("/sessions/{session_id}/close", response_model=PaperTradingSessionDTO)
@@ -217,7 +226,7 @@ def close_session(
         session = svc.close_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return PaperTradingSessionDTO.model_validate(session)
+    return _session_dto_with_group_name(session, db)
 
 
 # ---------------------------------------------------------------------------
@@ -358,16 +367,36 @@ def list_trades(
     items = []
     registry = get_registry()
     for trade in rows:
-        data = PaperTradeDTO.model_validate(trade).model_dump()
         gross_pnl, net_pnl = _derive_trade_pnl(trade)
-        data["gross_pnl"] = gross_pnl
-        data["net_pnl"] = net_pnl
-        code = data.get("trigger_strategy_code")
+        outcome = extract_trade_execution_outcome(trade)
+        ord_rej_reason = outcome.get("ord_rej_reason")
+        normalized_ord_rej_reason = None
+        if ord_rej_reason is not None:
+            try:
+                normalized_ord_rej_reason = int(ord_rej_reason)
+            except (TypeError, ValueError):
+                normalized_ord_rej_reason = None
+        code = getattr(trade, "trigger_strategy_code", None)
+        trigger_strategy_name = None
         if code:
             meta = registry.get_meta(code)
             if meta:
-                data["trigger_strategy_name"] = meta.name
-        items.append(PaperTradeDTO.model_validate(data))
+                trigger_strategy_name = meta.name
+        dto = PaperTradeDTO.model_validate(trade)
+        items.append(
+            dto.model_copy(
+                update={
+                    "gross_pnl": gross_pnl,
+                    "net_pnl": net_pnl,
+                    "rejection_reason": outcome.get("rejection_reason") or _extract_trade_rejection_reason(trade),
+                    "rejection_category": outcome.get("rejection_category"),
+                    "recommended_action": outcome.get("recommended_action"),
+                    "ord_rej_reason": normalized_ord_rej_reason,
+                    "ord_rej_reason_detail": outcome.get("ord_rej_reason_detail"),
+                    "trigger_strategy_name": trigger_strategy_name,
+                }
+            )
+        )
     return PaperTradeListResponse(items=items, total=len(items))
 
 

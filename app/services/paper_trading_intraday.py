@@ -17,6 +17,10 @@ from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
 from app.services.data.provider_base import ProviderStatus
+from app.services.paper_trading_service import (
+    RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+    make_trade_idempotency_prefix,
+)
 
 if TYPE_CHECKING:
     from app.db.models import PaperTradingSession, StrategyGroupMember
@@ -459,10 +463,20 @@ def execute_intraday(
     service.db.commit()
 
     exit_count = 0
+    sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
     if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
         for symbol, snapshot in exit_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                continue
+            if _should_skip_symbol_for_recommended_action(
+                service,
+                session.id,
+                trade_date,
+                symbol,
+                RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+                sell_reject_cooldown_cache,
+            ):
                 continue
             priced_snapshot = (
                 gateway.get_snapshot(symbol, include_bridge=True) or snapshot
@@ -488,6 +502,15 @@ def execute_intraday(
                 price=price,
                 slot_label=slot_label,
             )
+            if (
+                trade is not None
+                and isinstance(trade.extra, dict)
+                and str(trade.extra.get("recommended_action") or "").strip().lower()
+                == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+            ):
+                sell_reject_cooldown_cache[
+                    (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
+                ] = True
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
@@ -496,6 +519,15 @@ def execute_intraday(
         for symbol, snapshot in reduce_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                continue
+            if _should_skip_symbol_for_recommended_action(
+                service,
+                session.id,
+                trade_date,
+                symbol,
+                RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+                sell_reject_cooldown_cache,
+            ):
                 continue
             reduce_qty = (
                 int(pos.quantity * reduce_fraction / service._lot_size())
@@ -528,6 +560,15 @@ def execute_intraday(
                 price=price,
                 slot_label=slot_label,
             )
+            if (
+                trade is not None
+                and isinstance(trade.extra, dict)
+                and str(trade.extra.get("recommended_action") or "").strip().lower()
+                == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+            ):
+                sell_reject_cooldown_cache[
+                    (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
+                ] = True
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
@@ -895,12 +936,13 @@ def _estimate_sellable_quantity(
     current_qty: int,
     trade_date: str,
 ) -> int:
+    idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
     today_trades = (
         service.db.query(PaperTrade)
         .filter(
             PaperTrade.session_id == session_id,
             PaperTrade.symbol == symbol,
-            PaperTrade.idempotency_key.like(f"pt_{session_id}_{trade_date}_{symbol}_%"),
+            PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
         )
         .all()
     )
@@ -916,6 +958,44 @@ def _estimate_sellable_quantity(
     )
     sellable = max(0, int(current_qty) - max(0, bought_today - sold_today))
     return sellable
+
+
+def _should_skip_symbol_for_recommended_action(
+    service: "PaperTradingService",
+    session_id: int,
+    trade_date: str,
+    symbol: str,
+    action: str,
+    cache: dict[tuple[str, str], bool],
+) -> bool:
+    cache_key = (symbol, action)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if action != RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY:
+        cache[cache_key] = False
+        return False
+
+    idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
+    trades = (
+        service.db.query(PaperTrade)
+        .filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.symbol == symbol,
+            PaperTrade.direction == "sell",
+            PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
+        )
+        .all()
+    )
+    should_skip = any(
+        str((trade.extra or {}).get("recommended_action") or "").strip().lower()
+        == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+        for trade in trades
+        if isinstance(trade.extra, dict)
+    )
+    cache[cache_key] = should_skip
+    return should_skip
 
 
 def _resolve_prev_trade_date(

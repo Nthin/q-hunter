@@ -42,6 +42,199 @@ logger = logging.getLogger(__name__)
 
 _LOT_SIZE = 100
 
+RAW_EXECUTION_EXTRA_KEYS = {
+    "submission_status",
+    "order_status",
+    "error_code",
+    "ord_rej_reason",
+    "ord_rej_reason_detail",
+    "raw_error_message",
+}
+
+REJECTION_CATEGORY_NO_ERROR = "no_error"
+REJECTION_CATEGORY_POSITION_INSUFFICIENT = "position_insufficient"
+REJECTION_CATEGORY_FUNDS_INSUFFICIENT = "funds_insufficient"
+REJECTION_CATEGORY_PRICE_INVALID = "price_invalid"
+REJECTION_CATEGORY_NETWORK_ERROR = "network_error"
+REJECTION_CATEGORY_RATE_LIMITED = "rate_limited"
+REJECTION_CATEGORY_UNKNOWN_BROKER_REJECT = "unknown_broker_reject"
+
+RECOMMENDED_ACTION_NO_ACTION = "no_action"
+RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY = "block_symbol_today"
+RECOMMENDED_ACTION_RETRY_LATER = "retry_later"
+RECOMMENDED_ACTION_DISPLAY_ONLY = "display_only"
+
+
+def make_trade_idempotency_prefix(session_id: int, trade_date: str, symbol: str) -> str:
+    return f"pt_{session_id}_{trade_date}_{symbol}"
+
+_POSITION_INSUFFICIENT_HINTS = {
+    "position_insufficient",
+    "insufficient_position",
+    "no_position",
+    "position_not_enough",
+    "position_shortage",
+    "持仓不足",
+    "仓位不足",
+    "可用数量不足",
+    "可卖数量不足",
+}
+
+_FUNDS_INSUFFICIENT_HINTS = {
+    "funds_insufficient",
+    "insufficient_funds",
+    "insufficient_cash",
+    "cash_not_enough",
+    "buying_power_insufficient",
+    "资金不足",
+    "可用资金不足",
+    "余额不足",
+    "购买力不足",
+}
+
+_RATE_LIMIT_HINTS = {
+    "rate limit",
+    "rate_limited",
+    "too many requests",
+    "429",
+}
+
+_NETWORK_ERROR_HINTS = {
+    "timeout",
+    "timed out",
+    "connection",
+    "network",
+    "502",
+    "503",
+    "504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+}
+
+
+def _to_normalized_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip().lower()
+
+
+def _contains_any(text: str, hints: set[str]) -> bool:
+    if not text:
+        return False
+    return any(hint in text for hint in hints)
+
+
+def classify_trade_submission_result(
+    resp: dict | None, *, price_rejected: bool = False
+) -> tuple[str, str]:
+    if price_rejected:
+        return REJECTION_CATEGORY_PRICE_INVALID, RECOMMENDED_ACTION_DISPLAY_ONLY
+
+    payload = resp if isinstance(resp, dict) else {}
+    submission_status = _to_normalized_text(payload.get("submission_status"))
+    order_status = _to_normalized_text(payload.get("order_status"))
+    error_code = _to_normalized_text(payload.get("error_code"))
+    ord_rej_reason = _to_normalized_text(payload.get("ord_rej_reason"))
+    ord_rej_reason_detail = _to_normalized_text(payload.get("ord_rej_reason_detail"))
+    raw_error_message = _to_normalized_text(
+        payload.get("error") or payload.get("raw_error_message")
+    )
+
+    if submission_status == "bridge_error":
+        reason_blob = " ".join(
+            [
+                error_code,
+                raw_error_message,
+                ord_rej_reason,
+                ord_rej_reason_detail,
+            ]
+        )
+        if _contains_any(reason_blob, _RATE_LIMIT_HINTS):
+            return REJECTION_CATEGORY_RATE_LIMITED, RECOMMENDED_ACTION_RETRY_LATER
+        if _contains_any(reason_blob, _NETWORK_ERROR_HINTS):
+            return REJECTION_CATEGORY_NETWORK_ERROR, RECOMMENDED_ACTION_RETRY_LATER
+
+    broker_reject_semantic = submission_status in {"broker_rejected", "rejected"} or (
+        not submission_status and order_status == "rejected"
+    )
+    if broker_reject_semantic:
+        ord_reason_blob = " ".join([ord_rej_reason, ord_rej_reason_detail, error_code])
+        if _contains_any(ord_reason_blob, _POSITION_INSUFFICIENT_HINTS):
+            return (
+                REJECTION_CATEGORY_POSITION_INSUFFICIENT,
+                RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+            )
+        if _contains_any(ord_reason_blob, _FUNDS_INSUFFICIENT_HINTS):
+            return REJECTION_CATEGORY_FUNDS_INSUFFICIENT, RECOMMENDED_ACTION_DISPLAY_ONLY
+
+    if submission_status == "broker_rejected" or order_status == "rejected":
+        return REJECTION_CATEGORY_UNKNOWN_BROKER_REJECT, RECOMMENDED_ACTION_DISPLAY_ONLY
+
+    return REJECTION_CATEGORY_NO_ERROR, RECOMMENDED_ACTION_NO_ACTION
+
+
+def extract_trade_execution_outcome(trade: PaperTrade) -> dict[str, str | int | None]:
+    extra = trade.extra if isinstance(trade.extra, dict) else {}
+    price_rejected = trade.order_status == "price_rejected"
+
+    rejection_category_raw = extra.get("rejection_category")
+    recommended_action_raw = extra.get("recommended_action")
+    if rejection_category_raw and recommended_action_raw:
+        rejection_category = str(rejection_category_raw)
+        recommended_action = str(recommended_action_raw)
+    else:
+        order_status = _to_normalized_text(extra.get("order_status") or trade.order_status)
+        submission_status = _to_normalized_text(extra.get("submission_status"))
+
+        if order_status == "rejected" and submission_status not in {
+            "broker_rejected",
+            "rejected",
+        }:
+            submission_status = "broker_rejected"
+        elif order_status == "bridge_error" and submission_status in {"", "accepted"}:
+            submission_status = "bridge_error"
+        elif not submission_status:
+            if order_status == "rejected":
+                submission_status = "broker_rejected"
+            elif order_status == "bridge_error":
+                submission_status = "bridge_error"
+            elif order_status == "price_rejected":
+                submission_status = "broker_rejected"
+            else:
+                submission_status = "accepted"
+
+        inferred_resp = {
+            "submission_status": submission_status,
+            "order_status": order_status,
+            "error_code": extra.get("error_code"),
+            "ord_rej_reason": extra.get("ord_rej_reason"),
+            "ord_rej_reason_detail": extra.get("ord_rej_reason_detail"),
+            "raw_error_message": extra.get("raw_error_message") or extra.get("submission_error"),
+            "error": extra.get("submission_error") or extra.get("rejection_reason"),
+        }
+        rejection_category, recommended_action = classify_trade_submission_result(
+            inferred_resp,
+            price_rejected=price_rejected,
+        )
+
+    rejection_reason = extra.get("rejection_reason")
+    if rejection_reason is None:
+        rejection_reason = extra.get("submission_error") or extra.get("raw_error_message")
+
+    ord_rej_reason = extra.get("ord_rej_reason")
+    ord_rej_reason_detail = extra.get("ord_rej_reason_detail")
+
+    return {
+        "rejection_category": rejection_category,
+        "recommended_action": recommended_action,
+        "rejection_reason": str(rejection_reason) if rejection_reason is not None else None,
+        "ord_rej_reason": str(ord_rej_reason) if ord_rej_reason is not None else None,
+        "ord_rej_reason_detail": (
+            str(ord_rej_reason_detail) if ord_rej_reason_detail is not None else None
+        ),
+    }
+
 
 def derive_trade_pnl_from_snapshot(
     trade: PaperTrade,
@@ -1498,6 +1691,14 @@ class PaperTradingService:
         except (IndexError, ValueError):
             return None
 
+    @staticmethod
+    def _extract_bridge_raw_extra(resp: dict[str, Any]) -> dict[str, Any]:
+        source_key_map = {"raw_error_message": "error"}
+        return {
+            key: resp.get(source_key_map.get(key, key))
+            for key in sorted(RAW_EXECUTION_EXTRA_KEYS)
+        }
+
     def _place_buy_order(
         self,
         session: PaperTradingSession,
@@ -1510,7 +1711,9 @@ class PaperTradingService:
         slot_label: str | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。"""
-        idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_buy"
+        idempotency_key = (
+            f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_buy"
+        )
         if slot_label:
             idempotency_key += f"_{slot_label}"
         existing_trade = (
@@ -1534,6 +1737,10 @@ class PaperTradingService:
                 price,
                 reason,
             )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                None,
+                price_rejected=True,
+            )
             trade = PaperTrade(
                 session_id=session.id,
                 symbol=symbol,
@@ -1544,7 +1751,12 @@ class PaperTradingService:
                 trigger_strategy_code=trigger_code,
                 submitted_at=_utc_now(),
                 order_status="price_rejected",
-                extra={"rejection_reason": reason, "prev_close": prev_close},
+                extra={
+                    "rejection_reason": reason,
+                    "prev_close": prev_close,
+                    "rejection_category": rejection_category,
+                    "recommended_action": recommended_action,
+                },
             )
             self.db.add(trade)
             self.db.commit()
@@ -1559,6 +1771,12 @@ class PaperTradingService:
             limit_price=price,
         )
 
+        bridge_raw_extra = self._extract_bridge_raw_extra(resp)
+        rejection_category, recommended_action = classify_trade_submission_result(
+            resp,
+            price_rejected=False,
+        )
+
         trade = PaperTrade(
             session_id=session.id,
             symbol=symbol,
@@ -1568,11 +1786,16 @@ class PaperTradingService:
             submitted_price=price,
             trigger_strategy_code=trigger_code,
             submitted_at=_utc_now(),
+            extra={
+                **bridge_raw_extra,
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+            },
         )
 
         submission = resp.get("submission_status")
         if submission == "accepted":
-            trade.order_status = str(resp.get("order_status", "submitted"))
+            trade.order_status = str(resp.get("order_status") or "submitted")
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.filled_quantity = int(resp.get("filled_quantity", 0))
             if resp.get("avg_fill_price"):
@@ -1581,14 +1804,24 @@ class PaperTradingService:
             trade.order_status = "rejected"
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.extra = {
+                **bridge_raw_extra,
                 "submission_status": "broker_rejected",
-                "rejection_reason": resp.get("error", "unknown"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                "rejection_reason": (
+                    resp.get("error")
+                    or resp.get("ord_rej_reason_detail")
+                    or resp.get("ord_rej_reason")
+                ),
             }
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
-                "submission_error": resp.get("error", "unknown"),
+                **bridge_raw_extra,
+                "submission_error": resp.get("error"),
                 "submission_status": resp.get("submission_status", "rejected"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
             }
 
         self.db.add(trade)
@@ -1629,7 +1862,9 @@ class PaperTradingService:
         if cost_basis_at_fill is not None:
             trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
 
-        idempotency_key = f"pt_{session.id}_{trade_date}_{symbol}_sell"
+        idempotency_key = (
+            f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_sell"
+        )
         if slot_label:
             idempotency_key += f"_{slot_label}"
         existing_trade = (
@@ -1653,6 +1888,10 @@ class PaperTradingService:
                 price,
                 reason,
             )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                None,
+                price_rejected=True,
+            )
             trade = PaperTrade(
                 session_id=session.id,
                 symbol=symbol,
@@ -1663,7 +1902,13 @@ class PaperTradingService:
                 trigger_strategy_code=trigger_code,
                 submitted_at=_utc_now(),
                 order_status="price_rejected",
-                extra={**trade_extra, "rejection_reason": reason, "prev_close": prev_close},
+                extra={
+                    **trade_extra,
+                    "rejection_reason": reason,
+                    "prev_close": prev_close,
+                    "rejection_category": rejection_category,
+                    "recommended_action": recommended_action,
+                },
             )
             self.db.add(trade)
             self.db.commit()
@@ -1677,6 +1922,15 @@ class PaperTradingService:
             price_mode="LIMIT",
             limit_price=price,
         )
+
+        bridge_raw_extra = self._extract_bridge_raw_extra(resp)
+        rejection_category, recommended_action = classify_trade_submission_result(
+            resp,
+            price_rejected=False,
+        )
+        trade_extra = {**trade_extra, **bridge_raw_extra}
+        trade_extra["rejection_category"] = rejection_category
+        trade_extra["recommended_action"] = recommended_action
 
         trade = PaperTrade(
             session_id=session.id,
@@ -1692,7 +1946,7 @@ class PaperTradingService:
 
         submission = resp.get("submission_status")
         if submission == "accepted":
-            trade.order_status = str(resp.get("order_status", "submitted"))
+            trade.order_status = str(resp.get("order_status") or "submitted")
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.filled_quantity = int(resp.get("filled_quantity", 0))
             if resp.get("avg_fill_price"):
@@ -1703,14 +1957,22 @@ class PaperTradingService:
             trade.extra = {
                 **trade_extra,
                 "submission_status": "broker_rejected",
-                "rejection_reason": resp.get("error", "unknown"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                "rejection_reason": (
+                    resp.get("error")
+                    or resp.get("ord_rej_reason_detail")
+                    or resp.get("ord_rej_reason")
+                ),
             }
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
                 **trade_extra,
-                "submission_error": resp.get("error", "unknown"),
+                "submission_error": resp.get("error"),
                 "submission_status": resp.get("submission_status", "rejected"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
             }
 
         self._apply_trade_pnl_if_possible(trade)

@@ -1128,6 +1128,18 @@ function getOrderStatusDisplay(status) {
 	return fmt(status);
 }
 
+function getTradeRejectionCategoryLabel(category) {
+	const categoryMap = {
+		position_insufficient: "持仓不足",
+		funds_insufficient: "资金不足",
+		price_invalid: "价格不合法",
+		network_error: "网络异常",
+		rate_limited: "请求限频",
+		unknown_broker_reject: "券商拒单",
+	};
+	return categoryMap[category] || "";
+}
+
 function getTradeTriggerDisplay(code, name) {
 	if (!code) return "—";
 	if (name) return `${name}（${code}）`;
@@ -1138,14 +1150,12 @@ function getTradeTriggerDisplay(code, name) {
 function getTradeRejectReason(trade) {
 	if (!trade || typeof trade !== "object") return "";
 	if (trade.rejection_reason) return String(trade.rejection_reason);
-	if (trade.reject_reason) return String(trade.reject_reason);
-	if (
-		trade.extra &&
-		typeof trade.extra === "object" &&
-		trade.extra.rejection_reason
-	) {
-		return String(trade.extra.rejection_reason);
-	}
+	return "";
+}
+
+function getTradeRejectDetail(trade) {
+	if (!trade || typeof trade !== "object") return "";
+	if (trade.ord_rej_reason_detail) return String(trade.ord_rej_reason_detail);
 	return "";
 }
 
@@ -1320,7 +1330,26 @@ function renderSessionDetailTables(sessionId, positions, trades) {
 				const statusLabel =
 					item.kind === "rejected_group"
 						? `已拒绝（合并 ${item.count} 次）${item.rejectReason ? `<div class="table-cell-sub">原因：${escapeHtml(item.rejectReason)}</div>` : ""}`
-						: getOrderStatusDisplay(t.order_status);
+						: (() => {
+								const statusText = getOrderStatusDisplay(t.order_status);
+								const shouldShowReason = [
+									"rejected",
+									"price_rejected",
+									"bridge_error",
+								].includes(t.order_status);
+								const categoryLabel = getTradeRejectionCategoryLabel(
+									t.rejection_category,
+								);
+								const reason = shouldShowReason ? getTradeRejectReason(t) : "";
+								const detail = shouldShowReason ? getTradeRejectDetail(t) : "";
+								const subParts = [];
+								if (reason) subParts.push(`原因：${escapeHtml(reason)}`);
+								if (detail) subParts.push(`明细：${escapeHtml(detail)}`);
+								const mainLabel = categoryLabel || statusText;
+								return subParts.length
+									? `${mainLabel}<div class="table-cell-sub">${subParts.join("<br>")}</div>`
+									: mainLabel;
+							})();
 				const pnl = item.kind === "rejected_group" ? null : t.net_pnl;
 				const actionHtml =
 					item.kind === "rejected_group"

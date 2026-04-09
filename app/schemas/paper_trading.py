@@ -59,6 +59,11 @@ class PaperTradeDTO(BaseModel):
     net_pnl: float | None = None
     trigger_strategy_code: str | None = None
     trigger_strategy_name: str | None = None
+    rejection_reason: str | None = None
+    rejection_category: str | None = None
+    recommended_action: str | None = None
+    ord_rej_reason: int | None = None
+    ord_rej_reason_detail: str | None = None
     submitted_at: datetime | None = None
     filled_at: datetime | None = None
     created_at: datetime
