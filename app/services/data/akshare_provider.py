@@ -2,6 +2,7 @@
 
 T8-A：接入真实 AkShare API，替代 T3 占位实现。
 """
+
 from __future__ import annotations
 
 import logging
@@ -46,10 +47,10 @@ class AkshareProvider:
         return result
 
     def _set_cache(
-            self,
-            cache_key: tuple[Any, ...],
-            ttl_seconds: int,
-            result: ProviderResult,
+        self,
+        cache_key: tuple[Any, ...],
+        ttl_seconds: int,
+        result: ProviderResult,
     ) -> None:
         self._cache[cache_key] = (time.time() + ttl_seconds, result)
 
@@ -57,6 +58,7 @@ class AkshareProvider:
         """延迟获取磁盘缓存单例。"""
         if self._disk_cache is None:
             from app.services.data.cache import get_disk_cache
+
             self._disk_cache = get_disk_cache()
         return self._disk_cache
 
@@ -79,8 +81,7 @@ class AkshareProvider:
 
     def _format_query(self, query: dict[str, Any]) -> str:
         return ", ".join(
-            f"{key}={self._safe_repr(value)}"
-            for key, value in query.items()
+            f"{key}={self._safe_repr(value)}" for key, value in query.items()
         )
 
     @staticmethod
@@ -95,15 +96,21 @@ class AkshareProvider:
                 missing_mask = bt_keys.str.strip().eq("")
                 prepared["__bt_date_key"] = bt_keys
                 if missing_mask.any():
-                    prepared.loc[missing_mask, "__bt_date_key"] = prepared.loc[missing_mask, "date"]
+                    prepared.loc[missing_mask, "__bt_date_key"] = prepared.loc[
+                        missing_mask, "date"
+                    ]
             else:
                 prepared["__bt_date_key"] = prepared["date"]
         if "__bt_date_key" in prepared.columns:
-            prepared["__bt_date_key"] = prepared["__bt_date_key"].astype(str).str.slice(0, 10)
+            prepared["__bt_date_key"] = (
+                prepared["__bt_date_key"].astype(str).str.slice(0, 10)
+            )
             prepared = prepared[prepared["__bt_date_key"] != ""].reset_index(drop=True)
         return prepared
 
-    def _get_expected_trade_dates(self, start_date: str, end_date: str) -> list[str] | None:
+    def _get_expected_trade_dates(
+        self, start_date: str, end_date: str
+    ) -> list[str] | None:
         calendar_result = self.get_trade_calendar(start_date, end_date)
         if calendar_result.available and calendar_result.data is not None:
             return [str(d)[:10] for d in calendar_result.data]
@@ -111,8 +118,8 @@ class AkshareProvider:
 
     @staticmethod
     def _build_missing_trade_ranges(
-            expected_dates: list[str],
-            actual_dates: set[str],
+        expected_dates: list[str],
+        actual_dates: set[str],
     ) -> list[tuple[str, str]]:
         missing_ranges: list[tuple[str, str]] = []
         start: str | None = None
@@ -132,10 +139,10 @@ class AkshareProvider:
         return missing_ranges
 
     def _build_error_message(
-            self,
-            operation: str,
-            query: dict[str, Any],
-            exc: Exception,
+        self,
+        operation: str,
+        query: dict[str, Any],
+        exc: Exception,
     ) -> str:
         return (
             f"{operation} 失败 | "
@@ -143,7 +150,9 @@ class AkshareProvider:
             f"error: {type(exc).__name__}: {exc}"
         )
 
-    def _call_with_retry(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def _call_with_retry(
+        self, func: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
         """调用 AkShare 接口，失败重试 2 次（总尝试 3 次），单次超时 30s。"""
         total_attempts = 3
         per_call_timeout = 30
@@ -152,7 +161,9 @@ class AkshareProvider:
         for attempt in range(total_attempts):
             try:
                 self._throttle_request()
-                return self._invoke_with_timeout(func, per_call_timeout, *args, **kwargs)
+                return self._invoke_with_timeout(
+                    func, per_call_timeout, *args, **kwargs
+                )
             except Exception as exc:  # noqa: PERF203
                 last_error = exc
                 if attempt < total_attempts - 1:
@@ -211,12 +222,12 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def _fetch_daily_bars_sina(
-            self,
-            symbol_6: str,
-            _sd: str,
-            _ed: str,
-            adjust: str,
-            query: dict,
+        self,
+        symbol_6: str,
+        _sd: str,
+        _ed: str,
+        adjust: str,
+        query: dict,
     ) -> ProviderResult:
         """通过新浪源获取日线数据。"""
         try:
@@ -261,11 +272,11 @@ class AkshareProvider:
             )
 
     def get_daily_bars(
-            self,
-            symbol: str,
-            start_date: str,
-            end_date: str,
-            adjust: str = "hfq",
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
@@ -295,12 +306,14 @@ class AkshareProvider:
         )
         actual_cached_dates = set()
         if not partial_disk_df.empty and "__bt_date_key" in partial_disk_df.columns:
-            actual_cached_dates = set(partial_disk_df["__bt_date_key"].astype(str).tolist())
+            actual_cached_dates = set(
+                partial_disk_df["__bt_date_key"].astype(str).tolist()
+            )
 
         if (
-                not partial_disk_df.empty
-                and expected_trade_dates is not None
-                and set(expected_trade_dates).issubset(actual_cached_dates)
+            not partial_disk_df.empty
+            and expected_trade_dates is not None
+            and set(expected_trade_dates).issubset(actual_cached_dates)
         ):
             result = ProviderResult(
                 status=ProviderStatus.OK,
@@ -318,7 +331,9 @@ class AkshareProvider:
 
             missing_ranges: list[tuple[str, str]] = []
             if expected_trade_dates is not None:
-                missing_ranges = self._build_missing_trade_ranges(expected_trade_dates, actual_cached_dates)
+                missing_ranges = self._build_missing_trade_ranges(
+                    expected_trade_dates, actual_cached_dates
+                )
             elif cached_range is not None:
                 cached_min, cached_max = cached_range
                 try:
@@ -333,19 +348,27 @@ class AkshareProvider:
                     cached_max_date = None
 
                 if (
-                        req_sd_date is not None
-                        and req_ed_date is not None
-                        and cached_min_date is not None
-                        and cached_max_date is not None
+                    req_sd_date is not None
+                    and req_ed_date is not None
+                    and cached_min_date is not None
+                    and cached_max_date is not None
                 ):
                     if req_sd_date < cached_min_date:
-                        left_ed_date = min(req_ed_date, cached_min_date - timedelta(days=1))
+                        left_ed_date = min(
+                            req_ed_date, cached_min_date - timedelta(days=1)
+                        )
                         if req_sd_date <= left_ed_date:
-                            missing_ranges.append((req_sd_date.isoformat(), left_ed_date.isoformat()))
+                            missing_ranges.append(
+                                (req_sd_date.isoformat(), left_ed_date.isoformat())
+                            )
                     if req_ed_date > cached_max_date:
-                        right_sd_date = max(req_sd_date, cached_max_date + timedelta(days=1))
+                        right_sd_date = max(
+                            req_sd_date, cached_max_date + timedelta(days=1)
+                        )
                         if right_sd_date <= req_ed_date:
-                            missing_ranges.append((right_sd_date.isoformat(), req_ed_date.isoformat()))
+                            missing_ranges.append(
+                                (right_sd_date.isoformat(), req_ed_date.isoformat())
+                            )
 
             for range_start, range_end in missing_ranges:
                 fetch_result = self._fetch_daily_bars_sina(
@@ -362,11 +385,12 @@ class AkshareProvider:
                     frames.append(fetched_df)
 
             if frames:
-                merged_df = self._prepare_daily_bars_df(pd.concat(frames, ignore_index=True))
+                merged_df = self._prepare_daily_bars_df(
+                    pd.concat(frames, ignore_index=True)
+                )
                 if "__bt_date_key" in merged_df.columns:
                     merged_df = (
-                        merged_df
-                        .drop_duplicates(subset=["__bt_date_key"], keep="last")
+                        merged_df.drop_duplicates(subset=["__bt_date_key"], keep="last")
                         .sort_values("__bt_date_key")
                         .reset_index(drop=True)
                     )
@@ -376,23 +400,34 @@ class AkshareProvider:
                     ].reset_index(drop=True)
 
                 if not merged_df.empty:
-                    final_dates = set(merged_df.get("__bt_date_key", pd.Series(dtype=str)).astype(str).tolist())
+                    final_dates = set(
+                        merged_df.get("__bt_date_key", pd.Series(dtype=str))
+                        .astype(str)
+                        .tolist()
+                    )
                     status = ProviderStatus.OK
                     degrade_reason = None
-                    if expected_trade_dates is not None and not set(expected_trade_dates).issubset(final_dates):
+                    if expected_trade_dates is not None and not set(
+                        expected_trade_dates
+                    ).issubset(final_dates):
                         status = ProviderStatus.DEGRADED
                         degrade_reason = "增量拉取后仍存在缺失交易日数据"
                     result = ProviderResult(
                         status=status,
                         data=merged_df,
-                        query_info={**query, "source": "disk_cache+akshare_incremental"},
+                        query_info={
+                            **query,
+                            "source": "disk_cache+akshare_incremental",
+                        },
                         degrade_reason=degrade_reason,
                     )
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     try:
                         disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
                     except Exception:
-                        logger.debug("日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True)
+                        logger.debug(
+                            "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+                        )
                     return result
 
         # akshare 要求 YYYYMMDD 格式
@@ -407,7 +442,9 @@ class AkshareProvider:
             try:
                 disk_cache.put_daily_bars(symbol_6, adjust, result.data)
             except Exception:
-                logger.debug("日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True)
+                logger.debug(
+                    "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+                )
         return result
 
     # ------------------------------------------------------------------
@@ -415,10 +452,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_minute_bars(
-            self,
-            symbol: str,
-            trade_date: str,
-            freq: str = "1min",
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "1min",
     ) -> ProviderResult:
         """获取分钟线数据。
 
@@ -450,7 +487,13 @@ class AkshareProvider:
             )
 
         # 将 freq 映射到 akshare period 参数（"1min" → "1"）
-        freq_map = {"1min": "1", "5min": "5", "15min": "15", "30min": "30", "60min": "60"}
+        freq_map = {
+            "1min": "1",
+            "5min": "5",
+            "15min": "15",
+            "30min": "30",
+            "60min": "60",
+        }
         period = freq_map.get(freq, "1")
 
         try:
@@ -508,8 +551,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_northbound_flow(
-            self,
-            trade_date: str,
+        self,
+        trade_date: str,
     ) -> ProviderResult:
         """获取北向资金净买入历史数据，过滤指定交易日。
 
@@ -569,8 +612,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_dragon_tiger(
-            self,
-            trade_date: str,
+        self,
+        trade_date: str,
     ) -> ProviderResult:
         """获取龙虎榜明细。
 
@@ -602,7 +645,11 @@ class AkshareProvider:
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     return result
             except Exception:
-                logger.debug("龙虎榜磁盘缓存反序列化失败 | trade_date=%s", trade_date, exc_info=True)
+                logger.debug(
+                    "龙虎榜磁盘缓存反序列化失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
 
         try:
             df = self._call_with_retry(
@@ -622,7 +669,9 @@ class AkshareProvider:
             try:
                 disk_cache.put_static(disk_key, df.to_dict(orient="records"))
             except Exception:
-                logger.debug("龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
+                logger.debug(
+                    "龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True
+                )
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=df,
@@ -646,10 +695,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_announcements(
-            self,
-            symbol: str,
-            start_date: str,
-            end_date: str,
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
     ) -> ProviderResult:
         """获取个股公告列表。
 
@@ -674,14 +723,16 @@ class AkshareProvider:
                     degrade_reason="akshare 公告接口返回空数据",
                 )
             # 尝试按日期过滤（列名因版本而异，容错处理）
-            date_cols = [c for c in df.columns if "日期" in str(c) or "date" in str(c).lower()]
+            date_cols = [
+                c for c in df.columns if "日期" in str(c) or "date" in str(c).lower()
+            ]
             if date_cols:
                 dc = date_cols[0]
                 df[dc] = df[dc].astype(str)
                 df = df[
                     (df[dc] >= start_date.replace("-", ""))
                     & (df[dc] <= end_date.replace("-", ""))
-                    ]
+                ]
             return ProviderResult(
                 status=ProviderStatus.OK,
                 data=df.reset_index(drop=True),
@@ -702,10 +753,10 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_trade_calendar(
-            self,
-            start_date: str,
-            end_date: str,
-            exchange: str = "SSE",
+        self,
+        start_date: str,
+        end_date: str,
+        exchange: str = "SSE",
     ) -> ProviderResult:
         """获取 A 股交易日历列表（list[str]，格式 YYYY-MM-DD）。
 
@@ -791,8 +842,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_sector_stocks(
-            self,
-            sector: str,
+        self,
+        sector: str,
     ) -> ProviderResult:
         """获取板块/行业成分股列表。
 
@@ -803,7 +854,9 @@ class AkshareProvider:
             df = self._call_with_retry(ak.stock_board_industry_cons_em, symbol=sector)
             if df is None or df.empty:
                 # 降级尝试概念板块
-                df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
+                df = self._call_with_retry(
+                    ak.stock_board_concept_cons_em, symbol=sector
+                )
             if df is None or df.empty:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
@@ -818,7 +871,9 @@ class AkshareProvider:
         except Exception as e:
             # 行业板块失败时再试概念板块
             try:
-                df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
+                df = self._call_with_retry(
+                    ak.stock_board_concept_cons_em, symbol=sector
+                )
                 if df is None or df.empty:
                     return ProviderResult(
                         status=ProviderStatus.MISSING_DATA,
@@ -851,11 +906,11 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_northbound_stock_statistics(
-            self,
-            trade_date: str,
-            indicator: str = "今日排行",
-            *,
-            skip_cache: bool = False,
+        self,
+        trade_date: str,
+        indicator: str = "今日排行",
+        *,
+        skip_cache: bool = False,
     ) -> ProviderResult:
         """获取沪/深股通标的级持股变动数据。
 
@@ -865,7 +920,11 @@ class AkshareProvider:
         当 skip_cache=True 时跳过内存缓存和磁盘缓存，直接请求 API，
         用于盘中高频刷新场景（由 intraday 模块自行管理短 TTL 缓存）。
         """
-        query = {"provider": self.provider_name, "trade_date": trade_date, "indicator": indicator}
+        query = {
+            "provider": self.provider_name,
+            "trade_date": trade_date,
+            "indicator": indicator,
+        }
         cache_key = ("northbound_stock_stats", trade_date, indicator)
 
         if not skip_cache:
@@ -881,7 +940,11 @@ class AkshareProvider:
                 result = ProviderResult(
                     status=ProviderStatus.OK,
                     data=disk_data,
-                    query_info={**query, "source": "disk_cache", "stock_count": len(disk_data)},
+                    query_info={
+                        **query,
+                        "source": "disk_cache",
+                        "stock_count": len(disk_data),
+                    },
                 )
                 self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
                 return result
@@ -889,7 +952,9 @@ class AkshareProvider:
         result_data: dict[str, float] = {}
         for market in ["北向资金增持排行", "北向资金减持排行"]:
             try:
-                df = self._call_with_retry(ak.stock_hsgt_stock_statistics_em, symbol=market)
+                df = self._call_with_retry(
+                    ak.stock_hsgt_stock_statistics_em, symbol=market
+                )
                 if df is None or df.empty:
                     continue
                 # 寻找代码列和持股变动列
@@ -901,7 +966,11 @@ class AkshareProvider:
                         code_col = col
                     if "持股变动" in col_str or "变动" in col_str:
                         change_col = col
-                    if "增持市值" in col_str or "减持市值" in col_str or "市值变动" in col_str:
+                    if (
+                        "增持市值" in col_str
+                        or "减持市值" in col_str
+                        or "市值变动" in col_str
+                    ):
                         if change_col is None:
                             change_col = col
                 if code_col is None or change_col is None:
@@ -914,7 +983,9 @@ class AkshareProvider:
                         continue
                     result_data[code] = result_data.get(code, 0.0) + val
             except Exception:
-                logger.debug("北向标的级数据获取失败 | market=%s", market, exc_info=True)
+                logger.debug(
+                    "北向标的级数据获取失败 | market=%s", market, exc_info=True
+                )
 
         if not result_data:
             result = ProviderResult(
@@ -933,7 +1004,11 @@ class AkshareProvider:
                 disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
                 disk_cache.put_static(disk_key, result_data)
             except Exception:
-                logger.debug("北向标的级磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True)
+                logger.debug(
+                    "北向标的级磁盘缓存写入失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
 
         result = ProviderResult(
             status=ProviderStatus.OK,
@@ -950,8 +1025,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_index_constituents_change(
-            self,
-            index_code: str = "000300",
+        self,
+        index_code: str = "000300",
     ) -> ProviderResult:
         """获取指数历史成分股变更（调入/调出）。
 
@@ -996,8 +1071,8 @@ class AkshareProvider:
     # ------------------------------------------------------------------
 
     def get_dragon_tiger_standardized(
-            self,
-            trade_date: str,
+        self,
+        trade_date: str,
     ) -> ProviderResult:
         """获取龙虎榜数据并标准化为 list[dict] 格式。
 
@@ -1033,8 +1108,12 @@ class AkshareProvider:
         for _, row in df.iterrows():
             code = str(row[code_col]).strip().zfill(6)
             name = str(row[name_col]).strip() if name_col else ""
-            buy_amt = float(row[buy_col]) if buy_col and row[buy_col] is not None else 0.0
-            sell_amt = float(row[sell_col]) if sell_col and row[sell_col] is not None else 0.0
+            buy_amt = (
+                float(row[buy_col]) if buy_col and row[buy_col] is not None else 0.0
+            )
+            sell_amt = (
+                float(row[sell_col]) if sell_col and row[sell_col] is not None else 0.0
+            )
             if net_col and row[net_col] is not None:
                 try:
                     net_buy = float(row[net_col])
@@ -1042,20 +1121,25 @@ class AkshareProvider:
                     net_buy = buy_amt - sell_amt
             else:
                 net_buy = buy_amt - sell_amt
-            standardized.append({
-                "symbol": code,
-                "code": code,
-                "name": name,
-                "net_buy": net_buy,
-                "net_buy_amount": net_buy,
-                "buy_amount": buy_amt,
-                "sell_amount": sell_amt,
-            })
+            standardized.append(
+                {
+                    "symbol": code,
+                    "code": code,
+                    "name": name,
+                    "net_buy": net_buy,
+                    "net_buy_amount": net_buy,
+                    "buy_amount": buy_amt,
+                    "sell_amount": sell_amt,
+                }
+            )
 
         return ProviderResult(
             status=ProviderStatus.OK,
             data=standardized,
-            query_info={**raw_result.query_info, "standardized_count": len(standardized)},
+            query_info={
+                **raw_result.query_info,
+                "standardized_count": len(standardized),
+            },
         )
 
     # ------------------------------------------------------------------
@@ -1086,7 +1170,12 @@ class AkshareProvider:
                 result = ProviderResult(
                     status=ProviderStatus.OK,
                     data=disk_data,
-                    query_info={**query, "source": "disk_cache", "board_count": len(i2s), "symbol_count": len(s2i)},
+                    query_info={
+                        **query,
+                        "source": "disk_cache",
+                        "board_count": len(i2s),
+                        "symbol_count": len(s2i),
+                    },
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
                 return result
@@ -1118,7 +1207,9 @@ class AkshareProvider:
 
             def _fetch_board(bname: str) -> tuple[str, list[str]]:
                 try:
-                    df = self._call_with_retry(ak.stock_board_industry_cons_em, symbol=bname)
+                    df = self._call_with_retry(
+                        ak.stock_board_industry_cons_em, symbol=bname
+                    )
                     if df is None or df.empty:
                         return bname, []
                     code_col = None
@@ -1128,7 +1219,9 @@ class AkshareProvider:
                             break
                     if code_col is None and len(df.columns) >= 1:
                         code_col = df.columns[0]
-                    codes = [str(row[code_col]).strip().zfill(6) for _, row in df.iterrows()]
+                    codes = [
+                        str(row[code_col]).strip().zfill(6) for _, row in df.iterrows()
+                    ]
                     return bname, codes
                 except Exception:
                     return bname, []
@@ -1173,6 +1266,40 @@ class AkshareProvider:
             return result
 
         except Exception as e:
+            # 东方财富接口失败，降级到 BaoStock 行业分类
+            logger.debug(
+                "get_industry_board_map 东方财富接口失败，尝试 BaoStock 降级: %s",
+                e,
+            )
+            try:
+                baostock_data = self._get_industry_board_map_baostock()
+                if baostock_data is not None:
+                    try:
+                        disk_cache.put_static(disk_key, baostock_data)
+                    except Exception:
+                        logger.debug(
+                            "行业板块映射 BaoStock 磁盘缓存写入失败", exc_info=True
+                        )
+                    result = ProviderResult(
+                        status=ProviderStatus.DEGRADED,
+                        data=baostock_data,
+                        query_info={
+                            **query,
+                            "source": "baostock_fallback",
+                            "board_count": len(
+                                baostock_data.get("industry_to_symbols", {})
+                            ),
+                            "symbol_count": len(
+                                baostock_data.get("symbol_to_industry", {})
+                            ),
+                        },
+                        degrade_reason=f"东方财富接口失败，降级使用 BaoStock 证监会行业分类 | {type(e).__name__}: {e}",
+                    )
+                    self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                    return result
+            except Exception:
+                logger.debug("BaoStock 行业分类降级也失败", exc_info=True)
+
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
@@ -1180,6 +1307,43 @@ class AkshareProvider:
                 ),
                 query_info=query,
             )
+
+    @staticmethod
+    def _get_industry_board_map_baostock() -> dict[str, Any] | None:
+        """通过 BaoStock query_stock_industry 构建行业板块映射（降级路径）。"""
+        import baostock as bs
+
+        lg = bs.login()
+        if lg.error_code != "0":
+            return None
+        try:
+            rs = bs.query_stock_industry()
+            symbol_to_industry: dict[str, str] = {}
+            industry_to_symbols: dict[str, list[str]] = {}
+            while rs.error_code == "0" and rs.next():
+                row = rs.get_row_data()
+                # row: [updateDate, code(sh.600000), code_name, industry, classification]
+                raw_code = row[1]  # sh.600000
+                industry = row[3]  # J66货币金融服务
+                # 转为 6 位代码
+                code = (
+                    raw_code.split(".")[-1].strip().zfill(6)
+                    if "." in raw_code
+                    else raw_code.strip().zfill(6)
+                )
+                if not code or len(code) < 6:
+                    continue
+                symbol_to_industry[code] = industry
+                industry_to_symbols.setdefault(industry, []).append(code)
+
+            if not symbol_to_industry:
+                return None
+            return {
+                "symbol_to_industry": symbol_to_industry,
+                "industry_to_symbols": industry_to_symbols,
+            }
+        finally:
+            bs.logout()
 
     # ------------------------------------------------------------------
     # 全量 A 股列表（回测粗筛辅助）

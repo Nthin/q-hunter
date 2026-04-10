@@ -45,6 +45,7 @@ _LOT_SIZE = 100  # A股最小买入单位 100 股
 _CANDIDATE_CHUNK_SIZE = 200
 _PROGRESS_MIN_STEP = 2.0
 _PROGRESS_MIN_INTERVAL_SECONDS = 1.0
+_DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 
 # 依赖分钟线数据的策略代码集合
 _MINUTE_BAR_STRATEGIES = {
@@ -73,6 +74,12 @@ _UNIVERSE_BOARD_KEYS: set[str] = {
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _stable_candidate_order_key(symbol: str) -> tuple[str, str]:
+    """为粗筛候选池提供稳定且去代码顺序偏差的排序键。"""
+    digest = hashlib.sha256(symbol.encode("utf-8")).hexdigest()
+    return digest, symbol
 
 
 class _RunProgressReporter:
@@ -1091,8 +1098,10 @@ class BacktestEngine:
 
             candidates.append(code)
 
-        # Phase 1 简化：按代码排序后截断到 300
-        candidates = sorted(set(candidates))[:300]
+        # Phase 1 简化：使用稳定伪随机顺序截断，避免代码顺序偏差且保持可复现
+        candidates = sorted(set(candidates), key=_stable_candidate_order_key)[
+            :_DEFAULT_COARSE_CANDIDATE_LIMIT
+        ]
         return candidates
 
     def get_universe_catalog(self) -> list[dict[str, str]]:

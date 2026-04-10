@@ -1,8 +1,8 @@
 # 策略启用与盘中接入差距分析
 
-更新时间：2026-04-09
+更新时间：2026-04-10
 
-> 本文档结合代码实现与 `provider-capability-gaps.md`，记录两类差距：
+> 本文档结合代码实现，记录两类差距：
 > 1. 策略从 `EXPERIMENTAL` 到 `ENABLED` 还缺什么
 > 2. 已经 `ENABLED` 的策略，盘中执行链路是否已经真正补齐
 
@@ -45,7 +45,7 @@
 | `index_rebalance` | ENABLED | ✅ | 事件链路 + 北向短 TTL 缓存 |
 | `northbound_flow` | ENABLED | ✅ | 北向标的级短 TTL 缓存 |
 | `dragon_tiger` | ENABLED | ✅ | T-1 龙虎榜缓存 |
-| `sector_leader_diffusion` | ENABLED | ✅ | 行业映射 + 15 分钟板块统计缓存 |
+| `sector_leader_diffusion` | ENABLED | ✅ | 行业映射（东财→BaoStock 降级） + 15 分钟板块统计缓存（pytdx 涨跌幅） |
 | `tail_execution_continuation` | ENABLED | ⚠️ 有条件 | 依赖实时分钟线，语义更偏尾盘时段 |
 | `crowded_momentum_terminal` | ENABLED | ⚠️ 未纳入白名单 | 主要是慢变量风控，当前仍不在盘中白名单 |
 
@@ -114,9 +114,9 @@
 **实现方案**：
 
 - 在 `akshare_provider.py` 新增 `get_industry_board_map()` 方法
-    - 调用 `ak.stock_board_industry_name_em()` 获取所有行业板块列表
-    - 并发获取每个板块的成分股（`ak.stock_board_industry_cons_em`，ThreadPoolExecutor 4 workers）
-    - 构建双向映射：`symbol_to_industry` / `industry_to_symbols`，24 小时内存缓存
+    - 主路径：调用 `ak.stock_board_industry_name_em()` 获取所有行业板块列表，并发获取每个板块的成分股（`ak.stock_board_industry_cons_em`，ThreadPoolExecutor 4 workers）
+    - **降级路径（2026-04-10 新增）**：东财 `clist/get` 端点被封时，自动降级到 BaoStock `query_stock_industry()`，使用证监会行业分类（84 个行业，5512 只股票）
+    - 构建双向映射：`symbol_to_industry` / `industry_to_symbols`，24 小时 Redis 缓存
 - `FactorContext` 新增 `sector_data` 字段（`dict[str, Any]`）
 - 新增两个因子：`leader_strength`（龙头综合强度）、`sector_breadth`（板块扩散度）
 - 新建 `sector_leader_diffusion.py` 策略实现：
@@ -124,8 +124,7 @@
     - 板块扩散度 ≥ 20%（资金确实在扩散）
     - 当前标的不是龙头本身（追补涨，不追最高点）
     - 当前标的涨幅不过大（尚有补涨空间）
-- 回测服务集成：`run_backtest` 开始时预加载行业映射，`_process_trading_day` 逐日预计算板块统计（`_compute_sector_stats`），O(
-  1) 注入 `FactorContext.sector_data`
+- 板块涨跌幅计算（2026-04-10 更新）：日线路径已从 `stock_zh_a_spot_em` 改为 pytdx `batch_get_quote_snapshots`，消除对被封端点的依赖
 
 ---
 

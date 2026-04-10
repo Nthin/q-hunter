@@ -34,22 +34,43 @@ class StrategyGroupMemberDTO(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class SelectionFilters(BaseModel):
+    boards: list[str] = Field(default_factory=list)
+    exclude_st: bool | None = None
+    limit: int | None = None
+
+    model_config = {"extra": "allow"}
+
+
+class RiskBudget(BaseModel):
+    reserve_cash_pct: float | None = None
+
+    model_config = {"extra": "allow"}
+
+
+class ExecutionConstraints(BaseModel):
+    entry_time_window: str | None = None
+    exit_time_window: str | None = None
+
+    model_config = {"extra": "allow"}
+
+
 class StrategyGroupDTO(BaseModel):
     id: int
     name: str
     description: str | None
     enabled: bool
     universe_scope: str
-    selection_filters: dict = Field(default_factory=dict)
+    selection_filters: SelectionFilters = Field(default_factory=SelectionFilters)
     rebalance_schedule: str
     signal_threshold: float
     weight_mode: str
-    risk_budget: dict = Field(default_factory=dict)
+    risk_budget: RiskBudget = Field(default_factory=RiskBudget)
     max_positions: int
     max_position_pct: float
     cooldown_days: int
     avoid_policy: str
-    execution_constraints: dict = Field(default_factory=dict)
+    execution_constraints: ExecutionConstraints = Field(default_factory=ExecutionConstraints)
     action_policy: dict = Field(default_factory=dict)
     member_codes: list[str] = Field(default_factory=list)
     created_at: datetime
@@ -107,16 +128,16 @@ class StrategyGroupCreatePayload(BaseModel):
     description: str | None = None
     enabled: bool = True
     universe_scope: str = "main_board_a_share"
-    selection_filters: dict = Field(default_factory=dict)
+    selection_filters: SelectionFilters = Field(default_factory=SelectionFilters)
     rebalance_schedule: str = "daily_close"
     signal_threshold: float = 0.5
     weight_mode: str = "triggered_relative"
-    risk_budget: dict = Field(default_factory=dict)
+    risk_budget: RiskBudget = Field(default_factory=RiskBudget)
     max_positions: int = 10
     max_position_pct: float = 0.2
     cooldown_days: int = 0
     avoid_policy: str = "block_only"
-    execution_constraints: dict = Field(default_factory=dict)
+    execution_constraints: ExecutionConstraints = Field(default_factory=ExecutionConstraints)
     action_policy: dict = Field(default_factory=dict)
     members: list[MemberInput] = Field(default_factory=list)
 
@@ -127,16 +148,16 @@ class StrategyGroupUpdatePayload(BaseModel):
     description: str | None = None
     enabled: bool | None = None
     universe_scope: str | None = None
-    selection_filters: dict | None = None
+    selection_filters: SelectionFilters | None = None
     rebalance_schedule: str | None = None
     signal_threshold: float | None = None
     weight_mode: str | None = None
-    risk_budget: dict | None = None
+    risk_budget: RiskBudget | None = None
     max_positions: int | None = None
     max_position_pct: float | None = None
     cooldown_days: int | None = None
     avoid_policy: str | None = None
-    execution_constraints: dict | None = None
+    execution_constraints: ExecutionConstraints | None = None
     action_policy: dict | None = None
 
 

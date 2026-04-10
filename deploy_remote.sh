@@ -2,12 +2,12 @@
 
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_HOST="${REMOTE_HOST:-ali}"
 REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/root/services}"
 NETWORK_NAME="${NETWORK_NAME:-q_hunter_net}"
 LOCAL_ENV_FILE="${LOCAL_ENV_FILE:-$ROOT_DIR/.env}"
-SYNC_REMOTE_CONTEXT="${SYNC_REMOTE_CONTEXT:-0}"
+SYNC_REMOTE_CONTEXT="${SYNC_REMOTE_CONTEXT:-1}"
 
 QH_SERVICE_NAME="q-hunter"
 QH_CONTAINER_NAME="${QH_CONTAINER_NAME:-q_hunter_app}"
@@ -60,6 +60,10 @@ quote() {
 
 log() {
     printf '[deploy] %s\n' "$1"
+}
+
+tar() {
+    env COPYFILE_DISABLE=1 command tar --disable-copyfile --no-xattrs --no-mac-metadata "$@"
 }
 
 load_local_env_defaults() {
@@ -136,7 +140,7 @@ EOF
 usage() {
     cat <<'EOF'
 用法:
-  scripts/deploy_remote.sh [q-hunter|qmtrade-bridge|all]
+  ./deploy_remote.sh [q-hunter|qmtrade-bridge|all]
 
 默认:
   service=q-hunter
@@ -144,7 +148,7 @@ usage() {
 
 可覆盖环境变量:
   REMOTE_HOST REMOTE_BASE_DIR NETWORK_NAME
-  SYNC_REMOTE_CONTEXT(=1 时恢复旧行为：重新打包上传远端 current)
+  SYNC_REMOTE_CONTEXT(默认=1 上传本地代码并部署；设为 0 时跳过上传，直接使用远端 current 重建)
   QH_PORT QM_PORT
   DATABASE_HOST DATABASE_PORT DATABASE_NAME DATABASE_USER DATABASE_PASSWORD
   REDIS_HOST REDIS_PORT REDIS_DB
@@ -162,10 +166,6 @@ normalize_service() {
             ;;
         all)
             printf '%s\n' 'all'
-            ;;
-        -h|--help|help)
-            usage
-            exit 0
             ;;
         *)
             printf '不支持的服务: %s\n\n' "$1" >&2
@@ -187,7 +187,7 @@ sync_context() {
     local remote_dir_q
     remote_dir_q="$(quote "$remote_dir")"
 
-    COPYFILE_DISABLE=1 tar -C "$source_dir" -cf - . | ssh "$REMOTE_HOST" "rm -rf ${remote_dir_q} && mkdir -p ${remote_dir_q} && tar -xf - -C ${remote_dir_q}"
+    tar -C "$source_dir" -cf - . | ssh "$REMOTE_HOST" "rm -rf ${remote_dir_q} && mkdir -p ${remote_dir_q} && tar -xf - -C ${remote_dir_q}"
 }
 
 prepare_qhunter_context() {
@@ -290,8 +290,17 @@ EOF
 }
 
 main() {
+    local raw_service="${1:-q-hunter}"
     local service
-    service="$(normalize_service "${1:-q-hunter}")"
+
+    case "$raw_service" in
+        -h|--help|help)
+            usage
+            exit 0
+            ;;
+    esac
+
+    service="$(normalize_service "$raw_service")"
 
     load_local_env_defaults
     refresh_runtime_defaults

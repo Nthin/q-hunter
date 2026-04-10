@@ -5,6 +5,9 @@ T7 阶段实现：策略组的创建、查询、更新、删除及成员管理�
 """
 from __future__ import annotations
 
+from typing import Any
+
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -47,6 +50,17 @@ def _normalize_params_override(value: dict | None) -> dict:
     if not value:
         return {}
     return dict(value)
+
+
+def _normalize_json_config(value: BaseModel | dict[str, Any] | None) -> dict[str, Any]:
+    """将结构化配置统一序列化为可落库的 JSON dict。"""
+    if value is None:
+        return {}
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="python", exclude_none=True)
+    if isinstance(value, dict):
+        return dict(value)
+    return {}
 
 
 def _validate_params_override(code: str, params_override: dict | None) -> dict:
@@ -303,16 +317,18 @@ class StrategyGroupService:
             description=payload.description,
             enabled=payload.enabled,
             universe_scope=payload.universe_scope,
-            selection_filters=payload.selection_filters,
+            selection_filters=_normalize_json_config(payload.selection_filters),
             rebalance_schedule=payload.rebalance_schedule,
             signal_threshold=payload.signal_threshold,
             weight_mode=payload.weight_mode,
-            risk_budget=payload.risk_budget,
+            risk_budget=_normalize_json_config(payload.risk_budget),
             max_positions=payload.max_positions,
             max_position_pct=payload.max_position_pct,
             cooldown_days=payload.cooldown_days,
             avoid_policy=payload.avoid_policy,
-            execution_constraints=payload.execution_constraints,
+            execution_constraints=_normalize_json_config(
+                payload.execution_constraints
+            ),
             action_policy=payload.action_policy,
         )
         self.db.add(group)
@@ -352,7 +368,16 @@ class StrategyGroupService:
             raise ValueError(f"策略组 {group_id} 不存在")
 
         # 仅更新 payload 中非 None 的字段
-        update_fields = payload.model_dump(exclude_none=True)
+        update_fields = payload.model_dump(mode="python", exclude_none=True)
+        for json_field in (
+            "selection_filters",
+            "risk_budget",
+            "execution_constraints",
+        ):
+            if json_field in update_fields:
+                update_fields[json_field] = _normalize_json_config(
+                    update_fields[json_field]
+                )
 
         effective_weight_mode = update_fields.get("weight_mode", group.weight_mode)
         effective_signal_threshold = update_fields.get(

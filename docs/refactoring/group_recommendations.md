@@ -1,6 +1,6 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-04-09
+更新时间：2026-04-10
 
 > 本文档基于 `docs/q_hunter/q_hunter.md`、当前策略注册表 `app/domain/strategies/registry.py`、聚合器 `app/domain/strategies/signal_aggregator.py`、以及现有“均衡型主策略组”配置，给出两套可直接落地的推荐方案：**相对激进** 与 **相对保守**。
 >

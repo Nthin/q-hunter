@@ -1,6 +1,8 @@
 # Q Hunter 系统重构 - 架构设计
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
+>
+> 最后更新：2026-04-10
 
 ## 1. 系统定位
 
@@ -64,8 +66,8 @@
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
 │  │ AkShare        │  │ BaoStock       │  │ Cninfo         │   │
 │  │ Provider       │  │ Provider       │  │ Provider       │   │
-│  │ (日线+北向+龙虎│  │ (5m历史分钟线) │  │ (巨潮公告API) │   │
-│  │ +行业板块成分) │  │                │  │                │   │
+│  │ (日线+北向+龙虎│  │ (5m历史分钟线  │  │ (巨潮公告API) │   │
+│  │ +行业板块成分) │  │ +行业分类降级) │  │                │   │
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
 │  │ Event          │  │ LLM Scorer     │  │ iTick          │   │
@@ -161,16 +163,20 @@ app/
 │   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
 │   ├── backtest_service.py              # 回测引擎
 │   ├── backtest_runtime.py              # 回测后台运行时（线程池异步执行）
-│   ├── paper_trading_service.py         # 模拟交易管理
+│   ├── bridge_adapter.py                # gmtrade_bridge HTTP 适配器
+│   ├── paper_trading_service.py         # 模拟交易管理（含 time_stop_days / 卖出价格兜底）
 │   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
-│   └── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
+│   ├── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
+│   ├── decision_snapshot_helper.py      # 决策快照辅助函数
+│   └── cache_warmup_service.py          # 缓存预热服务
 └── api/
     ├── __init__.py
     ├── router.py                        # 路由聚合
     ├── strategies.py                    # 内置策略查询 API
     ├── strategy_groups.py               # 策略组 CRUD API
     ├── backtest.py                      # 回测 API
-    └── paper_trading.py                 # 模拟交易 API
+    ├── paper_trading.py                 # 模拟交易 API
+    └── cache_warmup.py                  # 缓存预热 API
 ```
 
 ---
@@ -292,23 +298,23 @@ class StrategyMeta:
 - `avoid_policy`：avoid 对持仓的影响策略，见第 8.3 节
 - `execution_constraints`：A 股交易约束，如 `t_plus_one=true`、涨跌停不可成交
 
-#### Phase 1 参数边界
+#### 成员级参数覆盖（params_override）
 
-Phase 1 **不开放策略级 `params_override`**，避免“不能新建策略，但可以通过覆盖参数造出半自定义策略”的范围漂移。
+Phase 1 **已开放策略级 `params_override`**，允许在策略组成员上覆盖策略的 `default_params`，但有严格校验：
 
-Phase 1 允许用户调整的仅有：
+- 仅允许覆写策略 `default_params` 中已有的键
+- 值类型必须与默认值类型兼容（通过 `_validate_params_override` 强制转换）
+- 写入 `strategy_fingerprints` 用于追溯
+
+Phase 1 允许用户调整的有：
 
 - 组成员是否启用
 - 组成员权重
+- **组成员级 `params_override`**（白名单校验）
 - 组级阈值
 - 组级风险预算
 - 最大持仓数 / 单票仓位上限 / 调度频率
-
-如果 Phase 2 需要开放白名单参数覆盖，则必须：
-
-1. 有明确白名单
-2. 写入 `strategy_fingerprint`
-3. 能在回测/模拟盘结果中追溯
+- `action_policy`（含 `open_threshold` / `add_threshold` / `reduce_threshold` / `exit_threshold` / `time_stop_days` / `reduce_fraction`）
 
 #### 运行快照字段
 
@@ -500,23 +506,45 @@ Phase 1 允许用户调整的仅有：
 ```
 对每只候选股票:
   for avoid_strategy in group.avoid_strategies:
-    if avoid_strategy.check(stock, market_data) == TRIGGERED:
-      → 标记该股票为"禁止交易"，跳过后续 hunt 评估
+    if avoid_strategy.evaluate(ctx, symbol).status == TRIGGERED:
+      if avoid_policy == "force_exit" and has_position:
+        → 标记为 EXIT
+      else:
+        → 标记为 BLOCK_NEW_ENTRY，跳过 hunt 评分
 ```
 
 ### 第二阶段：Hunt 加权评分
 
-```
-对通过 avoid 过滤的股票:
-  total_score = 0
-  for hunt_strategy in group.hunt_strategies:
-    signal = hunt_strategy.evaluate(stock, market_data)
-    if signal.triggered:
-      total_score += signal.score * strategy.weight
+支持两种归一化模式（由 `weight_mode` 决定）：
 
-  if total_score >= group.threshold:
-    → 生成交易信号 (buy/sell)
-    → 仓位大小 = f(total_score, risk_budget)
+- `triggered_relative`：`norm_score = Σ(score_i × weight_i) / Σ(triggered_weight_i)`
+  —— 仅用已触发策略的权重归一化，适合核心策略驱动型组合
+- `absolute_contribution`：`norm_score = Σ(score_i × weight_i) / Σ(evaluable_weight_i)`
+  —— 用所有可评估策略的权重归一化，适合多信号共振型组合
+
+### 第三阶段：阈值判定
+
+```
+if not has_position:
+  norm_score >= open_threshold  → OPEN
+else:
+  norm_score >= add_threshold   → ADD
+  norm_score <= exit_threshold  → EXIT    (需 exit_threshold >= 0)
+  norm_score <= reduce_threshold → REDUCE (需 reduce_threshold >= 0)
+  otherwise                     → HOLD
+```
+
+**默认阈值**：`exit_threshold` 和 `reduce_threshold` 默认 -1.0（不启用），需在 `action_policy` 中显式配置 >= 0 的值才会生效。
+
+### 第四阶段：time_stop_days 超时退出（2026-04-10 新增）
+
+在信号聚合完成后、执行卖出前，检查每个持仓标的的最早买入时间。若持仓天数 >= `action_policy.time_stop_days`，强制注入 EXIT 信号，作为兜底退出机制。
+
+```
+for symbol in current_positions:
+  earliest_buy_date = min(filled_buy_trades[symbol].submitted_at)
+  if (trade_date - earliest_buy_date).days >= time_stop_days:
+    → 强制注入 EXIT (trigger_code = "time_stop")
 ```
 
 ### 8.3 动作契约（Action Contract）
@@ -545,10 +573,12 @@ hunt.open               > hold
 
 动作契约还需要统一封装以下市场规则：
 
-- `T+1`：当日买入的仓位不能当日卖出
-- 涨跌停：涨停难以买入，跌停难以卖出，回测与模拟盘都需要统一撮合降级规则
+- `T+1`：当日买入的仓位不能当日卖出（盘中通过 `_estimate_sellable_quantity` 扣减当日买入量）
+- 涨跌停：涨停难以买入，跌停难以卖出（`_validate_price_limit` 预校验，超限则 `price_rejected`）
 - 成交失败：保留未成交/部分成交状态，不能假设所有信号都能成交
-- 重复信号冷却：同一策略、同一标的、同一方向在冷却期内不重复下单
+- 重复信号冷却：同一策略、同一标的、同一方向在冷却期内不重复下单（通过 `idempotency_key` 幂等控制）
+- `time_stop_days`：持仓超过 N 天强制退出（`_detect_time_stop_exits`）
+- 卖出价格兜底：日线路径收盘价获取失败时，依次使用持仓 avg_cost → prev_close → market_value/quantity（`_get_sell_fallback_price`）
 
 #### Avoid 对已持仓的影响
 
@@ -826,6 +856,8 @@ bridge 返回状态统一映射为：
 | 数据库    | TimescaleDB（PostgreSQL 协议兼容） | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化 |
 | 行情数据   | AkShare                  | 日线、北向标的级、龙虎榜、交易日历                         |
 | 历史分钟线  | BaoStock + TimescaleDB   | 5 分钟线历史数据；TimescaleDB `minute_bars` 持久化 + 预下载 |
+| 实时行情   | pytdx (通达信协议)         | 盘中实时快照 + 分钟线 + 板块涨跌幅计算                    |
+| 行业分类   | AkShare (东财) → BaoStock 降级 | 东财 clist/get 被封时自动降级到 BaoStock 证监会行业分类      |
 | 缓存层    | 内存 dict + Redis + 磁盘降级 | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存           |
 | 公告数据   | 巨潮资讯网 HTTP API + AkShare | 巨潮首选，AkShare 降级                           |
 | L2数据   | iTick API                | 预留接口，初期可选                                 |
@@ -948,3 +980,49 @@ experimental** 的方案。
 - 编写 4 个策略评估逻辑
 
 ---
+
+## 14. 核心故事线优化点清单（2026-04-10）
+
+基于对代码实现的全面审查，距离核心故事线 **内置策略库 → 策略组合编排 → 历史回测评估 → 模拟交易实测 → 收益追踪** 的完整闭环，各环节仍有以下优化空间：
+
+### 14.1 内置策略库
+
+| 优化点 | 现状 | 影响 | 优先级 |
+|---|---|---|---|
+| 策略评分区间分布不均 | `opening_auction_continuation` 得分固定在 0.53 附近，几乎永远处于 HOLD 区间 | 策略组实际只有少数策略驱动决策 | 高 |
+| 策略 MISSING_DATA 无区分 | 策略因无数据返回 MISSING_DATA 与策略因逻辑未触发返回 NOT_TRIGGERED 在聚合器中处理不同，但前端/日志缺乏区分 | 难以判断是数据问题还是策略问题 | 中 |
+| 4 个 experimental 策略无实现 | `impact_sweep_recovery` 等依赖 tick_data，仅有注册无代码 | 策略库覆盖度受限 | 低（依赖外部数据源） |
+
+### 14.2 策略组合编排
+
+| 优化点 | 现状 | 影响 | 优先级 |
+|---|---|---|---|
+| `triggered_relative` 单策略触发陷阱 | 仅 1 个 hunt 触发时 norm_score ≈ 策略原始 score，若 > exit_threshold 则永远不退出 | 导致模拟盘只买不卖（已发生） | 高 |
+| 策略组间无对比评估 | 三套策略组（均衡/激进/保守）无统一评估面板 | 用户难以量化选择哪套组合 | 中 |
+| cooldown_days 未实现 | `action_policy.cooldown_days` 在 `strategy_group` 表中有字段，但执行层未消费 | 同一标的可能被反复买入卖出 | 中 |
+
+### 14.3 历史回测评估
+
+| 优化点 | 现状 | 影响 | 优先级 |
+|---|---|---|---|
+| 回测无个股止损/止盈 | `backtest_service` 中无 `time_stop_days` 和个股止损逻辑（仅模拟盘实现了 time_stop_days） | 回测结果与模拟盘行为不一致 | 高 |
+| 回测无收益归因 | 无法回答"收益来自哪个策略/哪个因子"，仅有逐笔交易和日快照 | 策略组调参缺乏指导 | 中 |
+| 候选池粗筛机制单一 | 固定截断前 300 只，无按策略类型动态补充候选 | 可能遗漏非主板热门标的 | 低 |
+
+### 14.4 模拟交易实测
+
+| 优化点 | 现状 | 影响 | 优先级 |
+|---|---|---|---|
+| 每日执行与盘中执行的 action_policy 传递不一致 | `execute_daily` 使用 session 冻结的 `action_policy_snapshot`，`execute_intraday` 直接从 `group` 实体读取 `action_policy` | 运行时修改策略组配置会导致盘中行为变化但日线路径不受影响 | 高 |
+| 卖出拒单后无重试机制 | broker_rejected / bridge_error 的卖单仅记录，不在后续 tick 重试 | 应退出的持仓可能因单次拒单而继续持有 | 高 |
+| 订单超时未终态清理 | `reconcile_orders` 仅在执行周期末尾调用，对长期 pending 订单无超时清理 | 极端情况下订单状态可能永远卡在 submitted | 中 |
+| 拒单分类与处置不够自动化 | `classify_trade_submission_result` 返回 recommended_action，但仅 `block_symbol_today` 被实际消费 | `retry_later` 等推荐动作未真正执行 | 中 |
+
+### 14.5 收益追踪
+
+| 优化点 | 现状 | 影响 | 优先级 |
+|---|---|---|---|
+| 无策略级收益归因 | `paper_daily_snapshot` 只有组合级 portfolio_value / daily_return，无法拆分到策略 | 难以评估哪个策略在赚钱、哪个在亏钱 | 高 |
+| 累计收益计算依赖 bridge 快照 | `close_session` 时从最新 `PaperDailySnapshot` 计算 total_return，bridge 不可用时可能缺失 | 会话关闭时可能得到不准确的总收益率 | 中 |
+| 无风险调整指标 | 模拟盘仅有 total_return 和 max_drawdown，无 Sharpe、Sortino、胜率等 | 收益质量无法量化 | 中 |
+| 无与基准的对比 | 无沪深 300 / 中证 500 等基准收益对照 | 无法判断策略组是否跑赢市场 | 低 |
