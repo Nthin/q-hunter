@@ -204,6 +204,9 @@ def execute_intraday(
     day_northbound: dict[str, float] = {}
     need_northbound = bool(set(strategies.keys()) & _NORTHBOUND_INTRADAY_STRATEGIES)
     if need_northbound:
+        northbound_trade_date = (
+            _resolve_prev_trade_date(service, trade_date) or trade_date
+        )
         nb_cached = _northbound_cache.get(trade_date)
         if nb_cached is not None:
             nb_data, nb_fetched_at = nb_cached
@@ -215,7 +218,8 @@ def execute_intraday(
         if nb_cached is None:
             try:
                 nb_result = service.provider.get_northbound_stock_statistics(
-                    trade_date, skip_cache=True,
+                    northbound_trade_date,
+                    skip_cache=True,
                 )
                 if nb_result.available and nb_result.data:
                     day_northbound = nb_result.data
@@ -247,9 +251,7 @@ def execute_intraday(
     # 加载 T-1 龙虎榜数据（静态盘后数据，按 trade_date 缓存一天）
     # ------------------------------------------------------------------
     day_dragon_tiger: list[Any] = []
-    need_dragon_tiger = bool(
-        set(strategies.keys()) & _DRAGON_TIGER_INTRADAY_STRATEGIES
-    )
+    need_dragon_tiger = bool(set(strategies.keys()) & _DRAGON_TIGER_INTRADAY_STRATEGIES)
     if need_dragon_tiger:
         dt_cached = _dragon_tiger_cache.get(trade_date)
         if dt_cached is not None:
@@ -294,17 +296,27 @@ def execute_intraday(
                 board_result = service.provider.get_industry_board_map()
                 if board_result.available and board_result.data:
                     industry_map = board_result.data
+                    realtime_returns = _build_realtime_returns_from_gateway(
+                        gateway, candidates
+                    )
                     day_sector_stats = service._compute_sector_stats_simple(
                         industry_map=industry_map,
                         day_northbound=day_northbound,
                         day_dragon_tiger=day_dragon_tiger,
+                        realtime_returns=realtime_returns,
                     )
-                    _sector_cache.clear()
-                    _sector_cache[trade_date] = (
-                        industry_map,
-                        day_sector_stats or {},
-                        _time_mod.monotonic(),
-                    )
+                    if day_sector_stats:
+                        _sector_cache.clear()
+                        _sector_cache[trade_date] = (
+                            industry_map,
+                            day_sector_stats,
+                            _time_mod.monotonic(),
+                        )
+                    else:
+                        old = _sector_cache.get(trade_date)
+                        if old is not None:
+                            industry_map = old[0]
+                            day_sector_stats = old[1]
             except Exception:
                 logger.debug(
                     "盘中板块统计加载失败 | trade_date=%s",
@@ -348,9 +360,7 @@ def execute_intraday(
             if sym_industry and sym_industry in day_sector_stats:
                 stats = day_sector_stats[sym_industry]
                 sym_rank = None
-                for rank_idx, (s, _) in enumerate(
-                    stats.get("returns_sorted", []), 1
-                ):
+                for rank_idx, (s, _) in enumerate(stats.get("returns_sorted", []), 1):
                     if s == symbol:
                         sym_rank = rank_idx
                         break
@@ -462,6 +472,21 @@ def execute_intraday(
 
     service.db.commit()
 
+    # time_stop_days 超时止损
+    time_stop_symbols: set[str] = set()
+    time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
+    if time_stop_days > 0 and in_exit_window:
+        time_stop_exits = service._detect_time_stop_exits(
+            session_id, local_positions, trade_date, time_stop_days
+        )
+        existing_exit_symbols = {s for s, _ in exit_signals}
+        for sym in time_stop_exits:
+            time_stop_symbols.add(sym)
+            if sym not in existing_exit_symbols and sym in local_positions:
+                snapshot = gateway.get_snapshot(sym, include_bridge=True)
+                if snapshot is not None:
+                    exit_signals.append((sym, snapshot))
+
     exit_count = 0
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
     if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
@@ -492,12 +517,17 @@ def execute_intraday(
             prev_close = priced_snapshot.prev_close or service._get_prev_close(
                 symbol, trade_date
             )
+            trigger = (
+                "intraday_time_stop"
+                if symbol in time_stop_symbols
+                else "intraday_exit_signal"
+            )
             trade = service._place_sell_order(
                 session=session,
                 symbol=symbol,
                 quantity=sellable_qty,
                 trade_date=trade_date,
-                trigger_code="intraday_exit_signal",
+                trigger_code=trigger,
                 prev_close=prev_close,
                 price=price,
                 slot_label=slot_label,
@@ -574,10 +604,20 @@ def execute_intraday(
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
     open_count = 0
+    reconciled_orders = service.reconcile_orders(session_id)
     bridge_snap = service.bridge.get_account_snapshot()
     available_cash = session.current_cash
     if bridge_snap is not None:
         available_cash = float(bridge_snap.get("available_cash", available_cash))
+    open_buy_trade_map = service.get_open_buy_trade_map(session_id)
+    logger.info(
+        "paper intraday tick: session=%s tick=%s reconciled_orders=%s open_buy_orders=%s available_cash=%.2f",
+        session_id,
+        now_cst.isoformat(),
+        len(reconciled_orders),
+        sum(len(trades) for trades in open_buy_trade_map.values()),
+        available_cash,
+    )
     active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
 
     if in_entry_window and _is_now_in_market_session(datetime.now(_CST)):
@@ -585,6 +625,16 @@ def execute_intraday(
         open_signals.sort(key=lambda item: item[1], reverse=True)
         for symbol, _score, trigger_code, snapshot in add_signals:
             if symbol not in local_positions or local_positions[symbol].quantity <= 0:
+                continue
+            existing_open_buys = open_buy_trade_map.get(symbol, [])
+            if existing_open_buys:
+                logger.info(
+                    "paper intraday skip add: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    len(existing_open_buys),
+                )
                 continue
             priced_snapshot = (
                 gateway.get_snapshot(symbol, include_bridge=True) or snapshot
@@ -614,6 +664,17 @@ def execute_intraday(
             )
             qty = min(max_by_pct, max_by_cash)
             if qty <= 0:
+                logger.info(
+                    "paper intraday skip add: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    price,
+                    available_cash,
+                    max_by_pct,
+                    max_by_cash,
+                    qty,
+                )
                 continue
             trade = service._place_buy_order(
                 session=session,
@@ -628,6 +689,8 @@ def execute_intraday(
             if trade is not None and service._counts_as_effective_order(trade):
                 open_count += 1
                 available_cash -= qty * price
+                if service._is_open_buy_order_status(trade.order_status):
+                    open_buy_trade_map.setdefault(symbol, []).append(trade)
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
         for symbol, _score, trigger_code, snapshot in open_signals:
@@ -635,6 +698,16 @@ def execute_intraday(
                 continue
             if active_positions >= group.max_positions:
                 break
+            existing_open_buys = open_buy_trade_map.get(symbol, [])
+            if existing_open_buys:
+                logger.info(
+                    "paper intraday skip open: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    len(existing_open_buys),
+                )
+                continue
             priced_snapshot = (
                 gateway.get_snapshot(symbol, include_bridge=True) or snapshot
             )
@@ -660,6 +733,17 @@ def execute_intraday(
             )
             qty = min(max_by_pct, max_by_cash)
             if qty <= 0:
+                logger.info(
+                    "paper intraday skip open: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    price,
+                    available_cash,
+                    max_by_pct,
+                    max_by_cash,
+                    qty,
+                )
                 continue
             trade = service._place_buy_order(
                 session=session,
@@ -675,6 +759,8 @@ def execute_intraday(
                 open_count += 1
                 available_cash -= qty * price
                 active_positions += 1
+                if service._is_open_buy_order_status(trade.order_status):
+                    open_buy_trade_map.setdefault(symbol, []).append(trade)
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
     synced_positions = service.sync_positions(session_id)
@@ -773,9 +859,13 @@ def _build_intraday_daily_bars(
         "close": snapshot.last_price * adj_factor if snapshot.last_price else None,
         "volume": snapshot.volume,
         "amount": snapshot.amount,
-        "turnover_rate": snapshot.turnover_rate if snapshot.turnover_rate is not None else (
+        "turnover_rate": snapshot.turnover_rate
+        if snapshot.turnover_rate is not None
+        else (
             float(df.iloc[-1]["turnover_rate"])
-            if not df.empty and "turnover_rate" in df.columns and pd.notna(df.iloc[-1].get("turnover_rate"))
+            if not df.empty
+            and "turnover_rate" in df.columns
+            and pd.notna(df.iloc[-1].get("turnover_rate"))
             else None
         ),
     }
@@ -1026,3 +1116,27 @@ def _resolve_prev_trade_date(
     while fallback.weekday() >= 5:
         fallback -= timedelta(days=1)
     return fallback.isoformat()
+
+
+def _build_realtime_returns_from_gateway(
+    gateway: Any, symbols: list[str]
+) -> dict[str, float]:
+    """复用已预取的盘中快照构建 symbol → 涨跌幅映射。"""
+    sym_ret: dict[str, float] = {}
+    for symbol in symbols:
+        snapshot = gateway.get_snapshot(symbol, include_bridge=False)
+        if snapshot is None or snapshot.last_price is None:
+            continue
+        prev_close = snapshot.prev_close
+        if prev_close is None:
+            continue
+        try:
+            prev_close_f = float(prev_close)
+            if prev_close_f <= 0:
+                continue
+            sym_ret[str(symbol).strip().zfill(6)] = (
+                float(snapshot.last_price) - prev_close_f
+            ) / prev_close_f
+        except (TypeError, ValueError):
+            continue
+    return sym_ret
