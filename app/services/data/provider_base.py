@@ -64,7 +64,11 @@ class QueryManifest:
 
 
 class MarketDataProvider(Protocol):
-    """市场数据 provider 接口契约。"""
+    """市场数据 provider 共享接口契约。
+
+    仅保留当前多数据源稳定共享的能力。
+    provider 特有接口（如股票列表、指数成分股、公告等）由具体实现按需扩展。
+    """
 
     provider_name: str
 
@@ -87,29 +91,6 @@ class MarketDataProvider(Protocol):
         """获取历史分钟线数据。"""
         ...
 
-    def get_northbound_flow(
-            self,
-            trade_date: str,
-    ) -> ProviderResult:
-        """获取北向资金净买入数据。"""
-        ...
-
-    def get_dragon_tiger(
-            self,
-            trade_date: str,
-    ) -> ProviderResult:
-        """获取龙虎榜数据。"""
-        ...
-
-    def get_announcements(
-            self,
-            symbol: str,
-            start_date: str,
-            end_date: str,
-    ) -> ProviderResult:
-        """获取公告/新闻列表。"""
-        ...
-
     def get_trade_calendar(
             self,
             start_date: str,
@@ -117,13 +98,6 @@ class MarketDataProvider(Protocol):
             exchange: str = "SSE",
     ) -> ProviderResult:
         """获取交易日历。"""
-        ...
-
-    def get_sector_stocks(
-            self,
-            sector: str,
-    ) -> ProviderResult:
-        """获取板块/行业股票成分列表。"""
         ...
 
 

@@ -73,6 +73,13 @@ _OPEN_BUY_ORDER_STATUSES = {
     "pending_cancel",
 }
 
+_RECONCILE_MISSING_ORDER_COUNT_KEY = "reconcile_missing_order_count"
+_RECONCILE_MISSING_ORDER_LAST_AT_KEY = "reconcile_missing_order_last_at"
+_RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY = "reconcile_missing_order_auto_closed_at"
+_RECONCILE_MISSING_ORDER_REASON_KEY = "reconcile_missing_order_reason"
+_RECONCILE_MISSING_ORDER_THRESHOLD = 3
+_RECONCILE_MISSING_ORDER_MIN_AGE = timedelta(hours=4)
+
 
 def make_trade_idempotency_prefix(session_id: int, trade_date: str, symbol: str) -> str:
     return f"pt_{session_id}_{trade_date}_{symbol}"
@@ -414,6 +421,14 @@ def _is_open_buy_order_status(status: str | None) -> bool:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _coerce_positive_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
 
 
 def _get_execution_guard(mode: str, session_id: int) -> _ExecutionGuard:
@@ -1448,6 +1463,13 @@ class PaperTradingService:
             )
             .all()
         )
+        if pending_trades and self.bridge.get_account_snapshot() is None:
+            logger.warning(
+                "skip reconcile_orders: bridge account snapshot unavailable for session_id=%s pending_count=%s",
+                session_id,
+                len(pending_trades),
+            )
+            return []
 
         updated = []
         for trade in pending_trades:
@@ -1456,7 +1478,58 @@ class PaperTradingService:
 
             order_info = self.bridge.get_order(trade.bridge_order_id)
             if order_info is None:
+                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+                miss_count = (
+                    _coerce_positive_int(extra.get(_RECONCILE_MISSING_ORDER_COUNT_KEY)) + 1
+                )
+                now = _utc_now()
+                extra[_RECONCILE_MISSING_ORDER_COUNT_KEY] = miss_count
+                extra[_RECONCILE_MISSING_ORDER_LAST_AT_KEY] = now.isoformat()
+
+                submitted_at = trade.submitted_at or trade.created_at or now
+                order_age = now - submitted_at
+                can_auto_cancel = (
+                    int(trade.filled_quantity or 0) <= 0
+                    and miss_count >= _RECONCILE_MISSING_ORDER_THRESHOLD
+                    and order_age >= _RECONCILE_MISSING_ORDER_MIN_AGE
+                )
+                if can_auto_cancel:
+                    old_status = trade.order_status
+                    trade.order_status = "cancelled"
+                    extra[_RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY] = now.isoformat()
+                    extra[_RECONCILE_MISSING_ORDER_REASON_KEY] = (
+                        f"bridge order missing after {miss_count} reconciles"
+                    )
+                    logger.warning(
+                        "auto-cancelling stale missing bridge order: trade_id=%s bridge_order_id=%s miss_count=%s age_seconds=%s",
+                        trade.id,
+                        trade.bridge_order_id,
+                        miss_count,
+                        round(order_age.total_seconds(), 1),
+                    )
+                    updated.append(
+                        {
+                            "trade_id": trade.id,
+                            "bridge_order_id": trade.bridge_order_id,
+                            "old_status": old_status,
+                            "new_status": "cancelled",
+                            "filled_quantity": int(trade.filled_quantity or 0),
+                        }
+                    )
+                trade.extra = extra
                 continue
+
+            if isinstance(trade.extra, dict) and any(
+                key in trade.extra
+                for key in (
+                    _RECONCILE_MISSING_ORDER_COUNT_KEY,
+                    _RECONCILE_MISSING_ORDER_LAST_AT_KEY,
+                )
+            ):
+                cleared_extra = trade.extra.copy()
+                cleared_extra.pop(_RECONCILE_MISSING_ORDER_COUNT_KEY, None)
+                cleared_extra.pop(_RECONCILE_MISSING_ORDER_LAST_AT_KEY, None)
+                trade.extra = cleared_extra
 
             new_status = str(order_info.get("order_status", trade.order_status))
             filled_qty = int(order_info.get("filled_quantity", trade.filled_quantity))

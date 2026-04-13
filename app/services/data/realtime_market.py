@@ -21,6 +21,15 @@ from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
 
 logger = logging.getLogger("data.realtime_market")
+_gm_provider_instance = None
+
+
+def _get_gm_provider():
+    global _gm_provider_instance
+    if _gm_provider_instance is None:
+        from app.services.data.gm_provider import GmProvider
+        _gm_provider_instance = GmProvider()
+    return _gm_provider_instance
 
 
 class _SpotEmCircuitBreaker:
@@ -55,6 +64,8 @@ class _SpotEmCircuitBreaker:
 
 
 spot_em_breaker = _SpotEmCircuitBreaker()
+bridge_quote_breaker = _SpotEmCircuitBreaker(failure_threshold=3, cooldown_seconds=60)
+ulist_prefetch_breaker = _SpotEmCircuitBreaker(failure_threshold=3, cooldown_seconds=300)
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -183,16 +194,22 @@ class RealtimeMarketDataProvider:
                         data["turnover_rate"] = round(tr, 4)
 
         # 通过 ulist.np/get 预取行情，作为 AkShare 实时行情的替代/兜底
-        try:
-            df = self._fetch_spot_via_ulist(codes, timeout=15)
-            if df is not None and not df.empty:
-                self._spot_df = df.copy()
-                self._spot_expire_at = time.monotonic() + max(
-                    1, settings.paper_trading_intraday_quote_cache_seconds
-                )
-                logger.info("prefetch_snapshots: ulist 预取 %d 条行情", len(df))
-        except Exception as exc:
-            logger.warning("prefetch_snapshots: ulist 预取失败: %s", exc)
+        if not ulist_prefetch_breaker.is_open:
+            try:
+                df = self._fetch_spot_via_ulist(codes, timeout=15)
+                if df is not None and not df.empty:
+                    ulist_prefetch_breaker.record_success()
+                    self._spot_df = df.copy()
+                    self._spot_expire_at = time.monotonic() + max(
+                        1, settings.paper_trading_intraday_quote_cache_seconds
+                    )
+                    logger.info("prefetch_snapshots: ulist 预取 %d 条行情", len(df))
+                else:
+                    ulist_prefetch_breaker.record_failure()
+                    logger.warning("prefetch_snapshots: ulist 预取未返回有效数据")
+            except Exception as exc:
+                ulist_prefetch_breaker.record_failure()
+                logger.warning("prefetch_snapshots: ulist 预取失败: %s", exc)
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
@@ -205,8 +222,13 @@ class RealtimeMarketDataProvider:
         snapshot = RealtimeMarketSnapshot(symbol=code)
 
         if include_bridge:
-            bridge_payload = self._bridge.get_quote_snapshot(code)
-            snapshot.merge(bridge_payload, "bridge")
+            if not bridge_quote_breaker.is_open:
+                bridge_payload = self._bridge.get_quote_snapshot(code)
+                if bridge_payload:
+                    bridge_quote_breaker.record_success()
+                    snapshot.merge(bridge_payload, "bridge")
+                else:
+                    bridge_quote_breaker.record_failure()
 
         if self._pytdx.is_enabled():
             if code in self._pytdx_cache:
@@ -233,6 +255,14 @@ class RealtimeMarketDataProvider:
         self, symbol: str, trade_date: str, freq: str = "5"
     ) -> ProviderResult:
         code = str(symbol).strip().zfill(6)
+        # GM 前置：优先通过掘金 bridge 获取分钟线
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_minute_bars(code, trade_date, freq=freq)
+            if gm_result.available:
+                return gm_result
+        except Exception:
+            pass
         if self._pytdx.is_enabled():
             pytdx_result = self._pytdx.get_minute_bars(code, trade_date, freq=freq)
             if pytdx_result.available:
@@ -281,6 +311,8 @@ class RealtimeMarketDataProvider:
 
         fields = "f12,f14,f2,f3,f5,f6,f8,f15,f16,f17,f18"
         all_rows: list[dict] = []
+        failed_batches = 0
+        last_error: str | None = None
 
         for i in range(0, len(secids), batch_size):
             batch = secids[i : i + batch_size]
@@ -295,7 +327,16 @@ class RealtimeMarketDataProvider:
                 diff = (data.get("data") or {}).get("diff") or []
                 all_rows.extend(diff)
             except Exception as exc:
-                logger.warning("ulist.np/get 批次请求失败: %s", exc)
+                failed_batches += 1
+                last_error = str(exc)
+
+        if failed_batches:
+            logger.warning(
+                "ulist.np/get 批次请求失败: failed_batches=%s total_batches=%s last_error=%s",
+                failed_batches,
+                (len(secids) + batch_size - 1) // batch_size,
+                last_error,
+            )
 
         if not all_rows:
             return pd.DataFrame()

@@ -18,6 +18,17 @@ import pandas as pd
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.akshare")
+_gm_provider_instance = None
+
+
+def _get_gm_provider():
+    global _gm_provider_instance
+    if _gm_provider_instance is None:
+        from app.services.data.gm_provider import GmProvider
+        _gm_provider_instance = GmProvider()
+    return _gm_provider_instance
+
+
 _CST = ZoneInfo("Asia/Shanghai")
 
 
@@ -296,6 +307,24 @@ class AkshareProvider:
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # GM 前置：优先通过掘金 bridge 获取日线数据
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_daily_bars(symbol_6, start_date, end_date, adjust)
+            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+                prepared = self._prepare_daily_bars_df(gm_result.data)
+                if not prepared.empty:
+                    result = ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=prepared,
+                        query_info={**query, "source": "gm_provider"},
+                    )
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                    logger.info("get_daily_bars GM 命中 | symbol=%s rows=%d", symbol_6, len(prepared))
+                    return result
+        except Exception as exc:
+            logger.debug("get_daily_bars GM 前置失败，降级 AkShare | symbol=%s err=%s", symbol_6, exc)
 
         disk_cache = self._get_disk_cache()
         req_sd = start_date[:10]
@@ -773,6 +802,22 @@ class AkshareProvider:
         if cached is not None:
             return cached
 
+        # GM 前置：优先通过掘金 bridge 获取交易日历
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_trade_calendar(start_date, end_date, exchange)
+            if gm_result.available and gm_result.data:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query, "source": "gm_provider"},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                logger.info("get_trade_calendar GM 命中 | count=%d", len(gm_result.data))
+                return result
+        except Exception as exc:
+            logger.debug("get_trade_calendar GM 前置失败，降级 AkShare | err=%s", exc)
+
         # 尝试磁盘缓存（全量交易日历，TTL 7 天）
         disk_cache = self._get_disk_cache()
         disk_key = f"trade_calendar_{exchange}"
@@ -1037,6 +1082,22 @@ class AkshareProvider:
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # GM 前置：优先通过掘金 bridge 获取指数成分股
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_index_constituents(index_code)
+            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query, "source": "gm_provider"},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                logger.info("get_index_constituents_change GM 命中 | index=%s rows=%d", index_code, len(gm_result.data))
+                return result
+        except Exception as exc:
+            logger.debug("get_index_constituents_change GM 前置失败，降级 AkShare | err=%s", exc)
 
         try:
             df = self._call_with_retry(ak.index_stock_cons_csindex, symbol=index_code)
@@ -1359,6 +1420,22 @@ class AkshareProvider:
         cached = self._get_cache(cache_key)
         if cached is not None:
             return cached
+
+        # GM 前置：优先通过掘金 bridge 获取 A 股列表
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_stock_list()
+            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query, "source": "gm_provider"},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                logger.info("get_stock_list GM 命中 | rows=%d", len(gm_result.data))
+                return result
+        except Exception as exc:
+            logger.debug("get_stock_list GM 前置失败，降级 AkShare | err=%s", exc)
 
         # 尝试磁盘缓存（TTL 24 小时）
         disk_cache = self._get_disk_cache()

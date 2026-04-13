@@ -47,6 +47,10 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _utcnow_millis() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
 def _build_session_key(endpoint: str, account_id: str, token: str) -> str:
     return f"{endpoint}::{account_id}::{token}"
 
@@ -860,6 +864,21 @@ def _fetch_flat_quote_snapshot(
         _extract_snapshot_value(snapshot, ("lower_limit", "lower_limit_price"))
     )
 
+    ts_warning: str | None = None
+    if ts is None and any(
+        value is not None
+        for value in (
+            bid_px_1,
+            bid_vol_1,
+            ask_px_1,
+            ask_vol_1,
+            last_px,
+            last_vol,
+        )
+    ):
+        ts = _utcnow_millis()
+        ts_warning = "gm snapshot missing observation_ts; fallback to bridge receive time"
+
     missing_fields: list[str] = []
     if ts is None:
         missing_fields.append("ts")
@@ -883,7 +902,7 @@ def _fetch_flat_quote_snapshot(
 
     return _build_flat_quote_snapshot_result(
         status="validated",
-        warning=None,
+        warning=ts_warning,
         source="gm.api",
         symbol=symbol,
         ts=ts,
@@ -1279,6 +1298,64 @@ def _ensure_json_serializable(
     return payload
 
 
+def _execute_readonly_query_with_http_mapping(
+    *,
+    token: str,
+    function: str,
+    params: dict[str, Any] | None,
+    config: BridgeRuntimeConfig,
+) -> dict[str, Any]:
+    from gmtrade_bridge.query_executor import execute_query
+
+    try:
+        return execute_query(
+            token=token,
+            function=function,
+            params=params,
+            serv_addr=config.serv_addr,
+            terminal_mode=config.terminal_mode,
+        )
+    except Exception as exc:
+        message = str(exc)
+        detail = (
+            f"function={function}, serv_addr={config.serv_addr}, "
+            f"terminal_mode={config.terminal_mode}, message={message}"
+        )
+        if "无法连接到终端服务" in message:
+            raise HTTPException(status_code=502, detail=detail) from exc
+        if "无权限" in message:
+            raise HTTPException(status_code=403, detail=detail) from exc
+        if "不支持的服务" in message:
+            raise HTTPException(status_code=501, detail=detail) from exc
+        raise HTTPException(status_code=502, detail=detail) from exc
+
+
+def _execute_readonly_query_route(
+    *,
+    authorization: str | None,
+    function: str,
+    params: dict[str, Any] | None,
+    route: str,
+) -> dict[str, Any]:
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        raise HTTPException(status_code=503, detail=config_error)
+    return _ensure_json_serializable(
+        _execute_readonly_query_with_http_mapping(
+            token=token,
+            function=function,
+            params=params,
+            config=config,
+        ),
+        context=route,
+    )
+
+
+def _drop_none_values(params: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in params.items() if value is not None}
+
+
 @app.get("/health")
 def health():
     try:
@@ -1357,6 +1434,160 @@ def quotes_snapshot(
     return _ensure_json_serializable(
         quote_snapshot,
         context="/quotes/snapshot",
+    )
+
+
+@app.get("/market/current-price")
+def market_current_price(
+    symbol: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="current_price",
+        params={"symbol": _normalize_gm_symbol(symbol)},
+        route="/market/current-price",
+    )
+
+
+@app.get("/market/current")
+def market_current(
+    symbol: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="current",
+        params={"symbol": _normalize_gm_symbol(symbol)},
+        route="/market/current",
+    )
+
+
+@app.get("/market/history")
+def market_history(
+    symbol: str = Query(..., min_length=1),
+    frequency: str = Query(..., min_length=1),
+    start_time: str = Query(..., min_length=1),
+    end_time: str = Query(..., min_length=1),
+    adjust: int | None = Query(None),
+    df: bool | None = Query(None),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="history",
+        params=_drop_none_values(
+            {
+                "symbol": _normalize_gm_symbol(symbol),
+                "frequency": frequency,
+                "start_time": start_time,
+                "end_time": end_time,
+                "adjust": adjust,
+                "df": df,
+            }
+        ),
+        route="/market/history",
+    )
+
+
+@app.get("/market/history-n")
+def market_history_n(
+    symbol: str = Query(..., min_length=1),
+    frequency: str = Query(..., min_length=1),
+    count: int = Query(..., ge=1),
+    end_time: str = Query(..., min_length=1),
+    adjust: int | None = Query(None),
+    df: bool | None = Query(None),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="history_n",
+        params=_drop_none_values(
+            {
+                "symbol": _normalize_gm_symbol(symbol),
+                "frequency": frequency,
+                "count": count,
+                "end_time": end_time,
+                "adjust": adjust,
+                "df": df,
+            }
+        ),
+        route="/market/history-n",
+    )
+
+
+@app.get("/instruments/history-symbol")
+def instruments_history_symbol(
+    symbol: str = Query(..., min_length=1),
+    start_date: str = Query(..., min_length=1),
+    end_date: str = Query(..., min_length=1),
+    df: bool | None = Query(None),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="get_history_symbol",
+        params=_drop_none_values(
+            {
+                "symbol": _normalize_gm_symbol(symbol),
+                "start_date": start_date,
+                "end_date": end_date,
+                "df": df,
+            }
+        ),
+        route="/instruments/history-symbol",
+    )
+
+
+@app.get("/instruments/trading-dates")
+def instruments_trading_dates(
+    exchange: str = Query(..., min_length=1),
+    start_date: str = Query(..., min_length=1),
+    end_date: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="get_trading_dates",
+        params={
+            "exchange": exchange,
+            "start_date": start_date,
+            "end_date": end_date,
+        },
+        route="/instruments/trading-dates",
+    )
+
+
+@app.get("/instruments/info")
+def instruments_info(
+    symbols: str = Query(..., min_length=1),
+    df: bool | None = Query(None),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="get_instrumentinfos",
+        params=_drop_none_values(
+            {
+                "symbols": symbols,
+                "df": df,
+            }
+        ),
+        route="/instruments/info",
+    )
+
+
+@app.get("/indices/constituents")
+def indices_constituents(
+    index_symbol: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    return _execute_readonly_query_route(
+        authorization=authorization,
+        function="stk_get_index_constituents",
+        params={"index_symbol": _normalize_gm_symbol(index_symbol)},
+        route="/indices/constituents",
     )
 
 

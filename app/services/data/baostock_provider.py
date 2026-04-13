@@ -16,6 +16,17 @@ from sqlalchemy import text
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.baostock")
+_gm_provider_instance = None
+
+
+def _get_gm_provider():
+    global _gm_provider_instance
+    if _gm_provider_instance is None:
+        from app.services.data.gm_provider import GmProvider
+        _gm_provider_instance = GmProvider()
+    return _gm_provider_instance
+
+
 _CST = ZoneInfo("Asia/Shanghai")
 
 
@@ -80,11 +91,20 @@ class BaostockProvider:
         if isinstance(value, str):
             dt = BaostockProvider._parse_bar_time(value, trade_date)
         elif isinstance(value, pd.Timestamp):
-            dt = value.to_pydatetime()
+            parsed_dt = value.to_pydatetime()
+            if not isinstance(parsed_dt, datetime):
+                return None
+            dt = parsed_dt
         elif isinstance(value, datetime):
             dt = value
         else:
-            dt = pd.Timestamp(str(value)).to_pydatetime()
+            parsed = pd.Timestamp(str(value))
+            if pd.isna(parsed):
+                return None
+            parsed_dt = parsed.to_pydatetime()
+            if not isinstance(parsed_dt, datetime):
+                return None
+            dt = parsed_dt
         if dt.tzinfo is None:
             return dt.replace(tzinfo=_CST)
         return dt.astimezone(_CST)
@@ -246,6 +266,20 @@ class BaostockProvider:
                 data=cached_df,
                 query_info={**query_info, "source": "minute_bars"},
             )
+
+        # GM 前置：优先通过掘金 bridge 获取分钟线
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_minute_bars(code6, trade_date, freq=freq)
+            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+                self._write_cache(code6, trade_date, freq, gm_result.data)
+                return ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query_info, "source": "gm_provider", "rows": len(gm_result.data)},
+                )
+        except Exception as exc:
+            logger.debug("get_minute_bars GM 前置失败，降级 BaoStock | symbol=%s err=%s", code6, exc)
 
         try:
             self._ensure_login()

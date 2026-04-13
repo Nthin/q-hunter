@@ -15,12 +15,6 @@ QH_IMAGE_NAME="${QH_IMAGE_NAME:-q-hunter:latest}"
 QH_REMOTE_DIR="${QH_REMOTE_DIR:-${REMOTE_BASE_DIR}/q-hunter}"
 QH_PORT="${QH_PORT:-44000}"
 
-QM_SERVICE_NAME="qmtrade-bridge"
-QM_CONTAINER_NAME="${QM_CONTAINER_NAME:-qmtrade_bridge}"
-QM_IMAGE_NAME="${QM_IMAGE_NAME:-qmtrade-bridge:latest}"
-QM_REMOTE_DIR="${QM_REMOTE_DIR:-${REMOTE_BASE_DIR}/qmtrade-bridge}"
-QM_PORT="${QM_PORT:-4400}"
-
 QH_OPTIONAL_ENV_KEYS=(
     REDIS_PASSWORD
     LLM_PROVIDER_TYPE
@@ -111,7 +105,7 @@ refresh_runtime_defaults() {
     REDIS_HOST="${REDIS_HOST:-q_hunter_redis}"
     REDIS_PORT="${REDIS_PORT:-6379}"
     REDIS_DB="${REDIS_DB:-0}"
-    GMTRADE_BRIDGE_BASE_URL="${GMTRADE_BRIDGE_BASE_URL:-http://${QM_CONTAINER_NAME}:${QM_PORT}}"
+    GMTRADE_BRIDGE_BASE_URL="${GMTRADE_BRIDGE_BASE_URL:-http://host.docker.internal:47001}"
 }
 
 write_qhunter_runtime_env() {
@@ -140,7 +134,7 @@ EOF
 usage() {
     cat <<'EOF'
 用法:
-  ./deploy_remote.sh [q-hunter|qmtrade-bridge|all]
+  ./deploy_remote.sh [q-hunter]
 
 默认:
   service=q-hunter
@@ -149,7 +143,7 @@ usage() {
 可覆盖环境变量:
   REMOTE_HOST REMOTE_BASE_DIR NETWORK_NAME
   SYNC_REMOTE_CONTEXT(默认=1 上传本地代码并部署；设为 0 时跳过上传，直接使用远端 current 重建)
-  QH_PORT QM_PORT
+  QH_PORT
   DATABASE_HOST DATABASE_PORT DATABASE_NAME DATABASE_USER DATABASE_PASSWORD
   REDIS_HOST REDIS_PORT REDIS_DB
   GMTRADE_BRIDGE_BASE_URL
@@ -160,12 +154,6 @@ normalize_service() {
     case "$1" in
         q-hunter|q_hunter|qhunter)
             printf '%s\n' 'q-hunter'
-            ;;
-        qmtrade-bridge|qmtrade_bridge|gmtrade-bridge|gmtrade_bridge|qmtrade|gmtrade)
-            printf '%s\n' 'qmtrade-bridge'
-            ;;
-        all)
-            printf '%s\n' 'all'
             ;;
         *)
             printf '不支持的服务: %s\n\n' "$1" >&2
@@ -201,15 +189,6 @@ prepare_qhunter_context() {
     write_qhunter_runtime_env "$temp_dir/runtime.env"
 }
 
-prepare_qmtrade_context() {
-    local temp_dir="$1"
-    mkdir -p "$temp_dir"
-    cp "$ROOT_DIR/gmtrade_bridge/Dockerfile" "$temp_dir/"
-    cp "$ROOT_DIR/gmtrade_bridge/main.py" "$temp_dir/"
-    cp "$ROOT_DIR/gmtrade_bridge/requirements.txt" "$temp_dir/"
-    cp "$ROOT_DIR/gmtrade_bridge/bridge_config.json" "$temp_dir/"
-}
-
 deploy_qhunter() {
     local temp_dir=""
 
@@ -239,49 +218,12 @@ docker run -d \
     --name "$QH_CONTAINER_NAME" \
     --restart always \
     --network "$NETWORK_NAME" \
+    --add-host "host.docker.internal:host-gateway" \
     -p "$QH_PORT:44000" \
     --env-file "$QH_REMOTE_DIR/current/runtime.env" \
     "$QH_IMAGE_NAME" >/dev/null
 
 docker ps --filter "name=^/${QH_CONTAINER_NAME}$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
-EOF
-
-    if [[ -n "$temp_dir" ]]; then
-        rm -rf "$temp_dir"
-    fi
-}
-
-deploy_qmtrade() {
-    local temp_dir=""
-
-    if [[ "$SYNC_REMOTE_CONTEXT" == "1" ]]; then
-        temp_dir="$(mktemp -d)"
-        log "打包 ${QM_SERVICE_NAME} 上传内容"
-        prepare_qmtrade_context "$temp_dir"
-        sync_context "$temp_dir" "$QM_REMOTE_DIR/current"
-    else
-        log "跳过上传，使用远端现有 ${QM_REMOTE_DIR}/current 重建 ${QM_SERVICE_NAME}"
-    fi
-
-    log "部署 ${QM_SERVICE_NAME} 到 ${REMOTE_HOST}"
-    ssh "$REMOTE_HOST" \
-        "QM_REMOTE_DIR=$(quote "$QM_REMOTE_DIR") \
-        QM_IMAGE_NAME=$(quote "$QM_IMAGE_NAME") \
-        QM_CONTAINER_NAME=$(quote "$QM_CONTAINER_NAME") \
-        NETWORK_NAME=$(quote "$NETWORK_NAME") \
-        bash -s" <<'EOF' || return 1
-set -euo pipefail
-
-[ -d "$QM_REMOTE_DIR/current" ] || { echo "远端目录不存在: $QM_REMOTE_DIR/current" >&2; exit 1; }
-docker build --network host -t "$QM_IMAGE_NAME" "$QM_REMOTE_DIR/current"
-docker rm -f "$QM_CONTAINER_NAME" >/dev/null 2>&1 || true
-docker run -d \
-    --name "$QM_CONTAINER_NAME" \
-    --restart always \
-    --network "$NETWORK_NAME" \
-    "$QM_IMAGE_NAME" >/dev/null
-
-docker ps --filter "name=^/${QM_CONTAINER_NAME}$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 EOF
 
     if [[ -n "$temp_dir" ]]; then
@@ -308,13 +250,6 @@ main() {
 
     case "$service" in
         q-hunter)
-            deploy_qhunter
-            ;;
-        qmtrade-bridge)
-            deploy_qmtrade
-            ;;
-        all)
-            deploy_qmtrade
             deploy_qhunter
             ;;
     esac

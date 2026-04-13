@@ -223,6 +223,30 @@ class BridgeAdapter:
     # 读接口
     # ------------------------------------------------------------------
 
+    def _get_json(
+            self,
+            *,
+            path: str,
+            params: dict[str, Any] | None = None,
+            timeout: int = _REQUEST_TIMEOUT,
+            log_name: str,
+            allow_404: bool = False,
+    ) -> Any | None:
+        try:
+            resp = requests.get(
+                f"{self.base_url}{path}",
+                params=params,
+                headers=self._headers,
+                timeout=timeout,
+            )
+            if allow_404 and resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            logger.warning("bridge %s failed: %s", log_name, exc)
+            return None
+
     def get_order(self, provider_order_id: str) -> dict[str, Any] | None:
         """GET /orders/query?provider_order_id=X — 查询单笔订单。"""
         try:
@@ -261,30 +285,150 @@ class BridgeAdapter:
 
     def get_account_snapshot(self) -> dict[str, Any] | None:
         """GET /account?account_id=X — 完整账户快照。"""
-        try:
-            resp = requests.get(
-                f"{self.base_url}/account",
-                params={"account_id": self.account_id},
-                headers=self._headers,
-                timeout=_REQUEST_TIMEOUT,
-            )
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as exc:
-            logger.warning("bridge get_account_snapshot failed: %s", exc)
-            return None
+        data = self._get_json(
+            path="/account",
+            params={"account_id": self.account_id},
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_account_snapshot",
+        )
+        return data if isinstance(data, dict) else None
 
     def get_quote_snapshot(self, symbol: str) -> dict[str, Any] | None:
         """GET /quotes/snapshot?symbol=X — 获取单标的实时快照。"""
-        try:
-            resp = requests.get(
-                f"{self.base_url}/quotes/snapshot",
-                params={"symbol": _to_gm_symbol(symbol)},
-                headers=self._headers,
-                timeout=_QUOTE_TIMEOUT,
-            )
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as exc:
-            logger.warning("bridge get_quote_snapshot failed: %s", exc)
-            return None
+        data = self._get_json(
+            path="/quotes/snapshot",
+            params={"symbol": _to_gm_symbol(symbol)},
+            timeout=_QUOTE_TIMEOUT,
+            log_name="get_quote_snapshot",
+        )
+        return data if isinstance(data, dict) else None
+
+    def get_market_current_price(self, symbol: str) -> Any | None:
+        """GET /market/current-price?symbol=X — 获取当前价。"""
+        return self._get_json(
+            path="/market/current-price",
+            params={"symbol": _to_gm_symbol(symbol)},
+            timeout=_QUOTE_TIMEOUT,
+            log_name="get_market_current_price",
+        )
+
+    def get_market_current(self, symbol: str) -> Any | None:
+        """GET /market/current?symbol=X — 获取当前行情。"""
+        return self._get_json(
+            path="/market/current",
+            params={"symbol": _to_gm_symbol(symbol)},
+            timeout=_QUOTE_TIMEOUT,
+            log_name="get_market_current",
+        )
+
+    def get_market_history(
+            self,
+            *,
+            symbol: str,
+            frequency: str,
+            start_time: str,
+            end_time: str,
+            adjust: int | None = None,
+            df: bool = False,
+    ) -> Any | None:
+        """GET /market/history — 获取历史行情区间。"""
+        params: dict[str, Any] = {
+            "symbol": _to_gm_symbol(symbol),
+            "frequency": frequency,
+            "start_time": start_time,
+            "end_time": end_time,
+            "df": df,
+        }
+        if adjust is not None:
+            params["adjust"] = adjust
+        return self._get_json(
+            path="/market/history",
+            params=params,
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_market_history",
+        )
+
+    def get_market_history_n(
+            self,
+            *,
+            symbol: str,
+            frequency: str,
+            count: int,
+            end_time: str,
+            adjust: int | None = None,
+            df: bool = False,
+    ) -> Any | None:
+        """GET /market/history-n — 获取最近 N 条历史行情。"""
+        params: dict[str, Any] = {
+            "symbol": _to_gm_symbol(symbol),
+            "frequency": frequency,
+            "count": count,
+            "end_time": end_time,
+            "df": df,
+        }
+        if adjust is not None:
+            params["adjust"] = adjust
+        return self._get_json(
+            path="/market/history-n",
+            params=params,
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_market_history_n",
+        )
+
+    def get_history_symbol(
+            self,
+            *,
+            symbol: str,
+            start_date: str,
+            end_date: str,
+            df: bool = False,
+    ) -> Any | None:
+        """GET /instruments/history-symbol — 获取标的历史符号信息。"""
+        return self._get_json(
+            path="/instruments/history-symbol",
+            params={
+                "symbol": _to_gm_symbol(symbol),
+                "start_date": start_date,
+                "end_date": end_date,
+                "df": df,
+            },
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_history_symbol",
+        )
+
+    def get_trading_dates(
+            self,
+            *,
+            exchange: str,
+            start_date: str,
+            end_date: str,
+    ) -> Any | None:
+        """GET /instruments/trading-dates — 获取交易日历。"""
+        return self._get_json(
+            path="/instruments/trading-dates",
+            params={
+                "exchange": exchange,
+                "start_date": start_date,
+                "end_date": end_date,
+            },
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_trading_dates",
+        )
+
+    def get_instrumentinfos(self, *, symbols: str, df: bool = False) -> Any | None:
+        """GET /instruments/info — 获取标的信息。"""
+        return self._get_json(
+            path="/instruments/info",
+            params={"symbols": symbols, "df": df},
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_instrumentinfos",
+        )
+
+    def get_index_constituents(self, index_symbol: str) -> Any | None:
+        """GET /indices/constituents?index_symbol=X — 获取指数成分股。"""
+        return self._get_json(
+            path="/indices/constituents",
+            params={"index_symbol": _to_gm_symbol(index_symbol)},
+            timeout=_REQUEST_TIMEOUT,
+            log_name="get_index_constituents",
+        )
