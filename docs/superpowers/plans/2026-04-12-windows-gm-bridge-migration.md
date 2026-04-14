@@ -1,10 +1,14 @@
 # Windows GM Bridge Migration Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:
+> executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 将 `gmtrade_bridge` 迁移为运行在 Windows 掘金终端本机，并一次性暴露已验证可用的 GM 只读数据查询 HTTP API，同时保持现有账户/订单桥接契约稳定。
+**Goal:** 将 `gmtrade_bridge` 迁移为运行在 Windows 掘金终端本机，并一次性暴露已验证可用的 GM 只读数据查询 HTTP
+API，同时保持现有账户/订单桥接契约稳定。
 
-**Architecture:** 保留现有 FastAPI bridge 对外契约，把 `main.py` 中混杂的 GM 查询能力下沉到单独的 query executor/registry，Windows 本机只连 `127.0.0.1:7001`，服务器继续只访问 bridge HTTP 地址。Q Hunter 侧通过扩展 `BridgeAdapter` 获得新增数据接口访问能力，不强制业务层一次性切换。
+**Architecture:** 保留现有 FastAPI bridge 对外契约，把 `main.py` 中混杂的 GM 查询能力下沉到单独的 query
+executor/registry，Windows 本机只连 `127.0.0.1:7001`，服务器继续只访问 bridge HTTP 地址。Q Hunter 侧通过扩展
+`BridgeAdapter` 获得新增数据接口访问能力，不强制业务层一次性切换。
 
 **Tech Stack:** Python 3.13、FastAPI、Pydantic、requests、GM SDK (`gm.api` / `gmtrade`)
 
@@ -24,25 +28,25 @@
 **Create:**
 
 - `gmtrade_bridge/__init__.py`
-  - 明确 `gmtrade_bridge` 作为包存在，降低 Windows 下 `uvicorn gmtrade_bridge.main:app` 与同目录模块导入的不确定性。
+    - 明确 `gmtrade_bridge` 作为包存在，降低 Windows 下 `uvicorn gmtrade_bridge.main:app` 与同目录模块导入的不确定性。
 - `gmtrade_bridge/query_executor.py`
-  - 承载 `gm.api` 只读查询导入、配置装配、允许方法注册、统一执行、错误映射、JSON-safe 序列化。
+    - 承载 `gm.api` 只读查询导入、配置装配、允许方法注册、统一执行、错误映射、JSON-safe 序列化。
 
 **Modify:**
 
 - `gmtrade_bridge/main.py`
-  - 保留 FastAPI app 和现有订单/账户链路；接入 `query_executor.py`，新增只读查询路由，尽量减少新逻辑继续堆叠在本文件。
+    - 保留 FastAPI app 和现有订单/账户链路；接入 `query_executor.py`，新增只读查询路由，尽量减少新逻辑继续堆叠在本文件。
 - `gmtrade_bridge/bridge_config.json`
-  - 默认切到 Windows 本机终端模式：`127.0.0.1:7001` + `terminal_enabled=true` + `terminal_mode=local`。
+    - 默认切到 Windows 本机终端模式：`127.0.0.1:7001` + `terminal_enabled=true` + `terminal_mode=local`。
 - `app/services/bridge_adapter.py`
-  - 增加对新增 bridge 只读接口的封装方法，保留现有方法不变。
+    - 增加对新增 bridge 只读接口的封装方法，保留现有方法不变。
 
 **Optional Modify (仅当实际需要):**
 
 - `gmtrade_bridge/requirements.txt`
-  - 只有在确认当前依赖声明不足以支持 Windows 直接启动时才修改；若现状已满足，则保持不变。
+    - 只有在确认当前依赖声明不足以支持 Windows 直接启动时才修改；若现状已满足，则保持不变。
 - `app/services/data/realtime_market.py`
-  - 仅在确认能直接受益且改动很小的前提下，预留对新增 bridge 查询接口的接入点；否则本轮不动。
+    - 仅在确认能直接受益且改动很小的前提下，预留对新增 bridge 查询接口的接入点；否则本轮不动。
 
 ---
 
@@ -469,7 +473,8 @@ Expected:
 
 - [ ] **Step 1: 若 Windows 直接启动暴露出依赖问题，再最小化调整 requirements**
 
-只有在 `uvicorn gmtrade_bridge.main:app` 在 Windows 环境中因为缺少 FastAPI 运行依赖而失败时，才调整 `gmtrade_bridge/requirements.txt`。保持文件最小形态，例如：
+只有在 `uvicorn gmtrade_bridge.main:app` 在 Windows 环境中因为缺少 FastAPI 运行依赖而失败时，才调整
+`gmtrade_bridge/requirements.txt`。保持文件最小形态，例如：
 
 ```text
 fastapi>=0.100.0

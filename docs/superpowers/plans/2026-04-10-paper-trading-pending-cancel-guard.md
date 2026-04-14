@@ -1,10 +1,12 @@
 # Paper Trading Pending-Cancel Guard Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:
+> executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 修复盘中执行层对 `pending_cancel` 的错误处理，阻止同标的重复买入堆单，并补充最小必要日志，避免再次出现“仍在评估但不再下单”的假死现象。
 
-**Architecture:** 保持改动集中在 `paper_trading_service.py` 和 `paper_trading_intraday.py` 两个现有文件中，不引入新表、不新增后台任务。通过统一“未终态 buy 订单”语义、前置盘中对账、增加同标的重复买入保护和最小日志，把本次故障链拆断在执行层。
+**Architecture:** 保持改动集中在 `paper_trading_service.py` 和 `paper_trading_intraday.py`
+两个现有文件中，不引入新表、不新增后台任务。通过统一“未终态 buy 订单”语义、前置盘中对账、增加同标的重复买入保护和最小日志，把本次故障链拆断在执行层。
 
 **Tech Stack:** Python 3.13、FastAPI、SQLAlchemy、TimescaleDB、现有 gmtrade bridge 集成
 
@@ -13,31 +15,34 @@
 ## 文件结构
 
 - Modify: `app/services/paper_trading_service.py`
-  - 扩展 `reconcile_orders()` 的待对账状态集合
-  - 增加最小辅助函数，统一查询某个 `session + symbol` 的未终态 buy 单
-  - 复用现有 `_counts_as_effective_order()` 语义，但新增执行层保护所需的未终态判断入口
+    - 扩展 `reconcile_orders()` 的待对账状态集合
+    - 增加最小辅助函数，统一查询某个 `session + symbol` 的未终态 buy 单
+    - 复用现有 `_counts_as_effective_order()` 语义，但新增执行层保护所需的未终态判断入口
 
 - Modify: `app/services/paper_trading_intraday.py`
-  - 调整盘中执行顺序：先对账，再读取资金，再处理 `add/open`
-  - 在 `add_signals` / `open_signals` 下单前做重复买入保护
-  - 补充盘中摘要日志和关键跳过原因日志
+    - 调整盘中执行顺序：先对账，再读取资金，再处理 `add/open`
+    - 在 `add_signals` / `open_signals` 下单前做重复买入保护
+    - 补充盘中摘要日志和关键跳过原因日志
 
 - Verify only: `docs/superpowers/specs/2026-04-10-paper-trading-pending-cancel-guard-design.md`
-  - 对照 spec，确保 plan 覆盖所有批准范围
+    - 对照 spec，确保 plan 覆盖所有批准范围
 
-> 备注：仓库当前无自动化测试体系，且本次需求未要求新增测试文件。本计划采用 **LSP diagnostics + 代码对照验证** 作为完成校验方式，不新增测试文件、不运行测试命令。
+> 备注：仓库当前无自动化测试体系，且本次需求未要求新增测试文件。本计划采用 **LSP diagnostics + 代码对照验证**
+> 作为完成校验方式，不新增测试文件、不运行测试命令。
 
 ---
 
 ### Task 1: 统一未终态 buy 订单语义
 
 **Files:**
+
 - Modify: `app/services/paper_trading_service.py:1386-1453`
 - Modify: `app/services/paper_trading_service.py:1820-1947`
 
 - [ ] **Step 1: 在 service 层增加未终态 buy 状态常量与查询辅助函数**
 
-在 `app/services/paper_trading_service.py` 中、`reconcile_orders()` 上方增加统一状态定义与查询辅助函数，避免在 intraday 文件里重复写状态列表。
+在 `app/services/paper_trading_service.py` 中、`reconcile_orders()` 上方增加统一状态定义与查询辅助函数，避免在 intraday
+文件里重复写状态列表。
 
 ```python
 _OPEN_BUY_ORDER_STATUSES = (
@@ -106,6 +111,7 @@ pending_trades = (
 - [ ] **Step 4: 用 LSP diagnostics 校验 `paper_trading_service.py`**
 
 检查目标：
+
 - 新增常量和辅助函数无未解析符号
 - `reconcile_orders()` 仍能正常引用 `PaperTrade`
 - 没有类型或缩进错误
@@ -115,6 +121,7 @@ pending_trades = (
 ### Task 2: 调整盘中执行顺序
 
 **Files:**
+
 - Modify: `app/services/paper_trading_intraday.py:606-711`
 
 - [ ] **Step 1: 将 `reconcile_orders()` 前置到资金读取前**
@@ -159,6 +166,7 @@ logger.info(
 - [ ] **Step 3: 用 LSP diagnostics 校验 `paper_trading_intraday.py` 的顺序调整**
 
 检查目标：
+
 - `session_id`、`now_cst`、`available_cash`、`reconciled_orders` 作用域正确
 - 新增日志不引入未定义变量
 
@@ -167,6 +175,7 @@ logger.info(
 ### Task 3: 为 `add_signals` 和 `open_signals` 增加重复买入保护
 
 **Files:**
+
 - Modify: `app/services/paper_trading_intraday.py:616-708`
 - Modify: `app/services/paper_trading_service.py`
 
@@ -220,6 +229,7 @@ if active_positions >= group.max_positions:
 - [ ] **Step 4: 用 LSP diagnostics 校验两个文件**
 
 检查目标：
+
 - `service.get_open_buy_trades()` 在 intraday 文件中可解析
 - 不存在新增 import 或命名冲突错误
 
@@ -228,6 +238,7 @@ if active_positions >= group.max_positions:
 ### Task 4: 增加 `qty <= 0` 跳过原因日志
 
 **Files:**
+
 - Modify: `app/services/paper_trading_intraday.py:638-647`
 - Modify: `app/services/paper_trading_intraday.py:685-693`
 
@@ -276,6 +287,7 @@ if qty <= 0:
 - [ ] **Step 4: 用 LSP diagnostics 做最终静态校验**
 
 检查目标：
+
 - `paper_trading_service.py` 无错误
 - `paper_trading_intraday.py` 无错误
 
@@ -284,6 +296,7 @@ if qty <= 0:
 ### Task 5: 最终人工核对
 
 **Files:**
+
 - Review: `docs/superpowers/specs/2026-04-10-paper-trading-pending-cancel-guard-design.md`
 - Review: `app/services/paper_trading_service.py`
 - Review: `app/services/paper_trading_intraday.py`

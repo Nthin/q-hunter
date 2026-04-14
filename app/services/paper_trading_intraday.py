@@ -19,6 +19,7 @@ from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_sig
 from app.services.data.provider_base import ProviderStatus
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+    estimate_sellable_quantity_from_trade_log,
     make_trade_idempotency_prefix,
 )
 
@@ -390,7 +391,10 @@ def execute_intraday(
                     "low_price": snapshot.low_price,
                     "prev_close": snapshot.prev_close,
                     "sources": snapshot.sources,
-                }
+                },
+                "money_flow_loader": lambda _symbol=symbol: (
+                    service.provider.get_stock_money_flow(_symbol)
+                ),
             },
         )
         factor_cache = FactorCache()
@@ -490,9 +494,20 @@ def execute_intraday(
     exit_count = 0
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
     if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
+        open_sell_trade_map = service.get_open_sell_trade_map(session_id)
         for symbol, snapshot in exit_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                continue
+            existing_open_sells = open_sell_trade_map.get(symbol, [])
+            if existing_open_sells:
+                logger.info(
+                    "paper intraday skip exit: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    len(existing_open_sells),
+                )
                 continue
             if _should_skip_symbol_for_recommended_action(
                 service,
@@ -543,12 +558,24 @@ def execute_intraday(
                 ] = True
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
+                if service._is_open_sell_order_status(trade.order_status):
+                    open_sell_trade_map.setdefault(symbol, []).append(trade)
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
         reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
         for symbol, snapshot in reduce_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                continue
+            existing_open_sells = open_sell_trade_map.get(symbol, [])
+            if existing_open_sells:
+                logger.info(
+                    "paper intraday skip reduce: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    len(existing_open_sells),
+                )
                 continue
             if _should_skip_symbol_for_recommended_action(
                 service,
@@ -601,6 +628,8 @@ def execute_intraday(
                 ] = True
             if trade is not None and service._counts_as_effective_order(trade):
                 exit_count += 1
+                if service._is_open_sell_order_status(trade.order_status):
+                    open_sell_trade_map.setdefault(symbol, []).append(trade)
                 service._link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
     open_count = 0
@@ -1026,28 +1055,9 @@ def _estimate_sellable_quantity(
     current_qty: int,
     trade_date: str,
 ) -> int:
-    idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
-    today_trades = (
-        service.db.query(PaperTrade)
-        .filter(
-            PaperTrade.session_id == session_id,
-            PaperTrade.symbol == symbol,
-            PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
-        )
-        .all()
+    return estimate_sellable_quantity_from_trade_log(
+        service, session_id, symbol, current_qty, trade_date
     )
-    bought_today = sum(
-        int(t.filled_quantity or t.quantity or 0)
-        for t in today_trades
-        if t.direction == "buy" and service._counts_as_effective_order(t)
-    )
-    sold_today = sum(
-        int(t.filled_quantity or t.quantity or 0)
-        for t in today_trades
-        if t.direction == "sell" and service._counts_as_effective_order(t)
-    )
-    sellable = max(0, int(current_qty) - max(0, bought_today - sold_today))
-    return sellable
 
 
 def _should_skip_symbol_for_recommended_action(

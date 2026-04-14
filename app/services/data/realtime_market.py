@@ -1,6 +1,6 @@
 """盘中行情聚合。
 
-优先级：gmtrade quote → PyTDX → AkShare spot。
+优先级：gmtrade quote → PyTDX。
 """
 
 from __future__ import annotations
@@ -10,9 +10,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
-
-import akshare as ak
-import pandas as pd
 
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
@@ -32,8 +29,8 @@ def _get_gm_provider():
     return _gm_provider_instance
 
 
-class _SpotEmCircuitBreaker:
-    """stock_zh_a_spot_em 调用熔断器。连续失败超阈值后进入冷却期，避免重复超时。"""
+class _SimpleCircuitBreaker:
+    """通用熔断器。连续失败超阈值后进入冷却期，避免重复失败。"""
 
     def __init__(self, failure_threshold: int = 3, cooldown_seconds: float = 300):
         self._failures = 0
@@ -63,9 +60,7 @@ class _SpotEmCircuitBreaker:
             self._failures = 0
 
 
-spot_em_breaker = _SpotEmCircuitBreaker()
-bridge_quote_breaker = _SpotEmCircuitBreaker(failure_threshold=3, cooldown_seconds=60)
-ulist_prefetch_breaker = _SpotEmCircuitBreaker(failure_threshold=3, cooldown_seconds=300)
+bridge_quote_breaker = _SimpleCircuitBreaker(failure_threshold=3, cooldown_seconds=60)
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -164,8 +159,6 @@ class RealtimeMarketDataProvider:
         self._baostock_factory = baostock_factory
         self._pytdx = PytdxProvider()
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
-        self._spot_df: pd.DataFrame | None = None
-        self._spot_expire_at: float = 0.0
 
     @property
     def pytdx_enabled(self) -> bool:
@@ -192,24 +185,6 @@ class RealtimeMarketDataProvider:
                     if float_shares and float_shares > 0:
                         tr = data["volume"] / float_shares * 100.0
                         data["turnover_rate"] = round(tr, 4)
-
-        # 通过 ulist.np/get 预取行情，作为 AkShare 实时行情的替代/兜底
-        if not ulist_prefetch_breaker.is_open:
-            try:
-                df = self._fetch_spot_via_ulist(codes, timeout=15)
-                if df is not None and not df.empty:
-                    ulist_prefetch_breaker.record_success()
-                    self._spot_df = df.copy()
-                    self._spot_expire_at = time.monotonic() + max(
-                        1, settings.paper_trading_intraday_quote_cache_seconds
-                    )
-                    logger.info("prefetch_snapshots: ulist 预取 %d 条行情", len(df))
-                else:
-                    ulist_prefetch_breaker.record_failure()
-                    logger.warning("prefetch_snapshots: ulist 预取未返回有效数据")
-            except Exception as exc:
-                ulist_prefetch_breaker.record_failure()
-                logger.warning("prefetch_snapshots: ulist 预取失败: %s", exc)
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
@@ -245,10 +220,6 @@ class RealtimeMarketDataProvider:
                     tr = snapshot.volume / float_shares * 100.0
                     snapshot.turnover_rate = round(tr, 4)
 
-        if snapshot.turnover_rate is None:
-            ak_payload = self._get_akshare_spot_snapshot(code)
-            snapshot.merge(ak_payload, "akshare")
-
         return snapshot if snapshot.available else None
 
     def get_minute_bars(
@@ -268,140 +239,3 @@ class RealtimeMarketDataProvider:
             if pytdx_result.available:
                 return pytdx_result
         return self._baostock_factory().get_minute_bars(code, trade_date, freq=freq)
-
-    @staticmethod
-    def _fetch_spot_with_timeout(timeout: int = 30) -> pd.DataFrame:
-        """带超时保护的 AkShare 实时行情获取。"""
-        if spot_em_breaker.is_open:
-            raise RuntimeError("stock_zh_a_spot_em 熔断中，跳过调用")
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(ak.stock_zh_a_spot_em)
-            try:
-                result = future.result(timeout=timeout)
-                spot_em_breaker.record_success()
-                return result
-            except concurrent.futures.TimeoutError:
-                future.cancel()
-                spot_em_breaker.record_failure()
-                raise TimeoutError(f"ak.stock_zh_a_spot_em 超时 ({timeout}s)")
-            except Exception:
-                spot_em_breaker.record_failure()
-                raise
-
-    @staticmethod
-    def _fetch_spot_via_ulist(
-        symbols: list[str], *, batch_size: int = 100, timeout: int = 15
-    ) -> pd.DataFrame:
-        """通过东方财富 ulist.np/get 接口批量获取指定股票的实时行情。
-
-        此接口不受 clist/get 反爬封锁影响。
-        """
-        import requests as _requests
-
-        if not symbols:
-            return pd.DataFrame()
-
-        secids: list[str] = []
-        for s in symbols:
-            code = str(s).strip().zfill(6)
-            market = "1" if code.startswith("6") or code.startswith("9") else "0"
-            secids.append(f"{market}.{code}")
-
-        fields = "f12,f14,f2,f3,f5,f6,f8,f15,f16,f17,f18"
-        all_rows: list[dict] = []
-        failed_batches = 0
-        last_error: str | None = None
-
-        for i in range(0, len(secids), batch_size):
-            batch = secids[i : i + batch_size]
-            url = (
-                "https://push2.eastmoney.com/api/qt/ulist.np/get"
-                f"?fltt=2&secids={','.join(batch)}&fields={fields}"
-            )
-            try:
-                resp = _requests.get(url, timeout=timeout)
-                resp.raise_for_status()
-                data = resp.json()
-                diff = (data.get("data") or {}).get("diff") or []
-                all_rows.extend(diff)
-            except Exception as exc:
-                failed_batches += 1
-                last_error = str(exc)
-
-        if failed_batches:
-            logger.warning(
-                "ulist.np/get 批次请求失败: failed_batches=%s total_batches=%s last_error=%s",
-                failed_batches,
-                (len(secids) + batch_size - 1) // batch_size,
-                last_error,
-            )
-
-        if not all_rows:
-            return pd.DataFrame()
-
-        col_map = {
-            "f12": "代码",
-            "f14": "名称",
-            "f2": "最新价",
-            "f3": "涨跌幅",
-            "f5": "成交量",
-            "f6": "成交额",
-            "f8": "换手率",
-            "f15": "最高",
-            "f16": "最低",
-            "f17": "今开",
-            "f18": "昨收",
-        }
-        df = pd.DataFrame(all_rows).rename(columns=col_map)
-        return df
-
-    def _get_akshare_spot_snapshot(self, symbol: str) -> dict[str, Any] | None:
-        now = time.monotonic()
-        if self._spot_df is None or now >= self._spot_expire_at:
-            try:
-                df = self._fetch_spot_with_timeout()
-                if df is not None and not df.empty:
-                    self._spot_df = df.copy()
-                    self._spot_expire_at = now + max(
-                        1, settings.paper_trading_intraday_quote_cache_seconds
-                    )
-            except Exception as exc:
-                logger.warning("AkShare 实时行情获取失败: %s", exc)
-                if self._spot_df is None:
-                    self._spot_df = pd.DataFrame()
-                self._spot_expire_at = now + max(
-                    1, settings.paper_trading_intraday_quote_cache_seconds
-                )
-        if self._spot_df is None or self._spot_df.empty:
-            return None
-
-        code_col = self._find_col(self._spot_df, "代码")
-        if code_col is None:
-            return None
-        rows = self._spot_df[self._spot_df[code_col].astype(str).str.zfill(6) == symbol]
-        if rows.empty:
-            return None
-        row = rows.iloc[0]
-        return {
-            "last_price": row.get(self._find_col(self._spot_df, "最新价")),
-            "open_price": row.get(
-                self._find_col(self._spot_df, "今开")
-                or self._find_col(self._spot_df, "开盘")
-            ),
-            "high_price": row.get(self._find_col(self._spot_df, "最高")),
-            "low_price": row.get(self._find_col(self._spot_df, "最低")),
-            "prev_close": row.get(self._find_col(self._spot_df, "昨收")),
-            "volume": row.get(self._find_col(self._spot_df, "成交量")),
-            "amount": row.get(self._find_col(self._spot_df, "成交额")),
-            "turnover_rate": row.get(self._find_col(self._spot_df, "换手率")),
-            "quote_source": "akshare.spot_em",
-        }
-
-    @staticmethod
-    def _find_col(df: pd.DataFrame, keyword: str) -> str | None:
-        for col in df.columns:
-            if keyword in str(col):
-                return str(col)
-        return None

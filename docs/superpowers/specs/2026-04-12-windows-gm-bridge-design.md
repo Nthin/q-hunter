@@ -10,12 +10,15 @@
 
 前序排查已经确认：
 
-1. GM SDK 在 Windows 掘金终端本机访问 `127.0.0.1:7001` 时，`current_price/current/history/history_n/get_history_symbol/stk_get_index_constituents/get_trading_dates/get_instrumentinfos` 可用；
+1. GM SDK 在 Windows 掘金终端本机访问 `127.0.0.1:7001` 时，
+   `current_price/current/history/history_n/get_history_symbol/stk_get_index_constituents/get_trading_dates/get_instrumentinfos`
+   可用；
 2. 同一机器改用 FRP 暴露地址 `47.103.113.160:47001` 后，上述调用全部返回 `1001 无法连接到终端服务`；
 3. `subscribe` 通过 FRP 地址时连 `gm.run()` 都无法建立；
 4. 现有 `gmtrade_bridge` 部署在服务器侧，继续让服务器通过 FRP 直连终端服务不可行。
 
-因此，本次设计将 GM SDK 调用下沉到 Windows 掘金终端本机，服务器仅通过 HTTP bridge 间接访问，并趁迁移一次性把已验证可用的数据查询能力暴露出来，减少后续反复补接口的成本。
+因此，本次设计将 GM SDK 调用下沉到 Windows 掘金终端本机，服务器仅通过 HTTP bridge
+间接访问，并趁迁移一次性把已验证可用的数据查询能力暴露出来，减少后续反复补接口的成本。
 
 ---
 
@@ -49,7 +52,8 @@
 
 ### 4.1 现有部署拓扑错误
 
-当前 bridge 部署在服务器侧，并尝试通过 FRP 访问 Windows 终端服务。实际验证表明，FRP 暴露出来的 `47001` 对 GM SDK 整体不可用，因此当前部署拓扑本身就不成立。
+当前 bridge 部署在服务器侧，并尝试通过 FRP 访问 Windows 终端服务。实际验证表明，FRP 暴露出来的 `47001` 对 GM SDK
+整体不可用，因此当前部署拓扑本身就不成立。
 
 ### 4.2 bridge 文件职责混杂
 
@@ -101,16 +105,16 @@
 在保留现有 FastAPI 入口的前提下，将 bridge 内部拆为三层：
 
 1. **gmtrade 会话层**
-   - 负责 token、endpoint、account login、session cache、account snapshot、order query / submit；
-   - 保留现有 session 复用与错误标记逻辑。
+    - 负责 token、endpoint、account login、session cache、account snapshot、order query / submit；
+    - 保留现有 session 复用与错误标记逻辑。
 
 2. **gm quote/query 层**
-   - 负责 `set_token`、`set_serv_addr`、方法调用、返回序列化；
-   - 统一承接 `current/current_price/history/...` 等只读方法。
+    - 负责 `set_token`、`set_serv_addr`、方法调用、返回序列化；
+    - 统一承接 `current/current_price/history/...` 等只读方法。
 
 3. **HTTP 路由层**
-   - 负责鉴权、参数校验、请求模型、响应包装；
-   - 避免路由函数直接承载 GM SDK 细节。
+    - 负责鉴权、参数校验、请求模型、响应包装；
+    - 避免路由函数直接承载 GM SDK 细节。
 
 本次不是大规模重构，而是按“交易链路”和“只读查询链路”拆开边界，给后续补接口留出稳定挂点。
 
@@ -133,46 +137,46 @@
 本次新增以下只读 HTTP API：
 
 1. `GET /market/current-price`
-   - 参数：`symbol`
-   - 对应：`gm.current_price`
+    - 参数：`symbol`
+    - 对应：`gm.current_price`
 
 2. `GET /market/current`
-   - 参数：`symbol`
-   - 对应：`gm.current`
+    - 参数：`symbol`
+    - 对应：`gm.current`
 
 3. `GET /market/history`
-   - 参数：`symbol, frequency, start_time, end_time, adjust, df`
-   - 对应：`gm.history`
+    - 参数：`symbol, frequency, start_time, end_time, adjust, df`
+    - 对应：`gm.history`
 
 4. `GET /market/history-n`
-   - 参数：`symbol, frequency, count, end_time, adjust, df`
-   - 对应：`gm.history_n`
+    - 参数：`symbol, frequency, count, end_time, adjust, df`
+    - 对应：`gm.history_n`
 
 5. `GET /instruments/history-symbol`
-   - 参数：`symbol, start_date, end_date`
-   - 对应：`gm.get_history_symbol`
+    - 参数：`symbol, start_date, end_date`
+    - 对应：`gm.get_history_symbol`
 
 6. `GET /instruments/trading-dates`
-   - 参数：`exchange, start_date, end_date`
-   - 对应：`gm.get_trading_dates`
+    - 参数：`exchange, start_date, end_date`
+    - 对应：`gm.get_trading_dates`
 
 7. `GET /instruments/info`
-   - 参数：`symbols`
-   - 对应：`gm.get_instrumentinfos`
+    - 参数：`symbols`
+    - 对应：`gm.get_instrumentinfos`
 
 8. `GET /indices/constituents`
-   - 参数：`index_symbol`
-   - 对应：`gm.stk_get_index_constituents`
+    - 参数：`index_symbol`
+    - 对应：`gm.stk_get_index_constituents`
 
 ### 5.5 本轮明确不纳入的 GM 方法
 
 以下方法不纳入 bridge：
 
 1. `stk_get_index_history_constituents`
-   - 已验证返回“不支持的服务”；
+    - 已验证返回“不支持的服务”；
 
 2. `stk_get_adj_factor`
-   - 已验证返回“用户无此数据接口权限”。
+    - 已验证返回“用户无此数据接口权限”。
 
 它们不属于可稳定交付能力，放进 bridge 只会增加噪音与误导。
 
@@ -241,20 +245,20 @@
 新增只读查询接口采用统一错误分层：
 
 1. `1001 无法连接到终端服务`
-   - 转为 `502`
-   - 响应内附带 `serv_addr`、`terminal_mode`、方法名
+    - 转为 `502`
+    - 响应内附带 `serv_addr`、`terminal_mode`、方法名
 
 2. “无权限”
-   - 转为 `403`
+    - 转为 `403`
 
 3. “不支持的服务”
-   - 转为 `501`
+    - 转为 `501`
 
 4. 参数非法
-   - 转为 `400`
+    - 转为 `400`
 
 5. 其他 GM/序列化异常
-   - 转为 `502` 或 `500`
+    - 转为 `502` 或 `500`
 
 这样可以快速区分：终端没连上、账号权限问题、方法本身不可用，还是 bridge 内部错误。
 

@@ -155,24 +155,24 @@
 增加以下业务日志：
 
 1. **tick 级摘要日志**
-   - session_id
-   - tick_time
-   - 未终态 buy 单数量
+    - session_id
+    - tick_time
+    - 未终态 buy 单数量
 
 2. **symbol 级跳过日志：已有未终态买单**
-   - session_id
-   - symbol
-   - pending order count
-   - pending statuses
+    - session_id
+    - symbol
+    - pending order count
+    - pending statuses
 
 3. **symbol 级跳过日志：`qty <= 0`**
-   - session_id
-   - symbol
-   - price
-   - available_cash
-   - max_by_pct
-   - max_by_cash
-   - qty
+    - session_id
+    - symbol
+    - price
+    - available_cash
+    - max_by_pct
+    - max_by_cash
+    - qty
 
 日志级别使用 `INFO` 或 `WARNING`，不新增日志系统配置。
 
@@ -244,8 +244,8 @@
 2. 同一 symbol 在已有未终态 `buy` 订单时，不会继续生成新的本地 `buy` trade；
 3. 盘中 `available_cash` 读取发生在订单状态刷新之后；
 4. 日志中能直接区分：
-   - 因已有未终态买单而跳过
-   - 因 `qty <= 0` 而跳过
+    - 因已有未终态买单而跳过
+    - 因 `qty <= 0` 而跳过
 5. 本次修复不改变 UI、不改变日终快照结构、不引入性能链路改造。
 
 ---

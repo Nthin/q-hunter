@@ -79,6 +79,14 @@ _RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY = "reconcile_missing_order_auto_clos
 _RECONCILE_MISSING_ORDER_REASON_KEY = "reconcile_missing_order_reason"
 _RECONCILE_MISSING_ORDER_THRESHOLD = 3
 _RECONCILE_MISSING_ORDER_MIN_AGE = timedelta(hours=4)
+_OPEN_BUY_CANCEL_MIN_AGE = timedelta(minutes=20)
+_OPEN_BUY_CANCEL_RETRY_COOLDOWN = timedelta(minutes=10)
+_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY = "open_buy_cancel_last_attempt_at"
+_OPEN_BUY_CANCEL_REQUESTED_AT_KEY = "open_buy_cancel_requested_at"
+_OPEN_BUY_CANCEL_REASON_KEY = "open_buy_cancel_reason"
+_OPEN_BUY_CANCEL_ERROR_KEY = "open_buy_cancel_error"
+_OPEN_BUY_CANCEL_ERROR_CODE_KEY = "open_buy_cancel_error_code"
+_OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY = "open_buy_cancel_submission_status"
 
 
 def make_trade_idempotency_prefix(session_id: int, trade_date: str, symbol: str) -> str:
@@ -415,7 +423,51 @@ def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
     }
 
 
+def estimate_sellable_quantity_from_trade_log(
+    service: "PaperTradingService",
+    session_id: int,
+    symbol: str,
+    current_qty: int,
+    trade_date: str,
+) -> int:
+    """基于当日买卖记录估算可卖数量，避免 T+1 当日买入仓位被误卖出。"""
+    idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
+    today_trades = (
+        service.db.query(PaperTrade)
+        .filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.symbol == symbol,
+            PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
+        )
+        .all()
+    )
+    bought_today = sum(
+        int(t.filled_quantity or t.quantity or 0)
+        for t in today_trades
+        if t.direction == "buy" and service._counts_as_effective_order(t)
+    )
+    sold_today = sum(
+        int(t.filled_quantity or t.quantity or 0)
+        for t in today_trades
+        if t.direction == "sell" and service._counts_as_effective_order(t)
+    )
+    open_sell_frozen = sum(
+        max(0, int(t.quantity or 0) - int(t.filled_quantity or 0))
+        for t in today_trades
+        if t.direction == "sell" and service._is_open_sell_order_status(t.order_status)
+    )
+    sellable = max(
+        0,
+        int(current_qty) - max(0, bought_today - sold_today) - open_sell_frozen,
+    )
+    return sellable
+
+
 def _is_open_buy_order_status(status: str | None) -> bool:
+    return _to_normalized_text(status) in _OPEN_BUY_ORDER_STATUSES
+
+
+def _is_open_sell_order_status(status: str | None) -> bool:
     return _to_normalized_text(status) in _OPEN_BUY_ORDER_STATUSES
 
 
@@ -429,6 +481,18 @@ def _coerce_positive_int(value: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return parsed if parsed > 0 else 0
+
+
+def _parse_optional_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def _get_execution_guard(mode: str, session_id: int) -> _ExecutionGuard:
@@ -553,6 +617,10 @@ class PaperTradingService:
     def _is_open_buy_order_status(status: str | None) -> bool:
         return _is_open_buy_order_status(status)
 
+    @staticmethod
+    def _is_open_sell_order_status(status: str | None) -> bool:
+        return _is_open_sell_order_status(status)
+
     def get_open_buy_trades(
         self, session_id: int, symbol: str | None = None
     ) -> list[PaperTrade]:
@@ -568,6 +636,24 @@ class PaperTradingService:
     def get_open_buy_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
         trade_map: dict[str, list[PaperTrade]] = {}
         for trade in self.get_open_buy_trades(session_id):
+            trade_map.setdefault(trade.symbol, []).append(trade)
+        return trade_map
+
+    def get_open_sell_trades(
+        self, session_id: int, symbol: str | None = None
+    ) -> list[PaperTrade]:
+        query = self.db.query(PaperTrade).filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.direction == "sell",
+            PaperTrade.order_status.in_(sorted(_OPEN_BUY_ORDER_STATUSES)),
+        )
+        if symbol is not None:
+            query = query.filter(PaperTrade.symbol == symbol)
+        return query.order_by(PaperTrade.created_at.asc()).all()
+
+    def get_open_sell_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
+        trade_map: dict[str, list[PaperTrade]] = {}
+        for trade in self.get_open_sell_trades(session_id):
             trade_map.setdefault(trade.symbol, []).append(trade)
         return trade_map
 
@@ -1058,7 +1144,11 @@ class PaperTradingService:
                 events=symbol_events,
                 event_scores=symbol_event_scores,
                 sector_data=sector_data,
-                extra={},
+                extra={
+                    "money_flow_loader": lambda _symbol=symbol: (
+                        self.provider.get_stock_money_flow(_symbol)
+                    )
+                },
             )
 
             factor_cache = FactorCache()
@@ -1200,12 +1290,17 @@ class PaperTradingService:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
                 continue
+            sellable_qty = estimate_sellable_quantity_from_trade_log(
+                self, session.id, symbol, pos.quantity, trade_date
+            )
+            if sellable_qty <= 0:
+                continue
             prev_close = self._get_prev_close(symbol, trade_date)
             trigger = "time_stop" if symbol in time_stop_symbols else "exit_signal"
             trade = self._place_sell_order(
                 session=session,
                 symbol=symbol,
-                quantity=pos.quantity,
+                quantity=sellable_qty,
                 trade_date=trade_date,
                 trigger_code=trigger,
                 prev_close=prev_close,
@@ -1222,11 +1317,17 @@ class PaperTradingService:
             reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
             if reduce_qty <= 0:
                 continue
+            sellable_qty = estimate_sellable_quantity_from_trade_log(
+                self, session.id, symbol, pos.quantity, trade_date
+            )
+            sellable_qty = min(sellable_qty, reduce_qty)
+            if sellable_qty <= 0:
+                continue
             prev_close = self._get_prev_close(symbol, trade_date)
             trade = self._place_sell_order(
                 session=session,
                 symbol=symbol,
-                quantity=reduce_qty,
+                quantity=sellable_qty,
                 trade_date=trade_date,
                 trigger_code="reduce_signal",
                 prev_close=prev_close,
@@ -1480,7 +1581,8 @@ class PaperTradingService:
             if order_info is None:
                 extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
                 miss_count = (
-                    _coerce_positive_int(extra.get(_RECONCILE_MISSING_ORDER_COUNT_KEY)) + 1
+                    _coerce_positive_int(extra.get(_RECONCILE_MISSING_ORDER_COUNT_KEY))
+                    + 1
                 )
                 now = _utc_now()
                 extra[_RECONCILE_MISSING_ORDER_COUNT_KEY] = miss_count
@@ -1519,17 +1621,17 @@ class PaperTradingService:
                 trade.extra = extra
                 continue
 
-            if isinstance(trade.extra, dict) and any(
-                key in trade.extra
+            extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+            if any(
+                key in extra
                 for key in (
                     _RECONCILE_MISSING_ORDER_COUNT_KEY,
                     _RECONCILE_MISSING_ORDER_LAST_AT_KEY,
                 )
             ):
-                cleared_extra = trade.extra.copy()
-                cleared_extra.pop(_RECONCILE_MISSING_ORDER_COUNT_KEY, None)
-                cleared_extra.pop(_RECONCILE_MISSING_ORDER_LAST_AT_KEY, None)
-                trade.extra = cleared_extra
+                extra.pop(_RECONCILE_MISSING_ORDER_COUNT_KEY, None)
+                extra.pop(_RECONCILE_MISSING_ORDER_LAST_AT_KEY, None)
+                trade.extra = extra
 
             new_status = str(order_info.get("order_status", trade.order_status))
             filled_qty = int(order_info.get("filled_quantity", trade.filled_quantity))
@@ -1545,6 +1647,34 @@ class PaperTradingService:
                 changed = True
             if avg_price is not None and avg_price != trade.filled_price:
                 trade.filled_price = float(avg_price)
+                changed = True
+            reconciled_extra = {
+                **extra,
+                "error_code": order_info.get("error_code"),
+                "ord_rej_reason": order_info.get("ord_rej_reason"),
+                "ord_rej_reason_detail": order_info.get("ord_rej_reason_detail"),
+                "order_status": new_status,
+                "raw_error_message": order_info.get("error") or order_info.get("note"),
+            }
+            if new_status == "rejected":
+                reconciled_extra["submission_status"] = "broker_rejected"
+                reconciled_extra["rejection_reason"] = (
+                    order_info.get("error")
+                    or order_info.get("ord_rej_reason_detail")
+                    or order_info.get("ord_rej_reason")
+                    or order_info.get("note")
+                )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                reconciled_extra,
+                price_rejected=False,
+            )
+            reconciled_extra["rejection_category"] = rejection_category
+            reconciled_extra["recommended_action"] = recommended_action
+            if reconciled_extra != extra:
+                trade.extra = reconciled_extra
+                changed = True
+            if self._maybe_cancel_stale_open_buy(trade):
+                new_status = trade.order_status
                 changed = True
             if new_status in _TERMINAL_STATUSES:
                 if trade.filled_at is None:
@@ -1575,6 +1705,91 @@ class PaperTradingService:
         gross_pnl, net_pnl = derive_trade_pnl_from_snapshot(trade)
         trade.gross_pnl = gross_pnl
         trade.net_pnl = net_pnl
+
+    def _maybe_cancel_stale_open_buy(self, trade: PaperTrade) -> bool:
+        if (
+            trade.direction != "buy"
+            or not trade.bridge_order_id
+            or not self._is_open_buy_order_status(trade.order_status)
+        ):
+            return False
+
+        remaining_qty = max(
+            0, int(trade.quantity or 0) - int(trade.filled_quantity or 0)
+        )
+        if remaining_qty <= 0:
+            return False
+
+        now = _utc_now()
+        submitted_at = trade.submitted_at or trade.created_at or now
+        order_age = now - submitted_at
+        if order_age < _OPEN_BUY_CANCEL_MIN_AGE:
+            return False
+
+        old_status = trade.order_status
+        old_extra = trade.extra if isinstance(trade.extra, dict) else {}
+        extra = old_extra.copy()
+        last_attempt_at = _parse_optional_datetime(
+            extra.get(_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY)
+        )
+        if (
+            last_attempt_at is not None
+            and now - last_attempt_at < _OPEN_BUY_CANCEL_RETRY_COOLDOWN
+        ):
+            return False
+
+        cancel_resp = self.bridge.cancel_order(trade.bridge_order_id)
+        cancel_submission_status = _to_normalized_text(
+            cancel_resp.get("submission_status")
+        )
+        extra[_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY] = now.isoformat()
+        extra[_OPEN_BUY_CANCEL_REASON_KEY] = "stale_open_buy_order"
+        extra[_OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY] = (
+            cancel_submission_status or "unknown"
+        )
+        extra[_OPEN_BUY_CANCEL_ERROR_KEY] = cancel_resp.get("error") or cancel_resp.get(
+            "message"
+        )
+        extra[_OPEN_BUY_CANCEL_ERROR_CODE_KEY] = cancel_resp.get("error_code")
+
+        if cancel_submission_status == "accepted":
+            trade.order_status = str(
+                cancel_resp.get("order_status") or "pending_cancel"
+            )
+            extra[_OPEN_BUY_CANCEL_REQUESTED_AT_KEY] = now.isoformat()
+            logger.warning(
+                "requested cancel for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s remaining_qty=%s status=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+                remaining_qty,
+                trade.order_status,
+            )
+        elif cancel_submission_status == "unsupported":
+            logger.warning(
+                "bridge cancel unsupported for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+            )
+        else:
+            logger.warning(
+                "bridge cancel failed for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s submission_status=%s error=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+                cancel_submission_status or "unknown",
+                cancel_resp.get("error") or cancel_resp.get("message"),
+            )
+
+        if extra.get("order_status") != trade.order_status:
+            extra["order_status"] = trade.order_status
+        if extra != old_extra:
+            trade.extra = extra
+        return trade.order_status != old_status or extra != old_extra
 
     # ------------------------------------------------------------------
     # 内部方法

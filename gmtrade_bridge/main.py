@@ -145,6 +145,11 @@ class OrderRequest(BaseModel):
     planned_holding_minutes: int | None = None
 
 
+class CancelOrderRequest(BaseModel):
+    account_id: str | None = None
+    provider_order_id: str = ""
+
+
 def _import_gmtrade():
     """Try multiple import paths for gmtrade SDK compatibility."""
     from importlib import import_module
@@ -273,6 +278,7 @@ def _get_gmtrade_api(
         "get_cash": gm_api.get_cash,
         "get_positions": get_positions,
         "order_volume": gm_api.order_volume,
+        "order_cancel": getattr(gm_api, "order_cancel", None),
         "get_orders": getattr(gm_api, "get_orders", None),
         "get_unfinished_orders": getattr(gm_api, "get_unfinished_orders", None),
         "get_execution_reports": getattr(gm_api, "get_execution_reports", None),
@@ -1739,6 +1745,75 @@ def submit_order(
             "note": "gmtrade bridge 已返回下单后账户快照。",
         },
     }
+
+
+@app.post("/orders/cancel")
+def cancel_order(
+    payload: CancelOrderRequest,
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    account_id = (payload.account_id or "").strip()
+    provider_order_id = str(payload.provider_order_id or "").strip()
+    if not account_id:
+        raise HTTPException(status_code=400, detail="account_id 不能为空")
+    if not provider_order_id:
+        raise HTTPException(status_code=400, detail="provider_order_id 不能为空")
+
+    session_payload = _get_gmtrade_api(token, account_id)
+    api = session_payload["api"]
+    session_key = str(session_payload.get("session_key") or "")
+    cancel_api = api.get("order_cancel")
+    if not callable(cancel_api):
+        raise HTTPException(status_code=501, detail="gmtrade SDK missing order_cancel API")
+
+    cancel_payload = {
+        "cl_ord_id": provider_order_id,
+        "account_id": account_id,
+    }
+    with _GMTRADE_CALL_LOCK:
+        try:
+            cancelled_orders = cancel_api(cancel_payload)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            if session_key:
+                _mark_session_error(session_key, f"gmtrade order_cancel failed: {exc}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"gmtrade order_cancel failed: {exc}",
+            ) from exc
+
+    cancel_row = _as_plain_object(
+        cancelled_orders[0]
+        if isinstance(cancelled_orders, list) and cancelled_orders
+        else cancelled_orders
+    )
+    if not isinstance(cancel_row, dict):
+        cancel_row = {}
+    if not cancel_row or not (cancel_row.get("status") or cancel_row.get("order_status")):
+        for order_row in _load_order_rows(api, account_id):
+            if _extract_provider_order_id(order_row) == provider_order_id:
+                cancel_row = order_row
+                break
+
+    resolved_provider_order_id = (
+        _extract_provider_order_id(cancel_row) or provider_order_id
+    )
+    return _ensure_json_serializable(
+        {
+            "provider_order_id": resolved_provider_order_id,
+            "account_id": account_id,
+            "order_status": cancel_row.get("status")
+            or cancel_row.get("order_status")
+            or "pending_cancel",
+            "ord_rej_reason": cancel_row.get("ord_rej_reason"),
+            "ord_rej_reason_detail": cancel_row.get("ord_rej_reason_detail"),
+            "message": "gmtrade bridge 撤单请求已提交。",
+            "raw_order": cancel_row,
+        },
+        context="/orders/cancel",
+    )
 
 
 @app.get("/orders/query")

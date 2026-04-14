@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
+import requests
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
@@ -25,11 +26,49 @@ def _get_gm_provider():
     global _gm_provider_instance
     if _gm_provider_instance is None:
         from app.services.data.gm_provider import GmProvider
+
         _gm_provider_instance = GmProvider()
     return _gm_provider_instance
 
 
 _CST = ZoneInfo("Asia/Shanghai")
+
+
+class _ApiCircuitBreaker:
+    """通用短熔断器，避免对不稳定上游重复失败。"""
+
+    def __init__(self, failure_threshold: int = 2, cooldown_seconds: float = 1800):
+        self._failures = 0
+        self._threshold = failure_threshold
+        self._cooldown = cooldown_seconds
+        self._last_failure_at = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def is_open(self) -> bool:
+        with self._lock:
+            if self._failures < self._threshold:
+                return False
+            if time.monotonic() - self._last_failure_at > self._cooldown:
+                return False
+            return True
+
+    def record_failure(self) -> None:
+        with self._lock:
+            self._failures += 1
+            self._last_failure_at = time.monotonic()
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+
+
+northbound_stock_stats_breaker = _ApiCircuitBreaker()
+dragon_tiger_breaker = _ApiCircuitBreaker()
+stock_money_flow_breaker = _ApiCircuitBreaker(
+    failure_threshold=2,
+    cooldown_seconds=15 * 60,
+)
 
 
 class AkshareProvider:
@@ -228,6 +267,41 @@ class AkshareProvider:
             return f"sh{symbol_6}"
         return f"sz{symbol_6}"
 
+    @staticmethod
+    def _to_eastmoney_secid(symbol_6: str) -> str:
+        """将 6 位纯数字代码转为 Eastmoney secid（1.600519 / 0.000001）。"""
+        market = "1" if symbol_6.startswith(("5", "6", "9")) else "0"
+        return f"{market}.{symbol_6}"
+
+    @staticmethod
+    def _default_http_headers(referer: str) -> dict[str, str]:
+        return {
+            "User-Agent": "Mozilla/5.0",
+            "Referer": referer,
+            "Accept": "*/*",
+        }
+
+    def _eastmoney_get_json(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any],
+        referer: str,
+        timeout: int = 15,
+    ) -> dict[str, Any]:
+        self._throttle_request()
+        response = requests.get(
+            url,
+            params=params,
+            headers=self._default_http_headers(referer),
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError("Eastmoney 响应不是 JSON object")
+        return payload
+
     # ------------------------------------------------------------------
     # 日线数据
     # ------------------------------------------------------------------
@@ -312,7 +386,11 @@ class AkshareProvider:
         try:
             gm = _get_gm_provider()
             gm_result = gm.get_daily_bars(symbol_6, start_date, end_date, adjust)
-            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+            if (
+                gm_result.available
+                and gm_result.data is not None
+                and not gm_result.data.empty
+            ):
                 prepared = self._prepare_daily_bars_df(gm_result.data)
                 if not prepared.empty:
                     result = ProviderResult(
@@ -321,10 +399,18 @@ class AkshareProvider:
                         query_info={**query, "source": "gm_provider"},
                     )
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
-                    logger.info("get_daily_bars GM 命中 | symbol=%s rows=%d", symbol_6, len(prepared))
+                    logger.info(
+                        "get_daily_bars GM 命中 | symbol=%s rows=%d",
+                        symbol_6,
+                        len(prepared),
+                    )
                     return result
         except Exception as exc:
-            logger.debug("get_daily_bars GM 前置失败，降级 AkShare | symbol=%s err=%s", symbol_6, exc)
+            logger.debug(
+                "get_daily_bars GM 前置失败，降级 AkShare | symbol=%s err=%s",
+                symbol_6,
+                exc,
+            )
 
         disk_cache = self._get_disk_cache()
         req_sd = start_date[:10]
@@ -680,12 +766,22 @@ class AkshareProvider:
                     exc_info=True,
                 )
 
+        if dragon_tiger_breaker.is_open:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="龙虎榜接口短时熔断中，跳过 AkShare 请求",
+            )
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
         try:
             df = self._call_with_retry(
                 ak.stock_lhb_detail_em,
                 start_date=td_plain,
                 end_date=td_plain,
             )
+            dragon_tiger_breaker.record_success()
             if df is None or df.empty:
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
@@ -709,6 +805,7 @@ class AkshareProvider:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
             return result
         except Exception as e:
+            dragon_tiger_breaker.record_failure()
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
@@ -813,7 +910,9 @@ class AkshareProvider:
                     query_info={**query, "source": "gm_provider"},
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                logger.info("get_trade_calendar GM 命中 | count=%d", len(gm_result.data))
+                logger.info(
+                    "get_trade_calendar GM 命中 | count=%d", len(gm_result.data)
+                )
                 return result
         except Exception as exc:
             logger.debug("get_trade_calendar GM 前置失败，降级 AkShare | err=%s", exc)
@@ -892,63 +991,198 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取板块/行业成分股列表。
 
-        优先尝试行业板块接口，失败后降级到概念板块接口。
+        优先使用行业映射缓存/BaoStock 行业分类，失败后降级到概念板块接口。
         """
         query = {"provider": self.provider_name, "sector": sector}
         try:
-            df = self._call_with_retry(ak.stock_board_industry_cons_em, symbol=sector)
+            industry_result = self.get_industry_board_map()
+            if industry_result.available and isinstance(industry_result.data, dict):
+                codes = (industry_result.data.get("industry_to_symbols") or {}).get(
+                    sector
+                ) or []
+                if codes:
+                    df = pd.DataFrame({"code": list(dict.fromkeys(codes))})
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "industry_board_map"},
+                    )
+        except Exception as e:
+            industry_error = e
+        else:
+            industry_error = None
+
+        try:
+            df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
             if df is None or df.empty:
-                # 降级尝试概念板块
-                df = self._call_with_retry(
-                    ak.stock_board_concept_cons_em, symbol=sector
-                )
-            if df is None or df.empty:
+                reason = f"行业/概念板块 '{sector}' 无成分股数据"
+                if industry_error is not None:
+                    reason = f"{reason} | industry_map_error: {type(industry_error).__name__}: {industry_error}"
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info=query,
-                    degrade_reason=f"行业/概念板块 '{sector}' 无成分股数据",
+                    degrade_reason=reason,
                 )
             return ProviderResult(
-                status=ProviderStatus.OK,
+                status=ProviderStatus.DEGRADED,
                 data=df,
-                query_info=query,
-            )
-        except Exception as e:
-            # 行业板块失败时再试概念板块
-            try:
-                df = self._call_with_retry(
-                    ak.stock_board_concept_cons_em, symbol=sector
-                )
-                if df is None or df.empty:
-                    return ProviderResult(
-                        status=ProviderStatus.MISSING_DATA,
-                        query_info=query,
-                        degrade_reason=f"概念板块 '{sector}' 无成分股数据",
+                query_info={**query, "source": "stock_board_concept_cons_em"},
+                degrade_reason=(
+                    "get_sector_stocks 降级成功 | "
+                    f"query: {self._format_query(query)} | "
+                    + (
+                        f"industry_map_error: {type(industry_error).__name__}: {industry_error} | "
+                        if industry_error is not None
+                        else ""
                     )
-                return ProviderResult(
-                    status=ProviderStatus.DEGRADED,
-                    data=df,
-                    query_info=query,
-                    degrade_reason=(
-                        "get_sector_stocks 降级成功 | "
-                        f"query: {self._format_query(query)} | "
-                        f"industry_error: {type(e).__name__}: {e} | "
-                        "fallback=stock_board_concept_cons_em"
-                    ),
-                )
-            except Exception as e2:
+                    + "fallback=stock_board_concept_cons_em"
+                ),
+            )
+        except Exception as e2:
+            if industry_error is None:
                 return ProviderResult(
                     status=ProviderStatus.ERROR,
-                    error_message=(
-                        f"{self._build_error_message('get_sector_stocks(stock_board_industry_cons_em)', query, e)} | "
-                        f"fallback_error: {type(e2).__name__}: {e2}"
+                    error_message=self._build_error_message(
+                        "get_sector_stocks(stock_board_concept_cons_em)", query, e2
                     ),
                     query_info=query,
                 )
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=(
+                    f"{self._build_error_message('get_sector_stocks(industry_board_map)', query, industry_error)} | "
+                    f"fallback_error: {type(e2).__name__}: {e2}"
+                ),
+                query_info=query,
+            )
 
     # ------------------------------------------------------------------
     # 北向资金标的级持股变动
     # ------------------------------------------------------------------
+
+    def get_stock_money_flow(
+        self,
+        symbol: str,
+        *,
+        klt: int = 15,
+        lmt: int = 5,
+    ) -> ProviderResult:
+        """获取个股资金流向 K 线，返回最新一根主力净流入等信息。"""
+        symbol_6 = self._to_symbol_6(symbol)
+        secid = self._to_eastmoney_secid(symbol_6)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol_6,
+            "secid": secid,
+            "klt": klt,
+            "lmt": lmt,
+        }
+        cache_key = ("stock_money_flow", symbol_6, klt, lmt)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        if stock_money_flow_breaker.is_open:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="个股资金流向接口短时熔断中，跳过 Eastmoney 请求",
+            )
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
+        try:
+            payload = self._eastmoney_get_json(
+                "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
+                params={
+                    "secid": secid,
+                    "klt": str(klt),
+                    "lmt": str(lmt),
+                    "fields1": "f1,f2,f3,f7",
+                    "fields2": "f51,f52,f53,f54,f55,f56",
+                    "ut": "b2884a393a59ad64002292a3e90d46a5",
+                },
+                referer="https://quote.eastmoney.com/",
+            )
+            stock_money_flow_breaker.record_success()
+            if int(payload.get("rc", 0)) != 0:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, "rc": payload.get("rc")},
+                    degrade_reason=f"Eastmoney 个股资金流向返回 rc={payload.get('rc')}",
+                )
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+                return result
+
+            data = payload.get("data") or {}
+            klines = data.get("klines") or []
+            if not isinstance(klines, list) or not klines:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"{symbol_6} 个股资金流向无可用 kline",
+                )
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+                return result
+
+            bars: list[dict[str, Any]] = []
+            for item in klines:
+                parts = [part.strip() for part in str(item).split(",")]
+                if len(parts) < 6:
+                    continue
+                try:
+                    bars.append(
+                        {
+                            "ts": parts[0],
+                            "main_net_inflow": float(parts[1]),
+                            "small_net_inflow": float(parts[2]),
+                            "medium_net_inflow": float(parts[3]),
+                            "large_net_inflow": float(parts[4]),
+                            "super_large_net_inflow": float(parts[5]),
+                        }
+                    )
+                except (TypeError, ValueError):
+                    continue
+
+            if not bars:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"{symbol_6} 个股资金流向 kline 解析失败",
+                )
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+                return result
+
+            latest = bars[-1]
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "symbol": symbol_6,
+                    "name": data.get("name"),
+                    "secid": secid,
+                    "bars": bars,
+                    "latest": latest,
+                    "latest_main_net_inflow": latest["main_net_inflow"],
+                },
+                query_info={
+                    **query,
+                    "bar_count": len(bars),
+                    "source": "eastmoney_fflow",
+                },
+            )
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+        except Exception as e:
+            stock_money_flow_breaker.record_failure()
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_stock_money_flow(qt/stock/fflow/kline/get)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
 
     def get_northbound_stock_statistics(
         self,
@@ -994,12 +1228,23 @@ class AkshareProvider:
                 self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
                 return result
 
+        if northbound_stock_stats_breaker.is_open:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="北向标的级接口短时熔断中，跳过 AkShare 请求",
+            )
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
         result_data: dict[str, float] = {}
         for market in ["北向资金增持排行", "北向资金减持排行"]:
             try:
                 df = self._call_with_retry(
                     ak.stock_hsgt_stock_statistics_em, symbol=market
                 )
+                northbound_stock_stats_breaker.record_success()
                 if df is None or df.empty:
                     continue
                 # 寻找代码列和持股变动列
@@ -1028,6 +1273,7 @@ class AkshareProvider:
                         continue
                     result_data[code] = result_data.get(code, 0.0) + val
             except Exception:
+                northbound_stock_stats_breaker.record_failure()
                 logger.debug(
                     "北向标的级数据获取失败 | market=%s", market, exc_info=True
                 )
@@ -1087,17 +1333,27 @@ class AkshareProvider:
         try:
             gm = _get_gm_provider()
             gm_result = gm.get_index_constituents(index_code)
-            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+            if (
+                gm_result.available
+                and gm_result.data is not None
+                and not gm_result.data.empty
+            ):
                 result = ProviderResult(
                     status=ProviderStatus.OK,
                     data=gm_result.data,
                     query_info={**query, "source": "gm_provider"},
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                logger.info("get_index_constituents_change GM 命中 | index=%s rows=%d", index_code, len(gm_result.data))
+                logger.info(
+                    "get_index_constituents_change GM 命中 | index=%s rows=%d",
+                    index_code,
+                    len(gm_result.data),
+                )
                 return result
         except Exception as exc:
-            logger.debug("get_index_constituents_change GM 前置失败，降级 AkShare | err=%s", exc)
+            logger.debug(
+                "get_index_constituents_change GM 前置失败，降级 AkShare | err=%s", exc
+            )
 
         try:
             df = self._call_with_retry(ak.index_stock_cons_csindex, symbol=index_code)
@@ -1210,8 +1466,7 @@ class AkshareProvider:
     def get_industry_board_map(self) -> ProviderResult:
         """构建行业板块双向映射：symbol→industry / industry→[symbols]。
 
-        调用 ak.stock_board_industry_name_em() 获取行业列表，
-        然后批量获取每个行业的成分股。结果缓存 24 小时。
+        优先使用 BaoStock 证监会行业分类。结果缓存 24 小时。
         返回 data = {"symbol_to_industry": dict, "industry_to_symbols": dict}
         """
         query = {"provider": self.provider_name, "operation": "industry_board_map"}
@@ -1242,129 +1497,34 @@ class AkshareProvider:
                 return result
 
         try:
-            boards_df = self._call_with_retry(ak.stock_board_industry_name_em)
-            if boards_df is None or boards_df.empty:
+            baostock_data = self._get_industry_board_map_baostock()
+            if baostock_data is None:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info=query,
-                    degrade_reason="行业板块列表为空",
+                    degrade_reason="BaoStock 行业分类无数据",
                 )
-
-            # 提取板块名列
-            name_col = None
-            for col in boards_df.columns:
-                if "板块" in str(col) or "名称" in str(col) or str(col) == "name":
-                    name_col = col
-                    break
-            if name_col is None and len(boards_df.columns) >= 1:
-                name_col = boards_df.columns[0]
-
-            board_names = boards_df[name_col].astype(str).tolist()
-
-            symbol_to_industry: dict[str, str] = {}
-            industry_to_symbols: dict[str, list[str]] = {}
-
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-
-            def _fetch_board(bname: str) -> tuple[str, list[str]]:
-                try:
-                    df = self._call_with_retry(
-                        ak.stock_board_industry_cons_em, symbol=bname
-                    )
-                    if df is None or df.empty:
-                        return bname, []
-                    code_col = None
-                    for c in df.columns:
-                        if "代码" in str(c) or str(c).lower() == "code":
-                            code_col = c
-                            break
-                    if code_col is None and len(df.columns) >= 1:
-                        code_col = df.columns[0]
-                    codes = [
-                        str(row[code_col]).strip().zfill(6) for _, row in df.iterrows()
-                    ]
-                    return bname, codes
-                except Exception:
-                    return bname, []
-
-            max_workers = min(4, len(board_names))
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {executor.submit(_fetch_board, bn): bn for bn in board_names}
-                for future in as_completed(futures):
-                    bname, codes = future.result()
-                    if codes:
-                        industry_to_symbols[bname] = codes
-                        for code in codes:
-                            symbol_to_industry[code] = bname
-
-            if not symbol_to_industry:
-                return ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="所有行业板块成分股获取失败",
-                )
-
-            data = {
-                "symbol_to_industry": symbol_to_industry,
-                "industry_to_symbols": industry_to_symbols,
-            }
-            # 写入磁盘缓存
             try:
-                disk_cache.put_static(disk_key, data)
+                disk_cache.put_static(disk_key, baostock_data)
             except Exception:
                 logger.debug("行业板块映射磁盘缓存写入失败", exc_info=True)
-
             result = ProviderResult(
                 status=ProviderStatus.OK,
-                data=data,
+                data=baostock_data,
                 query_info={
                     **query,
-                    "board_count": len(industry_to_symbols),
-                    "symbol_count": len(symbol_to_industry),
+                    "source": "baostock",
+                    "board_count": len(baostock_data.get("industry_to_symbols", {})),
+                    "symbol_count": len(baostock_data.get("symbol_to_industry", {})),
                 },
             )
             self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
             return result
-
         except Exception as e:
-            # 东方财富接口失败，降级到 BaoStock 行业分类
-            logger.debug(
-                "get_industry_board_map 东方财富接口失败，尝试 BaoStock 降级: %s",
-                e,
-            )
-            try:
-                baostock_data = self._get_industry_board_map_baostock()
-                if baostock_data is not None:
-                    try:
-                        disk_cache.put_static(disk_key, baostock_data)
-                    except Exception:
-                        logger.debug(
-                            "行业板块映射 BaoStock 磁盘缓存写入失败", exc_info=True
-                        )
-                    result = ProviderResult(
-                        status=ProviderStatus.DEGRADED,
-                        data=baostock_data,
-                        query_info={
-                            **query,
-                            "source": "baostock_fallback",
-                            "board_count": len(
-                                baostock_data.get("industry_to_symbols", {})
-                            ),
-                            "symbol_count": len(
-                                baostock_data.get("symbol_to_industry", {})
-                            ),
-                        },
-                        degrade_reason=f"东方财富接口失败，降级使用 BaoStock 证监会行业分类 | {type(e).__name__}: {e}",
-                    )
-                    self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                    return result
-            except Exception:
-                logger.debug("BaoStock 行业分类降级也失败", exc_info=True)
-
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
-                    "get_industry_board_map", query, e
+                    "get_industry_board_map(baostock)", query, e
                 ),
                 query_info=query,
             )
@@ -1425,7 +1585,11 @@ class AkshareProvider:
         try:
             gm = _get_gm_provider()
             gm_result = gm.get_stock_list()
-            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+            if (
+                gm_result.available
+                and gm_result.data is not None
+                and not gm_result.data.empty
+            ):
                 result = ProviderResult(
                     status=ProviderStatus.OK,
                     data=gm_result.data,
@@ -1471,54 +1635,12 @@ class AkshareProvider:
                 logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
             return result
         except Exception as e:
-            # 降级使用实时行情快照
-            from app.services.data.realtime_market import spot_em_breaker
-
-            if spot_em_breaker.is_open:
-                # 熔断中，直接跳过降级
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason=f"A 股列表主接口失败且 spot_em 熔断中 | primary_error: {type(e).__name__}: {e}",
-                )
-                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                return result
-            try:
-                df = self._call_with_retry(ak.stock_zh_a_spot_em)
-                if df is None or df.empty:
-                    result = ProviderResult(
-                        status=ProviderStatus.MISSING_DATA,
-                        query_info=query,
-                        degrade_reason="A 股列表两个接口均返回空数据",
-                    )
-                    self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                    return result
-                spot_em_breaker.record_success()
-                result = ProviderResult(
-                    status=ProviderStatus.DEGRADED,
-                    data=df,
-                    query_info=query,
-                    degrade_reason=(
-                        "get_stock_list 降级成功 | "
-                        f"query: {self._format_query(query)} | "
-                        f"primary_error: {type(e).__name__}: {e} | "
-                        "fallback=stock_zh_a_spot_em"
-                    ),
-                )
-                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                # 降级数据也写入磁盘缓存
-                try:
-                    disk_cache.put_static("stock_list", df.to_dict(orient="records"))
-                except Exception:
-                    logger.debug("股票列表磁盘缓存写入失败（降级）", exc_info=True)
-                return result
-            except Exception as e2:
-                spot_em_breaker.record_failure()
-                return ProviderResult(
-                    status=ProviderStatus.ERROR,
-                    error_message=(
-                        f"{self._build_error_message('get_stock_list(stock_info_a_code_name)', query, e)} | "
-                        f"fallback_error: {type(e2).__name__}: {e2}"
-                    ),
-                    query_info=query,
-                )
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_stock_list(stock_info_a_code_name)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result

@@ -1,7 +1,16 @@
 """订单流因子：abr / northbound_flow。"""
+
 from __future__ import annotations
 
-from app.domain.factors.base import FactorContext, FactorResult, missing, unavailable, ok_result
+from app.services.data.provider_base import ProviderStatus
+
+from app.domain.factors.base import (
+    FactorContext,
+    FactorResult,
+    missing,
+    unavailable,
+    ok_result,
+)
 
 
 def compute_abr(ctx: FactorContext) -> FactorResult:
@@ -9,7 +18,9 @@ def compute_abr(ctx: FactorContext) -> FactorResult:
     主动买入比 (Active Buy Ratio)：主动买入量 / 总成交量。
     依赖：逐笔数据（Phase 1 不可用，itick 未接入）
     """
-    return unavailable("abr", "abr 依赖逐笔数据，Phase 1 iTick 未接入，T9 阶段视接入情况实现")
+    return unavailable(
+        "abr", "abr 依赖逐笔数据，Phase 1 iTick 未接入，T9 阶段视接入情况实现"
+    )
 
 
 def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
@@ -32,10 +43,13 @@ def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
             for key in ("net_buy", "net_buy_amount", "value", "amount"):
                 if key in nb:
                     return ok_result("northbound_flow", float(nb[key]))
-            return missing("northbound_flow", f"northbound dict 中找不到标的 {symbol} 或通用键")
+            return missing(
+                "northbound_flow", f"northbound dict 中找不到标的 {symbol} 或通用键"
+            )
         # DataFrame-like：取最后一行对应列
         try:
             import pandas as pd
+
             if isinstance(nb, pd.DataFrame):
                 if len(nb) == 0:
                     return missing("northbound_flow", "northbound DataFrame 为空")
@@ -49,11 +63,58 @@ def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
         return missing("northbound_flow", f"northbound 类型不识别：{type(nb)}")
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="northbound_flow", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="northbound_flow", status=FactorStatus.ERROR, reason=str(e)
+        )
+
+
+def compute_money_flow_main(ctx: FactorContext) -> FactorResult:
+    """个股主力净流入（Eastmoney fflow 最新一根，单位元）。"""
+    money_flow = ctx.extra.get("money_flow")
+    if money_flow is None:
+        loader = ctx.extra.get("money_flow_loader")
+        if not callable(loader):
+            return unavailable("money_flow_main", "money_flow 未接入当前运行模式")
+        try:
+            result = loader()
+        except Exception as e:
+            return unavailable(
+                "money_flow_main", f"money_flow 加载失败：{type(e).__name__}: {e}"
+            )
+        if result.status != ProviderStatus.OK or not result.data:
+            reason = (
+                result.degrade_reason or result.error_message or "money_flow 数据不可用"
+            )
+            return unavailable("money_flow_main", reason)
+        money_flow = result.data
+        ctx.extra["money_flow"] = money_flow
+
+    latest = money_flow.get("latest") if isinstance(money_flow, dict) else None
+    if not isinstance(latest, dict):
+        return missing("money_flow_main", "money_flow latest 缺失")
+    value = latest.get("main_net_inflow")
+    if value is None:
+        return missing("money_flow_main", "money_flow latest_main_net_inflow 缺失")
+    try:
+        return ok_result(
+            "money_flow_main",
+            float(value),
+            meta={
+                "ts": latest.get("ts"),
+                "symbol": money_flow.get("symbol")
+                if isinstance(money_flow, dict)
+                else None,
+                "source": "eastmoney_fflow",
+            },
+        )
+    except (TypeError, ValueError):
+        return missing("money_flow_main", f"money_flow 数值无法解析：{value!r}")
 
 
 # 因子名称到计算函数的注册映射
 REGISTRY: dict[str, object] = {
     "abr": compute_abr,
     "northbound_flow": compute_northbound_flow,
+    "money_flow_main": compute_money_flow_main,
 }

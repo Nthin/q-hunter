@@ -16,7 +16,8 @@
 
 - **不支持**用户自定义策略（初期），仅提供内置策略
 - **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
-- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线通过 BaoStock 拉取后落到 TimescaleDB `minute_bars`，并由 scheduler 预下载热点数据
+- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线由 GM Provider 前置获取，失败后回退 pytdx / BaoStock，并落到 TimescaleDB `minute_bars`，由 scheduler
+  预下载热点数据
 
 ---
 
@@ -66,8 +67,9 @@
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
 │  │ AkShare        │  │ BaoStock       │  │ Cninfo         │   │
 │  │ Provider       │  │ Provider       │  │ Provider       │   │
-│  │ (日线+北向+龙虎│  │ (5m历史分钟线  │  │ (巨潮公告API) │   │
-│  │ +行业板块成分) │  │ +行业分类降级) │  │                │   │
+│  │ (日线+北向+龙虎│  │ (分钟线历史回退│  │ (巨潮公告API) │   │
+│  │ 榜+指数成分+A股│  │ +行业分类主路径)│  │                │   │
+│  │ 列表；不稳定源短熔断)│               │  │                │   │
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
 │  │ Event          │  │ LLM Scorer     │  │ iTick          │   │
@@ -76,8 +78,8 @@
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
 │  ┌────────────────┐  ┌──────────────────────────────────────┐  │
 │  │ PyTDX          │  │ RealtimeMarket DataProvider          │  │
-│  │ Provider       │  │ (bridge→PyTDX→AkShare 三级降级聚合) │  │
-│  │ (实时快照+分钟线│  │                                      │  │
+│  │ Provider       │  │ (bridge `/quotes/snapshot`→PyTDX 聚合)│  │
+│  │ (实时快照补齐+分│  │                                      │  │
 │  │ 批量预取)      │  │                                      │  │
 │  └────────────────┘  └──────────────────────────────────────┘  │
 │                                                                │
@@ -150,14 +152,14 @@ app/
 │   ├── data/
 │   │   ├── __init__.py
 │   │   ├── provider_base.py             # 数据提供者抽象接口
-│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向标的级+龙虎榜+指数成分+行业板块)
-│   │   ├── baostock_provider.py         # BaoStock 实现 (5分钟线历史数据+TimescaleDB minute_bars)
+│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向/龙虎榜+指数成分+A股列表；不稳定源短熔断)
+│   │   ├── baostock_provider.py         # BaoStock 实现 (分钟线历史回退+行业分类主路径+TimescaleDB minute_bars)
 │   │   ├── cninfo_provider.py           # 巨潮资讯网公告 API
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
 │   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM批量评分 + 冻结
 │   │   ├── llm_scorer.py                # LLM 事件批量评分器（OpenAI 兼容协议）
-│   │   ├── pytdx_provider.py            # PyTDX 实时快照+分钟线，批量预取
-│   │   ├── realtime_market.py           # 盘中行情聚合网关，三级数据源降级
+│   │   ├── pytdx_provider.py            # PyTDX 实时快照补齐+分钟线回退，批量预取
+│   │   ├── realtime_market.py           # 盘中行情聚合网关，bridge+PyTDX 主链路
 │   │   ├── cache.py                     # Redis优先/磁盘降级的日线缓存协调
 │   │   └── redis_cache.py               # Redis 日线/静态数据缓存
 │   ├── strategy_group_service.py        # 策略组 CRUD 与组合逻辑
@@ -314,7 +316,8 @@ Phase 1 允许用户调整的有：
 - 组级阈值
 - 组级风险预算
 - 最大持仓数 / 单票仓位上限 / 调度频率
-- `action_policy`（含 `open_threshold` / `add_threshold` / `reduce_threshold` / `exit_threshold` / `time_stop_days` / `reduce_fraction`）
+- `action_policy`（含 `open_threshold` / `add_threshold` / `reduce_threshold` / `exit_threshold` / `time_stop_days` /
+  `reduce_fraction`）
 
 #### 运行快照字段
 
@@ -389,7 +392,8 @@ Phase 1 允许用户调整的有：
 决策快照的持久化结构保持不变，但前端展示层已经按“结论层 → Avoid 阻断 → Hunt 评分 → 补充明细”的顺序稳定落地，文档同步约束如下：
 
 - 结论层优先展示 `中文名称（代码）`、`final_action`、`final_score` 与 `decision_time`
-- `avoid_hits` 与 `hunt_signals` 均通过 `strategy_code + strategy_name + reason` 的结构化字段渲染，不再依赖前端硬编码英文 code
+- `avoid_hits` 与 `hunt_signals` 均通过 `strategy_code + strategy_name + reason` 的结构化字段渲染，不再依赖前端硬编码英文
+  code
 - `hunt_signals` 在 UI 中以三列表格展示：`策略`、`状态/评分`、`信号说明`
 - 空评分统一显示为 `—`，避免将 `null`/缺失值误导成 `0.000`
 - `detail` 不再统一视为“因子”；前端按 `factor_snapshot` 与聚合上下文字段拆成“底层因子 / 决策上下文”两组展示
@@ -538,7 +542,8 @@ else:
 
 ### 第四阶段：time_stop_days 超时退出（2026-04-10 新增）
 
-在信号聚合完成后、执行卖出前，检查每个持仓标的的最早买入时间。若持仓天数 >= `action_policy.time_stop_days`，强制注入 EXIT 信号，作为兜底退出机制。
+在信号聚合完成后、执行卖出前，检查每个持仓标的的最早买入时间。若持仓天数 >= `action_policy.time_stop_days`，强制注入 EXIT
+信号，作为兜底退出机制。
 
 ```
 for symbol in current_positions:
@@ -578,7 +583,8 @@ hunt.open               > hold
 - 成交失败：保留未成交/部分成交状态，不能假设所有信号都能成交
 - 重复信号冷却：同一策略、同一标的、同一方向在冷却期内不重复下单（通过 `idempotency_key` 幂等控制）
 - `time_stop_days`：持仓超过 N 天强制退出（`_detect_time_stop_exits`）
-- 卖出价格兜底：日线路径收盘价获取失败时，依次使用持仓 avg_cost → prev_close → market_value/quantity（`_get_sell_fallback_price`）
+- 卖出价格兜底：日线路径收盘价获取失败时，依次使用持仓 avg_cost → prev_close → market_value/quantity（
+  `_get_sell_fallback_price`）
 
 #### Avoid 对已持仓的影响
 
@@ -664,8 +670,8 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
     ↓
 按调度点逐步回放:
     ↓
-  ┌─ AkShare API → 日线(预拉取) + 北向标的级 + 龙虎榜 ──┐
-  │  BaoStock API → 历史5分钟线(按需, TimescaleDB minute_bars / 预下载缓存) │
+  ┌─ AkShare API → 日线(预拉取) + 北向标的级(短熔断) + 龙虎榜(短熔断) ──┐
+  │  GM Provider → [fallback] pytdx / BaoStock → 历史5分钟线(按需, TimescaleDB minute_bars / 预下载缓存) │
   │  巨潮 API → 当日公告 → 关键词分类 → 事件评分        │
   └────────────────────┬───────────────────────────────┘
                        ↓
@@ -691,8 +697,8 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 ```
 PaperTradingScheduler 守护线程 → 每个交易日 15:00 后触发
     ↓
-  ┌─ AkShare API → 日线 + 北向标的级 + 龙虎榜 ────────┐
-  │  BaoStock → 分钟线（TimescaleDB minute_bars 缓存）│
+  ┌─ AkShare API → 日线 + 北向标的级(短熔断) + 龙虎榜(短熔断) ────────┐
+  │  GM Provider → [fallback] pytdx / BaoStock → 分钟线（TimescaleDB minute_bars 缓存）│
   │  EventProvider → 公告事件 + LLM 评分               │
   └────────────────────┬───────────────────────────────┘
                        ↓
@@ -849,37 +855,37 @@ bridge 返回状态统一映射为：
 
 ## 10. 技术栈
 
-| 层级     | 技术选型                     | 说明                                        |
-|--------|--------------------------|-------------------------------------------|
-| Web框架  | FastAPI                  | 保持不变                                      |
-| ORM    | SQLAlchemy 2.0           | 保持不变，使用 Mapped 风格                         |
-| 数据库    | TimescaleDB（PostgreSQL 协议兼容） | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化 |
-| 行情数据   | AkShare                  | 日线、北向标的级、龙虎榜、交易日历                         |
-| 历史分钟线  | BaoStock + TimescaleDB   | 5 分钟线历史数据；TimescaleDB `minute_bars` 持久化 + 预下载 |
-| 实时行情   | pytdx (通达信协议)         | 盘中实时快照 + 分钟线 + 板块涨跌幅计算                    |
-| 行业分类   | AkShare (东财) → BaoStock 降级 | 东财 clist/get 被封时自动降级到 BaoStock 证监会行业分类      |
-| 缓存层    | 内存 dict + Redis + 磁盘降级 | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存           |
-| 公告数据   | 巨潮资讯网 HTTP API + AkShare | 巨潮首选，AkShare 降级                           |
-| L2数据   | iTick API                | 预留接口，初期可选                                 |
-| 事件分类   | 关键词规则引擎 + LLM 精判         | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结     |
-| LLM集成  | OpenAI 兼容协议              | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API |
-| 数值计算   | pandas + numpy           | 因子计算                                      |
-| 定时任务   | 自定义 daemon thread scheduler | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）            |
-| 模拟交易执行 | gmtrade_bridge           | 保持现有实现，通过 HTTP 接口对接                       |
+| 层级     | 技术选型                         | 说明                                            |
+|--------|------------------------------|-----------------------------------------------|
+| Web框架  | FastAPI                      | 保持不变                                          |
+| ORM    | SQLAlchemy 2.0               | 保持不变，使用 Mapped 风格                             |
+| 数据库    | TimescaleDB（PostgreSQL 协议兼容） | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化  |
+| 行情数据   | AkShare                      | 日线、交易日历、北向标的级、龙虎榜、A股列表；北向/龙虎榜带短熔断 |
+| 历史分钟线  | GM Provider + pytdx + BaoStock + TimescaleDB | GM 前置，pytdx/BaoStock 回退；TimescaleDB `minute_bars` 持久化 + 预下载 |
+| 实时行情   | bridge `/quotes/snapshot` + pytdx | 盘中实时快照主链路；Eastmoney 实时源已从主链路移除 |
+| 行业分类   | BaoStock                     | 证监会行业分类主路径；东财行业板块接口已移除 |
+| 缓存层    | 内存 dict + Redis + 磁盘降级       | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存                 |
+| 公告数据   | 巨潮资讯网 HTTP API + AkShare     | 巨潮首选，AkShare 降级                               |
+| L2数据   | iTick API                    | 预留接口，初期可选                                     |
+| 事件分类   | 关键词规则引擎 + LLM 精判             | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结         |
+| LLM集成  | OpenAI 兼容协议                  | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API     |
+| 数值计算   | pandas + numpy               | 因子计算                                          |
+| 定时任务   | 自定义 daemon thread scheduler  | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）                 |
+| 模拟交易执行 | gmtrade_bridge               | 保持现有实现，通过 HTTP 接口对接                           |
 
 ---
 
 ## 11. 与旧系统的对比
 
-| 维度   | 旧系统                 | 新系统            |
-|------|---------------------|----------------|
-| 数据模型 | 1400+ 行，20+ 表       | 精简核心表 + 审计/快照表 |
-| 策略定义 | JSON配置 + 编译器 + 版本控制 | Python类 + 注册表  |
-| 服务层  | 18个服务文件             | 5个服务文件         |
-| API  | 8个路由模块              | 4个路由模块         |
-| 执行流  | 状态机 + 编排器 + 人工审核    | 简单的信号聚合 + 直接执行 |
+| 维度   | 旧系统                 | 新系统                                    |
+|------|---------------------|----------------------------------------|
+| 数据模型 | 1400+ 行，20+ 表       | 精简核心表 + 审计/快照表                         |
+| 策略定义 | JSON配置 + 编译器 + 版本控制 | Python类 + 注册表                          |
+| 服务层  | 18个服务文件             | 5个服务文件                                 |
+| API  | 8个路由模块              | 4个路由模块                                 |
+| 执行流  | 状态机 + 编排器 + 人工审核    | 简单的信号聚合 + 直接执行                         |
 | 数据存储 | 本地缓存所有交易数据          | 按需 API 查询 + Redis/TimescaleDB 持久缓存核心数据 |
-| 策略创建 | 用户可自定义              | 仅内置策略组合        |
+| 策略创建 | 用户可自定义              | 仅内置策略组合                                |
 
 ---
 
@@ -952,14 +958,14 @@ experimental** 的方案。
 |--------------------------------|-------|--------------------|--------------|
 | `opening_auction_continuation` | hunt  | 日线                 | enabled      |
 | `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）       | enabled      |
-| `tail_execution_continuation`  | hunt  | BaoStock 5 分钟线     | enabled      |
+| `tail_execution_continuation`  | hunt  | GM Provider / pytdx / BaoStock 5 分钟线 | enabled      |
 | `announcement_event`           | hunt  | 巨潮公告 + LLM 评分      | enabled      |
-| `northbound_flow`              | hunt  | 北向标的级              | enabled      |
+| `northbound_flow`              | hunt  | 北向标的级（短熔断）/ 可选 `money_flow_main` 确认（仅 live/paper） | enabled      |
 | `index_rebalance`              | hunt  | 巨潮事件 + 北向          | enabled      |
-| `dragon_tiger`                 | hunt  | 龙虎榜（分钟线降级）         | enabled      |
-| `sector_leader_diffusion`      | hunt  | 行业板块成分 + 龙虎榜 + 北向  | enabled      |
+| `dragon_tiger`                 | hunt  | 龙虎榜（短熔断；分钟线可降级） | enabled      |
+| `sector_leader_diffusion`      | hunt  | BaoStock 行业映射 + 龙虎榜 + 北向 + 板块统计 | enabled      |
 | `false_breakout_trap`          | avoid | 日线                 | enabled      |
-| `high_distribution_divergence` | avoid | BaoStock 5 分钟线     | enabled      |
+| `high_distribution_divergence` | avoid | GM Provider / pytdx / BaoStock 5 分钟线 | enabled      |
 | `crowded_momentum_terminal`    | avoid | 日线/板块热度            | enabled      |
 | `machine_oscillation_harvest`  | avoid | 日线（分钟线降级可运行）       | enabled      |
 | `regulatory_risk_suppression`  | avoid | 巨潮公告 + LLM 评分      | enabled      |
@@ -983,46 +989,47 @@ experimental** 的方案。
 
 ## 14. 核心故事线优化点清单（2026-04-10）
 
-基于对代码实现的全面审查，距离核心故事线 **内置策略库 → 策略组合编排 → 历史回测评估 → 模拟交易实测 → 收益追踪** 的完整闭环，各环节仍有以下优化空间：
+基于对代码实现的全面审查，距离核心故事线 **内置策略库 → 策略组合编排 → 历史回测评估 → 模拟交易实测 → 收益追踪**
+的完整闭环，各环节仍有以下优化空间：
 
 ### 14.1 内置策略库
 
-| 优化点 | 现状 | 影响 | 优先级 |
-|---|---|---|---|
-| 策略评分区间分布不均 | `opening_auction_continuation` 得分固定在 0.53 附近，几乎永远处于 HOLD 区间 | 策略组实际只有少数策略驱动决策 | 高 |
-| 策略 MISSING_DATA 无区分 | 策略因无数据返回 MISSING_DATA 与策略因逻辑未触发返回 NOT_TRIGGERED 在聚合器中处理不同，但前端/日志缺乏区分 | 难以判断是数据问题还是策略问题 | 中 |
-| 4 个 experimental 策略无实现 | `impact_sweep_recovery` 等依赖 tick_data，仅有注册无代码 | 策略库覆盖度受限 | 低（依赖外部数据源） |
+| 优化点                    | 现状                                                                   | 影响              | 优先级        |
+|------------------------|----------------------------------------------------------------------|-----------------|------------|
+| 策略评分区间分布不均             | `opening_auction_continuation` 得分固定在 0.53 附近，几乎永远处于 HOLD 区间          | 策略组实际只有少数策略驱动决策 | 高          |
+| 策略 MISSING_DATA 无区分    | 策略因无数据返回 MISSING_DATA 与策略因逻辑未触发返回 NOT_TRIGGERED 在聚合器中处理不同，但前端/日志缺乏区分 | 难以判断是数据问题还是策略问题 | 中          |
+| 4 个 experimental 策略无实现 | `impact_sweep_recovery` 等依赖 tick_data，仅有注册无代码                        | 策略库覆盖度受限        | 低（依赖外部数据源） |
 
 ### 14.2 策略组合编排
 
-| 优化点 | 现状 | 影响 | 优先级 |
-|---|---|---|---|
-| `triggered_relative` 单策略触发陷阱 | 仅 1 个 hunt 触发时 norm_score ≈ 策略原始 score，若 > exit_threshold 则永远不退出 | 导致模拟盘只买不卖（已发生） | 高 |
-| 策略组间无对比评估 | 三套策略组（均衡/激进/保守）无统一评估面板 | 用户难以量化选择哪套组合 | 中 |
-| cooldown_days 未实现 | `action_policy.cooldown_days` 在 `strategy_group` 表中有字段，但执行层未消费 | 同一标的可能被反复买入卖出 | 中 |
+| 优化点                          | 现状                                                               | 影响             | 优先级 |
+|------------------------------|------------------------------------------------------------------|----------------|-----|
+| `triggered_relative` 单策略触发陷阱 | 仅 1 个 hunt 触发时 norm_score ≈ 策略原始 score，若 > exit_threshold 则永远不退出 | 导致模拟盘只买不卖（已发生） | 高   |
+| 策略组间无对比评估                    | 三套策略组（均衡/激进/保守）无统一评估面板                                           | 用户难以量化选择哪套组合   | 中   |
+| cooldown_days 未实现            | `action_policy.cooldown_days` 在 `strategy_group` 表中有字段，但执行层未消费   | 同一标的可能被反复买入卖出  | 中   |
 
 ### 14.3 历史回测评估
 
-| 优化点 | 现状 | 影响 | 优先级 |
-|---|---|---|---|
-| 回测无个股止损/止盈 | `backtest_service` 中无 `time_stop_days` 和个股止损逻辑（仅模拟盘实现了 time_stop_days） | 回测结果与模拟盘行为不一致 | 高 |
-| 回测无收益归因 | 无法回答"收益来自哪个策略/哪个因子"，仅有逐笔交易和日快照 | 策略组调参缺乏指导 | 中 |
-| 候选池粗筛机制单一 | 固定截断前 300 只，无按策略类型动态补充候选 | 可能遗漏非主板热门标的 | 低 |
+| 优化点        | 现状                                                                     | 影响            | 优先级 |
+|------------|------------------------------------------------------------------------|---------------|-----|
+| 回测无个股止损/止盈 | `backtest_service` 中无 `time_stop_days` 和个股止损逻辑（仅模拟盘实现了 time_stop_days） | 回测结果与模拟盘行为不一致 | 高   |
+| 回测无收益归因    | 无法回答"收益来自哪个策略/哪个因子"，仅有逐笔交易和日快照                                         | 策略组调参缺乏指导     | 中   |
+| 候选池粗筛机制单一  | 固定截断前 300 只，无按策略类型动态补充候选                                               | 可能遗漏非主板热门标的   | 低   |
 
 ### 14.4 模拟交易实测
 
-| 优化点 | 现状 | 影响 | 优先级 |
-|---|---|---|---|
-| 每日执行与盘中执行的 action_policy 传递不一致 | `execute_daily` 使用 session 冻结的 `action_policy_snapshot`，`execute_intraday` 直接从 `group` 实体读取 `action_policy` | 运行时修改策略组配置会导致盘中行为变化但日线路径不受影响 | 高 |
-| 卖出拒单后无重试机制 | broker_rejected / bridge_error 的卖单仅记录，不在后续 tick 重试 | 应退出的持仓可能因单次拒单而继续持有 | 高 |
-| 订单超时未终态清理 | `reconcile_orders` 仅在执行周期末尾调用，对长期 pending 订单无超时清理 | 极端情况下订单状态可能永远卡在 submitted | 中 |
-| 拒单分类与处置不够自动化 | `classify_trade_submission_result` 返回 recommended_action，但仅 `block_symbol_today` 被实际消费 | `retry_later` 等推荐动作未真正执行 | 中 |
+| 优化点                            | 现状                                                                                                          | 影响                           | 优先级 |
+|--------------------------------|-------------------------------------------------------------------------------------------------------------|------------------------------|-----|
+| 每日执行与盘中执行的 action_policy 传递不一致 | `execute_daily` 使用 session 冻结的 `action_policy_snapshot`，`execute_intraday` 直接从 `group` 实体读取 `action_policy` | 运行时修改策略组配置会导致盘中行为变化但日线路径不受影响 | 高   |
+| 卖出拒单后无重试机制                     | broker_rejected / bridge_error 的卖单仅记录，不在后续 tick 重试                                                          | 应退出的持仓可能因单次拒单而继续持有           | 高   |
+| 订单超时未终态清理                      | `reconcile_orders` 仅在执行周期末尾调用，对长期 pending 订单无超时清理                                                           | 极端情况下订单状态可能永远卡在 submitted    | 中   |
+| 拒单分类与处置不够自动化                   | `classify_trade_submission_result` 返回 recommended_action，但仅 `block_symbol_today` 被实际消费                      | `retry_later` 等推荐动作未真正执行     | 中   |
 
 ### 14.5 收益追踪
 
-| 优化点 | 现状 | 影响 | 优先级 |
-|---|---|---|---|
-| 无策略级收益归因 | `paper_daily_snapshot` 只有组合级 portfolio_value / daily_return，无法拆分到策略 | 难以评估哪个策略在赚钱、哪个在亏钱 | 高 |
-| 累计收益计算依赖 bridge 快照 | `close_session` 时从最新 `PaperDailySnapshot` 计算 total_return，bridge 不可用时可能缺失 | 会话关闭时可能得到不准确的总收益率 | 中 |
-| 无风险调整指标 | 模拟盘仅有 total_return 和 max_drawdown，无 Sharpe、Sortino、胜率等 | 收益质量无法量化 | 中 |
-| 无与基准的对比 | 无沪深 300 / 中证 500 等基准收益对照 | 无法判断策略组是否跑赢市场 | 低 |
+| 优化点                | 现状                                                                        | 影响                | 优先级 |
+|--------------------|---------------------------------------------------------------------------|-------------------|-----|
+| 无策略级收益归因           | `paper_daily_snapshot` 只有组合级 portfolio_value / daily_return，无法拆分到策略       | 难以评估哪个策略在赚钱、哪个在亏钱 | 高   |
+| 累计收益计算依赖 bridge 快照 | `close_session` 时从最新 `PaperDailySnapshot` 计算 total_return，bridge 不可用时可能缺失 | 会话关闭时可能得到不准确的总收益率 | 中   |
+| 无风险调整指标            | 模拟盘仅有 total_return 和 max_drawdown，无 Sharpe、Sortino、胜率等                    | 收益质量无法量化          | 中   |
+| 无与基准的对比            | 无沪深 300 / 中证 500 等基准收益对照                                                  | 无法判断策略组是否跑赢市场     | 低   |

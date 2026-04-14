@@ -2,9 +2,12 @@
 
 更新时间：2026-04-10
 
-> 本文档基于 `docs/q_hunter/q_hunter.md`、当前策略注册表 `app/domain/strategies/registry.py`、聚合器 `app/domain/strategies/signal_aggregator.py`、以及现有“均衡型主策略组”配置，给出两套可直接落地的推荐方案：**相对激进** 与 **相对保守**。
+> 本文档基于 `docs/q_hunter/q_hunter.md`、当前策略注册表 `app/domain/strategies/registry.py`、聚合器
+`app/domain/strategies/signal_aggregator.py`、以及现有“均衡型主策略组”配置，给出两套可直接落地的推荐方案：**相对激进** 与 *
+*相对保守**。
 >
-> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 13 个策略**范围内，给出更偏进攻或更偏防守的组装方式，并提供调用 `POST /strategy-groups` 创建策略组时可直接使用的请求体 JSON。
+> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 13 个策略**范围内，给出更偏进攻或更偏防守的组装方式，并提供调用
+`POST /strategy-groups` 创建策略组时可直接使用的请求体 JSON。
 
 ---
 
@@ -21,7 +24,7 @@
 - `hidden_accumulation`：隐蔽吸筹
 - `index_rebalance`：指数调仓流入
 - `announcement_event`：公告事件驱动
-- `northbound_flow`：北向资金跟踪
+- `northbound_flow`：北向资金跟踪（可选叠加 `money_flow_main` 做当前日资金确认；仅 live/paper 模式有效）
 - `dragon_tiger`：龙虎榜强势跟踪
 - `sector_leader_diffusion`：板块龙头扩散
 
@@ -81,7 +84,7 @@
 - 尾盘执行残留延续
 - 公告事件驱动
 - 龙虎榜机构席位追踪
-- 北向资金确认
+- 北向资金确认（必要时可叠加当前日主力净流入确认）
 
 也就是说，均衡组不是广撒网，而是优先做“有资金、有事件、有承接”的机会。
 
@@ -92,7 +95,7 @@
 - 尾盘延续：提高 `tail_vol_threshold`、提高 `dev_vwap_min`
 - 公告事件：提高 `event_score_min`
 - 龙虎榜：提高 `min_net_buy_m`
-- 北向流入：提高 `flow_threshold_m`
+- 北向流入：提高 `flow_threshold_m`；如需更强当前日确认，可额外配置 `money_flow_confirm_min`
 
 这说明它的目标是：
 
@@ -152,7 +155,7 @@
 - `tail_execution_continuation`
 - `announcement_event`
 - `dragon_tiger`
-- `northbound_flow`
+- `northbound_flow`（可选叠加 `money_flow_main` 做当前日确认）
 
 原因：
 
@@ -163,7 +166,7 @@
 #### 适合稳健主轴的核心 Hunt
 
 - `announcement_event`
-- `northbound_flow`
+- `northbound_flow`（可选叠加 `money_flow_main` 做当前日确认）
 - `hidden_accumulation`
 - `index_rebalance`
 
@@ -203,6 +206,7 @@
 类似地：
 
 - 激进组会放宽 `northbound_flow.flow_threshold_m`
+- 若需要当前日资金确认，可额外配置 `northbound_flow.money_flow_confirm_min`（仅 live/paper 有效，backtest 不生效）
 - 保守组会提高 `announcement_event.event_score_min`
 - 激进组会放宽部分 Avoid 触发条件
 - 保守组会让 Avoid 更早拦截风险
@@ -352,10 +356,11 @@
       "strategy_code": "northbound_flow",
       "weight": 1.3,
       "params_override": {
-        "flow_threshold_m": 600
+        "flow_threshold_m": 600,
+        "money_flow_confirm_min": 5000000
       },
       "role": "hunt_core",
-      "notes": "激进型：北向门槛低于均衡组，但仍保留基本资金确认。",
+      "notes": "激进型：北向门槛低于均衡组，并要求当前日主力净流入做辅助确认（仅 live/paper 有效）。",
       "display_order": 40,
       "enabled": true
     },
@@ -593,10 +598,11 @@
       "strategy_code": "northbound_flow",
       "weight": 1.4,
       "params_override": {
-        "flow_threshold_m": 900
+        "flow_threshold_m": 900,
+        "money_flow_confirm_min": 8000000
       },
       "role": "hunt_core",
-      "notes": "保守型：提高北向流入门槛，强调真实增量资金确认。",
+      "notes": "保守型：提高北向流入门槛，并叠加更高的当前日主力净流入确认（仅 live/paper 有效）。",
       "display_order": 20,
       "enabled": true
     },
