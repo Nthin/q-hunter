@@ -2,6 +2,7 @@
 
 状态冻结：13 个 enabled，4 个 experimental。
 """
+
 from __future__ import annotations
 
 from app.domain.strategies.avoid import (
@@ -213,10 +214,20 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
         description="龙头股异动后识别板块内扩散传导路径，捕获补涨机会。",
-        factor_dependencies=["ret_20", "northbound_flow", "dragon_tiger_strength", "leader_strength", "sector_breadth"],
-        data_dependencies=["daily_bars", "northbound", "dragon_tiger"],
+        factor_dependencies=[
+            "ret_20",
+            "northbound_flow",
+            "dragon_tiger_strength",
+            "leader_strength",
+            "sector_breadth",
+        ],
+        data_dependencies=["daily_bars", "northbound", "dragon_tiger", "sector_data"],
         holding_period="2-3d",
-        default_params={"min_breadth": 0.20, "min_leader_strength": 0.15, "max_follower_ret": 0.06},
+        default_params={
+            "min_breadth": 0.20,
+            "min_leader_strength": 0.15,
+            "max_follower_ret": 0.06,
+        },
     ),
     StrategyMeta(
         code="liquidity_toxicity_alert",

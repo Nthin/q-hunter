@@ -8,7 +8,6 @@ gmtrade_bridge 是执行与账户状态唯一事实源，本服务只做 trackin
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import time
@@ -30,13 +29,19 @@ from app.db.models import (
     StrategyGroup,
     StrategyGroupMember,
 )
-from app.domain.factors.base import FactorCache, FactorContext
-from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
+from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.registry import get_registry
-from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
+from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.strategy_runtime import (
+    compute_reserved_cash,
+    evaluate_symbol_strategies,
+    filter_coarse_candidates,
+    is_symbol_in_cooldown,
+    resolve_strategy_data_requirements,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +96,6 @@ _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY = "open_buy_cancel_submission_status"
 
 def make_trade_idempotency_prefix(session_id: int, trade_date: str, symbol: str) -> str:
     return f"pt_{session_id}_{trade_date}_{symbol}"
-
-
-def _stable_candidate_order_key(symbol: str) -> tuple[str, str]:
-    """为粗筛候选池提供稳定且去代码顺序偏差的排序键。"""
-    digest = hashlib.sha256(symbol.encode("utf-8")).hexdigest()
-    return digest, symbol
 
 
 _POSITION_INSUFFICIENT_HINTS = {
@@ -345,20 +344,6 @@ class _ExecutionGuard:
 
 _EXECUTION_GUARDS_LOCK = Lock()
 _EXECUTION_GUARDS: dict[tuple[str, int], _ExecutionGuard] = {}
-
-# 依赖分钟线数据的策略代码集合
-_MINUTE_BAR_STRATEGIES = {
-    "tail_execution_continuation",
-    "high_distribution_divergence",
-    "machine_oscillation_harvest",
-    "hidden_accumulation",
-    "dragon_tiger",
-}
-
-# 依赖板块成分数据的策略代码集合
-_SECTOR_DATA_STRATEGIES = {
-    "sector_leader_diffusion",
-}
 
 # 涨跌停比例（按板块分档）
 _PRICE_LIMIT_RATIOS: dict[str, float] = {
@@ -657,20 +642,17 @@ class PaperTradingService:
             trade_map.setdefault(trade.symbol, []).append(trade)
         return trade_map
 
-    @staticmethod
-    def _intraday_minute_strategies() -> set[str]:
-        return {
-            "hidden_accumulation",
-            "high_distribution_divergence",
-            "machine_oscillation_harvest",
-        }
-
     def predownload_minute_bars_for_session(
         self, session_id: int, trade_date: str
     ) -> None:
         """为指定会话预下载当日候选池分钟线。"""
-        self._get_session(session_id)
-        candidates = self._get_coarse_candidates()
+        session = self._get_session(session_id)
+        group = self._materialize_frozen_group(
+            session.group_id,
+            session.group_snapshot,
+            session.action_policy_snapshot,
+        )
+        candidates = self._get_coarse_candidates(group.selection_filters)
         if not candidates:
             return
         self._get_baostock_provider().predownload_minute_bars(
@@ -994,7 +976,7 @@ class PaperTradingService:
         self.sync_positions(session_id)
 
         # 1. 粗筛候选池
-        candidates = self._get_coarse_candidates()
+        candidates = self._get_coarse_candidates(group.selection_filters)
 
         # 2. 加载已同步的本地持仓投影
         local_positions = self._load_local_positions(session_id)
@@ -1060,7 +1042,10 @@ class PaperTradingService:
             )
 
         # 行业板块映射 + 板块统计
-        need_sector = bool(set(strategies.keys()) & _SECTOR_DATA_STRATEGIES)
+        requirements = resolve_strategy_data_requirements(
+            self.registry, strategies.keys()
+        )
+        need_sector = requirements.need_sector_data
         industry_map: dict[str, Any] | None = None
         day_sector_stats: dict[str, dict[str, Any]] | None = None
         if need_sector:
@@ -1079,7 +1064,7 @@ class PaperTradingService:
                 day_dragon_tiger=day_dragon_tiger,
             )
 
-        need_minute = bool(set(strategies.keys()) & _MINUTE_BAR_STRATEGIES)
+        need_minute = requirements.need_minute_bars
 
         open_signals: list[tuple[str, float, str]] = []
         add_signals: list[tuple[str, float, str]] = []
@@ -1134,7 +1119,7 @@ class PaperTradingService:
                         "sector_size": stats.get("size", 0),
                     }
 
-            factor_ctx = FactorContext(
+            evaluation = evaluate_symbol_strategies(
                 symbol=symbol,
                 trade_date=trade_date,
                 daily_bars=daily_bars,
@@ -1144,54 +1129,27 @@ class PaperTradingService:
                 events=symbol_events,
                 event_scores=symbol_event_scores,
                 sector_data=sector_data,
-                extra={
+                extra_context={
                     "money_flow_loader": lambda _symbol=symbol: (
                         self.provider.get_stock_money_flow(_symbol)
                     )
                 },
-            )
-
-            factor_cache = FactorCache()
-            hunt_results = []
-            avoid_results = []
-
-            for code, strategy_instance in strategies.items():
-                meta = self.registry.get_meta(code)
-                if meta is None:
-                    continue
-                effective_params = {
-                    **meta.default_params,
-                    **params_overrides.get(code, {}),
-                }
-                ctx = StrategyContext(
-                    factor_ctx=factor_ctx,
-                    factor_cache=factor_cache,
-                    params=effective_params,
-                )
-                try:
-                    result = strategy_instance.evaluate(ctx, symbol)
-                except Exception:
-                    continue
-
-                if meta.category == StrategyCategory.HUNT:
-                    hunt_results.append(result)
-                else:
-                    avoid_results.append(result)
-
-            aggregated = aggregate_signals(
-                symbol=symbol,
-                trade_date=trade_date,
-                hunt_results=hunt_results,
-                avoid_results=avoid_results,
-                weights={code: weights.get(code, 1.0) for code in weights},
-                threshold=group.signal_threshold,
+                strategies=strategies,
+                registry=self.registry,
+                params_overrides=params_overrides,
+                weights=weights,
+                signal_threshold=group.signal_threshold,
                 avoid_policy=group.avoid_policy,
                 weight_mode=group.weight_mode,
                 action_policy=group.action_policy or {},
                 has_position=(
                     symbol in local_positions and local_positions[symbol].quantity > 0
                 ),
+                logger=logger,
             )
+            factor_cache = evaluation.factor_cache
+            hunt_results = evaluation.hunt_results
+            aggregated = evaluation.aggregated
 
             # DecisionSnapshot
             decision_time = trade_datetime_cst(trade_date, 15, 0, 0)
@@ -1356,18 +1314,22 @@ class PaperTradingService:
                 if p.quantity > 0
             )
             max_invest = group.max_position_pct * portfolio_value
+            reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
             current_position_value = 0.0
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 current_position_value = local_positions[symbol].quantity * price
             remaining_invest = max(0.0, max_invest - current_position_value)
             max_by_pct = int(remaining_invest / price / _LOT_SIZE) * _LOT_SIZE
-            max_by_cash = int(available_cash / price / _LOT_SIZE) * _LOT_SIZE
+            spendable_cash = max(0.0, available_cash - reserved_cash)
+            max_by_cash = int(spendable_cash / price / _LOT_SIZE) * _LOT_SIZE
             return min(max_by_pct, max_by_cash)
 
         for symbol, _hunt_score, trigger_code in add_signals:
             if symbol not in local_positions or local_positions[symbol].quantity <= 0:
                 continue
             if open_buy_trade_map.get(symbol):
+                continue
+            if self._is_symbol_in_entry_cooldown(session.id, symbol, trade_date, group):
                 continue
             price = self._get_close_price(symbol, trade_date)
             if price is None or price <= 0:
@@ -1398,6 +1360,9 @@ class PaperTradingService:
                 continue
 
             if open_buy_trade_map.get(symbol):
+                continue
+
+            if self._is_symbol_in_entry_cooldown(session.id, symbol, trade_date, group):
                 continue
 
             if active_positions >= group.max_positions:
@@ -1880,7 +1845,9 @@ class PaperTradingService:
             "input_manifest": input_manifest,
         }
 
-    def _get_coarse_candidates(self) -> list[str]:
+    def _get_coarse_candidates(
+        self, selection_filters: dict[str, Any] | None = None
+    ) -> list[str]:
         """粗筛候选池（与 BacktestEngine 相同逻辑）。"""
         result = self.provider.get_stock_list()
         if not result.available or result.data is None:
@@ -1893,41 +1860,47 @@ class PaperTradingService:
                 f"模拟盘候选池加载失败 | provider_status={result.status.value} | detail={detail}"
             )
 
-        df = result.data
-        code_col = None
-        name_col = None
-        for col in df.columns:
-            col_lower = str(col).lower()
-            if col_lower in ("code", "股票代码", "代码"):
-                code_col = col
-            if col_lower in ("name", "股票名称", "名称"):
-                name_col = col
-        if code_col is None and len(df.columns) >= 1:
-            code_col = df.columns[0]
-        if name_col is None and len(df.columns) >= 2:
-            name_col = df.columns[1]
+        return filter_coarse_candidates(
+            result.data,
+            selection_filters=selection_filters,
+            default_limit=_DEFAULT_COARSE_CANDIDATE_LIMIT,
+        )
 
-        candidates: list[str] = []
-        for _, row in df.iterrows():
-            code = str(row[code_col]).strip().zfill(6) if code_col else ""
-            name = str(row[name_col]).strip() if name_col else ""
-            if not code or len(code) < 6:
-                continue
-            if (
-                code.startswith("3")
-                or code.startswith("688")
-                or code.startswith("8")
-                or code.startswith("4")
-                or code.startswith("92")
-            ):
-                continue
-            if "ST" in name.upper():
-                continue
-            candidates.append(code)
+    def _is_symbol_in_entry_cooldown(
+        self,
+        session_id: int,
+        symbol: str,
+        trade_date: str,
+        group: StrategyGroup,
+    ) -> bool:
+        cooldown_days = int(getattr(group, "cooldown_days", 0) or 0)
+        if cooldown_days <= 0:
+            return False
 
-        return sorted(set(candidates), key=_stable_candidate_order_key)[
-            :_DEFAULT_COARSE_CANDIDATE_LIMIT
-        ]
+        row = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.symbol == symbol,
+                PaperTrade.direction == "buy",
+                PaperTrade.order_status.in_(
+                    ["filled", "submitted", "partially_filled"]
+                ),
+            )
+            .order_by(PaperTrade.submitted_at.desc(), PaperTrade.created_at.desc())
+            .first()
+        )
+        if row is None:
+            return False
+
+        last_trade_dt = row.submitted_at or row.created_at
+        if last_trade_dt is None:
+            return False
+
+        last_trade_date = (
+            last_trade_dt.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        )
+        return is_symbol_in_cooldown(trade_date, last_trade_date, cooldown_days)
 
     def _compute_sector_stats_simple(
         self,

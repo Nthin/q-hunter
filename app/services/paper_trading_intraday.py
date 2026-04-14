@@ -13,14 +13,18 @@ import pandas as pd
 from app.core.config import settings
 from app.db.models import PaperTrade
 from app.db.models import DecisionSnapshot
-from app.domain.factors.base import FactorCache, FactorContext
-from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyStatus
-from app.domain.strategies.signal_aggregator import ActionVerdict, aggregate_signals
+from app.domain.strategies.base import StrategyStatus
+from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.data.provider_base import ProviderStatus
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
     estimate_sellable_quantity_from_trade_log,
     make_trade_idempotency_prefix,
+)
+from app.services.strategy_runtime import (
+    compute_reserved_cash,
+    evaluate_symbol_strategies,
+    resolve_strategy_data_requirements,
 )
 
 if TYPE_CHECKING:
@@ -128,6 +132,9 @@ def execute_intraday(
             "skipped": True,
             "reason": "当前策略组无可盘中执行策略",
         }
+    requirements = resolve_strategy_data_requirements(
+        service.registry, strategies.keys()
+    )
 
     entry_start, entry_end = _resolve_window(
         group.execution_constraints.get("entry_time_window")
@@ -151,14 +158,19 @@ def execute_intraday(
     gateway = service._get_realtime_market_provider()
     local_positions = service._load_local_positions(session_id)
     candidates = list(
-        dict.fromkeys([*local_positions.keys(), *service._get_coarse_candidates()])
+        dict.fromkeys(
+            [
+                *local_positions.keys(),
+                *service._get_coarse_candidates(group.selection_filters),
+            ]
+        )
     )
 
     gateway.prefetch_snapshots(candidates)
     td = now_cst.date()
     lookback_start = (td - timedelta(days=60)).isoformat()
     decision_time = now_cst.replace(second=0, microsecond=0)
-    need_minute = bool(set(strategies.keys()) & service._intraday_minute_strategies())
+    need_minute = requirements.need_minute_bars
 
     # ------------------------------------------------------------------
     # 加载当日事件数据（按 trade_date 缓存，盘中首次 tick 拉取，后续复用）
@@ -281,7 +293,7 @@ def execute_intraday(
     # ------------------------------------------------------------------
     industry_map: dict[str, Any] | None = None
     day_sector_stats: dict[str, dict[str, Any]] | None = None
-    need_sector = bool(set(strategies.keys()) & _SECTOR_INTRADAY_STRATEGIES)
+    need_sector = requirements.need_sector_data
     if need_sector:
         sc_cached = _sector_cache.get(trade_date)
         if sc_cached is not None:
@@ -373,7 +385,7 @@ def execute_intraday(
                     "sector_size": stats.get("size", 0),
                 }
 
-        factor_ctx = FactorContext(
+        evaluation = evaluate_symbol_strategies(
             symbol=symbol,
             trade_date=trade_date,
             daily_bars=daily_bars,
@@ -383,7 +395,7 @@ def execute_intraday(
             events=events_by_symbol.get(symbol, []),
             event_scores=scores_by_symbol.get(symbol, {}),
             sector_data=sector_data,
-            extra={
+            extra_context={
                 "quote_snapshot": {
                     "last_price": snapshot.last_price,
                     "open_price": snapshot.open_price,
@@ -396,46 +408,22 @@ def execute_intraday(
                     service.provider.get_stock_money_flow(_symbol)
                 ),
             },
-        )
-        factor_cache = FactorCache()
-        hunt_results = []
-        avoid_results = []
-        for code, strategy_instance in strategies.items():
-            meta = service.registry.get_meta(code)
-            if meta is None:
-                continue
-            effective_params = {
-                **meta.default_params,
-                **params_overrides.get(code, {}),
-            }
-            ctx = StrategyContext(
-                factor_ctx=factor_ctx,
-                factor_cache=factor_cache,
-                params=effective_params,
-            )
-            try:
-                result = strategy_instance.evaluate(ctx, symbol)
-            except Exception:
-                continue
-            if meta.category == StrategyCategory.HUNT:
-                hunt_results.append(result)
-            else:
-                avoid_results.append(result)
-
-        aggregated = aggregate_signals(
-            symbol=symbol,
-            trade_date=trade_date,
-            hunt_results=hunt_results,
-            avoid_results=avoid_results,
-            weights={code: weights.get(code, 1.0) for code in weights},
-            threshold=group.signal_threshold,
+            strategies=strategies,
+            registry=service.registry,
+            params_overrides=params_overrides,
+            weights=weights,
+            signal_threshold=group.signal_threshold,
             avoid_policy=group.avoid_policy,
             weight_mode=group.weight_mode,
             action_policy=group.action_policy or {},
             has_position=(
                 symbol in local_positions and local_positions[symbol].quantity > 0
             ),
+            logger=logger,
         )
+        factor_cache = evaluation.factor_cache
+        hunt_results = evaluation.hunt_results
+        aggregated = evaluation.aggregated
         _upsert_intraday_decision_snapshot(
             service=service,
             session_id=session.id,
@@ -655,6 +643,10 @@ def execute_intraday(
         for symbol, _score, trigger_code, snapshot in add_signals:
             if symbol not in local_positions or local_positions[symbol].quantity <= 0:
                 continue
+            if service._is_symbol_in_entry_cooldown(
+                session.id, symbol, trade_date, group
+            ):
+                continue
             existing_open_buys = open_buy_trade_map.get(symbol, [])
             if existing_open_buys:
                 logger.info(
@@ -682,6 +674,15 @@ def execute_intraday(
                     if p.quantity > 0
                 )
             )
+            reserved_cash = compute_reserved_cash(
+                group.risk_budget,
+                available_cash
+                + sum(
+                    (p.market_value or p.quantity * (p.avg_cost or 0))
+                    for p in local_positions.values()
+                    if p.quantity > 0
+                ),
+            )
             current_position_value = local_positions[symbol].quantity * price
             remaining_invest = max(0.0, max_invest - current_position_value)
             max_by_pct = (
@@ -689,7 +690,12 @@ def execute_intraday(
                 * service._lot_size()
             )
             max_by_cash = (
-                int(available_cash / price / service._lot_size()) * service._lot_size()
+                int(
+                    max(0.0, available_cash - reserved_cash)
+                    / price
+                    / service._lot_size()
+                )
+                * service._lot_size()
             )
             qty = min(max_by_pct, max_by_cash)
             if qty <= 0:
@@ -725,6 +731,10 @@ def execute_intraday(
         for symbol, _score, trigger_code, snapshot in open_signals:
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 continue
+            if service._is_symbol_in_entry_cooldown(
+                session.id, symbol, trade_date, group
+            ):
+                continue
             if active_positions >= group.max_positions:
                 break
             existing_open_buys = open_buy_trade_map.get(symbol, [])
@@ -754,11 +764,25 @@ def execute_intraday(
                     if p.quantity > 0
                 )
             )
+            reserved_cash = compute_reserved_cash(
+                group.risk_budget,
+                available_cash
+                + sum(
+                    (p.market_value or p.quantity * (p.avg_cost or 0))
+                    for p in local_positions.values()
+                    if p.quantity > 0
+                ),
+            )
             max_by_pct = (
                 int(max_invest / price / service._lot_size()) * service._lot_size()
             )
             max_by_cash = (
-                int(available_cash / price / service._lot_size()) * service._lot_size()
+                int(
+                    max(0.0, available_cash - reserved_cash)
+                    / price
+                    / service._lot_size()
+                )
+                * service._lot_size()
             )
             qty = min(max_by_pct, max_by_cash)
             if qty <= 0:
