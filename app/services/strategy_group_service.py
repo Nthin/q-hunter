@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from typing import Any
 
 from pydantic import BaseModel
@@ -36,9 +37,97 @@ from app.schemas.strategy import (
     MemberAddPayload,
     MemberUpdatePayload,
 )
+from app.services.data.akshare_provider import AkshareProvider
+from app.services.strategy_runtime import (
+    MAIN_BOARD_ALLOWLIST,
+    classify_board,
+    extract_stock_entries,
+    filter_coarse_candidates,
+)
 
 
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
+_PHASE_A_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
+_PHASE_A_CACHE_TTL_SECONDS = 300
+_PHASE_A_EXECUTION_NOTES = [
+    "Phase A 当前仅基于沪深主板、ST 过滤与 candidate_limit 生成候选池。",
+    "selection_filters 中 min_market_cap / min_turnover_rate / exclude_new_listing_days_lt 仍未进入稳定硬过滤。",
+]
+_PHASE_A_RUNTIME_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _get_phase_a_cache(key: str) -> Any | None:
+    entry = _PHASE_A_RUNTIME_CACHE.get(key)
+    if not entry:
+        return None
+    if float(entry.get("expires_at", 0)) <= time.time():
+        _PHASE_A_RUNTIME_CACHE.pop(key, None)
+        return None
+    return entry.get("value")
+
+
+def _set_phase_a_cache(
+    key: str, value: Any, ttl_seconds: int = _PHASE_A_CACHE_TTL_SECONDS
+) -> Any:
+    _PHASE_A_RUNTIME_CACHE[key] = {
+        "value": value,
+        "expires_at": time.time() + ttl_seconds,
+    }
+    return value
+
+
+def _build_market_universe_base_snapshot(
+    stock_df: Any, trade_date: str | None = None
+) -> dict[str, Any]:
+    entries = extract_stock_entries(stock_df)
+    main_board = [
+        (code, name)
+        for code, name in entries
+        if classify_board(code) in MAIN_BOARD_ALLOWLIST
+    ]
+    non_st = [code for code, name in main_board if "ST" not in str(name or "").upper()]
+    return {
+        "trade_date": trade_date,
+        "main_board_total": len({code for code, _ in main_board}),
+        "non_st_total": len(set(non_st)),
+        "allowed_boards": sorted(MAIN_BOARD_ALLOWLIST),
+        "execution_prefilter_status": _PHASE_A_EXECUTION_PREFILTER_STATUS,
+        "notes": list(_PHASE_A_EXECUTION_NOTES),
+    }
+
+
+def _build_group_candidate_snapshot(
+    stock_df: Any,
+    selection_filters: dict[str, Any] | None,
+    *,
+    held_symbols: list[str] | None = None,
+    group_id: int,
+    group_name: str,
+    trade_date: str | None = None,
+    active_session_id: int | None = None,
+) -> dict[str, Any]:
+    candidate_symbols = filter_coarse_candidates(
+        stock_df, selection_filters=selection_filters
+    )
+    held = sorted(
+        {str(symbol).strip() for symbol in (held_symbols or []) if str(symbol).strip()}
+    )
+    runtime_symbols = list(dict.fromkeys([*held, *candidate_symbols]))
+    return {
+        "group_id": group_id,
+        "group_name": group_name,
+        "trade_date": trade_date,
+        "base_coarse_count": len(candidate_symbols),
+        # Phase A: execution_prefilter 尚未落地，先与 base_coarse_count 保持一致。
+        "execution_candidate_count": len(candidate_symbols),
+        "runtime_candidate_count": len(runtime_symbols),
+        "active_session_id": active_session_id,
+        "held_symbol_count": len(held),
+        "execution_prefilter_status": _PHASE_A_EXECUTION_PREFILTER_STATUS,
+        "notes": list(_PHASE_A_EXECUTION_NOTES),
+        "candidate_symbols": candidate_symbols,
+        "held_symbols": held,
+    }
 
 
 def _build_member_signature_from_inputs(members: list[Any]) -> str:
@@ -225,6 +314,7 @@ class StrategyGroupService:
 
     def __init__(self, db: Session) -> None:
         self.db = db
+        self.provider = AkshareProvider()
 
     # ------------------------------------------------------------------
     # 查询
@@ -240,6 +330,106 @@ class StrategyGroupService:
     def get_group(self, group_id: int) -> StrategyGroup | None:
         """按 ID 获取策略组，不存在返回 None。"""
         return self.db.get(StrategyGroup, group_id)
+
+    def _load_stock_df(self) -> Any:
+        cached = _get_phase_a_cache("phase_a_stock_list")
+        if cached is not None:
+            return cached
+        result = self.provider.get_stock_list()
+        if not result.available or result.data is None:
+            detail = (
+                result.error_message
+                or result.degrade_reason
+                or "股票列表 provider 不可用"
+            )
+            raise ValueError(f"股票池统计加载失败：{detail}")
+        return _set_phase_a_cache("phase_a_stock_list", result.data)
+
+    def _get_active_group_position_symbols(
+        self, group_id: int
+    ) -> tuple[int | None, list[str]]:
+        session = (
+            self.db.query(PaperTradingSession)
+            .filter(
+                PaperTradingSession.group_id == group_id,
+                PaperTradingSession.status == "active",
+            )
+            .order_by(PaperTradingSession.created_at.desc())
+            .first()
+        )
+        if session is None:
+            return None, []
+        rows = (
+            self.db.query(PaperPosition.symbol)
+            .filter(
+                PaperPosition.session_id == session.id,
+                PaperPosition.quantity > 0,
+            )
+            .all()
+        )
+        return session.id, [row[0] for row in rows if row and row[0]]
+
+    def get_market_universe_base_snapshot(
+        self, trade_date: str | None = None
+    ) -> dict[str, Any]:
+        stock_df = self._load_stock_df()
+        return _build_market_universe_base_snapshot(stock_df, trade_date=trade_date)
+
+    def list_group_candidate_summaries(
+        self,
+        *,
+        group_ids: list[int] | None = None,
+        trade_date: str | None = None,
+    ) -> list[dict[str, Any]]:
+        stock_df = self._load_stock_df()
+        query = self.db.query(StrategyGroup).order_by(StrategyGroup.id.asc())
+        if group_ids:
+            query = query.filter(StrategyGroup.id.in_(group_ids))
+        groups = query.all()
+        items: list[dict[str, Any]] = []
+        for group in groups:
+            active_session_id, held_symbols = self._get_active_group_position_symbols(
+                group.id
+            )
+            items.append(
+                _build_group_candidate_snapshot(
+                    stock_df,
+                    group.selection_filters,
+                    held_symbols=held_symbols,
+                    group_id=group.id,
+                    group_name=group.name,
+                    trade_date=trade_date,
+                    active_session_id=active_session_id,
+                )
+            )
+        return items
+
+    def get_group_candidate_preview(
+        self,
+        group_id: int,
+        *,
+        trade_date: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+        stock_df = self._load_stock_df()
+        active_session_id, held_symbols = self._get_active_group_position_symbols(
+            group_id
+        )
+        snapshot = _build_group_candidate_snapshot(
+            stock_df,
+            group.selection_filters,
+            held_symbols=held_symbols,
+            group_id=group.id,
+            group_name=group.name,
+            trade_date=trade_date,
+            active_session_id=active_session_id,
+        )
+        preview_limit = max(1, min(int(limit), 200))
+        snapshot["candidate_symbols"] = snapshot["candidate_symbols"][:preview_limit]
+        return snapshot
 
     def _refresh_member_signature(self, group_id: int) -> str:
         members = (

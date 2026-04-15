@@ -223,6 +223,101 @@ body {
 .status-dot.error {
 	background: var(--error);
 }
+.candidate-summary-head {
+	display: flex;
+	justify-content: space-between;
+	gap: var(--space-lg);
+	align-items: flex-start;
+	margin-bottom: var(--space-lg);
+	flex-wrap: wrap;
+}
+.candidate-summary-stats {
+	display: flex;
+	gap: var(--space-sm);
+	flex-wrap: wrap;
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+.candidate-summary-stats span,
+.group-candidate-meta span {
+	padding: 4px 10px;
+	border-radius: var(--radius-full);
+	background: var(--bg-surface-low);
+	border: 1px solid var(--border-default);
+}
+.candidate-summary-notes {
+	margin-top: var(--space-md);
+	padding-left: 18px;
+	color: var(--text-secondary);
+	font-size: 12px;
+	list-style: disc;
+}
+.candidate-preview-block {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--space-md);
+	margin-top: var(--space-md);
+}
+.candidate-preview-title {
+	font-size: 12px;
+	color: var(--text-secondary);
+	margin-bottom: 8px;
+}
+.symbol-chip-list {
+	display: flex;
+	gap: 8px;
+	flex-wrap: wrap;
+	min-height: 36px;
+}
+.symbol-chip {
+	padding: 6px 10px;
+	border-radius: var(--radius-full);
+	background: var(--bg-surface-low);
+	border: 1px solid var(--border-default);
+	font-family: var(--font-mono);
+	font-size: 12px;
+	color: var(--text-primary);
+}
+.group-candidate-meta {
+	display: flex;
+	gap: var(--space-xs);
+	flex-wrap: wrap;
+	margin: 10px 0;
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+.runtime-summary-grid {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: var(--space-md);
+	margin-bottom: var(--space-lg);
+}
+.runtime-summary-card {
+	padding: var(--space-md);
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-md);
+	background: var(--bg-surface-low);
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.runtime-summary-card span {
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+.runtime-summary-card strong {
+	font-size: 14px;
+	color: var(--text-primary);
+	word-break: break-word;
+}
+.bt-universe-note {
+	padding: 10px 12px;
+	border-radius: var(--radius-md);
+	background: var(--info-bg);
+	color: var(--text-secondary);
+	font-size: 12px;
+	margin-bottom: var(--space-md);
+}
 .settings-action-row {
 	display: flex;
 	gap: var(--space-sm);
@@ -1976,6 +2071,9 @@ textarea {
 	.metric-grid--four,
 	.metric-grid--three,
 	.metric-grid--two {
+		grid-template-columns: 1fr;
+	}
+	.candidate-preview-block {
 		grid-template-columns: 1fr;
 	}
 	.strategy-cards-grid {

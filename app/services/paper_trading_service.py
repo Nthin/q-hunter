@@ -1110,6 +1110,11 @@ class PaperTradingService:
 
         # 2. 加载已同步的本地持仓投影
         local_positions = self._load_local_positions(session_id)
+        self._update_runtime_candidate_manifest(
+            session,
+            candidate_symbols=candidates,
+            position_symbols=list(local_positions.keys()),
+        )
 
         # 准备数据
         from datetime import date as date_type
@@ -1999,6 +2004,30 @@ class PaperTradingService:
             selection_filters=selection_filters,
             default_limit=_DEFAULT_COARSE_CANDIDATE_LIMIT,
         )
+
+    def _update_runtime_candidate_manifest(
+        self,
+        session: PaperTradingSession,
+        *,
+        candidate_symbols: list[str],
+        position_symbols: list[str],
+    ) -> None:
+        manifest = dict(session.input_manifest or {})
+        runtime_symbols = list(dict.fromkeys([*position_symbols, *candidate_symbols]))
+        manifest.update(
+            {
+                "base_coarse_count": len(candidate_symbols),
+                # Phase A: execution_prefilter 尚未落地，先与 base_coarse_count 保持一致。
+                "execution_candidate_count": len(candidate_symbols),
+                "runtime_candidate_count": len(runtime_symbols),
+                "runtime_position_count": len(
+                    {symbol for symbol in position_symbols if symbol}
+                ),
+                "candidate_runtime_mode": "positions_plus_selection_filters",
+                "execution_prefilter_status": "selection_filters_only",
+            }
+        )
+        session.input_manifest = manifest
 
     def _is_symbol_in_entry_cooldown(
         self,

@@ -2,7 +2,7 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-04-10
+> 最后更新：2026-04-16
 
 ## 1. 系统定位
 
@@ -92,6 +92,19 @@
                     │ gmtrade_bridge │  (模拟交易执行，保留现有实现)
                     └───────────────┘
 ```
+
+---
+
+### 3.1 2026-04 Phase A：Universe 与候选池执行架构
+
+- **回测入口已收紧**：`app/schemas/backtest.py` 与 `app/services/backtest_service.py` 双层校验，`universe` 必填且仅接受 `scope="custom" + stocks`；单次回测最多 5 只股票，且必须全部属于沪深主板；时间区间必须完整落在最近 3 个月内，实际交易日最多 15 天；不再允许 `scope=all` / `boards` 扩大回测范围。
+- **模拟盘采用两层候选池**：业务 universe 为沪深主板全量；盘中执行只消费 `execution candidates ∪ 当前持仓`。Phase A 下 `execution_prefilter` 尚未真正落地，`execution_candidate_count` 暂与 `base_coarse_count` 保持一致，并通过 `selection_filters_only` 明示当前口径。
+- **候选池统计接口已上线**：
+  - `GET /market-universe/base-snapshot`
+  - `GET /strategy-groups/candidate-summary`
+  - `GET /strategy-groups/{group_id}/execution-candidates/preview`
+- **前端已同步接线**：回测弹窗增加前端预校验（1~5 只、最近 3 个月、最多 15 个交易日）；策略组页展示 `base_coarse_count / execution_candidate_count / runtime_candidate_count`；策略组详情抽屉展示执行候选与持仓补入明细；模拟盘详情展示 runtime candidate 摘要。
+- **Phase A 性能保护**：`StrategyGroupService` 对股票列表 provider 结果增加 300 秒进程内缓存，减少候选统计与前端重复查询时的外部源压力；持仓相关 `runtime_candidate_count` 仍按请求实时合成，避免缓存造成盘中持仓口径滞后。
 
 ---
 
@@ -255,9 +268,10 @@ class StrategyMeta:
 │ initial_cash        │   │ stock_code        │
 │ current_cash        │   │ quantity          │
 │ status              │   │ avg_cost          │
-│ last_executed_at    │   │ current_price     │
-│ created_at          │   │ unrealized_pnl    │
-│ updated_at          │   └───────────────────┘
+│ last_daily_executed_at │ │ current_price     │
+│ last_intraday_tick_at  │ │ unrealized_pnl    │
+│ created_at             │ │                   │
+│ updated_at             │ └───────────────────┘
 └──────┬──────────────┘
        │
        ├──1:N──┐

@@ -319,6 +319,10 @@
                 </div>
             </div>
 
+            <section class="panel" id="group-candidate-summary-panel">
+                <div class="empty-state">正在加载候选池摘要…</div>
+            </section>
+
             <div class="strategy-cards-grid" id="group-cards-grid">
                 <div class="empty-state">正在加载策略组列表…</div>
             </div>
@@ -584,6 +588,30 @@
         </div>
         <div class="metric-grid metric-grid--three" id="group-detail-params"></div>
         <div class="detail-section-header">
+            <div><p class="section-kicker">候选池预览</p><h4>当前执行口径</h4></div>
+        </div>
+        <div class="metric-grid metric-grid--four" id="group-detail-candidate-kpis">
+            <div class="metric-box"><span>base_coarse_count</span><strong>-</strong></div>
+            <div class="metric-box"><span>execution_candidate_count</span><strong>-</strong></div>
+            <div class="metric-box"><span>runtime_candidate_count</span><strong>-</strong></div>
+            <div class="metric-box"><span>持仓补入</span><strong>-</strong></div>
+        </div>
+        <div class="candidate-preview-block">
+            <div>
+                <div class="candidate-preview-title">执行候选</div>
+                <div class="symbol-chip-list" id="group-detail-candidate-symbols">
+                    <span class="empty-row">加载中…</span>
+                </div>
+            </div>
+            <div>
+                <div class="candidate-preview-title">当前持仓补入</div>
+                <div class="symbol-chip-list" id="group-detail-held-symbols">
+                    <span class="empty-row">加载中…</span>
+                </div>
+            </div>
+        </div>
+        <ul class="candidate-summary-notes" id="group-detail-candidate-notes"></ul>
+        <div class="detail-section-header">
             <div><p class="section-kicker">策略成员</p><h4>已选策略列表</h4></div>
         </div>
         <div class="table-wrap">
@@ -701,6 +729,7 @@
             <div class="metric-box"><span>累计收益</span><strong id="pt-kpi-total-return">-</strong><small>-</small>
             </div>
         </div>
+        <div class="runtime-summary-grid" id="pt-runtime-summary"></div>
         <div id="pt-equity-chart" class="session-equity-chart"></div>
         <div class="detail-section-header">
             <div><p class="section-kicker">持仓</p><h4>当前持仓明细</h4></div>
@@ -868,12 +897,9 @@
             <section class="bt-universe-section">
                 <div class="bt-universe-header">
                     <h4>标的范围</h4>
-                    <small>选择市场板块，可额外添加个股</small>
+                    <small>仅支持 1~5 只沪深主板自选股；回测区间需落在最近 3 个月内且最多 15 个交易日</small>
                 </div>
-                <div class="bt-board-grid">
-                    <label><input checked data-bt-board type="checkbox" value="sh_main"> 沪主板</label>
-                    <label><input checked data-bt-board type="checkbox" value="sz_main"> 深主板</label>
-                </div>
+                <div class="bt-universe-note">市场范围已固定为沪主板 + 深主板，后端将拒绝 boards / scope 扩大范围。</div>
                 <div class="bt-stock-search">
                     <input id="bt-stock-search" placeholder="搜索个股代码/名称，如 600519 或 贵州茅台" type="text">
                     <div class="bt-stock-search-results" id="bt-stock-search-results"></div>

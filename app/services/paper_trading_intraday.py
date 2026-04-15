@@ -158,13 +158,19 @@ def execute_intraday(
 
     gateway = service._get_realtime_market_provider()
     local_positions = service._load_local_positions(session_id)
+    coarse_candidates = service._get_coarse_candidates(group.selection_filters)
     candidates = list(
         dict.fromkeys(
             [
                 *local_positions.keys(),
-                *service._get_coarse_candidates(group.selection_filters),
+                *coarse_candidates,
             ]
         )
+    )
+    service._update_runtime_candidate_manifest(
+        session,
+        candidate_symbols=coarse_candidates,
+        position_symbols=list(local_positions.keys()),
     )
 
     gateway.prefetch_snapshots(candidates)

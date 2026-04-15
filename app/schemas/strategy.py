@@ -1,4 +1,5 @@
 """策略与策略组相关 DTO（新系统）。"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -70,7 +71,9 @@ class StrategyGroupDTO(BaseModel):
     max_position_pct: float
     cooldown_days: int
     avoid_policy: str
-    execution_constraints: ExecutionConstraints = Field(default_factory=ExecutionConstraints)
+    execution_constraints: ExecutionConstraints = Field(
+        default_factory=ExecutionConstraints
+    )
     action_policy: dict = Field(default_factory=dict)
     member_codes: list[str] = Field(default_factory=list)
     created_at: datetime
@@ -82,6 +85,38 @@ class StrategyGroupDTO(BaseModel):
 class StrategyGroupListResponse(BaseModel):
     items: list[StrategyGroupDTO]
     total: int
+
+
+class MarketUniverseBaseSnapshotDTO(BaseModel):
+    trade_date: str | None = None
+    main_board_total: int
+    non_st_total: int
+    allowed_boards: list[str] = Field(default_factory=list)
+    execution_prefilter_status: str
+    notes: list[str] = Field(default_factory=list)
+
+
+class StrategyGroupCandidateSummaryDTO(BaseModel):
+    group_id: int
+    group_name: str
+    trade_date: str | None = None
+    base_coarse_count: int
+    execution_candidate_count: int
+    runtime_candidate_count: int
+    active_session_id: int | None = None
+    held_symbol_count: int = 0
+    execution_prefilter_status: str
+    notes: list[str] = Field(default_factory=list)
+
+
+class StrategyGroupCandidateSummaryResponse(BaseModel):
+    items: list[StrategyGroupCandidateSummaryDTO]
+    total: int
+
+
+class StrategyGroupCandidatePreviewDTO(StrategyGroupCandidateSummaryDTO):
+    candidate_symbols: list[str] = Field(default_factory=list)
+    held_symbols: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +148,7 @@ class BuiltinStrategyListResponse(BaseModel):
 
 class MemberInput(BaseModel):
     """创建策略组时的初始成员输入。"""
+
     strategy_code: str
     weight: float = 1.0
     params_override: dict = Field(default_factory=dict)
@@ -124,6 +160,7 @@ class MemberInput(BaseModel):
 
 class StrategyGroupCreatePayload(BaseModel):
     """创建策略组的请求体（含初始成员列表）。"""
+
     name: str
     description: str | None = None
     enabled: bool = True
@@ -137,13 +174,16 @@ class StrategyGroupCreatePayload(BaseModel):
     max_position_pct: float = 0.2
     cooldown_days: int = 0
     avoid_policy: str = "block_only"
-    execution_constraints: ExecutionConstraints = Field(default_factory=ExecutionConstraints)
+    execution_constraints: ExecutionConstraints = Field(
+        default_factory=ExecutionConstraints
+    )
     action_policy: dict = Field(default_factory=dict)
     members: list[MemberInput] = Field(default_factory=list)
 
 
 class StrategyGroupUpdatePayload(BaseModel):
     """更新策略组组级参数的请求体（所有字段可选）。不包含 members。"""
+
     name: str | None = None
     description: str | None = None
     enabled: bool | None = None
@@ -163,6 +203,7 @@ class StrategyGroupUpdatePayload(BaseModel):
 
 class MemberAddPayload(BaseModel):
     """添加策略组成员的请求体。"""
+
     strategy_code: str
     weight: float = 1.0
     params_override: dict = Field(default_factory=dict)
@@ -174,6 +215,7 @@ class MemberAddPayload(BaseModel):
 
 class MemberUpdatePayload(BaseModel):
     """更新策略组成员属性的请求体（仅允许更新以下字段）。"""
+
     weight: float | None = None
     params_override: dict | None = None
     enabled: bool | None = None
@@ -184,4 +226,5 @@ class MemberUpdatePayload(BaseModel):
 
 class StrategyGroupDetailDTO(StrategyGroupDTO):
     """策略组详情（含成员列表）。"""
+
     members: list[StrategyGroupMemberDTO] = Field(default_factory=list)

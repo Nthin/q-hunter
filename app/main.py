@@ -3,14 +3,22 @@ import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.backtest import format_backtest_validation_error
 from app.api.router import api_router
 from app.db.engine import init_db
-from app.services.backtest_runtime import shutdown_backtest_runtime, start_backtest_runtime
-from app.services.cache_warmup_service import shutdown_cache_scheduler, start_cache_scheduler
+from app.services.backtest_runtime import (
+    shutdown_backtest_runtime,
+    start_backtest_runtime,
+)
+from app.services.cache_warmup_service import (
+    shutdown_cache_scheduler,
+    start_cache_scheduler,
+)
 from app.services.paper_trading_scheduler import (
     shutdown_paper_trading_scheduler,
     start_paper_trading_scheduler,
@@ -55,6 +63,21 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Q Hunter", lifespan=lifespan)
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    request: Request,
+    exc: RequestValidationError,
+) -> JSONResponse:
+    if request.method == "POST" and request.url.path == "/backtests":
+        return JSONResponse(
+            status_code=400,
+            content={"detail": format_backtest_validation_error(exc.errors())},
+        )
+    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+
+
 app.include_router(api_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from calendar import monthrange
 from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -60,10 +61,25 @@ _PROGRESS_MIN_INTERVAL_SECONDS = 1.0
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 
 logger = logging.getLogger("backtest.service")
+_CST = timezone(timedelta(hours=8))
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _cst_today() -> date_type:
+    return datetime.now(_CST).date()
+
+
+def _three_month_floor(value: date_type) -> date_type:
+    month = value.month - 3
+    year = value.year
+    while month <= 0:
+        year -= 1
+        month += 12
+    day = min(value.day, monthrange(year, month)[1])
+    return date_type(year, month, day)
 
 
 class _RunProgressReporter:
@@ -328,6 +344,16 @@ class BacktestEngine:
         ]
         if not executable_members:
             raise ValueError(f"策略组 {group_id} 当前没有可执行的正式回测策略")
+
+        stock_list_result = self.provider.get_stock_list()
+        if not stock_list_result.available or stock_list_result.data is None:
+            raise ValueError("股票目录加载失败，无法校验回测标的范围")
+        self._validate_backtest_request_constraints(
+            start_date=start_date,
+            end_date=end_date,
+            universe=universe,
+            stock_df=stock_list_result.data,
+        )
 
         snapshots = self._build_run_snapshots(
             group,
@@ -1057,6 +1083,63 @@ class BacktestEngine:
 
         catalog.sort(key=lambda item: item["code"])
         return catalog
+
+    def _validate_backtest_request_constraints(
+        self,
+        *,
+        start_date: str,
+        end_date: str,
+        universe: dict[str, Any] | None,
+        stock_df: Any,
+    ) -> None:
+        if not universe:
+            raise ValueError("回测仅支持自选股票列表")
+
+        scope = str(universe.get("scope") or "").strip().lower()
+        if scope != "custom":
+            raise ValueError("回测仅支持自选股票列表")
+        if universe.get("boards"):
+            raise ValueError("回测不支持按板块选择标的")
+
+        stocks: list[str] = []
+        seen: set[str] = set()
+        for raw in universe.get("stocks") or []:
+            code = str(raw or "").strip()
+            if not code:
+                continue
+            if len(code) != 6 or not code.isdigit():
+                raise ValueError("回测股票代码必须是 6 位数字")
+            if code not in seen:
+                seen.add(code)
+                stocks.append(code)
+
+        if not stocks:
+            raise ValueError("回测至少选择 1 只股票")
+        if len(stocks) > 5:
+            raise ValueError("回测最多只能选择 5 只股票")
+
+        catalog = {
+            code
+            for code, _ in extract_stock_entries(stock_df)
+            if classify_board(code) in MAIN_BOARD_ALLOWLIST
+        }
+        invalid = [code for code in stocks if code not in catalog]
+        if invalid:
+            raise ValueError(f"回测仅支持沪深主板股票，非法代码: {', '.join(invalid)}")
+
+        start = date_type.fromisoformat(start_date)
+        end = date_type.fromisoformat(end_date)
+        floor = _three_month_floor(_cst_today())
+        if start < floor or end < floor:
+            raise ValueError("回测时间必须限制在最近 3 个月内")
+
+        cal_result = self.provider.get_trade_calendar(start_date, end_date)
+        if not cal_result.available:
+            raise ValueError("交易日历加载失败，无法校验回测区间")
+
+        trade_days = list(cal_result.data or [])
+        if len(trade_days) > 15:
+            raise ValueError("回测区间最多允许 15 个交易日")
 
     def _resolve_universe_symbols(
         self, universe: dict[str, Any], stock_df: Any

@@ -1,4 +1,5 @@
 """新系统 API 路由聚合（T2 阶段）。"""
+
 import logging
 import time
 
@@ -8,7 +9,10 @@ from app.api.backtest import router as backtest_router
 from app.api.cache_warmup import router as cache_warmup_router
 from app.api.paper_trading import router as paper_trading_router
 from app.api.strategies import router as strategies_router
-from app.api.strategy_groups import router as strategy_groups_router
+from app.api.strategy_groups import (
+    market_universe_router,
+    router as strategy_groups_router,
+)
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.paper_trading_scheduler import get_paper_trading_scheduler
@@ -19,6 +23,7 @@ api_router = APIRouter(prefix="/api")
 
 api_router.include_router(strategies_router)
 api_router.include_router(strategy_groups_router)
+api_router.include_router(market_universe_router)
 api_router.include_router(backtest_router)
 api_router.include_router(paper_trading_router)
 api_router.include_router(cache_warmup_router)
@@ -47,7 +52,9 @@ def get_system_config() -> dict:
         "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} GMT+8",
         "paper_trading_intraday_enabled": settings.paper_trading_intraday_enabled,
         "paper_trading_intraday_runtime_enabled": (
-            scheduler.intraday_enabled if scheduler else settings.paper_trading_intraday_enabled
+            scheduler.intraday_enabled
+            if scheduler
+            else settings.paper_trading_intraday_enabled
         ),
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
@@ -92,9 +99,11 @@ def bridge_health_proxy() -> dict:
                     "available_cash": snapshot.get("available_cash"),
                     "market_value": snapshot.get("market_value"),
                     "frozen_cash": (
-                            (snapshot.get("cash") or 0)
-                            - (snapshot.get("available_cash") or 0)
-                    ) if snapshot.get("cash") is not None else None,
+                        (snapshot.get("cash") or 0)
+                        - (snapshot.get("available_cash") or 0)
+                    )
+                    if snapshot.get("cash") is not None
+                    else None,
                     "position_count": snapshot.get("position_count"),
                 }
         except Exception as acct_exc:

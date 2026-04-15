@@ -10,6 +10,8 @@ const state = {
 	currentPage: "overview",
 	strategies: [],
 	strategyGroups: [],
+	strategyGroupCandidateSummary: [],
+	marketUniverseBaseSnapshot: null,
 	backtests: [],
 	sessions: [],
 	systemConfig: null,
@@ -119,6 +121,180 @@ function getLocalDateInputValue(value = new Date()) {
 function fmtNumber(value, digits = 2) {
 	if (value == null) return "-";
 	return Number(value).toFixed(digits);
+}
+
+function countWeekdaysInclusive(startDate, endDate) {
+	const start = new Date(`${startDate}T00:00:00`);
+	const end = new Date(`${endDate}T00:00:00`);
+	if (
+		Number.isNaN(start.getTime()) ||
+		Number.isNaN(end.getTime()) ||
+		start > end
+	) {
+		return 0;
+	}
+	let count = 0;
+	const cursor = new Date(start);
+	while (cursor <= end) {
+		const day = cursor.getDay();
+		if (day !== 0 && day !== 6) count += 1;
+		cursor.setDate(cursor.getDate() + 1);
+	}
+	return count;
+}
+
+function getBacktestWindowStart(endDate) {
+	const end = new Date(`${endDate}T00:00:00`);
+	if (Number.isNaN(end.getTime())) return null;
+	const year = end.getFullYear();
+	const month = end.getMonth();
+	const day = end.getDate();
+	const targetMonthIndex = month - 3;
+	const targetMonthStart = new Date(year, targetMonthIndex, 1);
+	const targetYear = targetMonthStart.getFullYear();
+	const normalizedMonth = targetMonthStart.getMonth();
+	const lastDayOfTargetMonth = new Date(
+		targetYear,
+		normalizedMonth + 1,
+		0,
+	).getDate();
+	return new Date(
+		targetYear,
+		normalizedMonth,
+		Math.min(day, lastDayOfTargetMonth),
+	);
+}
+
+function getGroupCandidateSummary(groupId) {
+	return (
+		state.strategyGroupCandidateSummary.find(
+			(item) => item.group_id === groupId,
+		) || null
+	);
+}
+
+function renderGroupCandidateSummaryPanel() {
+	const panel = document.getElementById("group-candidate-summary-panel");
+	if (!panel) return;
+	const base = state.marketUniverseBaseSnapshot;
+	const items = state.strategyGroupCandidateSummary || [];
+	if (!base && !items.length) {
+		panel.innerHTML = '<div class="empty-state">候选池摘要加载失败</div>';
+		return;
+	}
+	const summaryRows = items.length
+		? `
+			<div class="table-wrap">
+				<table class="events-table">
+					<thead>
+						<tr>
+							<th>策略组</th>
+							<th>base_coarse_count</th>
+							<th>execution_candidate_count</th>
+							<th>runtime_candidate_count</th>
+							<th>持仓补入</th>
+						</tr>
+					</thead>
+					<tbody>
+						${items
+							.map(
+								(item) => `
+								<tr>
+									<td>${fmt(item.group_name)}</td>
+									<td>${fmt(item.base_coarse_count)}</td>
+									<td>${fmt(item.execution_candidate_count)}</td>
+									<td>${fmt(item.runtime_candidate_count)}</td>
+									<td>${fmt(item.held_symbol_count)}</td>
+								</tr>`,
+							)
+							.join("")}
+					</tbody>
+				</table>
+			</div>`
+		: '<div class="empty-state">暂无策略组候选摘要</div>';
+	const noteHtml = (base?.notes || items[0]?.notes || [])
+		.map((note) => `<li>${note}</li>`)
+		.join("");
+	panel.innerHTML = `
+		<div class="candidate-summary-head">
+			<div>
+				<p class="section-kicker">候选池摘要</p>
+				<h4>沪深主板基础池与策略组运行池</h4>
+			</div>
+			<div class="candidate-summary-stats">
+				<span>主板总数 ${fmt(base?.main_board_total)}</span>
+				<span>非 ST ${fmt(base?.non_st_total)}</span>
+				<span>口径 ${fmt(base?.execution_prefilter_status, "selection_filters_only")}</span>
+			</div>
+		</div>
+		${summaryRows}
+		${noteHtml ? `<ul class="candidate-summary-notes">${noteHtml}</ul>` : ""}
+	`;
+}
+
+function renderSessionRuntimeSummary(session) {
+	const container = document.getElementById("pt-runtime-summary");
+	if (!container) return;
+	const manifest = session?.input_manifest || {};
+	container.innerHTML = `
+		<div class="runtime-summary-card">
+			<span>base_coarse_count</span>
+			<strong>${fmt(manifest.base_coarse_count)}</strong>
+		</div>
+		<div class="runtime-summary-card">
+			<span>execution_candidate_count</span>
+			<strong>${fmt(manifest.execution_candidate_count)}</strong>
+		</div>
+		<div class="runtime-summary-card">
+			<span>runtime_candidate_count</span>
+			<strong>${fmt(manifest.runtime_candidate_count)}</strong>
+		</div>
+		<div class="runtime-summary-card">
+			<span>运行口径</span>
+			<strong>${fmt(manifest.candidate_runtime_mode)}</strong>
+		</div>
+	`;
+}
+
+function renderSymbolChipList(elementId, symbols, emptyText) {
+	const container = document.getElementById(elementId);
+	if (!container) return;
+	if (!symbols || !symbols.length) {
+		container.innerHTML = `<span class="empty-row">${emptyText}</span>`;
+		return;
+	}
+	container.innerHTML = symbols
+		.map((symbol) => `<span class="symbol-chip">${fmt(symbol)}</span>`)
+		.join("");
+}
+
+function renderGroupCandidatePreview(preview) {
+	const kpiEl = document.getElementById("group-detail-candidate-kpis");
+	const notesEl = document.getElementById("group-detail-candidate-notes");
+	if (kpiEl) {
+		kpiEl.innerHTML = `
+			<div class="metric-box"><span>base_coarse_count</span><strong>${fmt(preview?.base_coarse_count)}</strong></div>
+			<div class="metric-box"><span>execution_candidate_count</span><strong>${fmt(preview?.execution_candidate_count)}</strong></div>
+			<div class="metric-box"><span>runtime_candidate_count</span><strong>${fmt(preview?.runtime_candidate_count)}</strong></div>
+			<div class="metric-box"><span>持仓补入</span><strong>${fmt(preview?.held_symbol_count)}</strong></div>
+		`;
+	}
+	renderSymbolChipList(
+		"group-detail-candidate-symbols",
+		preview?.candidate_symbols || [],
+		"暂无执行候选",
+	);
+	renderSymbolChipList(
+		"group-detail-held-symbols",
+		preview?.held_symbols || [],
+		"当前无持仓补入",
+	);
+	if (notesEl) {
+		const notes = preview?.notes || [];
+		notesEl.innerHTML = notes.length
+			? notes.map((note) => `<li>${note}</li>`).join("")
+			: "";
+	}
 }
 
 // 股票名称缓存
@@ -407,15 +583,24 @@ function renderStrategyCards(strategies) {
 
 async function loadStrategyGroups() {
 	try {
-		const [groupData, sessionData] = await Promise.all([
-			API.get("/strategy-groups"),
-			API.get("/paper-trading/sessions").catch(() => ({ items: [] })),
-		]);
+		const [groupData, sessionData, candidateSummary, marketBaseSnapshot] =
+			await Promise.all([
+				API.get("/strategy-groups"),
+				API.get("/paper-trading/sessions").catch(() => ({ items: [] })),
+				API.get("/strategy-groups/candidate-summary").catch(() => ({
+					items: [],
+				})),
+				API.get("/market-universe/base-snapshot").catch(() => null),
+			]);
 		state.strategyGroups = groupData.items || [];
 		state.sessions = sessionData.items || [];
+		state.strategyGroupCandidateSummary = candidateSummary?.items || [];
+		state.marketUniverseBaseSnapshot = marketBaseSnapshot;
+		renderGroupCandidateSummaryPanel();
 		renderGroupCards(state.strategyGroups);
 	} catch (err) {
 		console.error("Groups load error:", err);
+		renderGroupCandidateSummaryPanel();
 		document.getElementById("group-cards-grid").innerHTML =
 			'<div class="empty-state">加载失败</div>';
 	}
@@ -447,6 +632,7 @@ function renderGroupCards(groups) {
 	grid.innerHTML = groups
 		.map((g) => {
 			const pnl = _getGroupPnl(g.id);
+			const candidateSummary = getGroupCandidateSummary(g.id);
 			let pnlHtml = "";
 			let borderClass = "";
 			if (pnl !== null) {
@@ -473,6 +659,7 @@ function renderGroupCards(groups) {
       </div>
       ${pnlHtml}
       <p class="strategy-card-desc">${fmt(g.description)}</p>
+	  ${candidateSummary ? `<div class="group-candidate-meta"><span>Base ${fmt(candidateSummary.base_coarse_count)}</span><span>Exec ${fmt(candidateSummary.execution_candidate_count)}</span><span>Runtime ${fmt(candidateSummary.runtime_candidate_count)}</span></div>` : ""}
       <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted)">
         <span>成员: ${fmt(g.member_count || g.member_codes?.length || 0)}</span>
         <span>创建: ${fmtDate(g.created_at)}</span>
@@ -1415,6 +1602,8 @@ async function refreshSessionDetail(sessionId) {
 		}
 		state.sessionMetricSnapshot[id] = value;
 	});
+
+	renderSessionRuntimeSummary(session);
 
 	renderSessionDetailTables(
 		sessionId,
@@ -2410,13 +2599,16 @@ function resetBacktestUniverseUI() {
 }
 
 function buildBacktestUniversePayload() {
-	const boards = getSelectedBoardValues();
 	const stocks = state.backtestSelectedStocks.map((item) => item.code);
-	if (!boards.length && !stocks.length) {
-		alert("请至少选择一个市场板块或个股");
+	if (!stocks.length) {
+		alert("回测仅支持自选 1~5 只沪深主板股票");
 		return null;
 	}
-	return { scope: "custom", boards, stocks };
+	if (stocks.length > 5) {
+		alert("回测最多只能选择 5 只股票");
+		return null;
+	}
+	return { scope: "custom", boards: [], stocks };
 }
 
 function openBacktestDialog(groupId) {
@@ -2429,7 +2621,8 @@ function openBacktestDialog(groupId) {
 		.join("");
 	// Set default dates
 	const today = new Date();
-	const defaultStart = new Date("2026-01-01T00:00:00");
+	const defaultStart = new Date(today);
+	defaultStart.setDate(defaultStart.getDate() - 14);
 	document.getElementById("bt-start-date").value =
 		getLocalDateInputValue(defaultStart);
 	document.getElementById("bt-end-date").value = getLocalDateInputValue(today);
@@ -2461,6 +2654,31 @@ async function submitBacktest() {
 	}
 
 	if (!universe) {
+		return;
+	}
+
+	const windowStart = getBacktestWindowStart(endDate);
+	const start = new Date(`${startDate}T00:00:00`);
+	const end = new Date(`${endDate}T00:00:00`);
+	const today = new Date();
+	if (
+		Number.isNaN(start.getTime()) ||
+		Number.isNaN(end.getTime()) ||
+		start > end
+	) {
+		showToast("回测日期不合法", "error");
+		return;
+	}
+	if (windowStart && start < windowStart) {
+		showToast("回测区间必须完整落在最近 3 个月内", "error");
+		return;
+	}
+	if (end > today) {
+		showToast("回测结束日期不能晚于今天", "error");
+		return;
+	}
+	if (countWeekdaysInclusive(startDate, endDate) > 15) {
+		showToast("回测区间最多允许 15 个交易日（前端预校验）", "error");
 		return;
 	}
 
@@ -2833,8 +3051,18 @@ function showStrategyDetail(code) {
 // ═══════════════════════════════════════════════════════════
 async function showGroupDetail(groupId) {
 	openSlideout("group-detail-panel", "group-slideout-backdrop");
+	renderGroupCandidatePreview(null);
+	renderSymbolChipList("group-detail-candidate-symbols", [], "加载中…");
+	renderSymbolChipList("group-detail-held-symbols", [], "加载中…");
+	const notesEl = document.getElementById("group-detail-candidate-notes");
+	if (notesEl) notesEl.innerHTML = "";
 	try {
-		const detail = await API.get(`/strategy-groups/${groupId}`);
+		const [detail, preview] = await Promise.all([
+			API.get(`/strategy-groups/${groupId}`),
+			API.get(`/strategy-groups/${groupId}/execution-candidates/preview`).catch(
+				() => null,
+			),
+		]);
 		document.getElementById("group-detail-title").textContent = fmt(
 			detail.name,
 		);
@@ -2885,6 +3113,8 @@ async function showGroupDetail(groupId) {
 				})
 				.join("");
 		}
+
+		renderGroupCandidatePreview(preview);
 	} catch (err) {
 		console.error("Group detail error:", err);
 		showToast("加载策略组详情失败", "error");
@@ -3150,6 +3380,10 @@ document.addEventListener("DOMContentLoaded", () => {
 				state.backtestSelectedStocks.some((item) => item.code === code)
 			)
 				return;
+			if (state.backtestSelectedStocks.length >= 5) {
+				showToast("回测最多只能选择 5 只股票", "error");
+				return;
+			}
 			state.backtestSelectedStocks.push({
 				code: found.code,
 				name: found.name || "",
