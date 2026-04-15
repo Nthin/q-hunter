@@ -41,6 +41,7 @@ from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
 from app.services.data.provider_base import MarketDataProvider
 from app.services.strategy_runtime import (
+    MAIN_BOARD_ALLOWLIST,
     build_group_snapshot,
     classify_board,
     compute_sector_stats,
@@ -59,14 +60,6 @@ _PROGRESS_MIN_INTERVAL_SECONDS = 1.0
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 
 logger = logging.getLogger("backtest.service")
-
-_UNIVERSE_BOARD_KEYS: set[str] = {
-    "sh_main",
-    "sz_main",
-    "chinext",
-    "star",
-    "bse",
-}
 
 
 def _utc_now() -> datetime:
@@ -1058,7 +1051,7 @@ class BacktestEngine:
         catalog: list[dict[str, str]] = []
         for code, name in extract_stock_entries(result.data):
             board = classify_board(code)
-            if board is None:
+            if board is None or board not in MAIN_BOARD_ALLOWLIST:
                 continue
             catalog.append({"code": code, "name": name, "board": board})
 
@@ -1080,7 +1073,7 @@ class BacktestEngine:
         selected_boards = {
             str(board).strip().lower()
             for board in (universe.get("boards") or [])
-            if str(board).strip().lower() in _UNIVERSE_BOARD_KEYS
+            if str(board).strip().lower() in MAIN_BOARD_ALLOWLIST
         }
         selected_stocks: set[str] = set()
         for stock in universe.get("stocks") or []:
@@ -1089,10 +1082,16 @@ class BacktestEngine:
                 continue
             normalized = raw.zfill(6)
             if len(normalized) == 6 and normalized.isdigit():
-                selected_stocks.add(normalized)
+                board = code_to_board.get(normalized)
+                if board in MAIN_BOARD_ALLOWLIST:
+                    selected_stocks.add(normalized)
 
         if scope == "all":
-            return sorted(code_to_board.keys())
+            return sorted(
+                code
+                for code, board in code_to_board.items()
+                if board in MAIN_BOARD_ALLOWLIST
+            )
 
         symbols: set[str] = set()
         if selected_boards:

@@ -19,3 +19,11 @@ dependencies = [
     "pytdx",
     "redis",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.3",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

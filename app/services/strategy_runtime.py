@@ -15,14 +15,8 @@ from app.domain.strategies.registry import StrategyRegistry
 from app.domain.strategies.signal_aggregator import AggregatedSignal, aggregate_signals
 
 DEFAULT_COARSE_CANDIDATE_LIMIT = 300
-_DEFAULT_ALLOWED_BOARDS = {"sh_main", "sz_main"}
-_SELECTION_FILTER_BOARD_KEYS = {
-    "sh_main",
-    "sz_main",
-    "chinext",
-    "star",
-    "bse",
-}
+# 回测与模拟盘当前统一收口到沪深主板；显式传入的非主板 board/stock 也会被过滤。
+MAIN_BOARD_ALLOWLIST: set[str] = {"sh_main", "sz_main"}
 
 
 @dataclass(frozen=True)
@@ -96,9 +90,9 @@ def filter_coarse_candidates(
     selected_boards = {
         str(board).strip().lower()
         for board in (filters.get("boards") or [])
-        if str(board).strip().lower() in _SELECTION_FILTER_BOARD_KEYS
+        if str(board).strip().lower() in MAIN_BOARD_ALLOWLIST
     }
-    allowed_boards = selected_boards or _DEFAULT_ALLOWED_BOARDS
+    allowed_boards = selected_boards or MAIN_BOARD_ALLOWLIST
 
     exclude_st_raw = filters.get("exclude_st")
     exclude_st = True if exclude_st_raw is None else bool(exclude_st_raw)
