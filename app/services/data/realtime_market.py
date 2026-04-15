@@ -1,6 +1,6 @@
 """盘中行情聚合。
 
-优先级：gmtrade quote → PyTDX。
+优先级：gmtrade quote → PyTDX → 新浪 HTTP。
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
 from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
+from app.services.data.sina_realtime_provider import SinaRealtimeProvider
 
 logger = logging.getLogger("data.realtime_market")
 _gm_provider_instance = None
@@ -25,6 +26,7 @@ def _get_gm_provider():
     global _gm_provider_instance
     if _gm_provider_instance is None:
         from app.services.data.gm_provider import GmProvider
+
         _gm_provider_instance = GmProvider()
     return _gm_provider_instance
 
@@ -153,24 +155,53 @@ class RealtimeMarketDataProvider:
         bridge: BridgeAdapter,
         akshare_provider: AkshareProvider,
         baostock_factory: Callable[[], Any],
+        sina_provider: SinaRealtimeProvider | None = None,
     ) -> None:
         self._bridge = bridge
         self._akshare_provider = akshare_provider
         self._baostock_factory = baostock_factory
         self._pytdx = PytdxProvider()
+        self._sina = sina_provider or SinaRealtimeProvider()
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
+        self._sina_cache: dict[str, dict[str, Any]] = {}
+        self._pytdx_failure_count = 0
+        self._pytdx_unhealthy = False
+        self._pytdx_last_health_check_at = 0.0
+
+    def _can_attempt_pytdx(self) -> bool:
+        if not self._pytdx.is_enabled():
+            return False
+        if not self._pytdx_unhealthy:
+            return True
+        return (time.monotonic() - self._pytdx_last_health_check_at) >= 60
+
+    def _record_pytdx_failure(self) -> None:
+        self._pytdx_failure_count += 1
+        if self._pytdx_failure_count >= 3:
+            self._pytdx_unhealthy = True
+            self._pytdx_last_health_check_at = time.monotonic()
+
+    def _record_pytdx_success(self) -> None:
+        self._pytdx_failure_count = 0
+        self._pytdx_unhealthy = False
+        self._pytdx_last_health_check_at = 0.0
 
     @property
     def pytdx_enabled(self) -> bool:
-        return self._pytdx.is_enabled()
+        return self._can_attempt_pytdx()
 
     def prefetch_snapshots(self, symbols: list[str]) -> None:
         """批量预加载 PyTDX 行情到缓存，避免逐只 RPC 调用。"""
         self._pytdx_cache.clear()
+        self._sina_cache.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
 
-        if self._pytdx.is_enabled():
+        if self._can_attempt_pytdx():
             self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(codes)
+            if self._pytdx_cache:
+                self._record_pytdx_success()
+            else:
+                self._record_pytdx_failure()
             logger.info(
                 "prefetch_snapshots: %d symbols requested, %d pytdx cached",
                 len(codes),
@@ -185,10 +216,14 @@ class RealtimeMarketDataProvider:
                     if float_shares and float_shares > 0:
                         tr = data["volume"] / float_shares * 100.0
                         data["turnover_rate"] = round(tr, 4)
+        if not self._pytdx_cache:
+            self._sina_cache = self._sina.batch_get_quote_snapshots(codes)
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
         self._pytdx_cache.clear()
+        self._sina_cache.clear()
+        self._sina.clear_prefetch_cache()
 
     def get_snapshot(
         self, symbol: str, *, include_bridge: bool = True
@@ -205,13 +240,17 @@ class RealtimeMarketDataProvider:
                 else:
                     bridge_quote_breaker.record_failure()
 
-        if self._pytdx.is_enabled():
+        if self._can_attempt_pytdx():
             if code in self._pytdx_cache:
                 snapshot.merge(self._pytdx_cache[code], "pytdx")
+                self._record_pytdx_success()
             else:
                 pytdx_result = self._pytdx.get_quote_snapshot(code)
                 if pytdx_result.available and isinstance(pytdx_result.data, dict):
                     snapshot.merge(pytdx_result.data, "pytdx")
+                    self._record_pytdx_success()
+                else:
+                    self._record_pytdx_failure()
 
             # 从 pytdx 流通股本计算盘中换手率
             if snapshot.turnover_rate is None and snapshot.volume is not None:
@@ -219,6 +258,15 @@ class RealtimeMarketDataProvider:
                 if float_shares and float_shares > 0:
                     tr = snapshot.volume / float_shares * 100.0
                     snapshot.turnover_rate = round(tr, 4)
+
+        if snapshot.last_price is None:
+            sina_payload = self._sina_cache.get(code)
+            if sina_payload is None:
+                sina_result = self._sina.get_quote_snapshot(code)
+                if sina_result.available and isinstance(sina_result.data, dict):
+                    sina_payload = sina_result.data
+            if sina_payload:
+                snapshot.merge(sina_payload, "sina")
 
         return snapshot if snapshot.available else None
 
@@ -234,8 +282,10 @@ class RealtimeMarketDataProvider:
                 return gm_result
         except Exception:
             pass
-        if self._pytdx.is_enabled():
+        if self._can_attempt_pytdx():
             pytdx_result = self._pytdx.get_minute_bars(code, trade_date, freq=freq)
             if pytdx_result.available:
+                self._record_pytdx_success()
                 return pytdx_result
+            self._record_pytdx_failure()
         return self._baostock_factory().get_minute_bars(code, trade_date, freq=freq)

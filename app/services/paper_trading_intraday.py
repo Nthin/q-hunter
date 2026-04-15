@@ -18,6 +18,7 @@ from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.data.provider_base import ProviderStatus
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+    analyze_sellable_quantity_from_trade_log,
     estimate_sellable_quantity_from_trade_log,
     make_trade_idempotency_prefix,
 )
@@ -465,15 +466,15 @@ def execute_intraday(
     service.db.commit()
 
     # time_stop_days 超时止损
-    time_stop_symbols: set[str] = set()
+    time_stop_holding_days: dict[str, int] = {}
     time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
     if time_stop_days > 0 and in_exit_window:
         time_stop_exits = service._detect_time_stop_exits(
             session_id, local_positions, trade_date, time_stop_days
         )
         existing_exit_symbols = {s for s, _ in exit_signals}
-        for sym in time_stop_exits:
-            time_stop_symbols.add(sym)
+        for sym, holding_days in time_stop_exits.items():
+            time_stop_holding_days[sym] = holding_days
             if sym not in existing_exit_symbols and sym in local_positions:
                 snapshot = gateway.get_snapshot(sym, include_bridge=True)
                 if snapshot is not None:
@@ -509,10 +510,26 @@ def execute_intraday(
             priced_snapshot = (
                 gateway.get_snapshot(symbol, include_bridge=True) or snapshot
             )
-            sellable_qty = _estimate_sellable_quantity(
+            sellable_summary = analyze_sellable_quantity_from_trade_log(
                 service, session.id, symbol, pos.quantity, trade_date
             )
+            sellable_qty = int(sellable_summary["sellable_qty"] or 0)
             if sellable_qty <= 0:
+                if symbol in time_stop_holding_days:
+                    logger.info(
+                        "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s",
+                        session.id,
+                        now_cst.isoformat(),
+                        symbol,
+                        time_stop_holding_days[symbol],
+                        time_stop_days,
+                        pos.quantity,
+                        sellable_qty,
+                        sellable_summary.get("reason"),
+                        sellable_summary.get("bought_today"),
+                        sellable_summary.get("sold_today"),
+                        sellable_summary.get("open_sell_frozen"),
+                    )
                 continue
             price = priced_snapshot.best_bid_price or priced_snapshot.last_price
             if price is None or price <= 0:
@@ -522,9 +539,19 @@ def execute_intraday(
             )
             trigger = (
                 "intraday_time_stop"
-                if symbol in time_stop_symbols
+                if symbol in time_stop_holding_days
                 else "intraday_exit_signal"
             )
+            if symbol in time_stop_holding_days:
+                logger.info(
+                    "time_stop: session=%s tick=%s symbol=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
+                    session.id,
+                    now_cst.isoformat(),
+                    symbol,
+                    time_stop_holding_days[symbol],
+                    time_stop_days,
+                    sellable_qty,
+                )
             trade = service._place_sell_order(
                 session=session,
                 symbol=symbol,

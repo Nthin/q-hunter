@@ -4,6 +4,7 @@
 旧系统表（EventType/EventInstance/StrategySpec/OrchestrationRun 等）
 已不再引用，后续 T10 阶段统一清理。
 """
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -22,10 +23,17 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.engine import Base
+from app.domain.enums import (  # noqa: F401
+    BacktestRunStatus,
+    SessionStatus,
+    TradeDirection,
+    TradeOrderStatus,
+)
 
 
 def utc_now() -> datetime:
@@ -43,9 +51,13 @@ class StrategyGroup(Base):
     __tablename__ = "strategy_groups"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
+    name: Mapped[str] = mapped_column(
+        String(128), nullable=False, unique=True, index=True
+    )
     description: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, index=True
+    )
     universe_scope: Mapped[str] = mapped_column(
         String(64), nullable=False, default="main_board_a_share"
     )
@@ -59,7 +71,9 @@ class StrategyGroup(Base):
     weight_mode: Mapped[str] = mapped_column(
         String(32), nullable=False, default="triggered_relative"
     )
-    risk_budget: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    risk_budget: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     max_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     max_position_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.2)
     cooldown_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -71,7 +85,12 @@ class StrategyGroup(Base):
     )
 
     # 动作策略快照字段（T7/T8/T9 会使用）
-    action_policy: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    action_policy: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    member_signature: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
@@ -105,6 +124,8 @@ class StrategyGroupMember(Base):
     role: Mapped[str | None] = mapped_column(String(64), nullable=True)
     notes: Mapped[str | None] = mapped_column(String(512), nullable=True)
     display_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 同一 mutex_group 内的策略取最高置信度信号
+    mutex_group: Mapped[str | None] = mapped_column(String(64), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
@@ -115,6 +136,19 @@ class StrategyGroupMember(Base):
         default=utc_now,
         onupdate=utc_now,
     )
+
+
+class StrategyGroupAuditLog(Base):
+    __tablename__ = "strategy_group_audit_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("strategy_groups.id", ondelete="CASCADE"), nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    changed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
 
 
 # ---------------------------------------------------------------------------
@@ -141,15 +175,21 @@ class BacktestRun(Base):
     stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
     progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     # 运行快照字段（冻结契约）
-    group_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    group_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     strategy_fingerprints: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
-    provider_manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    provider_manifest: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     action_policy_snapshot: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
-    input_manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    input_manifest: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
 
     # 时间范围
     start_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
@@ -157,15 +197,26 @@ class BacktestRun(Base):
 
     # 汇总指标（T8 填充）
     total_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unrealized_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
     annualized_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
     sharpe_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
     win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
     trade_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    benchmark_code: Mapped[str | None] = mapped_column(
+        String(20), nullable=True, default="000300"
+    )
+    benchmark_metrics: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
 
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -181,18 +232,21 @@ class BacktestTrade(Base):
     """回测中产生的单笔交易记录。"""
 
     __tablename__ = "backtest_trades"
-    __table_args__ = (
-        Index("ix_bt_trade_run_symbol", "run_id", "symbol"),
-    )
+    __table_args__ = (Index("ix_bt_trade_run_symbol", "run_id", "symbol"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     run_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("backtest_runs.id"), nullable=False, index=True
     )
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    pair_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     direction: Mapped[str] = mapped_column(String(8), nullable=False)  # buy | sell
-    entry_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    exit_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    entry_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    exit_time: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
@@ -200,7 +254,9 @@ class BacktestTrade(Base):
     net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
     commission: Mapped[float | None] = mapped_column(Float, nullable=True)
     slippage_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
-    trigger_strategy_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    trigger_strategy_code: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
     extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
@@ -223,14 +279,14 @@ class BacktestDailySnapshot(Base):
     )
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
     # TimescaleDB hypertable 分区键（兼容原有 trade_date 字符串）
-    time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
+    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, nullable=False)
     daily_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
-    position_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    position_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -245,9 +301,7 @@ class PaperTradingSession(Base):
     """一个模拟交易会话（对应策略组的一次运行周期）。"""
 
     __tablename__ = "paper_trading_sessions"
-    __table_args__ = (
-        Index("ix_pts_group_status", "group_id", "status"),
-    )
+    __table_args__ = (Index("ix_pts_group_status", "group_id", "status"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     group_id: Mapped[int] = mapped_column(
@@ -258,15 +312,21 @@ class PaperTradingSession(Base):
     )  # active | paused | closed
 
     # 运行快照字段（冻结契约）
-    group_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    group_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     strategy_fingerprints: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
-    provider_manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    provider_manifest: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     action_policy_snapshot: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
-    input_manifest: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    input_manifest: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
 
     initial_cash: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     max_loss_budget: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
@@ -274,12 +334,17 @@ class PaperTradingSession(Base):
     current_cash: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     total_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     max_drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
+    metrics_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_executed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -295,9 +360,7 @@ class PaperTrade(Base):
     """模拟交易会话中产生的单笔订单/成交。"""
 
     __tablename__ = "paper_trades_v2"
-    __table_args__ = (
-        Index("ix_ptv2_session_symbol", "session_id", "symbol"),
-    )
+    __table_args__ = (Index("ix_ptv2_session_symbol", "session_id", "symbol"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(
@@ -311,7 +374,9 @@ class PaperTrade(Base):
     idempotency_key: Mapped[str | None] = mapped_column(
         String(128), nullable=True, unique=True, index=True
     )
-    bridge_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    bridge_order_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, index=True
+    )
     quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     submitted_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     filled_price: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -319,9 +384,15 @@ class PaperTrade(Base):
     commission: Mapped[float | None] = mapped_column(Float, nullable=True)
     gross_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
     net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
-    trigger_strategy_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    trigger_strategy_code: Mapped[str | None] = mapped_column(
+        String(128), nullable=True
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    filled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
@@ -338,9 +409,7 @@ class PaperPosition(Base):
     """模拟交易持仓（按 session + symbol 唯一）。"""
 
     __tablename__ = "paper_positions"
-    __table_args__ = (
-        UniqueConstraint("session_id", "symbol"),
-    )
+    __table_args__ = (UniqueConstraint("session_id", "symbol"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     session_id: Mapped[int] = mapped_column(
@@ -375,14 +444,14 @@ class PaperDailySnapshot(Base):
     )
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
     # TimescaleDB hypertable 分区键（兼容原有 trade_date 字符串）
-    time: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
+    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
     cash: Mapped[float] = mapped_column(Float, nullable=False)
     daily_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
-    position_snapshot: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    position_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -416,12 +485,18 @@ class DecisionSnapshot(Base):
     decision_time: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, index=True
     )
-    hunt_signals: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
-    avoid_hits: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False, default=list)
+    hunt_signals: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    avoid_hits: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
     final_action: Mapped[str] = mapped_column(String(64), nullable=False)
     final_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     reason_summary: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    linked_trade_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    linked_trade_id: Mapped[int | None] = mapped_column(
+        Integer, nullable=True, index=True
+    )
     extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
@@ -432,16 +507,16 @@ class RunQueryRecord(Base):
     """记录一次运行中所有对 provider 的查询调用（数据追溯）。"""
 
     __tablename__ = "run_query_records"
-    __table_args__ = (
-        Index("ix_rqr_context", "context_type", "context_id"),
-    )
+    __table_args__ = (Index("ix_rqr_context", "context_type", "context_id"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     context_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     context_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
     query_key: Mapped[str] = mapped_column(String(256), nullable=False)
-    query_params: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    query_params: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="success"
     )  # success | failed | degraded
@@ -475,7 +550,9 @@ class EventScoreSnapshot(Base):
     raw_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
     llm_model: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    llm_response: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    llm_response: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
     scored_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, index=True
     )

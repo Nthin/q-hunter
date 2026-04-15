@@ -3,8 +3,11 @@
 T7 阶段实现：策略组的创建、查询、更新、删除及成员管理。
 校验逻辑：仅 enabled 状态的策略可加入策略组（Phase 1 冻结）。
 """
+
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from pydantic import BaseModel
@@ -23,6 +26,7 @@ from app.db.models import (
     DecisionSnapshot,
     RunQueryRecord,
     EventScoreSnapshot,
+    StrategyGroupAuditLog,
 )
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.base import StrategyStatus
@@ -35,6 +39,30 @@ from app.schemas.strategy import (
 
 
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
+
+
+def _build_member_signature_from_inputs(members: list[Any]) -> str:
+    """基于排序后的成员 code 与 params_override 计算签名。"""
+    sorted_members = sorted(
+        members,
+        key=lambda m: m.strategy_code,
+    )
+    sorted_codes = [m.strategy_code for m in sorted_members]
+    params_payload = {
+        m.strategy_code: _normalize_params_override(getattr(m, "params_override", None))
+        for m in sorted_members
+    }
+
+    codes_hash = hashlib.sha256("|".join(sorted_codes).encode("utf-8")).hexdigest()
+    params_hash = hashlib.sha256(
+        json.dumps(
+            params_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return f"{codes_hash}{params_hash}"
 
 
 def _validate_strategy_enabled(code: str) -> None:
@@ -77,9 +105,7 @@ def _validate_params_override(code: str, params_override: dict | None) -> dict:
     allowed_keys = set(meta.default_params.keys())
     invalid_keys = sorted(set(normalized.keys()) - allowed_keys)
     if invalid_keys:
-        raise ValueError(
-            f"策略 {code} 不支持以下参数覆盖: {', '.join(invalid_keys)}"
-        )
+        raise ValueError(f"策略 {code} 不支持以下参数覆盖: {', '.join(invalid_keys)}")
 
     coerced: dict[str, object] = {}
     for key, value in normalized.items():
@@ -215,6 +241,75 @@ class StrategyGroupService:
         """按 ID 获取策略组，不存在返回 None。"""
         return self.db.get(StrategyGroup, group_id)
 
+    def _refresh_member_signature(self, group_id: int) -> str:
+        members = (
+            self.db.query(StrategyGroupMember)
+            .filter(StrategyGroupMember.group_id == group_id)
+            .all()
+        )
+        signature = _build_member_signature_from_inputs(members)
+        group = self.get_group(group_id)
+        if group is not None:
+            group.member_signature = signature
+        return signature
+
+    def _build_group_snapshot(self, group_id: int) -> dict[str, Any] | None:
+        group = self.get_group(group_id)
+        if group is None:
+            return None
+
+        members = (
+            self.db.query(StrategyGroupMember)
+            .filter(StrategyGroupMember.group_id == group_id)
+            .order_by(StrategyGroupMember.display_order, StrategyGroupMember.id)
+            .all()
+        )
+        return {
+            "group": {
+                "id": group.id,
+                "name": group.name,
+                "description": group.description,
+                "enabled": group.enabled,
+                "universe_scope": group.universe_scope,
+                "selection_filters": group.selection_filters,
+                "rebalance_schedule": group.rebalance_schedule,
+                "signal_threshold": group.signal_threshold,
+                "weight_mode": group.weight_mode,
+                "risk_budget": group.risk_budget,
+                "max_positions": group.max_positions,
+                "max_position_pct": group.max_position_pct,
+                "cooldown_days": group.cooldown_days,
+                "avoid_policy": group.avoid_policy,
+                "execution_constraints": group.execution_constraints,
+                "action_policy": group.action_policy,
+                "member_signature": group.member_signature,
+            },
+            "members": [
+                {
+                    "id": m.id,
+                    "strategy_code": m.strategy_code,
+                    "weight": m.weight,
+                    "params_override": _normalize_params_override(m.params_override),
+                    "role": m.role,
+                    "notes": m.notes,
+                    "display_order": m.display_order,
+                    "enabled": m.enabled,
+                    "mutex_group": m.mutex_group,
+                }
+                for m in members
+            ],
+        }
+
+    def _write_audit_log(self, group_id: int, action: str) -> None:
+        self.db.add(
+            StrategyGroupAuditLog(
+                group_id=group_id,
+                action=action,
+                snapshot_json=self._build_group_snapshot(group_id),
+                changed_by=None,
+            )
+        )
+
     # ------------------------------------------------------------------
     # 重复检测
     # ------------------------------------------------------------------
@@ -224,46 +319,14 @@ class StrategyGroupService:
         if not payload.members:
             return
 
-        new_member_signature = sorted(
-            [
-                {
-                    "strategy_code": m.strategy_code,
-                    "weight": m.weight,
-                    "params_override": _normalize_params_override(m.params_override),
-                    "role": m.role,
-                    "notes": m.notes,
-                    "display_order": m.display_order,
-                    "enabled": m.enabled,
-                }
-                for m in payload.members
-            ],
-            key=lambda x: x["strategy_code"],
-        )
+        new_member_signature = _build_member_signature_from_inputs(payload.members)
 
-        groups = self.db.query(StrategyGroup).all()
+        groups = (
+            self.db.query(StrategyGroup)
+            .filter(StrategyGroup.member_signature == new_member_signature)
+            .all()
+        )
         for group in groups:
-            members = (
-                self.db.query(StrategyGroupMember)
-                .filter(StrategyGroupMember.group_id == group.id)
-                .all()
-            )
-            existing_member_signature = sorted(
-                [
-                    {
-                        "strategy_code": m.strategy_code,
-                        "weight": m.weight,
-                        "params_override": _normalize_params_override(m.params_override),
-                        "role": m.role,
-                        "notes": m.notes,
-                        "display_order": m.display_order,
-                        "enabled": m.enabled,
-                    }
-                    for m in members
-                ],
-                key=lambda x: x["strategy_code"],
-            )
-            if existing_member_signature != new_member_signature:
-                continue
             # 成员相同，再比较核心参数
             if (
                 group.signal_threshold == payload.signal_threshold
@@ -297,9 +360,6 @@ class StrategyGroupService:
         if existing is not None:
             raise ValueError(f"策略组名称 '{payload.name}' 已存在")
 
-        # 校验成员+参数完全相同的策略组是否已存在
-        self._check_duplicate_group(payload)
-
         _validate_weight_mode(payload.weight_mode)
         _validate_action_policy(payload.action_policy, payload.signal_threshold)
 
@@ -310,6 +370,9 @@ class StrategyGroupService:
                 member_input.strategy_code,
                 member_input.params_override,
             )
+
+        # 校验成员+参数完全相同的策略组是否已存在
+        self._check_duplicate_group(payload)
 
         # 创建策略组主记录
         group = StrategyGroup(
@@ -326,10 +389,9 @@ class StrategyGroupService:
             max_position_pct=payload.max_position_pct,
             cooldown_days=payload.cooldown_days,
             avoid_policy=payload.avoid_policy,
-            execution_constraints=_normalize_json_config(
-                payload.execution_constraints
-            ),
+            execution_constraints=_normalize_json_config(payload.execution_constraints),
             action_policy=payload.action_policy,
+            member_signature=_build_member_signature_from_inputs(payload.members),
         )
         self.db.add(group)
         self.db.flush()  # 获取 group.id
@@ -340,13 +402,17 @@ class StrategyGroupService:
                 group_id=group.id,
                 strategy_code=member_input.strategy_code,
                 weight=member_input.weight,
-                params_override=_normalize_params_override(member_input.params_override),
+                params_override=_normalize_params_override(
+                    member_input.params_override
+                ),
                 role=member_input.role,
                 notes=member_input.notes,
                 display_order=member_input.display_order,
                 enabled=member_input.enabled,
             )
             self.db.add(member)
+
+        self._write_audit_log(group.id, "create")
 
         self.db.commit()
         self.db.refresh(group)
@@ -383,7 +449,9 @@ class StrategyGroupService:
         effective_signal_threshold = update_fields.get(
             "signal_threshold", group.signal_threshold
         )
-        effective_action_policy = update_fields.get("action_policy", group.action_policy)
+        effective_action_policy = update_fields.get(
+            "action_policy", group.action_policy
+        )
         _validate_weight_mode(effective_weight_mode)
         _validate_action_policy(effective_action_policy, effective_signal_threshold)
 
@@ -400,6 +468,9 @@ class StrategyGroupService:
         for field_name, value in update_fields.items():
             setattr(group, field_name, value)
 
+        self._refresh_member_signature(group.id)
+        self._write_audit_log(group.id, "update")
+
         self.db.commit()
         self.db.refresh(group)
         return group
@@ -413,6 +484,8 @@ class StrategyGroupService:
         group = self.get_group(group_id)
         if group is None:
             return False
+
+        self._write_audit_log(group_id, "delete")
 
         # 1) 先删除关联 backtest 运行及其子表
         backtest_run_ids = [
@@ -478,6 +551,11 @@ class StrategyGroupService:
             ).delete(synchronize_session=False)
 
         # 3) 删除成员与策略组
+        # 审计日志随策略组删除，兼容未执行 ondelete 迁移的历史库
+        self.db.query(StrategyGroupAuditLog).filter(
+            StrategyGroupAuditLog.group_id == group_id
+        ).delete(synchronize_session=False)
+
         self.db.query(StrategyGroupMember).filter(
             StrategyGroupMember.group_id == group_id
         ).delete(synchronize_session=False)
@@ -545,6 +623,9 @@ class StrategyGroupService:
             enabled=payload.enabled,
         )
         self.db.add(member)
+        self.db.flush()
+        self._refresh_member_signature(group_id)
+        self._write_audit_log(group_id, "update")
         self.db.commit()
         self.db.refresh(member)
         return member
@@ -563,6 +644,9 @@ class StrategyGroupService:
             return False
 
         self.db.delete(member)
+        self.db.flush()
+        self._refresh_member_signature(group_id)
+        self._write_audit_log(group_id, "update")
         self.db.commit()
         return True
 
@@ -585,9 +669,7 @@ class StrategyGroupService:
             .first()
         )
         if member is None:
-            raise ValueError(
-                f"策略组 {group_id} 中不存在策略成员 {strategy_code}"
-            )
+            raise ValueError(f"策略组 {group_id} 中不存在策略成员 {strategy_code}")
 
         update_fields = payload.model_dump(exclude_none=True)
         if "params_override" in update_fields:
@@ -598,6 +680,8 @@ class StrategyGroupService:
         for field_name, value in update_fields.items():
             setattr(member, field_name, value)
 
+        self._refresh_member_signature(group_id)
+        self._write_audit_log(group_id, "update")
         self.db.commit()
         self.db.refresh(member)
         return member

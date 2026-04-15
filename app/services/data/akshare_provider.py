@@ -17,6 +17,7 @@ import pandas as pd
 import requests
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
+from app.services.data.rate_limiter import rate_limited
 
 logger = logging.getLogger("data.akshare")
 _gm_provider_instance = None
@@ -79,10 +80,6 @@ class AkshareProvider:
     def __init__(self) -> None:
         # 简单内存缓存：cache_key -> (expire_ts, ProviderResult)
         self._cache: dict[tuple[Any, ...], tuple[float, ProviderResult]] = {}
-        # 限速基准时间（monotonic 秒）
-        self._last_request_time: float = 0.0
-        # 线程安全限速锁（并发拉取时使用）
-        self._throttle_lock = threading.Lock()
         # 磁盘缓存（延迟初始化，避免子进程 import 时创建目录）
         self._disk_cache: Any = None
 
@@ -107,20 +104,10 @@ class AkshareProvider:
     def _get_disk_cache(self) -> Any:
         """延迟获取磁盘缓存单例。"""
         if self._disk_cache is None:
-            from app.services.data.cache import get_disk_cache
+            from app.services.data.cache import get_market_cache
 
-            self._disk_cache = get_disk_cache()
+            self._disk_cache = get_market_cache()
         return self._disk_cache
-
-    def _throttle_request(self) -> None:
-        """AkShare 请求限速：相邻请求至少间隔 200ms（线程安全）。"""
-        min_interval = 0.2
-        with self._throttle_lock:
-            now = time.monotonic()
-            elapsed = now - self._last_request_time
-            if elapsed < min_interval:
-                time.sleep(min_interval - elapsed)
-            self._last_request_time = time.monotonic()
 
     @staticmethod
     def _safe_repr(value: Any, limit: int = 180) -> str:
@@ -200,6 +187,7 @@ class AkshareProvider:
             f"error: {type(exc).__name__}: {exc}"
         )
 
+    @rate_limited()
     def _call_with_retry(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
@@ -210,7 +198,6 @@ class AkshareProvider:
         func_name = getattr(func, "__name__", repr(func))
         for attempt in range(total_attempts):
             try:
-                self._throttle_request()
                 return self._invoke_with_timeout(
                     func, per_call_timeout, *args, **kwargs
                 )
@@ -281,6 +268,7 @@ class AkshareProvider:
             "Accept": "*/*",
         }
 
+    @rate_limited()
     def _eastmoney_get_json(
         self,
         url: str,
@@ -289,7 +277,6 @@ class AkshareProvider:
         referer: str,
         timeout: int = 15,
     ) -> dict[str, Any]:
-        self._throttle_request()
         response = requests.get(
             url,
             params=params,
@@ -317,7 +304,6 @@ class AkshareProvider:
         """通过新浪源获取日线数据。"""
         try:
             sina_symbol = self._to_sina_symbol(symbol_6)
-            self._throttle_request()
             df_sina = self._call_with_retry(
                 ak.stock_zh_a_daily,
                 symbol=sina_symbol,

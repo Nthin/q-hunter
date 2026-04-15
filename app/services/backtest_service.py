@@ -13,6 +13,7 @@ from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Callable
+from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -26,13 +27,23 @@ from app.db.models import (
     StrategyGroup,
     StrategyGroupMember,
 )
+from app.domain.trading_constants import (
+    _COMMISSION_RATE,
+    _LOT_SIZE,
+    _MIN_COMMISSION,
+    _SLIPPAGE_BPS,
+    _STAMP_TAX_RATE,
+)
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.data.provider_base import MarketDataProvider
 from app.services.strategy_runtime import (
+    build_group_snapshot,
     classify_board,
+    compute_sector_stats,
     compute_reserved_cash,
     evaluate_symbol_strategies,
     extract_stock_entries,
@@ -41,15 +52,6 @@ from app.services.strategy_runtime import (
     resolve_strategy_data_requirements,
 )
 
-# ---------------------------------------------------------------------------
-# 交易约束常量
-# ---------------------------------------------------------------------------
-
-_COMMISSION_RATE = 0.00025  # 万2.5，双向
-_STAMP_TAX_RATE = 0.001  # 印花税 千1，仅卖出
-_SLIPPAGE_BPS = 0.0005  # 滑点 5bps
-_MIN_COMMISSION = 5.0  # 最低佣金 5 元
-_LOT_SIZE = 100  # A股最小买入单位 100 股
 _RISK_FREE_RATE_ANNUAL = 0.03
 _CANDIDATE_CHUNK_SIZE = 200
 _PROGRESS_MIN_STEP = 2.0
@@ -86,6 +88,20 @@ class _RunProgressReporter:
         self._last_stage: str | None = None
         self._last_progress: float | None = None
         self._last_persisted_at = 0.0
+        self._db: Session | None = SessionLocal()
+
+    def __enter__(self) -> _RunProgressReporter:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
+
+    def close(self) -> None:
+        if self._db is None:
+            return
+        self._db.close()
+        self._db = None
 
     def update(self, stage: str, progress_pct: float, *, force: bool = False) -> None:
         clamped_progress = max(0.0, min(100.0, float(progress_pct)))
@@ -109,7 +125,9 @@ class _RunProgressReporter:
         if not should_persist:
             return
 
-        db = SessionLocal()
+        db = self._db
+        if db is None:
+            return
         try:
             run = db.get(BacktestRun, self.run_id)
             if run is None or run.status in ("completed", "failed"):
@@ -136,8 +154,6 @@ class _RunProgressReporter:
                 stage,
                 clamped_progress,
             )
-        finally:
-            db.close()
 
 
 class BacktestEngine:
@@ -147,9 +163,13 @@ class BacktestEngine:
     粗筛候选池 → 策略评估 → 信号聚合 → 模拟交易 → 汇总指标。
     """
 
-    def __init__(self, db: Session) -> None:
+    def __init__(
+        self,
+        db: Session,
+        provider: MarketDataProvider | None = None,
+    ) -> None:
         self.db = db
-        self.provider = AkshareProvider()
+        self.provider = provider or AkshareProvider()
         self.registry = get_registry()
         self._event_provider = None
         self._baostock_provider = None
@@ -520,6 +540,7 @@ class BacktestEngine:
             # 5. 遍历每个交易日
             if _resume_from_date is None:
                 prev_portfolio_value = initial_cash
+            last_processed_date = _resume_from_date
             # 粗筛候选池仅在本次回测开始时获取一次，避免逐日重复拉取全量股票列表
             try:
                 coarse_candidates = self._get_coarse_candidates(
@@ -546,6 +567,8 @@ class BacktestEngine:
                     start_date=start_date,
                     end_date=end_date,
                     lookback_days=60,
+                    run_id=run.id,
+                    group_id=group_id,
                     progress_callback=lambda processed, total: self._update_progress(
                         run,
                         stage="loading_market_data",
@@ -677,6 +700,7 @@ class BacktestEngine:
                     self.db.commit()
 
                 prev_portfolio_value = portfolio_value
+                last_processed_date = trade_date
 
             # 6. 计算汇总指标
             self._update_progress(
@@ -686,7 +710,29 @@ class BacktestEngine:
                 reporter=progress_reporter,
                 force=True,
             )
-            summary = self._calculate_summary(run.id, initial_cash)
+            valuation_date = last_processed_date or end_date
+            valuation_close_price_map = self._build_daily_close_map(
+                date_index, valuation_date
+            )
+            unrealized_pnl = self._calc_unrealized_pnl(
+                trade_date=valuation_date,
+                positions=positions,
+                close_price_map=valuation_close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
+            summary = self._calculate_summary(
+                run.id,
+                initial_cash,
+                unrealized_pnl=unrealized_pnl,
+            )
+            strategy_returns = self._load_run_daily_returns(run.id)
+            benchmark_code = (run.benchmark_code or "000300").strip() or "000300"
+            benchmark_metrics = self._calculate_benchmark_metrics(
+                benchmark_code=benchmark_code,
+                start_date=start_date,
+                end_date=end_date,
+                strategy_returns=strategy_returns,
+            )
 
             # 7. 更新 BacktestRun
             run.status = "completed"
@@ -694,11 +740,14 @@ class BacktestEngine:
             run.progress_pct = 100.0
             run.finished_at = _utc_now()
             run.total_return = summary.get("total_return")
+            run.unrealized_pnl = unrealized_pnl
             run.annualized_return = summary.get("annualized_return")
             run.max_drawdown = summary.get("max_drawdown")
             run.sharpe_ratio = summary.get("sharpe_ratio")
             run.win_rate = summary.get("win_rate")
             run.trade_count = summary.get("trade_count")
+            run.benchmark_code = benchmark_code
+            run.benchmark_metrics = benchmark_metrics
             self.db.commit()
             self.db.refresh(run)
             progress_reporter.update("completed", 100.0, force=True)
@@ -721,6 +770,8 @@ class BacktestEngine:
             self.db.commit()
             self.db.refresh(target_run)
             raise
+        finally:
+            progress_reporter.close()
 
         return run
 
@@ -752,6 +803,8 @@ class BacktestEngine:
         end_date: str,
         lookback_days: int = 60,
         progress_callback: Callable[[int, int], None] | None = None,
+        run_id: int | None = None,
+        group_id: int | None = None,
     ) -> dict[str, Any]:
         """按 symbol 一次性预拉取全区间日线，减少重复 provider 调用。
 
@@ -795,12 +848,23 @@ class BacktestEngine:
                     symbol, daily_bars = future.result()
                     if daily_bars is not None:
                         bars_cache[symbol] = daily_bars
-                except Exception:
-                    logger.debug(
-                        "并发预拉取日线失败 | symbol=%s",
-                        futures[future],
+                except Exception as exc:
+                    failed_symbol = futures[future]
+                    logger.error(
+                        "并发预拉取日线失败，终止当前回测 | run_id=%s group_id=%s symbol=%s start_date=%s end_date=%s",
+                        run_id,
+                        group_id,
+                        failed_symbol,
+                        preload_start,
+                        end_date,
                         exc_info=True,
                     )
+                    raise RuntimeError(
+                        "并发预拉取日线失败 | "
+                        f"run_id={run_id} | group_id={group_id} | symbol={failed_symbol} | "
+                        f"start_date={preload_start} | end_date={end_date} | "
+                        f"error={type(exc).__name__}: {exc}"
+                    ) from exc
                 with lock:
                     completed_count += 1
                     if progress_callback is not None:
@@ -890,84 +954,13 @@ class BacktestEngine:
         day_northbound: dict[str, float],
         day_dragon_tiger: list[dict[str, Any]],
     ) -> dict[str, dict[str, Any]]:
-        """预计算当日各行业板块统计：breadth、leader、returns。
-
-        返回 {industry_name: {breadth, leader, size, returns_sorted}}
-        """
-        industry_to_symbols = industry_map.get("industry_to_symbols", {})
-        # 构建龙虎榜 symbol → net_buy 查找表
-        dt_lookup: dict[str, float] = {}
-        for entry in day_dragon_tiger:
-            sym = entry.get("symbol", entry.get("code", ""))
-            dt_lookup[sym] = dt_lookup.get(sym, 0.0) + float(
-                entry.get("net_buy", entry.get("net_buy_amount", 0))
-            )
-
-        stats: dict[str, dict[str, Any]] = {}
-
-        for industry, symbols in industry_to_symbols.items():
-            if len(symbols) < 3:
-                continue
-
-            # 计算每只成分股当日收益率
-            rets: list[tuple[str, float]] = []
-            for sym in symbols:
-                info = date_index.get(sym)
-                if info is None:
-                    continue
-                dk = info["date_keys"]
-                ca = info["close"]
-                if len(ca) < 2:
-                    continue
-                end_idx = int(dk.searchsorted(trade_date, side="right"))
-                if end_idx < 2:
-                    continue
-                try:
-                    c_today = float(ca[end_idx - 1])
-                    c_prev = float(ca[end_idx - 2])
-                    if c_prev > 0:
-                        rets.append((sym, (c_today - c_prev) / c_prev))
-                except (IndexError, ValueError, TypeError):
-                    continue
-
-            if not rets:
-                continue
-
-            # 板块扩散度：上涨股票占比（涨幅 > 0.5%）
-            rising = sum(1 for _, r in rets if r > 0.005)
-            breadth = rising / len(rets)
-
-            # 排序：涨幅降序
-            rets_sorted = sorted(rets, key=lambda x: x[1], reverse=True)
-
-            # 龙头识别：涨幅最大 + 有龙虎榜/北向资金加分
-            leader = None
-            best_score = -1.0
-            for sym, ret in rets_sorted[:10]:  # 只看涨幅前 10
-                score = max(0.0, ret) * 5.0  # 涨幅权重
-                if sym in dt_lookup and dt_lookup[sym] > 0:
-                    score += min(1.0, dt_lookup[sym] / 50000000) * 3.0  # 龙虎榜权重
-                if sym in day_northbound and day_northbound[sym] > 0:
-                    score += 0.5  # 北向加分
-                if score > best_score:
-                    best_score = score
-                    leader = {
-                        "symbol": sym,
-                        "ret": ret,
-                        "strength": min(1.0, score / 5.0),  # 归一化到 0~1
-                        "has_dragon_tiger": sym in dt_lookup,
-                        "has_northbound": sym in day_northbound
-                        and day_northbound[sym] > 0,
-                    }
-
-            stats[industry] = {
-                "breadth": breadth,
-                "leader": leader,
-                "size": len(rets),
-                "returns_sorted": rets_sorted,
-            }
-
-        return stats
+        return compute_sector_stats(
+            trade_date=trade_date,
+            date_index=date_index,
+            industry_map=industry_map,
+            northbound=day_northbound,
+            dragon_tiger=day_dragon_tiger,
+        )
 
     # ------------------------------------------------------------------
     # 快照构建
@@ -983,55 +976,11 @@ class BacktestEngine:
         universe: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """构建运行快照字段，用于回测可重现性追溯。"""
-        # 策略组基本配置快照
-        group_snapshot = {
-            "id": group.id,
-            "name": group.name,
-            "universe_scope": group.universe_scope,
-            "selection_filters": group.selection_filters,
-            "signal_threshold": group.signal_threshold,
-            "weight_mode": group.weight_mode,
-            "risk_budget": group.risk_budget,
-            "max_positions": group.max_positions,
-            "max_position_pct": group.max_position_pct,
-            "cooldown_days": group.cooldown_days,
-            "avoid_policy": group.avoid_policy,
-            "rebalance_schedule": group.rebalance_schedule,
-            "execution_constraints": group.execution_constraints,
-            "action_policy": group.action_policy or {},
-            "members": [
-                {
-                    "strategy_code": m.strategy_code,
-                    "weight": m.weight,
-                    "params_override": m.params_override or {},
-                    "role": m.role,
-                    "notes": m.notes,
-                    "display_order": m.display_order,
-                    "enabled": m.enabled,
-                }
-                for m in members
-            ],
-        }
-
-        # 策略指纹：基于元数据 + 默认参数的 hash
-        strategy_fingerprints: dict[str, str] = {}
-        for member in members:
-            meta = self.registry.get_meta(member.strategy_code)
-            if meta is not None:
-                raw = json.dumps(
-                    {
-                        "code": meta.code,
-                        "name": meta.name,
-                        "status": meta.status,
-                        "default_params": meta.default_params,
-                        "params_override": member.params_override or {},
-                        "factor_dependencies": meta.factor_dependencies,
-                    },
-                    sort_keys=True,
-                )
-                strategy_fingerprints[member.strategy_code] = hashlib.md5(
-                    raw.encode()
-                ).hexdigest()
+        group_snapshot, strategy_fingerprints = build_group_snapshot(
+            group=group,
+            members=members,
+            registry=self.registry,
+        )
 
         # provider 状态清单
         provider_manifest = {
@@ -1254,6 +1203,16 @@ class BacktestEngine:
 
         # 是否需要分钟线
         need_minute = self._needs_minute_bars(strategies)
+        minute_cache: dict[str, Any] = {}
+        if need_minute and coarse_candidates:
+            bp = self._get_baostock_provider()
+            for symbol in coarse_candidates:
+                try:
+                    mb_result = bp.get_minute_bars(symbol, trade_date, freq="5")
+                    if mb_result.available and mb_result.data is not None:
+                        minute_cache[symbol] = mb_result.data
+                except Exception:
+                    continue
 
         # 1. 使用预先获取的粗筛候选池
         candidate_chunks = list(self._iter_symbol_chunks(coarse_candidates)) or [[]]
@@ -1291,6 +1250,7 @@ class BacktestEngine:
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
                 need_minute_bars=need_minute,
+                minute_cache=minute_cache,
                 day_sector_stats=day_sector_stats,
                 industry_map=industry_map,
             )
@@ -1499,6 +1459,7 @@ class BacktestEngine:
         day_northbound: dict[str, float] | None = None,
         day_dragon_tiger: list[dict[str, Any]] | None = None,
         need_minute_bars: bool = False,
+        minute_cache: dict[str, Any] | None = None,
         day_sector_stats: dict[str, dict[str, Any]] | None = None,
         industry_map: dict[str, Any] | None = None,
     ) -> tuple[
@@ -1522,6 +1483,7 @@ class BacktestEngine:
         _scores_by_symbol = scores_by_symbol or {}
         _day_northbound = day_northbound or {}
         _day_dragon_tiger = day_dragon_tiger or []
+        _minute_cache = minute_cache or {}
 
         for symbol in candidates:
             if date_index is not None:
@@ -1549,13 +1511,7 @@ class BacktestEngine:
             # 分钟线：按需加载
             minute_bars = None
             if need_minute_bars:
-                try:
-                    bp = self._get_baostock_provider()
-                    mb_result = bp.get_minute_bars(symbol, trade_date, freq="5")
-                    if mb_result.available and mb_result.data is not None:
-                        minute_bars = mb_result.data
-                except Exception:
-                    pass  # 分钟线缺失时策略会降级
+                minute_bars = _minute_cache.get(symbol)
 
             # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
             sector_data = None
@@ -1578,28 +1534,37 @@ class BacktestEngine:
                         "sector_size": stats.get("size", 0),
                     }
 
-            evaluation = evaluate_symbol_strategies(
-                symbol=symbol,
-                trade_date=trade_date,
-                daily_bars=daily_bars,
-                minute_bars=minute_bars,
-                northbound=northbound_data,
-                dragon_tiger=_day_dragon_tiger,
-                events=symbol_events,
-                event_scores=symbol_event_scores,
-                sector_data=sector_data,
-                extra_context={},
-                strategies=strategies,
-                registry=self.registry,
-                params_overrides=params_overrides,
-                weights=weights,
-                signal_threshold=group.signal_threshold,
-                avoid_policy=group.avoid_policy,
-                weight_mode=group.weight_mode,
-                action_policy=group.action_policy or {},
-                has_position=symbol in positions,
-                logger=logger,
-            )
+            try:
+                evaluation = evaluate_symbol_strategies(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    daily_bars=daily_bars,
+                    minute_bars=minute_bars,
+                    northbound=northbound_data,
+                    dragon_tiger=_day_dragon_tiger,
+                    events=symbol_events,
+                    event_scores=symbol_event_scores,
+                    sector_data=sector_data,
+                    extra_context={},
+                    strategies=strategies,
+                    registry=self.registry,
+                    params_overrides=params_overrides,
+                    weights=weights,
+                    signal_threshold=group.signal_threshold,
+                    avoid_policy=group.avoid_policy,
+                    weight_mode=group.weight_mode,
+                    action_policy=group.action_policy or {},
+                    has_position=symbol in positions,
+                    logger=logger,
+                )
+            except Exception:
+                logger.error(
+                    "evaluate_symbol_strategies failed: symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )
+                continue
             factor_cache = evaluation.factor_cache
             hunt_results = evaluation.hunt_results
             avoid_results = evaluation.avoid_results
@@ -1738,12 +1703,12 @@ class BacktestEngine:
             "avg_cost": new_avg_cost,
             "buy_date": positions.get(symbol, {}).get("buy_date", trade_date),
         }
-
         trade = BacktestTrade(
             run_id=run_id,
             symbol=symbol,
+            pair_id="",
             direction="buy",
-            entry_time=trade_datetime_cst(trade_date, 9, 30, 0),
+            entry_time=trade_datetime_cst(trade_date, 15, 0, 0),
             entry_price=exec_price,
             quantity=qty,
             commission=commission,
@@ -1751,6 +1716,8 @@ class BacktestEngine:
             trigger_strategy_code=trigger_code,
             extra={"gross_amount": gross_amount, "post_qty": new_qty},
         )
+        pair_suffix = str(trade.id) if trade.id is not None else uuid4().hex[:8]
+        trade.pair_id = f"{run_id}_{symbol}_{trade_date}_{pair_suffix}"
         return cash, positions, trade
 
     def _load_recent_buy_dates(self, run_id: int) -> dict[str, str]:
@@ -1811,7 +1778,9 @@ class BacktestEngine:
         qty = held_qty if quantity is None else min(int(quantity), held_qty)
         if qty <= 0:
             return cash, positions, None
-        avg_cost = pos["avg_cost"]
+        # cost_basis_at_fill 必须使用成交时持仓快照中的 avg_cost，
+        # 不能依赖外部传入成本，避免与真实持仓漂移。
+        avg_cost = float(pos["avg_cost"])
 
         # 滑点：卖出按略低价成交
         exec_price = price * (1 - _SLIPPAGE_BPS)
@@ -1836,9 +1805,12 @@ class BacktestEngine:
         else:
             del positions[symbol]
 
+        pair_id = self._get_latest_buy_pair_id(run_id=run_id, symbol=symbol)
+
         trade = BacktestTrade(
             run_id=run_id,
             symbol=symbol,
+            pair_id=pair_id,
             direction="sell",
             exit_time=trade_datetime_cst(trade_date, 15, 0, 0),
             exit_price=exec_price,
@@ -1852,10 +1824,26 @@ class BacktestEngine:
                 "stamp_tax": stamp_tax,
                 "gross_amount": gross_amount,
                 "avg_cost": avg_cost,
+                "cost_basis_at_fill": avg_cost,
                 "remaining_qty": max(0, remain_qty),
             },
         )
         return cash, positions, trade
+
+    def _get_latest_buy_pair_id(self, run_id: int, symbol: str) -> str | None:
+        latest_buy_trade = (
+            self.db.query(BacktestTrade)
+            .filter(
+                BacktestTrade.run_id == run_id,
+                BacktestTrade.symbol == symbol,
+                BacktestTrade.direction == "buy",
+            )
+            .order_by(BacktestTrade.entry_time.desc(), BacktestTrade.id.desc())
+            .first()
+        )
+        if latest_buy_trade is None:
+            return None
+        return latest_buy_trade.pair_id
 
     # ------------------------------------------------------------------
     # 辅助方法
@@ -1928,6 +1916,29 @@ class BacktestEngine:
                 total += pos["qty"] * pos["avg_cost"]
         return total
 
+    def _calc_unrealized_pnl(
+        self,
+        trade_date: str,
+        positions: dict[str, dict[str, Any]],
+        close_price_map: dict[str, float] | None = None,
+        preloaded_daily_bars: dict[str, Any] | None = None,
+    ) -> float:
+        """按指定交易日收盘价计算未平仓浮动盈亏。"""
+        unrealized = 0.0
+        for symbol, pos in positions.items():
+            price = self._get_close_price(
+                symbol,
+                trade_date,
+                close_price_map,
+                preloaded_daily_bars=preloaded_daily_bars,
+            )
+            if price is None:
+                continue
+            qty = int(pos.get("qty", 0))
+            avg_cost = float(pos.get("avg_cost", 0.0))
+            unrealized += (price - avg_cost) * qty
+        return unrealized
+
     @staticmethod
     def _slice_daily_bars_until(daily_bars: Any, trade_date: str) -> Any:
         """按交易日切片日线数据（包含 trade_date）。"""
@@ -1951,7 +1962,12 @@ class BacktestEngine:
     # 汇总指标计算
     # ------------------------------------------------------------------
 
-    def _calculate_summary(self, run_id: int, initial_cash: float) -> dict[str, Any]:
+    def _calculate_summary(
+        self,
+        run_id: int,
+        initial_cash: float,
+        unrealized_pnl: float = 0.0,
+    ) -> dict[str, Any]:
         """从 BacktestDailySnapshot 计算汇总指标。
 
         计算指标：total_return, annualized_return, max_drawdown,
@@ -2020,9 +2036,300 @@ class BacktestEngine:
 
         return {
             "total_return": total_return,
+            "unrealized_pnl": unrealized_pnl,
             "annualized_return": annualized_return,
             "max_drawdown": max_drawdown,
             "sharpe_ratio": sharpe_ratio,
             "win_rate": win_rate,
             "trade_count": trade_count,
         }
+
+    def _load_run_daily_returns(self, run_id: int) -> list[float]:
+        rows = (
+            self.db.query(BacktestDailySnapshot.daily_return)
+            .filter(BacktestDailySnapshot.run_id == run_id)
+            .order_by(BacktestDailySnapshot.trade_date.asc())
+            .all()
+        )
+        returns: list[float] = []
+        for row in rows:
+            daily_return = row[0]
+            if daily_return is None:
+                continue
+            returns.append(float(daily_return))
+        return returns
+
+    def compute_strategy_attribution(self, run_id: int) -> dict[str, dict[str, Any]]:
+        """按 trigger_strategy_code 统计策略级交易归因。"""
+        trades = (
+            self.db.query(BacktestTrade)
+            .filter(BacktestTrade.run_id == run_id)
+            .order_by(BacktestTrade.id.asc())
+            .all()
+        )
+        if not trades:
+            return {}
+
+        def _strategy_code_of(trade: BacktestTrade) -> str:
+            return (trade.trigger_strategy_code or "unknown").strip() or "unknown"
+
+        result: dict[str, dict[str, Any]] = {}
+        pair_buy: dict[str, dict[str, Any]] = {}
+        pair_sell: dict[str, dict[str, float]] = {}
+
+        for trade in trades:
+            strategy_code = _strategy_code_of(trade)
+            stats = result.setdefault(
+                strategy_code,
+                {
+                    "trade_count": {"buy": 0, "sell": 0},
+                    "realized_pnl": 0.0,
+                    "win_rate": None,
+                    "avg_return": None,
+                },
+            )
+            if trade.direction == "buy":
+                stats["trade_count"]["buy"] += 1
+            elif trade.direction == "sell":
+                stats["trade_count"]["sell"] += 1
+
+            pair_id = (trade.pair_id or "").strip()
+            if not pair_id:
+                continue
+
+            if trade.direction == "buy":
+                amount = float((trade.entry_price or 0.0) * (trade.quantity or 0))
+                buy_commission = float(trade.commission or 0.0)
+                pair_meta = pair_buy.setdefault(
+                    pair_id,
+                    {
+                        "strategy_code": strategy_code,
+                        "buy_qty": 0,
+                        "buy_cost": 0.0,
+                    },
+                )
+                pair_meta["buy_qty"] += int(trade.quantity or 0)
+                pair_meta["buy_cost"] += amount + buy_commission
+
+            elif trade.direction == "sell":
+                pair_meta = pair_sell.setdefault(
+                    pair_id,
+                    {
+                        "sell_qty": 0,
+                        "realized_pnl": 0.0,
+                    },
+                )
+                pair_meta["sell_qty"] += int(trade.quantity or 0)
+                pair_meta["realized_pnl"] += float(trade.net_pnl or 0.0)
+
+        closed_totals: dict[str, int] = {}
+        closed_wins: dict[str, int] = {}
+        closed_returns_sum: dict[str, float] = {}
+
+        for pair_id, buy_meta in pair_buy.items():
+            sell_meta = pair_sell.get(pair_id)
+            if sell_meta is None:
+                continue
+            buy_qty = int(buy_meta["buy_qty"] or 0)
+            sell_qty = int(sell_meta["sell_qty"] or 0)
+            if buy_qty <= 0 or sell_qty < buy_qty:
+                continue
+
+            strategy_code = str(buy_meta["strategy_code"])
+            pair_pnl = float(sell_meta["realized_pnl"])
+            buy_cost = float(buy_meta["buy_cost"])
+            pair_return = (pair_pnl / buy_cost) if buy_cost > 0 else 0.0
+
+            result[strategy_code]["realized_pnl"] += pair_pnl
+            closed_totals[strategy_code] = closed_totals.get(strategy_code, 0) + 1
+            if pair_pnl > 0:
+                closed_wins[strategy_code] = closed_wins.get(strategy_code, 0) + 1
+            closed_returns_sum[strategy_code] = (
+                closed_returns_sum.get(strategy_code, 0.0) + pair_return
+            )
+
+        for strategy_code, stats in result.items():
+            total_closed = closed_totals.get(strategy_code, 0)
+            if total_closed > 0:
+                stats["win_rate"] = closed_wins.get(strategy_code, 0) / total_closed
+                stats["avg_return"] = (
+                    closed_returns_sum.get(strategy_code, 0.0) / total_closed
+                )
+            stats["realized_pnl"] = float(stats["realized_pnl"])
+
+        return result
+
+    def compute_cost_attribution(self, run_id: int) -> dict[str, Any]:
+        """统计交易成本归因（佣金/印花税/滑点）及其占收益比例。"""
+        trades = (
+            self.db.query(BacktestTrade)
+            .filter(BacktestTrade.run_id == run_id)
+            .order_by(BacktestTrade.id.asc())
+            .all()
+        )
+        if not trades:
+            return {
+                "total_commission": 0.0,
+                "total_stamp_tax": 0.0,
+                "total_slippage_cost": 0.0,
+                "total_realized_pnl": 0.0,
+                "commission_ratio": None,
+                "stamp_tax_ratio": None,
+                "slippage_cost_ratio": None,
+            }
+
+        total_commission = 0.0
+        total_stamp_tax = 0.0
+        total_slippage_cost = 0.0
+        total_realized_pnl = 0.0
+
+        for trade in trades:
+            total_commission += float(trade.commission or 0.0)
+
+            if trade.direction == "sell":
+                total_realized_pnl += float(trade.net_pnl or 0.0)
+                extra = trade.extra or {}
+                total_stamp_tax += float(extra.get("stamp_tax") or 0.0)
+
+            slippage_rate = float(trade.slippage_bps or 0.0) / 10000.0
+            if slippage_rate <= 0:
+                continue
+
+            extra = trade.extra or {}
+            gross_amount = float(extra.get("gross_amount") or 0.0)
+            if gross_amount <= 0:
+                if trade.direction == "buy":
+                    gross_amount = float(
+                        (trade.entry_price or 0.0) * (trade.quantity or 0)
+                    )
+                else:
+                    gross_amount = float(
+                        (trade.exit_price or 0.0) * (trade.quantity or 0)
+                    )
+
+            if gross_amount <= 0:
+                continue
+
+            if trade.direction == "buy":
+                total_slippage_cost += (
+                    gross_amount * slippage_rate / (1.0 + slippage_rate)
+                )
+            elif trade.direction == "sell" and slippage_rate < 1.0:
+                total_slippage_cost += (
+                    gross_amount * slippage_rate / (1.0 - slippage_rate)
+                )
+
+        ratio_base = total_realized_pnl if total_realized_pnl != 0 else None
+        return {
+            "total_commission": total_commission,
+            "total_stamp_tax": total_stamp_tax,
+            "total_slippage_cost": total_slippage_cost,
+            "total_realized_pnl": total_realized_pnl,
+            "commission_ratio": (
+                total_commission / ratio_base if ratio_base is not None else None
+            ),
+            "stamp_tax_ratio": (
+                total_stamp_tax / ratio_base if ratio_base is not None else None
+            ),
+            "slippage_cost_ratio": (
+                total_slippage_cost / ratio_base if ratio_base is not None else None
+            ),
+        }
+
+    def _calculate_benchmark_metrics(
+        self,
+        benchmark_code: str,
+        start_date: str,
+        end_date: str,
+        strategy_returns: list[float] | None = None,
+    ) -> dict[str, float] | None:
+        if not benchmark_code:
+            return None
+
+        result = self.provider.get_daily_bars(benchmark_code, start_date, end_date)
+        if not result.available or result.data is None:
+            return None
+
+        bars = result.data
+        if bars.empty or "close" not in bars.columns:
+            return None
+
+        if "__bt_date_key" in bars.columns:
+            bars = bars[
+                (bars["__bt_date_key"] >= start_date)
+                & (bars["__bt_date_key"] <= end_date)
+            ]
+        elif "date" in bars.columns:
+            normalized_dates = bars["date"].astype(str).str.slice(0, 10)
+            bars = bars[
+                (normalized_dates >= start_date) & (normalized_dates <= end_date)
+            ]
+
+        if bars.empty:
+            return None
+
+        try:
+            first_close = float(bars["close"].iloc[0])
+            last_close = float(bars["close"].iloc[-1])
+        except (IndexError, ValueError, TypeError):
+            return None
+
+        if first_close <= 0:
+            return None
+
+        total_return = (last_close - first_close) / first_close
+        n_days = len(bars)
+        annualized_return = (
+            (1 + total_return) ** (250 / n_days) - 1
+            if n_days > 0 and total_return > -1
+            else 0.0
+        )
+
+        metrics: dict[str, float] = {
+            "total_return": total_return,
+            "annualized_return": annualized_return,
+        }
+
+        benchmark_returns = [
+            float(value)
+            for value in bars["close"].pct_change().dropna().tolist()
+            if value is not None
+        ]
+
+        if strategy_returns and benchmark_returns:
+            sample_days = min(len(strategy_returns), len(benchmark_returns))
+            if sample_days > 1:
+                import statistics
+
+                strategy_sample = strategy_returns[-sample_days:]
+                benchmark_sample = benchmark_returns[-sample_days:]
+
+                mean_strategy = statistics.mean(strategy_sample)
+                mean_benchmark = statistics.mean(benchmark_sample)
+                var_benchmark = statistics.variance(benchmark_sample)
+
+                if var_benchmark > 0:
+                    cov = sum(
+                        (strategy_sample[i] - mean_strategy)
+                        * (benchmark_sample[i] - mean_benchmark)
+                        for i in range(sample_days)
+                    ) / (sample_days - 1)
+                    beta = cov / var_benchmark
+                    rf_daily = _RISK_FREE_RATE_ANNUAL / 250
+                    alpha_daily = mean_strategy - (
+                        rf_daily + beta * (mean_benchmark - rf_daily)
+                    )
+                    metrics["beta"] = float(beta)
+                    metrics["alpha"] = float(alpha_daily * 250)
+
+                active_returns = [
+                    strategy_sample[i] - benchmark_sample[i] for i in range(sample_days)
+                ]
+                tracking_error = statistics.stdev(active_returns)
+                if tracking_error > 0:
+                    information_ratio = (
+                        statistics.mean(active_returns) / tracking_error
+                    ) * (250**0.5)
+                    metrics["information_ratio"] = float(information_ratio)
+
+        return metrics

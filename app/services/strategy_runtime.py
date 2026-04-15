@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass
 from datetime import date as date_type
@@ -74,7 +75,10 @@ def extract_stock_entries(stock_df: Any) -> list[tuple[str, str]]:
 
     entries: list[tuple[str, str]] = []
     for _, row in stock_df.iterrows():
-        code = str(row[code_col]).strip().zfill(6) if code_col else ""
+        raw_code = str(row[code_col]).strip() if code_col else ""
+        if not raw_code:
+            continue
+        code = raw_code.zfill(6)
         name = str(row[name_col]).strip() if name_col else ""
         if not code or len(code) != 6 or not code.isdigit():
             continue
@@ -100,7 +104,7 @@ def filter_coarse_candidates(
     exclude_st = True if exclude_st_raw is None else bool(exclude_st_raw)
 
     limit = default_limit
-    raw_limit = filters.get("limit")
+    raw_limit = filters.get("candidate_limit", filters.get("limit"))
     if raw_limit is not None:
         try:
             parsed_limit = int(raw_limit)
@@ -226,6 +230,141 @@ def evaluate_symbol_strategies(
         avoid_results=avoid_results,
         aggregated=aggregated,
     )
+
+
+def build_group_snapshot(
+    group: Any,
+    members: list[Any],
+    registry: StrategyRegistry,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """构建策略组快照与策略指纹（共享逻辑）。"""
+    group_snapshot = {
+        "id": group.id,
+        "name": group.name,
+        "universe_scope": group.universe_scope,
+        "selection_filters": group.selection_filters,
+        "signal_threshold": group.signal_threshold,
+        "weight_mode": getattr(group, "weight_mode", "triggered_relative"),
+        "risk_budget": group.risk_budget,
+        "max_positions": group.max_positions,
+        "max_position_pct": group.max_position_pct,
+        "cooldown_days": group.cooldown_days,
+        "avoid_policy": group.avoid_policy,
+        "rebalance_schedule": group.rebalance_schedule,
+        "execution_constraints": group.execution_constraints,
+        "action_policy": group.action_policy or {},
+        "members": [
+            {
+                "strategy_code": member.strategy_code,
+                "weight": member.weight,
+                "params_override": getattr(member, "params_override", {}) or {},
+                "role": member.role,
+                "notes": member.notes,
+                "display_order": member.display_order,
+                "enabled": member.enabled,
+            }
+            for member in members
+        ],
+    }
+
+    strategy_fingerprints: dict[str, str] = {}
+    for member in members:
+        meta = registry.get_meta(member.strategy_code)
+        if meta is None:
+            continue
+        raw = json.dumps(
+            {
+                "code": meta.code,
+                "name": meta.name,
+                "status": meta.status,
+                "default_params": meta.default_params,
+                "params_override": getattr(member, "params_override", {}) or {},
+                "factor_dependencies": meta.factor_dependencies,
+            },
+            sort_keys=True,
+        )
+        strategy_fingerprints[member.strategy_code] = hashlib.md5(
+            raw.encode()
+        ).hexdigest()
+
+    return group_snapshot, strategy_fingerprints
+
+
+def compute_sector_stats(
+    trade_date: str,
+    date_index: dict[str, Any],
+    industry_map: dict[str, Any],
+    northbound: dict[str, float],
+    dragon_tiger: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """预计算当日各行业板块统计：breadth、leader、returns。"""
+    industry_to_symbols = industry_map.get("industry_to_symbols", {})
+
+    dt_lookup: dict[str, float] = {}
+    for entry in dragon_tiger:
+        sym = entry.get("symbol", entry.get("code", ""))
+        dt_lookup[sym] = dt_lookup.get(sym, 0.0) + float(
+            entry.get("net_buy", entry.get("net_buy_amount", 0))
+        )
+
+    stats: dict[str, dict[str, Any]] = {}
+    for industry, symbols in industry_to_symbols.items():
+        if len(symbols) < 3:
+            continue
+
+        rets: list[tuple[str, float]] = []
+        for sym in symbols:
+            info = date_index.get(sym)
+            if info is None:
+                continue
+            date_keys = info["date_keys"]
+            close_arr = info["close"]
+            if len(close_arr) < 2:
+                continue
+            end_idx = int(date_keys.searchsorted(trade_date, side="right"))
+            if end_idx < 2:
+                continue
+            try:
+                close_today = float(close_arr[end_idx - 1])
+                close_prev = float(close_arr[end_idx - 2])
+                if close_prev > 0:
+                    rets.append((sym, (close_today - close_prev) / close_prev))
+            except (IndexError, ValueError, TypeError):
+                continue
+
+        if not rets:
+            continue
+
+        rising = sum(1 for _, ret in rets if ret > 0.005)
+        breadth = rising / len(rets)
+        rets_sorted = sorted(rets, key=lambda item: item[1], reverse=True)
+
+        leader = None
+        best_score = -1.0
+        for sym, ret in rets_sorted[:10]:
+            score = max(0.0, ret) * 5.0
+            if sym in dt_lookup and dt_lookup[sym] > 0:
+                score += min(1.0, dt_lookup[sym] / 50000000) * 3.0
+            if sym in northbound and northbound[sym] > 0:
+                score += 0.5
+            if score > best_score:
+                best_score = score
+                leader = {
+                    "symbol": sym,
+                    "ret": ret,
+                    "strength": min(1.0, score / 5.0),
+                    "has_dragon_tiger": sym in dt_lookup,
+                    "has_northbound": sym in northbound and northbound[sym] > 0,
+                }
+
+        stats[industry] = {
+            "breadth": breadth,
+            "leader": leader,
+            "size": len(rets),
+            "returns_sorted": rets_sorted,
+        }
+
+    return stats
 
 
 def compute_reserved_cash(

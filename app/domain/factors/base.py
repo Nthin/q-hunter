@@ -1,9 +1,12 @@
 """因子引擎基础结构定义。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+import pandas as pd
 
 
 # ---------------------------------------------------------------------------
@@ -27,6 +30,7 @@ class FactorStatus(str, Enum):
 @dataclass
 class FactorResult:
     """单个因子的计算结果。"""
+
     name: str
     status: FactorStatus
     value: Any = None  # 数值/布尔/字符串，None 表示无值
@@ -52,7 +56,9 @@ def unavailable(name: str, reason: str = "Phase 1 不支持") -> FactorResult:
     return FactorResult(name=name, status=FactorStatus.UNAVAILABLE, reason=reason)
 
 
-def ok_result(name: str, value: Any, meta: dict[str, Any] | None = None) -> FactorResult:
+def ok_result(
+    name: str, value: Any, meta: dict[str, Any] | None = None
+) -> FactorResult:
     """快速构造 OK 因子结果。"""
     return FactorResult(name=name, status=FactorStatus.OK, value=value, meta=meta or {})
 
@@ -67,27 +73,44 @@ class FactorContext:
     """
     策略因子计算的输入上下文。
     包含从 provider 拉取到的原始数据引用。
-    
+
+    bars:         pd.DataFrame 或 None，通用 K 线数据引用
     daily_bars:   pd.DataFrame 或 None，包含日线 OHLCV + 换手率
     minute_bars:  pd.DataFrame 或 None，包含分钟线数据
+    tick_data:    pd.DataFrame 或 None，逐笔数据
+    daily_bars_map: dict[symbol -> pd.DataFrame] 或 None，多标的日线映射
     northbound:   dict 或 None，北向资金净买入信息
     dragon_tiger: list 或 None，龙虎榜数据
-    events:       list[RawEventItem]，当日事件列表（可为空）
+    events:       list[dict[str, Any]] 或 None
     event_scores: dict[fingerprint -> EventScoreResult]，已评分事件
+    sector_stats: dict[str, dict[str, Any]] 或 None，板块统计数据
     symbol:       当前评估标的代码
     trade_date:   评估日期（YYYY-MM-DD）
     extra:        扩展字段
     """
+
     symbol: str
     trade_date: str
-    daily_bars: Any = None  # pd.DataFrame | None
-    minute_bars: Any = None  # pd.DataFrame | None
-    northbound: Any = None  # dict | None
-    dragon_tiger: Any = None  # list | None
-    events: list[Any] = field(default_factory=list)
+    bars: pd.DataFrame | None = None
+    daily_bars: pd.DataFrame | None = None
+    minute_bars: pd.DataFrame | None = None
+    tick_data: pd.DataFrame | None = None
+    daily_bars_map: dict[str, pd.DataFrame] | None = None
+    northbound: dict[str, float] | dict[str, Any] | None = None
+    dragon_tiger: list[dict[str, Any]] | dict[str, Any] | int | float | None = None
+    events: list[dict[str, Any]] | None = None
     event_scores: dict[str, Any] = field(default_factory=dict)
+    sector_stats: dict[str, dict[str, Any]] | None = None
     sector_data: dict[str, Any] | None = None  # 板块扩散策略所需
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FactorMeta:
+    """因子注册元数据。"""
+
+    name: str
+    version: str = "1.0.0"
 
 
 # ---------------------------------------------------------------------------
@@ -100,22 +123,44 @@ class FactorCache:
 
     def __init__(self) -> None:
         self._cache: dict[str, FactorResult] = {}
+        self._default_factor_version = FactorMeta(
+            name="__factor_cache_default__"
+        ).version
 
-    def get(self, name: str) -> FactorResult | None:
-        return self._cache.get(name)
+    @staticmethod
+    def _build_key(
+        factor_name: str,
+        version: str,
+        symbol: str = "",
+        trade_date: str = "",
+    ) -> str:
+        return f"{factor_name}:{version}:{symbol}:{trade_date}"
+
+    def get(
+        self, name: str, symbol: str = "", trade_date: str = ""
+    ) -> FactorResult | None:
+        key = self._build_key(name, self._default_factor_version, symbol, trade_date)
+        return self._cache.get(key)
 
     def set(self, result: FactorResult) -> None:
-        self._cache[result.name] = result
+        version = str(result.meta.get("factor_version", self._default_factor_version))
+        symbol = str(result.meta.get("symbol", ""))
+        trade_date = str(result.meta.get("trade_date", ""))
+        key = self._build_key(result.name, version, symbol, trade_date)
+        self._cache[key] = result
 
     def get_or_compute(
-            self,
-            name: str,
-            compute_fn: Any,  # Callable[[], FactorResult]
+        self,
+        name: str,
+        compute_fn: Any,  # Callable[[], FactorResult]
+        symbol: str = "",
+        trade_date: str = "",
     ) -> FactorResult:
-        if name in self._cache:
-            return self._cache[name]
+        cached = self.get(name, symbol=symbol, trade_date=trade_date)
+        if cached is not None:
+            return cached
         result = compute_fn()
-        self._cache[name] = result
+        self.set(result)
         return result
 
     def clear(self) -> None:

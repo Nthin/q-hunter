@@ -3,6 +3,7 @@
 日线数据使用 Redis Hash 缓存（parquet bytes）。
 静态数据使用 Redis String 缓存（JSON）。
 """
+
 from __future__ import annotations
 
 import logging
@@ -37,38 +38,38 @@ class MarketDataCache:
     # ------------------------------------------------------------------
 
     def get_daily_bars_partial(
-            self,
-            symbol: str,
-            start_date: str,
-            end_date: str,
-            adjust: str = "hfq",
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
     ) -> pd.DataFrame | None:
         """读取请求区间内已缓存的日线数据，允许不完整命中。"""
         return self._redis.get_daily_bars_partial(symbol, start_date, end_date, adjust)
 
     def get_daily_bars(
-            self,
-            symbol: str,
-            start_date: str,
-            end_date: str,
-            adjust: str = "hfq",
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
     ) -> pd.DataFrame | None:
         """读取日线数据，仅当缓存完整覆盖请求区间时返回。"""
         return self._redis.get_daily_bars(symbol, start_date, end_date, adjust)
 
     def get_daily_bars_cached_range(
-            self,
-            symbol: str,
-            adjust: str = "hfq",
+        self,
+        symbol: str,
+        adjust: str = "hfq",
     ) -> tuple[str, str] | None:
         """返回已缓存的日期范围 (min_date, max_date)，无缓存返回 None。"""
         return self._redis.get_daily_bars_cached_range(symbol, adjust)
 
     def put_daily_bars(
-            self,
-            symbol: str,
-            adjust: str,
-            df: pd.DataFrame,
+        self,
+        symbol: str,
+        adjust: str,
+        df: pd.DataFrame,
     ) -> None:
         """将日线数据写入缓存。已有缓存则合并。"""
         if df is None or df.empty:
@@ -101,15 +102,19 @@ class MarketDataCache:
 
 
 # ---------------------------------------------------------------------------
-# 全局单例（保持 get_disk_cache 函数名向后兼容）
+# 全局单例（get_disk_cache 保留为向后兼容别名）
 # ---------------------------------------------------------------------------
 
 _cache: MarketDataCache | None = None
 
 
-def get_disk_cache() -> MarketDataCache:
-    """获取全局缓存单例。函数名保持向后兼容。"""
+def get_market_cache() -> MarketDataCache:
+    """获取全局市场缓存单例。"""
     global _cache
     if _cache is None:
         _cache = MarketDataCache()
     return _cache
+
+
+# deprecated alias
+get_disk_cache = get_market_cache

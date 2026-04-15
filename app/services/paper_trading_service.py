@@ -8,7 +8,6 @@ gmtrade_bridge 是执行与账户状态唯一事实源，本服务只做 trackin
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -29,6 +28,7 @@ from app.db.models import (
     StrategyGroup,
     StrategyGroupMember,
 )
+from app.domain.trading_constants import _LOT_SIZE
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.signal_aggregator import ActionVerdict
@@ -36,6 +36,7 @@ from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
 from app.services.strategy_runtime import (
+    build_group_snapshot,
     compute_reserved_cash,
     evaluate_symbol_strategies,
     filter_coarse_candidates,
@@ -45,7 +46,6 @@ from app.services.strategy_runtime import (
 
 logger = logging.getLogger(__name__)
 
-_LOT_SIZE = 100
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 
 RAW_EXECUTION_EXTRA_KEYS = {
@@ -77,6 +77,8 @@ _OPEN_BUY_ORDER_STATUSES = {
     "partially_filled",
     "pending_cancel",
 }
+
+_OPEN_SELL_ORDER_STATUSES = set(_OPEN_BUY_ORDER_STATUSES)
 
 _RECONCILE_MISSING_ORDER_COUNT_KEY = "reconcile_missing_order_count"
 _RECONCILE_MISSING_ORDER_LAST_AT_KEY = "reconcile_missing_order_last_at"
@@ -408,14 +410,139 @@ def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
     }
 
 
-def estimate_sellable_quantity_from_trade_log(
+def _filled_trade_quantity(trade: Any) -> int:
+    filled_quantity = _coerce_positive_int(getattr(trade, "filled_quantity", 0))
+    if filled_quantity > 0:
+        return filled_quantity
+    if _to_normalized_text(getattr(trade, "order_status", None)) == "filled":
+        return _coerce_positive_int(getattr(trade, "quantity", 0))
+    return 0
+
+
+def _filled_trade_time(trade: Any) -> datetime | None:
+    filled_at = getattr(trade, "filled_at", None)
+    submitted_at = getattr(trade, "submitted_at", None)
+    return filled_at or submitted_at
+
+
+def resolve_remaining_position_entry_time(
+    trades: list[Any], current_qty: int
+) -> datetime | None:
+    """基于买卖流水回放当前剩余仓位，对应最早剩余买入时间。"""
+    if current_qty <= 0:
+        return None
+
+    def _sort_key(trade: Any) -> tuple[datetime, int]:
+        trade_time = _filled_trade_time(trade) or datetime.max.replace(
+            tzinfo=timezone.utc
+        )
+        return (trade_time, _coerce_positive_int(getattr(trade, "id", 0)))
+
+    lots: list[list[Any]] = []
+    for trade in sorted(trades, key=_sort_key):
+        quantity = _filled_trade_quantity(trade)
+        if quantity <= 0:
+            continue
+        trade_time = _filled_trade_time(trade)
+        if trade_time is None:
+            continue
+        direction = _to_normalized_text(getattr(trade, "direction", None))
+        if direction == "buy":
+            lots.append([quantity, trade_time])
+            continue
+        if direction != "sell":
+            continue
+
+        remaining_to_sell = quantity
+        while remaining_to_sell > 0 and lots:
+            lot_qty = int(lots[0][0])
+            consume_qty = min(lot_qty, remaining_to_sell)
+            lot_qty -= consume_qty
+            remaining_to_sell -= consume_qty
+            if lot_qty <= 0:
+                lots.pop(0)
+            else:
+                lots[0][0] = lot_qty
+
+    if not lots:
+        return None
+
+    total_remaining = sum(int(qty) for qty, _ in lots)
+    while total_remaining > current_qty and lots:
+        overflow = total_remaining - current_qty
+        oldest_qty = int(lots[0][0])
+        trim_qty = min(overflow, oldest_qty)
+        oldest_qty -= trim_qty
+        total_remaining -= trim_qty
+        if oldest_qty <= 0:
+            lots.pop(0)
+        else:
+            lots[0][0] = oldest_qty
+
+    if not lots:
+        return None
+    return lots[0][1]
+
+
+def summarize_sellable_quantity(
+    today_trades: list[Any], current_qty: int
+) -> dict[str, int | str | None]:
+    """汇总当日可卖数量及阻塞原因，用于 T+1/在途卖单保护。"""
+    bought_today = sum(
+        _filled_trade_quantity(trade)
+        for trade in today_trades
+        if _to_normalized_text(getattr(trade, "direction", None)) == "buy"
+        and _counts_as_effective_order(trade)
+    )
+    sold_today = sum(
+        _filled_trade_quantity(trade)
+        for trade in today_trades
+        if _to_normalized_text(getattr(trade, "direction", None)) == "sell"
+        and _counts_as_effective_order(trade)
+    )
+    open_sell_frozen = sum(
+        max(
+            0,
+            _coerce_positive_int(getattr(trade, "quantity", 0))
+            - _coerce_positive_int(getattr(trade, "filled_quantity", 0)),
+        )
+        for trade in today_trades
+        if _to_normalized_text(getattr(trade, "direction", None)) == "sell"
+        and _is_open_sell_order_status(getattr(trade, "order_status", None))
+    )
+    sellable_qty = max(
+        0,
+        int(current_qty) - max(0, bought_today - sold_today) - open_sell_frozen,
+    )
+
+    reason: str | None = None
+    if sellable_qty <= 0:
+        net_bought_today = max(0, bought_today - sold_today)
+        if current_qty <= 0:
+            reason = "no_position"
+        elif net_bought_today >= int(current_qty):
+            reason = "bought_today_t_plus_1"
+        elif open_sell_frozen > 0:
+            reason = "open_sell_frozen"
+        else:
+            reason = "insufficient_sellable_qty"
+
+    return {
+        "sellable_qty": sellable_qty,
+        "bought_today": bought_today,
+        "sold_today": sold_today,
+        "open_sell_frozen": open_sell_frozen,
+        "reason": reason,
+    }
+
+
+def analyze_sellable_quantity_from_trade_log(
     service: "PaperTradingService",
     session_id: int,
     symbol: str,
     current_qty: int,
     trade_date: str,
-) -> int:
-    """基于当日买卖记录估算可卖数量，避免 T+1 当日买入仓位被误卖出。"""
+) -> dict[str, int | str | None]:
     idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
     today_trades = (
         service.db.query(PaperTrade)
@@ -426,26 +553,21 @@ def estimate_sellable_quantity_from_trade_log(
         )
         .all()
     )
-    bought_today = sum(
-        int(t.filled_quantity or t.quantity or 0)
-        for t in today_trades
-        if t.direction == "buy" and service._counts_as_effective_order(t)
+    return summarize_sellable_quantity(today_trades, current_qty)
+
+
+def estimate_sellable_quantity_from_trade_log(
+    service: "PaperTradingService",
+    session_id: int,
+    symbol: str,
+    current_qty: int,
+    trade_date: str,
+) -> int:
+    """基于当日买卖记录估算可卖数量，避免 T+1 当日买入仓位被误卖出。"""
+    summary = analyze_sellable_quantity_from_trade_log(
+        service, session_id, symbol, current_qty, trade_date
     )
-    sold_today = sum(
-        int(t.filled_quantity or t.quantity or 0)
-        for t in today_trades
-        if t.direction == "sell" and service._counts_as_effective_order(t)
-    )
-    open_sell_frozen = sum(
-        max(0, int(t.quantity or 0) - int(t.filled_quantity or 0))
-        for t in today_trades
-        if t.direction == "sell" and service._is_open_sell_order_status(t.order_status)
-    )
-    sellable = max(
-        0,
-        int(current_qty) - max(0, bought_today - sold_today) - open_sell_frozen,
-    )
-    return sellable
+    return int(summary["sellable_qty"] or 0)
 
 
 def _is_open_buy_order_status(status: str | None) -> bool:
@@ -453,7 +575,7 @@ def _is_open_buy_order_status(status: str | None) -> bool:
 
 
 def _is_open_sell_order_status(status: str | None) -> bool:
-    return _to_normalized_text(status) in _OPEN_BUY_ORDER_STATUSES
+    return _to_normalized_text(status) in _OPEN_SELL_ORDER_STATUSES
 
 
 def _utc_now() -> datetime:
@@ -570,11 +692,13 @@ class PaperTradingService:
     def _get_realtime_market_provider(self):
         if self._realtime_market_provider is None:
             from app.services.data.realtime_market import RealtimeMarketDataProvider
+            from app.services.data.sina_realtime_provider import SinaRealtimeProvider
 
             self._realtime_market_provider = RealtimeMarketDataProvider(
                 bridge=self.bridge,
                 akshare_provider=self.provider,
                 baostock_factory=self._get_baostock_provider,
+                sina_provider=SinaRealtimeProvider(),
             )
         return self._realtime_market_provider
 
@@ -630,7 +754,7 @@ class PaperTradingService:
         query = self.db.query(PaperTrade).filter(
             PaperTrade.session_id == session_id,
             PaperTrade.direction == "sell",
-            PaperTrade.order_status.in_(sorted(_OPEN_BUY_ORDER_STATUSES)),
+            PaperTrade.order_status.in_(sorted(_OPEN_SELL_ORDER_STATUSES)),
         )
         if symbol is not None:
             query = query.filter(PaperTrade.symbol == symbol)
@@ -678,17 +802,19 @@ class PaperTradingService:
                 "reason": "该会话已有盘中执行任务进行中",
             }
         try:
+            current_session = self._get_session(session_id)
             another_active = (
                 self.db.query(PaperTradingSession)
                 .filter(
                     PaperTradingSession.status == "active",
+                    PaperTradingSession.group_id == current_session.group_id,
                     PaperTradingSession.id != session_id,
                 )
                 .first()
             )
             if another_active is not None:
                 raise ValueError(
-                    f"当前已有另一 active 会话 {another_active.id}，盘中执行仅允许单 active 会话"
+                    f"当前策略组 {current_session.group_id} 已有另一 active 会话 {another_active.id}，盘中执行每个策略组仅允许单 active 会话"
                 )
             return execute_intraday(self, session_id, now_cst=now_cst, force=force)
         finally:
@@ -714,12 +840,15 @@ class PaperTradingService:
 
         existing_active = (
             self.db.query(PaperTradingSession)
-            .filter(PaperTradingSession.status == "active")
+            .filter(
+                PaperTradingSession.status == "active",
+                PaperTradingSession.group_id == group_id,
+            )
             .first()
         )
         if existing_active is not None:
             raise ValueError(
-                f"当前已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再创建新的会话"
+                f"当前策略组 {group_id} 已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再创建新的会话"
             )
 
         members = (
@@ -796,13 +925,14 @@ class PaperTradingService:
             self.db.query(PaperTradingSession)
             .filter(
                 PaperTradingSession.status == "active",
+                PaperTradingSession.group_id == session.group_id,
                 PaperTradingSession.id != session_id,
             )
             .first()
         )
         if existing_active is not None:
             raise ValueError(
-                f"当前已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再恢复该会话"
+                f"当前策略组 {session.group_id} 已有 active 模拟交易会话 {existing_active.id}，请先暂停或关闭后再恢复该会话"
             )
 
         session.status = "active"
@@ -1065,13 +1195,7 @@ class PaperTradingService:
             )
 
         need_minute = requirements.need_minute_bars
-
-        open_signals: list[tuple[str, float, str]] = []
-        add_signals: list[tuple[str, float, str]] = []
-        reduce_signals: set[str] = set()
-        exit_signals: set[str] = set()
-
-        # 3. 逐候选股评估
+        daily_bars_cache: dict[str, Any] = {}
         for symbol in candidates:
             daily_result = self.provider.get_daily_bars(
                 symbol, lookback_start, trade_date
@@ -1080,6 +1204,18 @@ class PaperTradingService:
                 continue
             daily_bars = daily_result.data
             if daily_bars.empty:
+                continue
+            daily_bars_cache[symbol] = daily_bars
+
+        open_signals: list[tuple[str, float, str]] = []
+        add_signals: list[tuple[str, float, str]] = []
+        reduce_signals: set[str] = set()
+        exit_signals: set[str] = set()
+
+        # 3. 逐候选股评估
+        for symbol in candidates:
+            daily_bars = daily_bars_cache.get(symbol)
+            if daily_bars is None:
                 continue
 
             # 按标的过滤事件和评分
@@ -1119,34 +1255,44 @@ class PaperTradingService:
                         "sector_size": stats.get("size", 0),
                     }
 
-            evaluation = evaluate_symbol_strategies(
-                symbol=symbol,
-                trade_date=trade_date,
-                daily_bars=daily_bars,
-                minute_bars=minute_bars,
-                northbound=northbound_data,
-                dragon_tiger=day_dragon_tiger,
-                events=symbol_events,
-                event_scores=symbol_event_scores,
-                sector_data=sector_data,
-                extra_context={
-                    "money_flow_loader": lambda _symbol=symbol: (
-                        self.provider.get_stock_money_flow(_symbol)
-                    )
-                },
-                strategies=strategies,
-                registry=self.registry,
-                params_overrides=params_overrides,
-                weights=weights,
-                signal_threshold=group.signal_threshold,
-                avoid_policy=group.avoid_policy,
-                weight_mode=group.weight_mode,
-                action_policy=group.action_policy or {},
-                has_position=(
-                    symbol in local_positions and local_positions[symbol].quantity > 0
-                ),
-                logger=logger,
-            )
+            try:
+                evaluation = evaluate_symbol_strategies(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    daily_bars=daily_bars,
+                    minute_bars=minute_bars,
+                    northbound=northbound_data,
+                    dragon_tiger=day_dragon_tiger,
+                    events=symbol_events,
+                    event_scores=symbol_event_scores,
+                    sector_data=sector_data,
+                    extra_context={
+                        "money_flow_loader": lambda _symbol=symbol: (
+                            self.provider.get_stock_money_flow(_symbol)
+                        )
+                    },
+                    strategies=strategies,
+                    registry=self.registry,
+                    params_overrides=params_overrides,
+                    weights=weights,
+                    signal_threshold=group.signal_threshold,
+                    avoid_policy=group.avoid_policy,
+                    weight_mode=group.weight_mode,
+                    action_policy=group.action_policy or {},
+                    has_position=(
+                        symbol in local_positions
+                        and local_positions[symbol].quantity > 0
+                    ),
+                    logger=logger,
+                )
+            except Exception:
+                logger.error(
+                    "evaluate_symbol_strategies failed: symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )
+                continue
             factor_cache = evaluation.factor_cache
             hunt_results = evaluation.hunt_results
             aggregated = evaluation.aggregated
@@ -1231,16 +1377,16 @@ class PaperTradingService:
         self.db.commit()
 
         # 3.5 time_stop_days 超时止损
-        time_stop_symbols: set[str] = set()
+        time_stop_holding_days: dict[str, int] = {}
         time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
         if time_stop_days > 0:
             time_stop_exits = self._detect_time_stop_exits(
                 session.id, local_positions, trade_date, time_stop_days
             )
-            for sym in time_stop_exits:
+            for sym, holding_days in time_stop_exits.items():
                 if sym not in exit_signals:
                     exit_signals.add(sym)
-                time_stop_symbols.add(sym)
+                time_stop_holding_days[sym] = holding_days
 
         # 4. 执行卖出
         exit_count = 0
@@ -1248,13 +1394,39 @@ class PaperTradingService:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
                 continue
-            sellable_qty = estimate_sellable_quantity_from_trade_log(
+            sellable_summary = analyze_sellable_quantity_from_trade_log(
                 self, session.id, symbol, pos.quantity, trade_date
             )
+            sellable_qty = int(sellable_summary["sellable_qty"] or 0)
             if sellable_qty <= 0:
+                if symbol in time_stop_holding_days:
+                    logger.info(
+                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s",
+                        session.id,
+                        symbol,
+                        trade_date,
+                        time_stop_holding_days[symbol],
+                        time_stop_days,
+                        pos.quantity,
+                        sellable_qty,
+                        sellable_summary.get("reason"),
+                        sellable_summary.get("bought_today"),
+                        sellable_summary.get("sold_today"),
+                        sellable_summary.get("open_sell_frozen"),
+                    )
                 continue
             prev_close = self._get_prev_close(symbol, trade_date)
-            trigger = "time_stop" if symbol in time_stop_symbols else "exit_signal"
+            trigger = "time_stop" if symbol in time_stop_holding_days else "exit_signal"
+            if symbol in time_stop_holding_days:
+                logger.info(
+                    "time_stop: session=%s symbol=%s trade_date=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
+                    session.id,
+                    symbol,
+                    trade_date,
+                    time_stop_holding_days[symbol],
+                    time_stop_days,
+                    sellable_qty,
+                )
             trade = self._place_sell_order(
                 session=session,
                 symbol=symbol,
@@ -1262,6 +1434,7 @@ class PaperTradingService:
                 trade_date=trade_date,
                 trigger_code=trigger,
                 prev_close=prev_close,
+                slot_label=trigger,
             )
             if trade is not None and _counts_as_effective_order(trade):
                 exit_count += 1
@@ -1289,6 +1462,7 @@ class PaperTradingService:
                 trade_date=trade_date,
                 trigger_code="reduce_signal",
                 prev_close=prev_close,
+                slot_label="reduce_signal",
             )
             if trade is not None and _counts_as_effective_order(trade):
                 exit_count += 1
@@ -1347,6 +1521,7 @@ class PaperTradingService:
                 trade_date=trade_date,
                 trigger_code=trigger_code,
                 prev_close=prev_close,
+                slot_label=trigger_code,
             )
             if trade is not None and _counts_as_effective_order(trade):
                 open_count += 1
@@ -1385,6 +1560,7 @@ class PaperTradingService:
                 trade_date=trade_date,
                 trigger_code=trigger_code,
                 prev_close=prev_close,
+                slot_label=trigger_code,
             )
             if trade is not None and _counts_as_effective_order(trade):
                 open_count += 1
@@ -1773,53 +1949,11 @@ class PaperTradingService:
         max_loss_budget: float,
     ) -> dict[str, Any]:
         """构建五类运行快照。"""
-        group_snapshot = {
-            "id": group.id,
-            "name": group.name,
-            "universe_scope": group.universe_scope,
-            "selection_filters": group.selection_filters,
-            "signal_threshold": group.signal_threshold,
-            "weight_mode": getattr(group, "weight_mode", "triggered_relative"),
-            "risk_budget": group.risk_budget,
-            "max_positions": group.max_positions,
-            "max_position_pct": group.max_position_pct,
-            "cooldown_days": group.cooldown_days,
-            "avoid_policy": group.avoid_policy,
-            "rebalance_schedule": group.rebalance_schedule,
-            "execution_constraints": group.execution_constraints,
-            "action_policy": group.action_policy or {},
-            "members": [
-                {
-                    "strategy_code": m.strategy_code,
-                    "weight": m.weight,
-                    "params_override": getattr(m, "params_override", {}) or {},
-                    "role": m.role,
-                    "notes": m.notes,
-                    "display_order": m.display_order,
-                    "enabled": m.enabled,
-                }
-                for m in members
-            ],
-        }
-
-        strategy_fingerprints: dict[str, str] = {}
-        for member in members:
-            meta = self.registry.get_meta(member.strategy_code)
-            if meta is not None:
-                raw = json.dumps(
-                    {
-                        "code": meta.code,
-                        "name": meta.name,
-                        "status": meta.status,
-                        "default_params": meta.default_params,
-                        "params_override": getattr(member, "params_override", {}) or {},
-                        "factor_dependencies": meta.factor_dependencies,
-                    },
-                    sort_keys=True,
-                )
-                strategy_fingerprints[member.strategy_code] = hashlib.md5(
-                    raw.encode()
-                ).hexdigest()
+        group_snapshot, strategy_fingerprints = build_group_snapshot(
+            group=group,
+            members=members,
+            registry=self.registry,
+        )
 
         provider_manifest = {
             "akshare": "active",
@@ -2040,52 +2174,52 @@ class PaperTradingService:
         local_positions: dict[str, PaperPosition],
         trade_date: str,
         time_stop_days: int,
-    ) -> list[str]:
-        """检测持仓超过 time_stop_days 天的标的，返回应强制退出的 symbol 列表。"""
+    ) -> dict[str, int]:
+        """检测持仓超过 time_stop_days 天的标的，返回 symbol -> holding_days。"""
         from datetime import date as date_type
-        from sqlalchemy import func
 
         if not local_positions or time_stop_days <= 0:
-            return []
+            return {}
 
         td = date_type.fromisoformat(trade_date)
         symbols = [s for s, p in local_positions.items() if p.quantity > 0]
         if not symbols:
-            return []
+            return {}
 
-        # 查每个持仓标的最早一笔有效买入的提交时间
         rows = (
-            self.db.query(
-                PaperTrade.symbol,
-                func.min(PaperTrade.submitted_at).label("earliest_buy"),
-            )
+            self.db.query(PaperTrade)
             .filter(
                 PaperTrade.session_id == session_id,
                 PaperTrade.symbol.in_(symbols),
-                PaperTrade.direction == "buy",
-                PaperTrade.order_status.in_(
-                    ["filled", "submitted", "partially_filled"]
-                ),
+                PaperTrade.order_status.in_(["filled", "partially_filled"]),
             )
-            .group_by(PaperTrade.symbol)
+            .order_by(
+                PaperTrade.symbol.asc(),
+                PaperTrade.submitted_at.asc(),
+                PaperTrade.id.asc(),
+            )
             .all()
         )
 
-        result: list[str] = []
+        trades_by_symbol: dict[str, list[PaperTrade]] = {}
+        for trade in rows:
+            trades_by_symbol.setdefault(trade.symbol, []).append(trade)
+
+        result: dict[str, int] = {}
         cst = ZoneInfo("Asia/Shanghai")
-        for row in rows:
-            if row.earliest_buy is None:
+        for symbol in symbols:
+            position = local_positions.get(symbol)
+            if position is None or position.quantity <= 0:
                 continue
-            buy_date = row.earliest_buy.astimezone(cst).date()
-            holding_days = (td - buy_date).days
+            entry_time = resolve_remaining_position_entry_time(
+                trades_by_symbol.get(symbol, []), int(position.quantity or 0)
+            )
+            if entry_time is None:
+                continue
+            buy_date = entry_time.astimezone(cst).date()
+            holding_days = max(0, (td - buy_date).days)
             if holding_days >= time_stop_days:
-                logger.info(
-                    "time_stop: symbol=%s, holding_days=%d >= %d, 强制退出",
-                    row.symbol,
-                    holding_days,
-                    time_stop_days,
-                )
-                result.append(row.symbol)
+                result[symbol] = holding_days
         return result
 
     def _get_sell_fallback_price(
@@ -2093,8 +2227,9 @@ class PaperTradingService:
         session_id: int,
         symbol: str,
         prev_close: float | None,
+        trade_date: str | None = None,
     ) -> float | None:
-        """卖出价格兜底链：本地持仓 avg_cost → prev_close → bridge 持仓市价。"""
+        """卖出价格兜底链：本地持仓 avg_cost → prev_close → bridge 持仓市价 → 最近一日收盘价。"""
         # 1. 本地持仓 avg_cost
         pos = (
             self.db.query(PaperPosition)
@@ -2114,6 +2249,38 @@ class PaperTradingService:
             derived = pos.market_value / pos.quantity
             if derived > 0:
                 return float(derived)
+
+        # 4. 最近一日收盘价
+        try:
+            from datetime import date as date_type
+
+            end_date = trade_date
+            if end_date is None:
+                end_date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            parsed_end_date = date_type.fromisoformat(end_date)
+            lookback_start = (parsed_end_date - timedelta(days=30)).isoformat()
+            daily_result = self.provider.get_daily_bars(
+                symbol, lookback_start, end_date
+            )
+            if daily_result.available and daily_result.data is not None:
+                daily_bars = daily_result.data
+                if not daily_bars.empty and "close" in daily_bars.columns:
+                    close_price = float(daily_bars["close"].iloc[-1])
+                    if close_price > 0:
+                        return close_price
+        except Exception:
+            logger.debug(
+                "sell fallback failed when reading daily close: session_id=%s symbol=%s",
+                session_id,
+                symbol,
+                exc_info=True,
+            )
+
+        logger.warning(
+            "sell order skipped NEEDS_MANUAL_REVIEW: session_id=%s symbol=%s 无法获取任何可用卖出价格",
+            session_id,
+            symbol,
+        )
         return None
 
     @staticmethod
@@ -2136,6 +2303,7 @@ class PaperTradingService:
         slot_label: str | None = None,
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。"""
+        slot_label = slot_label or trigger_code
         idempotency_key = (
             f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_buy"
         )
@@ -2268,11 +2436,13 @@ class PaperTradingService:
         if price is None or price <= 0:
             price = self._get_close_price(symbol, trade_date)
         if price is None or price <= 0:
-            price = self._get_sell_fallback_price(session.id, symbol, prev_close)
-        if price is None or price <= 0:
-            logger.warning(
-                "sell order skipped: symbol=%s, 无法获取任何可用价格", symbol
+            price = self._get_sell_fallback_price(
+                session.id,
+                symbol,
+                prev_close,
+                trade_date=trade_date,
             )
+        if price is None or price <= 0:
             return None
 
         cost_basis_at_fill: float | None = None
@@ -2295,6 +2465,7 @@ class PaperTradingService:
         if cost_basis_at_fill is not None:
             trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
 
+        slot_label = slot_label or trigger_code
         idempotency_key = (
             f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_sell"
         )
@@ -2464,6 +2635,18 @@ class PaperTradingService:
             (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
         )
 
+        history_values = [
+            float(v)
+            for (v,) in self.db.query(PaperDailySnapshot.portfolio_value)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .all()
+        ]
+        if session.baseline_equity is not None:
+            history_values.append(float(session.baseline_equity))
+        history_values.append(float(portfolio_value))
+        peak = max(history_values) if history_values else 0.0
+        drawdown = (peak - portfolio_value) / peak if peak > 0 else 0.0
+
         snap = PaperDailySnapshot(
             session_id=session.id,
             time=trade_datetime_cst(trade_date, 0, 0, 0),
@@ -2471,7 +2654,7 @@ class PaperTradingService:
             portfolio_value=portfolio_value,
             cash=cash,
             daily_return=daily_return,
-            drawdown=None,
+            drawdown=drawdown,
             position_snapshot=pos_snapshot,
         )
         self.db.add(snap)

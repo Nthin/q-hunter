@@ -3,6 +3,7 @@
 T7 阶段实现完整加权聚合算法，替换 T5 骨架。
 聚合规则（冻结）：avoid 优先 → hunt 加权 → action contract
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from app.domain.strategies.base import StrategyResult, StrategyResultStatus
 
 class ActionVerdict(str, Enum):
     """最终动作裁决。"""
+
     BLOCK_NEW_ENTRY = "block_new_entry"
     OPEN = "open"
     ADD = "add"
@@ -35,6 +37,7 @@ class ActionVerdict(str, Enum):
 @dataclass
 class AggregatedSignal:
     """单个标的在单个时刻的多策略聚合结果。"""
+
     symbol: str
     trade_date: str
     verdict: ActionVerdict
@@ -52,16 +55,17 @@ class AggregatedSignal:
 
 
 def aggregate_signals(
-        symbol: str,
-        trade_date: str,
-        hunt_results: list[StrategyResult],
-        avoid_results: list[StrategyResult],
-        weights: dict[str, float] | None = None,
-        threshold: float = 1.0,
-        avoid_policy: str = "block_only",
-        weight_mode: str = "triggered_relative",
-        action_policy: dict[str, Any] | None = None,
-        has_position: bool = False,
+    symbol: str,
+    trade_date: str,
+    hunt_results: list[StrategyResult],
+    avoid_results: list[StrategyResult],
+    weights: dict[str, float] | None = None,
+    threshold: float = 1.0,
+    avoid_policy: str = "block_only",
+    weight_mode: str = "triggered_relative",
+    action_policy: dict[str, Any] | None = None,
+    has_position: bool = False,
+    mutex_groups: dict[str, str] | None = None,
 ) -> AggregatedSignal:
     """
     将多个策略结果聚合为最终动作裁决。
@@ -96,6 +100,29 @@ def aggregate_signals(
     _weights = weights or {}
     _action_policy = action_policy or {}
 
+    if mutex_groups:
+
+        def _deduplicate_by_mutex(
+            results: list[StrategyResult],
+        ) -> list[StrategyResult]:
+            grouped: dict[str, list[StrategyResult]] = {}
+            passthrough: list[StrategyResult] = []
+            for result in results:
+                mutex_group = mutex_groups.get(result.strategy_code)
+                if not mutex_group:
+                    passthrough.append(result)
+                    continue
+                grouped.setdefault(mutex_group, []).append(result)
+
+            selected = [
+                max(group_items, key=lambda r: r.score if r.score is not None else -1.0)
+                for group_items in grouped.values()
+            ]
+            return passthrough + selected
+
+        hunt_results = _deduplicate_by_mutex(hunt_results)
+        avoid_results = _deduplicate_by_mutex(avoid_results)
+
     open_threshold = float(_action_policy.get("open_threshold", threshold))
     add_threshold_raw = _action_policy.get("add_threshold")
     reduce_threshold_raw = _action_policy.get("reduce_threshold")
@@ -113,12 +140,10 @@ def aggregate_signals(
     # ------------------------------------------------------------------
     # MISSING_DATA 不视为触发，只处理 TRIGGERED 状态
     triggered_avoids = [
-        r for r in avoid_results
-        if r.status == StrategyResultStatus.TRIGGERED
+        r for r in avoid_results if r.status == StrategyResultStatus.TRIGGERED
     ]
     missing_data_avoids = [
-        r for r in avoid_results
-        if r.status == StrategyResultStatus.MISSING_DATA
+        r for r in avoid_results if r.status == StrategyResultStatus.MISSING_DATA
     ]
 
     if triggered_avoids:
@@ -129,7 +154,9 @@ def aggregate_signals(
             # 默认 block_only
             verdict = ActionVerdict.BLOCK_NEW_ENTRY
 
-        reason_parts = [f"avoid 触发: {', '.join(r.strategy_code for r in triggered_avoids)}"]
+        reason_parts = [
+            f"avoid 触发: {', '.join(r.strategy_code for r in triggered_avoids)}"
+        ]
         if missing_data_avoids:
             reason_parts.append(
                 f"avoid 数据缺失（未阻断）: {', '.join(r.strategy_code for r in missing_data_avoids)}"
@@ -162,19 +189,20 @@ def aggregate_signals(
     # ------------------------------------------------------------------
     # 分离 MISSING_DATA 的 hunt 结果（不参与计分）
     missing_data_hunts = [
-        r for r in hunt_results
-        if r.status == StrategyResultStatus.MISSING_DATA
+        r for r in hunt_results if r.status == StrategyResultStatus.MISSING_DATA
     ]
     # triggered 的 hunt 结果（score 不为 None 才参与计分）
     triggered_hunts = [
-        r for r in hunt_results
+        r
+        for r in hunt_results
         if r.status == StrategyResultStatus.TRIGGERED and r.score is not None
     ]
 
     available_hunts = [
         r
         for r in hunt_results
-        if r.status in (StrategyResultStatus.TRIGGERED, StrategyResultStatus.NOT_TRIGGERED)
+        if r.status
+        in (StrategyResultStatus.TRIGGERED, StrategyResultStatus.NOT_TRIGGERED)
     ]
 
     if weight_mode == "absolute_contribution":
@@ -228,8 +256,7 @@ def aggregate_signals(
 
     # 加权累计得分（triggered_hunts 中 score 已过滤为非 None）
     weighted_sum = sum(
-        (r.score or 0.0) * _weights.get(r.strategy_code, 1.0)
-        for r in triggered_hunts
+        (r.score or 0.0) * _weights.get(r.strategy_code, 1.0) for r in triggered_hunts
     )
     norm_score = weighted_sum / total_weight
 

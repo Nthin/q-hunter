@@ -1,4 +1,5 @@
 """策略框架基础结构定义。"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ class StrategyResultStatus(str, Enum):
 @dataclass
 class StrategyMeta:
     """策略注册表元数据（不可变，由注册表冻结）。"""
+
     code: str
     name: str
     category: StrategyCategory
@@ -63,6 +65,7 @@ class StrategyContext:
     封装 FactorContext + FactorCache + 运行参数。
     策略不得绕过此上下文直接查询数据 provider。
     """
+
     factor_ctx: FactorContext
     factor_cache: FactorCache
     params: dict[str, Any] = field(default_factory=dict)
@@ -70,7 +73,12 @@ class StrategyContext:
     def get_factor(self, name: str) -> Any:
         """从缓存或按需计算获取因子值，返回 FactorResult。"""
         from app.domain.factors import compute_factor
-        cached = self.factor_cache.get(name)
+
+        cached = self.factor_cache.get(
+            name,
+            symbol=self.factor_ctx.symbol,
+            trade_date=self.factor_ctx.trade_date,
+        )
         if cached is not None:
             return cached
         result = compute_factor(name, self.factor_ctx)
@@ -86,6 +94,7 @@ class StrategyContext:
 @dataclass
 class StrategyResult:
     """单个策略对单个标的的评估结果。"""
+
     strategy_code: str
     symbol: str
     trade_date: str
