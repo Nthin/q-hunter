@@ -1578,11 +1578,11 @@ class PaperTradingService:
         snapshot_data = self._create_daily_snapshot(session, trade_date)
 
         # 写入 trade_date 对应的收盘时间（15:00 CST → UTC），而非当前墙钟时间
-        # 这确保 last_executed_at 语义上代表"已执行到的最新交易日"
+        # 这确保 last_daily_executed_at 语义上代表"已执行到的最新交易日"
         _trade_dt = datetime.strptime(trade_date, "%Y-%m-%d").replace(
             hour=15, minute=0, tzinfo=ZoneInfo("Asia/Shanghai")
         )
-        session.last_executed_at = _trade_dt.astimezone(timezone.utc)
+        session.last_daily_executed_at = _trade_dt.astimezone(timezone.utc)
         self.db.commit()
 
         return {

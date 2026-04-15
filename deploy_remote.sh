@@ -181,9 +181,36 @@ sync_context() {
 prepare_qhunter_context() {
     local temp_dir="$1"
     mkdir -p "$temp_dir"
-    cp "$ROOT_DIR/Dockerfile" "$temp_dir/"
-    cp "$ROOT_DIR/pyproject.toml" "$temp_dir/"
-    cp "$ROOT_DIR/uv.lock" "$temp_dir/"
+    cat > "$temp_dir/Dockerfile" <<'EOF'
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+ENV UV_INDEX_URL=https://mirrors.aliyun.com/pypi/simple
+ENV UV_LINK_MODE=copy
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir uv==0.11.6
+
+COPY requirements.deploy.txt README.md ./
+RUN uv venv .venv && uv pip install --python .venv/bin/python -r requirements.deploy.txt
+
+COPY app ./app
+
+EXPOSE 44000
+
+CMD [".venv/bin/python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "44000"]
+EOF
+    if ! command -v uv >/dev/null 2>&1; then
+        echo "错误：未找到 uv，无法导出部署依赖清单 requirements.deploy.txt" >&2
+        return 1
+    fi
+    if ! uv export --frozen --no-dev --output-file "$temp_dir/requirements.deploy.txt"; then
+        echo "错误：uv 导出部署依赖清单失败，已终止上传" >&2
+        return 1
+    fi
     cp "$ROOT_DIR/README.md" "$temp_dir/"
     cp -R "$ROOT_DIR/app" "$temp_dir/"
     write_qhunter_runtime_env "$temp_dir/runtime.env"
@@ -191,24 +218,29 @@ prepare_qhunter_context() {
 
 deploy_qhunter() {
     local temp_dir=""
+    trap 'if [[ -n "$temp_dir" ]]; then rm -rf "$temp_dir"; fi; trap - RETURN' RETURN
 
     if [[ "$SYNC_REMOTE_CONTEXT" == "1" ]]; then
         temp_dir="$(mktemp -d)"
         log "打包 ${QH_SERVICE_NAME} 上传内容"
-        prepare_qhunter_context "$temp_dir"
-        sync_context "$temp_dir" "$QH_REMOTE_DIR/current"
+        if ! prepare_qhunter_context "$temp_dir"; then
+            return 1
+        fi
+        if ! sync_context "$temp_dir" "$QH_REMOTE_DIR/current"; then
+            return 1
+        fi
     else
         log "跳过上传，使用远端现有 ${QH_REMOTE_DIR}/current 重建 ${QH_SERVICE_NAME}"
     fi
 
     log "部署 ${QH_SERVICE_NAME} 到 ${REMOTE_HOST}"
-    ssh "$REMOTE_HOST" \
+    if ! ssh "$REMOTE_HOST" \
         "QH_REMOTE_DIR=$(quote "$QH_REMOTE_DIR") \
         QH_IMAGE_NAME=$(quote "$QH_IMAGE_NAME") \
         QH_CONTAINER_NAME=$(quote "$QH_CONTAINER_NAME") \
         NETWORK_NAME=$(quote "$NETWORK_NAME") \
         QH_PORT=$(quote "$QH_PORT") \
-        bash -s" <<'EOF' || return 1
+        bash -s" <<'EOF'
 set -euo pipefail
 
 [ -d "$QH_REMOTE_DIR/current" ] || { echo "远端目录不存在: $QH_REMOTE_DIR/current" >&2; exit 1; }
@@ -225,9 +257,8 @@ docker run -d \
 
 docker ps --filter "name=^/${QH_CONTAINER_NAME}$" --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
 EOF
-
-    if [[ -n "$temp_dir" ]]; then
-        rm -rf "$temp_dir"
+    then
+        return 1
     fi
 }
 

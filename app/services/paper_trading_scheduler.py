@@ -192,7 +192,7 @@ class PaperTradingScheduler:
         include_today: bool = False,
     ) -> list[str]:
         """计算会话缺失的交易日列表。"""
-        # 确定起始日期：优先从已有 snapshot 推断，避免依赖 last_executed_at 的语义
+        # 确定起始日期：优先从已有 snapshot 推断，避免依赖 last_daily_executed_at 的语义
         latest_snapshot_date = (
             db.query(PaperDailySnapshot.trade_date)
             .filter(PaperDailySnapshot.session_id == session.id)

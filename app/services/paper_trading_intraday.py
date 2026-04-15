@@ -845,9 +845,8 @@ def execute_intraday(
 
     synced_positions = service.sync_positions(session_id)
     service.reconcile_orders(session_id)
-    input_manifest = dict(session.input_manifest or {})
-    input_manifest["last_intraday_tick_at"] = service._utc_now().isoformat()
-    session.input_manifest = input_manifest
+    tick_at = service._utc_now()
+    session.last_intraday_tick_at = tick_at
     service.db.commit()
 
     try:

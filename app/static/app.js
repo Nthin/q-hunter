@@ -1001,8 +1001,9 @@ function buildEquityChartPoints(session, snapshots) {
 		}));
 	if (!session || session.current_equity == null) return points;
 	const liveDate =
+		extractTradeDateLabel(session.last_intraday_tick_at) ||
 		extractTradeDateLabel(session.updated_at) ||
-		extractTradeDateLabel(session.last_executed_at);
+		extractTradeDateLabel(session.last_daily_executed_at);
 	if (!liveDate) return points;
 	const liveValue = Number(session.current_equity);
 	const lastPoint = points[points.length - 1];

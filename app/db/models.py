@@ -339,7 +339,10 @@ class PaperTradingSession(Base):
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    last_executed_at: Mapped[datetime | None] = mapped_column(
+    last_daily_executed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_intraday_tick_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     closed_at: Mapped[datetime | None] = mapped_column(

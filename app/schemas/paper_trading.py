@@ -1,4 +1,5 @@
 """模拟交易相关 DTO（新系统）。"""
+
 from __future__ import annotations
 
 from datetime import datetime
@@ -21,7 +22,8 @@ class PaperTradingSessionDTO(BaseModel):
     total_return: float | None = None
     max_drawdown: float | None = None
     started_at: datetime | None = None
-    last_executed_at: datetime | None = None
+    last_daily_executed_at: datetime | None = None
+    last_intraday_tick_at: datetime | None = None
     closed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
