@@ -35,18 +35,52 @@ from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+from app.services.execution_prefilter import build_phase_a_execution_candidates
+from app.services.field_data_contracts import (
+    build_field_contract_runtime_dict,
+    summarize_contract_violation_audit,
+    summarize_contract_violation_audit_matrix,
+    summarize_field_contracts,
+)
 from app.services.strategy_runtime import (
     build_group_snapshot,
+    build_trade_calendar_window_start,
     compute_reserved_cash,
     evaluate_symbol_strategies,
     filter_coarse_candidates,
     is_symbol_in_cooldown,
+    resolve_selection_filters_with_contracts,
     resolve_strategy_data_requirements,
 )
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
+
+
+def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
+    runtime_status = (
+        "ready"
+        if execution_prefilter_status == "phase_a_liquidity_prefilter"
+        else "degraded"
+    )
+    runtime_note = (
+        "daily_bars 已可用于最近10日换手率/成交额执行预筛。"
+        if runtime_status == "ready"
+        else "daily_bars 当前不可用或覆盖不足，已降级为 selection_filters_only。"
+    )
+    items: list[dict[str, Any]] = []
+    for field_key in ("daily_bars.turnover_rate", "daily_bars.amount"):
+        item = build_field_contract_runtime_dict(
+            field_key,
+            runtime_status=runtime_status,
+            runtime_note=runtime_note,
+        )
+        if item:
+            items.append(item)
+    return items
+
 
 RAW_EXECUTION_EXTRA_KEYS = {
     "submission_status",
@@ -628,6 +662,7 @@ class PaperTradingService:
         self._event_provider = None
         self._baostock_provider = None
         self._realtime_market_provider = None
+        self._xueqiu_provider = None
 
     def _materialize_frozen_group(
         self,
@@ -688,6 +723,74 @@ class PaperTradingService:
 
             self._baostock_provider = BaostockProvider()
         return self._baostock_provider
+
+    def _get_xueqiu_provider(self):
+        if self._xueqiu_provider is None:
+            from app.services.data.xueqiu_provider import XueqiuProvider
+
+            self._xueqiu_provider = XueqiuProvider()
+        return self._xueqiu_provider
+
+    @staticmethod
+    def _resolve_candidate_limit(
+        selection_filters: dict[str, Any] | None = None,
+    ) -> int:
+        filters = dict(selection_filters or {})
+        raw_limit = filters.get("candidate_limit", filters.get("limit"))
+        if raw_limit is None:
+            return _DEFAULT_COARSE_CANDIDATE_LIMIT
+        try:
+            parsed = int(raw_limit)
+        except (TypeError, ValueError):
+            return _DEFAULT_COARSE_CANDIDATE_LIMIT
+        return parsed if parsed > 0 else _DEFAULT_COARSE_CANDIDATE_LIMIT
+
+    def _load_xueqiu_hot_stock(self) -> ProviderResult:
+        try:
+            return self._get_xueqiu_provider().get_hot_stock_rank_map(size=100)
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info={"provider": "xueqiu", "endpoint": "hot_stock"},
+                error_message=str(exc),
+                degrade_reason="雪球 hot_stock 加载失败",
+            )
+
+    def _get_xueqiu_candidate_scores(
+        self, selection_filters: dict[str, Any] | None = None
+    ) -> dict[str, float]:
+        fetch_size = min(
+            500, max(200, self._resolve_candidate_limit(selection_filters) * 2)
+        )
+        try:
+            result = self._get_xueqiu_provider().get_screener_rank_map(size=fetch_size)
+        except Exception:
+            logger.debug("雪球 screener 排序加载失败", exc_info=True)
+            return {}
+        if not result.available or not isinstance(result.data, dict):
+            return {}
+        score_by_symbol = result.data.get("score_by_symbol")
+        return score_by_symbol if isinstance(score_by_symbol, dict) else {}
+
+    def _build_strategy_extra_context(
+        self,
+        symbol: str,
+        *,
+        quote_snapshot: dict[str, Any] | None = None,
+        xueqiu_hot_stock: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        extra_context: dict[str, Any] = {
+            "money_flow_loader": lambda _symbol=symbol: (
+                self.provider.get_stock_money_flow(_symbol)
+            ),
+        }
+        if xueqiu_hot_stock is not None:
+            extra_context["xueqiu_hot_stock"] = xueqiu_hot_stock
+        else:
+            extra_context["xueqiu_hot_stock_loader"] = self._load_xueqiu_hot_stock
+        if quote_snapshot is not None:
+            extra_context["quote_snapshot"] = quote_snapshot
+        return extra_context
 
     def _get_realtime_market_provider(self):
         if self._realtime_market_provider is None:
@@ -776,11 +879,17 @@ class PaperTradingService:
             session.group_snapshot,
             session.action_policy_snapshot,
         )
-        candidates = self._get_coarse_candidates(group.selection_filters)
-        if not candidates:
+        _, execution_candidates, _, _, _, _, _ = self._get_execution_candidates(
+            session.group_id,
+            group.selection_filters,
+            trade_date=trade_date,
+        )
+        if not execution_candidates:
             return
         self._get_baostock_provider().predownload_minute_bars(
-            candidates, trade_date, freq="5"
+            execution_candidates,
+            trade_date,
+            freq="5",
         )
 
     def execute_intraday(
@@ -1105,15 +1214,33 @@ class PaperTradingService:
         # 先同步 bridge 真相源，再加载本地投影用于后续计算
         self.sync_positions(session_id)
 
-        # 1. 粗筛候选池
-        candidates = self._get_coarse_candidates(group.selection_filters)
+        # 1. 候选池（粗筛 + Phase A 执行预筛）
+        (
+            base_candidates,
+            execution_candidates,
+            execution_prefilter_status,
+            selection_filter_status,
+            market_cap_coverage_summary,
+            selection_filter_notes,
+            field_contracts,
+        ) = self._get_execution_candidates(
+            session.group_id,
+            group.selection_filters,
+            trade_date=trade_date,
+        )
 
         # 2. 加载已同步的本地持仓投影
         local_positions = self._load_local_positions(session_id)
         self._update_runtime_candidate_manifest(
             session,
-            candidate_symbols=candidates,
+            base_candidate_symbols=base_candidates,
+            execution_candidate_symbols=execution_candidates,
             position_symbols=list(local_positions.keys()),
+            execution_prefilter_status=execution_prefilter_status,
+            selection_filter_status=selection_filter_status,
+            market_cap_coverage_summary=market_cap_coverage_summary,
+            selection_filter_notes=selection_filter_notes,
+            field_contracts=field_contracts,
         )
 
         # 准备数据
@@ -1201,7 +1328,14 @@ class PaperTradingService:
 
         need_minute = requirements.need_minute_bars
         daily_bars_cache: dict[str, Any] = {}
-        for symbol in candidates:
+        day_xueqiu_hot_stock: dict[str, Any] | None = None
+        xueqiu_hot_result = self._load_xueqiu_hot_stock()
+        if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
+            day_xueqiu_hot_stock = xueqiu_hot_result.data
+        runtime_candidates = list(
+            dict.fromkeys([*local_positions.keys(), *execution_candidates])
+        )
+        for symbol in runtime_candidates:
             daily_result = self.provider.get_daily_bars(
                 symbol, lookback_start, trade_date
             )
@@ -1218,7 +1352,7 @@ class PaperTradingService:
         exit_signals: set[str] = set()
 
         # 3. 逐候选股评估
-        for symbol in candidates:
+        for symbol in runtime_candidates:
             daily_bars = daily_bars_cache.get(symbol)
             if daily_bars is None:
                 continue
@@ -1271,11 +1405,10 @@ class PaperTradingService:
                     events=symbol_events,
                     event_scores=symbol_event_scores,
                     sector_data=sector_data,
-                    extra_context={
-                        "money_flow_loader": lambda _symbol=symbol: (
-                            self.provider.get_stock_money_flow(_symbol)
-                        )
-                    },
+                    extra_context=self._build_strategy_extra_context(
+                        symbol,
+                        xueqiu_hot_stock=day_xueqiu_hot_stock,
+                    ),
                     strategies=strategies,
                     registry=self.registry,
                     params_overrides=params_overrides,
@@ -1974,6 +2107,9 @@ class PaperTradingService:
             "group_id": group.id,
             "mode": "paper_trading",
             "intraday_enabled": settings.paper_trading_intraday_enabled,
+            "contract_violation_audit_matrix": summarize_contract_violation_audit_matrix(
+                []
+            ),
         }
 
         return {
@@ -1985,8 +2121,11 @@ class PaperTradingService:
         }
 
     def _get_coarse_candidates(
-        self, selection_filters: dict[str, Any] | None = None
-    ) -> list[str]:
+        self,
+        selection_filters: dict[str, Any] | None = None,
+        *,
+        trade_date: str | None = None,
+    ) -> tuple[list[str], str, dict[str, Any], list[str], list[dict[str, Any]]]:
         """粗筛候选池（与 BacktestEngine 相同逻辑）。"""
         result = self.provider.get_stock_list()
         if not result.available or result.data is None:
@@ -1999,32 +2138,141 @@ class PaperTradingService:
                 f"模拟盘候选池加载失败 | provider_status={result.status.value} | detail={detail}"
             )
 
-        return filter_coarse_candidates(
+        selection_trade_dates = self._load_selection_trade_dates(
+            selection_filters,
+            trade_date=trade_date,
+        )
+        selection_resolution = resolve_selection_filters_with_contracts(
             result.data,
-            selection_filters=selection_filters,
+            selection_filters,
+            db=self.db,
+            trade_dates=selection_trade_dates,
+            trade_date=trade_date,
+        )
+        candidates = filter_coarse_candidates(
+            result.data,
+            selection_filters=selection_resolution.effective_filters,
+            trade_date=trade_date,
             default_limit=_DEFAULT_COARSE_CANDIDATE_LIMIT,
+            candidate_scores=self._get_xueqiu_candidate_scores(selection_filters),
+        )
+        return (
+            candidates,
+            selection_resolution.status,
+            dict(selection_resolution.market_cap_coverage_summary),
+            list(selection_resolution.notes),
+            list(selection_resolution.field_contracts),
+        )
+
+    def _load_selection_trade_dates(
+        self,
+        selection_filters: dict[str, Any] | None,
+        *,
+        trade_date: str | None,
+    ) -> list[str] | None:
+        threshold_raw = (selection_filters or {}).get("exclude_new_listing_days_lt")
+        if threshold_raw in (None, "", False):
+            return None
+        try:
+            threshold = int(threshold_raw)
+        except (TypeError, ValueError):
+            return None
+        if threshold <= 0:
+            return None
+
+        end_date = (trade_date or "")[:10] or datetime.now(
+            ZoneInfo("Asia/Shanghai")
+        ).date().isoformat()
+        start_date = build_trade_calendar_window_start(end_date, threshold)
+        result = self.provider.get_trade_calendar(start_date, end_date)
+        if not result.available or not result.data:
+            return None
+        return [str(item)[:10] for item in result.data if str(item).strip()]
+
+    def _get_execution_candidates(
+        self,
+        group_id: int,
+        selection_filters: dict[str, Any] | None = None,
+        *,
+        trade_date: str | None = None,
+    ) -> tuple[
+        list[str],
+        list[str],
+        str,
+        str,
+        dict[str, Any],
+        list[str],
+        list[dict[str, Any]],
+    ]:
+        (
+            base_candidates,
+            selection_filter_status,
+            market_cap_coverage_summary,
+            selection_filter_notes,
+            field_contracts,
+        ) = self._get_coarse_candidates(selection_filters, trade_date=trade_date)
+        execution_candidates, execution_prefilter_status, _ = (
+            build_phase_a_execution_candidates(
+                self.db,
+                base_candidates,
+                group_id=group_id,
+                trade_date=trade_date,
+            )
+        )
+        return (
+            base_candidates,
+            execution_candidates,
+            execution_prefilter_status,
+            selection_filter_status,
+            market_cap_coverage_summary,
+            selection_filter_notes,
+            [*field_contracts, *_build_execution_contracts(execution_prefilter_status)],
         )
 
     def _update_runtime_candidate_manifest(
         self,
         session: PaperTradingSession,
         *,
-        candidate_symbols: list[str],
+        base_candidate_symbols: list[str],
+        execution_candidate_symbols: list[str],
         position_symbols: list[str],
+        execution_prefilter_status: str,
+        selection_filter_status: str,
+        market_cap_coverage_summary: dict[str, Any],
+        selection_filter_notes: list[str],
+        field_contracts: list[dict[str, Any]],
     ) -> None:
         manifest = dict(session.input_manifest or {})
-        runtime_symbols = list(dict.fromkeys([*position_symbols, *candidate_symbols]))
+        runtime_symbols = list(
+            dict.fromkeys([*position_symbols, *execution_candidate_symbols])
+        )
+        field_contract_summary = summarize_field_contracts(field_contracts)
+        contract_violation_audit_summary = summarize_contract_violation_audit(
+            field_contracts
+        )
+        contract_violation_audit_matrix = summarize_contract_violation_audit_matrix(
+            field_contracts
+        )
         manifest.update(
             {
-                "base_coarse_count": len(candidate_symbols),
-                # Phase A: execution_prefilter 尚未落地，先与 base_coarse_count 保持一致。
-                "execution_candidate_count": len(candidate_symbols),
+                "base_coarse_count": len(base_candidate_symbols),
+                "execution_candidate_count": len(execution_candidate_symbols),
                 "runtime_candidate_count": len(runtime_symbols),
                 "runtime_position_count": len(
                     {symbol for symbol in position_symbols if symbol}
                 ),
                 "candidate_runtime_mode": "positions_plus_selection_filters",
-                "execution_prefilter_status": "selection_filters_only",
+                "selection_filter_status": selection_filter_status,
+                "market_cap_coverage_summary": dict(market_cap_coverage_summary),
+                "selection_filter_notes": list(selection_filter_notes),
+                "execution_prefilter_status": execution_prefilter_status,
+                "contract_violation_count": int(
+                    field_contract_summary["degraded_count"]
+                ),
+                "field_contract_summary": field_contract_summary,
+                "contract_violation_audit_summary": contract_violation_audit_summary,
+                "contract_violation_audit_matrix": contract_violation_audit_matrix,
+                "field_contracts": list(field_contracts),
             }
         )
         session.input_manifest = manifest

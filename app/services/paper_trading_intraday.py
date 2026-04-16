@@ -158,19 +158,37 @@ def execute_intraday(
 
     gateway = service._get_realtime_market_provider()
     local_positions = service._load_local_positions(session_id)
-    coarse_candidates = service._get_coarse_candidates(group.selection_filters)
+    (
+        base_candidates,
+        execution_candidates,
+        execution_prefilter_status,
+        selection_filter_status,
+        market_cap_coverage_summary,
+        selection_filter_notes,
+        field_contracts,
+    ) = service._get_execution_candidates(
+        session.group_id,
+        group.selection_filters,
+        trade_date=trade_date,
+    )
     candidates = list(
         dict.fromkeys(
             [
                 *local_positions.keys(),
-                *coarse_candidates,
+                *execution_candidates,
             ]
         )
     )
     service._update_runtime_candidate_manifest(
         session,
-        candidate_symbols=coarse_candidates,
+        base_candidate_symbols=base_candidates,
+        execution_candidate_symbols=execution_candidates,
         position_symbols=list(local_positions.keys()),
+        execution_prefilter_status=execution_prefilter_status,
+        selection_filter_status=selection_filter_status,
+        market_cap_coverage_summary=market_cap_coverage_summary,
+        selection_filter_notes=selection_filter_notes,
+        field_contracts=field_contracts,
     )
 
     gateway.prefetch_snapshots(candidates)
@@ -354,6 +372,10 @@ def execute_intraday(
     reduce_signals: list[tuple[str, Any]] = []
     exit_signals: list[tuple[str, Any]] = []
     evaluated_count = 0
+    day_xueqiu_hot_stock: dict[str, Any] | None = None
+    xueqiu_hot_result = service._load_xueqiu_hot_stock()
+    if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
+        day_xueqiu_hot_stock = xueqiu_hot_result.data
 
     for symbol in candidates:
         snapshot = gateway.get_snapshot(
@@ -402,8 +424,9 @@ def execute_intraday(
             events=events_by_symbol.get(symbol, []),
             event_scores=scores_by_symbol.get(symbol, {}),
             sector_data=sector_data,
-            extra_context={
-                "quote_snapshot": {
+            extra_context=service._build_strategy_extra_context(
+                symbol,
+                quote_snapshot={
                     "last_price": snapshot.last_price,
                     "open_price": snapshot.open_price,
                     "high_price": snapshot.high_price,
@@ -411,10 +434,8 @@ def execute_intraday(
                     "prev_close": snapshot.prev_close,
                     "sources": snapshot.sources,
                 },
-                "money_flow_loader": lambda _symbol=symbol: (
-                    service.provider.get_stock_money_flow(_symbol)
-                ),
-            },
+                xueqiu_hot_stock=day_xueqiu_hot_stock,
+            ),
             strategies=strategies,
             registry=service.registry,
             params_overrides=params_overrides,

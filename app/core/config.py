@@ -7,18 +7,15 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build_default_postgres_url(
-        host: str,
-        port: int,
-        name: str,
-        user: str,
-        password: str,
+    host: str,
+    port: int,
+    name: str,
+    user: str,
+    password: str,
 ) -> str:
     quoted_user = quote_plus(user)
     quoted_password = quote_plus(password)
-    return (
-        f"postgresql+psycopg://{quoted_user}:{quoted_password}"
-        f"@{host}:{port}/{name}"
-    )
+    return f"postgresql+psycopg://{quoted_user}:{quoted_password}@{host}:{port}/{name}"
 
 
 def _mask_database_url(database_url: str) -> str:
@@ -98,7 +95,6 @@ class Settings(BaseSettings):
     paper_trading_max_backfill_days: int = 5
 
     # ---------- 模拟交易盘中执行 ----------
-    paper_trading_intraday_enabled: bool = False
     paper_trading_intraday_interval_seconds: int = 60
     paper_trading_intraday_entry_start: str = "09:40"
     paper_trading_intraday_entry_end: str = "14:50"
@@ -126,6 +122,11 @@ class Settings(BaseSettings):
             user=self.database_user,
             password=self.database_password,
         )
+
+    @property
+    def paper_trading_intraday_enabled(self) -> bool:
+        """盘中模拟交易固定常开，不再接受 env 开关覆盖。"""
+        return True
 
     @property
     def llm_enabled(self) -> bool:

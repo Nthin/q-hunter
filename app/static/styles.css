@@ -310,6 +310,13 @@ body {
 	color: var(--text-primary);
 	word-break: break-word;
 }
+.runtime-summary-notes-wrap {
+	grid-column: 1 / -1;
+}
+.runtime-summary-notes {
+	margin-top: 0;
+	margin-bottom: 0;
+}
 .bt-universe-note {
 	padding: 10px 12px;
 	border-radius: var(--radius-md);

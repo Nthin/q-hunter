@@ -76,3 +76,73 @@ def init_db() -> None:
                 "SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE)"
             )
         )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS daily_bars (
+                    symbol VARCHAR(16) NOT NULL,
+                    trade_date DATE NOT NULL,
+                    open DOUBLE PRECISION NULL,
+                    high DOUBLE PRECISION NULL,
+                    low DOUBLE PRECISION NULL,
+                    close DOUBLE PRECISION NULL,
+                    volume BIGINT NULL,
+                    amount DOUBLE PRECISION NULL,
+                    turnover_rate DOUBLE PRECISION NULL,
+                    amplitude DOUBLE PRECISION NULL,
+                    pct_change DOUBLE PRECISION NULL,
+                    change DOUBLE PRECISION NULL,
+                    cached_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (symbol, trade_date)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_daily_bars_trade_date ON daily_bars (trade_date)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_daily_bars_symbol_trade_date_desc ON daily_bars (symbol, trade_date DESC)"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS security_instruments (
+                    symbol VARCHAR(16) NOT NULL PRIMARY KEY,
+                    name VARCHAR(128) NULL,
+                    exchange VARCHAR(16) NULL,
+                    board VARCHAR(32) NULL,
+                    listed_date VARCHAR(16) NULL,
+                    total_shares DOUBLE PRECISION NULL,
+                    float_shares DOUBLE PRECISION NULL,
+                    source VARCHAR(32) NULL,
+                    cached_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE security_instruments ADD COLUMN IF NOT EXISTS total_shares DOUBLE PRECISION NULL"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE security_instruments ADD COLUMN IF NOT EXISTS float_shares DOUBLE PRECISION NULL"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_security_instruments_board ON security_instruments (board)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_security_instruments_listed_date ON security_instruments (listed_date)"
+            )
+        )

@@ -4,6 +4,7 @@
 写入 Redis/TimescaleDB，使后续回测直接命中缓存。
 包含每日增量调度器，收盘后自动缓存当日新数据。
 """
+
 from __future__ import annotations
 
 import logging
@@ -38,10 +39,10 @@ def get_warmup_state() -> dict[str, Any]:
 
 
 def _update_state(
-        status: str | None = None,
-        stage: str | None = None,
-        progress_pct: float | None = None,
-        **detail_kw: Any,
+    status: str | None = None,
+    stage: str | None = None,
+    progress_pct: float | None = None,
+    **detail_kw: Any,
 ) -> None:
     with _warmup_lock:
         if status is not None:
@@ -58,6 +59,7 @@ def _update_state(
 # 沪深主板股票筛选
 # ---------------------------------------------------------------------------
 
+
 def _is_sh_sz_main(code: str) -> bool:
     """判断是否为沪深主板股票（60xxxx / 00xxxx）。"""
     return code.startswith("60") or code.startswith("00")
@@ -67,11 +69,12 @@ def _is_sh_sz_main(code: str) -> bool:
 # 预缓存核心逻辑
 # ---------------------------------------------------------------------------
 
-class CacheWarmupService:
 
+class CacheWarmupService:
     def __init__(self) -> None:
         from app.services.data.akshare_provider import AkshareProvider
         from app.services.data.baostock_provider import BaostockProvider
+
         self._akshare = AkshareProvider()
         self._baostock = BaostockProvider()
 
@@ -94,14 +97,18 @@ class CacheWarmupService:
             # 1. 交易日历
             trade_dates = self._warmup_trade_calendar(start_date, end_date)
             if not trade_dates:
-                _update_state(status="failed", stage="trade_calendar", error="交易日历获取失败")
+                _update_state(
+                    status="failed", stage="trade_calendar", error="交易日历获取失败"
+                )
                 return
 
             # 2. 沪深主板股票列表
             _update_state(stage="stock_list", progress_pct=2.0)
             symbols = self._get_sh_sz_symbols()
             if not symbols:
-                _update_state(status="failed", stage="stock_list", error="股票列表获取失败")
+                _update_state(
+                    status="failed", stage="stock_list", error="股票列表获取失败"
+                )
                 return
             _update_state(symbol_count=len(symbols), trade_day_count=len(trade_dates))
 
@@ -208,6 +215,20 @@ class CacheWarmupService:
                 f.result()
         summary["minute_bars"] = done_min
 
+        # 低频缺失回填：仅补 security_instruments 中缺失 total_shares/float_shares 的前 N 只
+        try:
+            summary["shares_backfill"] = self._akshare.backfill_missing_share_fields(
+                limit=_DAILY_SHARES_BACKFILL_LIMIT
+            )
+        except Exception as e:
+            summary["shares_backfill"] = {
+                "requested_limit": _DAILY_SHARES_BACKFILL_LIMIT,
+                "hard_limit": _DAILY_SHARES_BACKFILL_LIMIT,
+                "failed": 1,
+                "errors": [str(e)],
+            }
+            summary["errors"].append(f"shares_backfill: {e}")
+
         return summary
 
     # ------------------------------------------------------------------
@@ -245,7 +266,9 @@ class CacheWarmupService:
             return []
         return result.data
 
-    def _warmup_daily_bars(self, symbols: list[str], start_date: str, end_date: str) -> None:
+    def _warmup_daily_bars(
+        self, symbols: list[str], start_date: str, end_date: str
+    ) -> None:
         _update_state(stage="daily_bars", progress_pct=2.0)
         start_dt = date_type.fromisoformat(start_date)
         preload_start = (start_dt - timedelta(days=60)).isoformat()
@@ -263,7 +286,9 @@ class CacheWarmupService:
                 completed += 1
                 if completed % 50 == 0 or completed == total:
                     pct = 2.0 + 30.0 * completed / max(total, 1)
-                    _update_state(stage="daily_bars", progress_pct=pct, daily_bars_done=completed)
+                    _update_state(
+                        stage="daily_bars", progress_pct=pct, daily_bars_done=completed
+                    )
 
         max_workers = min(8, max(1, total))
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -305,12 +330,18 @@ class CacheWarmupService:
         lock = threading.Lock()
 
         for day_idx, td in enumerate(trade_dates):
+
             def _fetch_minute(sym: str, _td: str = td) -> None:
                 nonlocal completed
                 try:
                     self._baostock.get_minute_bars(sym, _td, freq="5")
                 except Exception:
-                    logger.debug("分钟线预缓存失败 | symbol=%s trade_date=%s", sym, _td, exc_info=True)
+                    logger.debug(
+                        "分钟线预缓存失败 | symbol=%s trade_date=%s",
+                        sym,
+                        _td,
+                        exc_info=True,
+                    )
                 with lock:
                     completed += 1
 
@@ -346,12 +377,14 @@ def start_warmup(start_date: str, end_date: str) -> dict[str, Any]:
 
     # 重置状态
     with _warmup_lock:
-        _warmup_state.update({
-            "status": "idle",
-            "stage": None,
-            "progress_pct": 0.0,
-            "detail": {},
-        })
+        _warmup_state.update(
+            {
+                "status": "idle",
+                "stage": None,
+                "progress_pct": 0.0,
+                "detail": {},
+            }
+        )
 
     def _run() -> None:
         svc = CacheWarmupService()
@@ -367,6 +400,7 @@ def start_warmup(start_date: str, end_date: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _POLL_INTERVAL_SECONDS = 60
+_DAILY_SHARES_BACKFILL_LIMIT = 30
 
 
 class CacheScheduler:
@@ -417,13 +451,16 @@ class CacheScheduler:
             return
 
         # 判断是否在执行窗口（配置时间起 30 分钟内）
-        target_minutes = settings.cache_scheduler_hour * 60 + settings.cache_scheduler_minute
+        target_minutes = (
+            settings.cache_scheduler_hour * 60 + settings.cache_scheduler_minute
+        )
         current_minutes = now_cst.hour * 60 + now_cst.minute
         if not (target_minutes <= current_minutes < target_minutes + 30):
             return
 
         # 判断今天是否交易日
         from app.services.data.akshare_provider import AkshareProvider
+
         provider = AkshareProvider()
         cal_result = provider.get_trade_calendar(today_str, today_str)
         if not cal_result.ok or not cal_result.data or today_str not in cal_result.data:
@@ -449,6 +486,7 @@ _SCHEDULER_LOCK = threading.Lock()
 
 def start_cache_scheduler() -> None:
     from app.core.config import settings
+
     global _SCHEDULER
     if not settings.cache_scheduler_enabled:
         logger.info("缓存增量调度器未启用 (cache_scheduler_enabled=false)")
@@ -465,4 +503,3 @@ def shutdown_cache_scheduler() -> None:
         if _SCHEDULER is not None:
             _SCHEDULER.shutdown()
             _SCHEDULER = None
-

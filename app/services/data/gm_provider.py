@@ -3,14 +3,18 @@
 通过 gmtrade_bridge HTTP 适配器获取行情/标的/日历数据，
 作为 AkShare / BaoStock 的上游优先数据源，规避免费源并发限制和 IP 封锁。
 """
+
 from __future__ import annotations
 
 import logging
+from datetime import date, datetime
 from typing import Any
 
 import pandas as pd
+from sqlalchemy import text
 
 from app.core.config import settings
+from app.db.engine import SessionLocal
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
@@ -18,9 +22,9 @@ logger = logging.getLogger("data.gm_provider")
 
 # 复权参数映射：akshare 惯例 → 掘金 adjust 整数
 _ADJUST_MAP = {
-    "hfq": 1,   # 后复权
-    "qfq": 2,   # 前复权
-    "": 0,       # 不复权
+    "hfq": 1,  # 后复权
+    "qfq": 2,  # 前复权
+    "": 0,  # 不复权
     "none": 0,
 }
 
@@ -53,6 +57,58 @@ def _is_enabled() -> bool:
     return settings.gm_provider_enabled and bool(settings.gmtrade_bridge_base_url)
 
 
+def _normalize_date_string(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text_value = str(value).strip()
+    if not text_value or text_value.lower() in {"none", "nan", "nat"}:
+        return None
+    text_value = text_value.replace("/", "-")
+    if len(text_value) >= 10:
+        candidate = text_value[:10]
+        try:
+            return date.fromisoformat(candidate).isoformat()
+        except ValueError:
+            pass
+    digits = "".join(ch for ch in text_value if ch.isdigit())
+    if len(digits) == 8:
+        try:
+            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8])).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _classify_board(code: str) -> str | None:
+    if code.startswith("688"):
+        return "star"
+    if code.startswith("300") or code.startswith("301"):
+        return "chinext"
+    if code.startswith("8") or code.startswith("4") or code.startswith("92"):
+        return "bse"
+    if code.startswith("60"):
+        return "sh_main"
+    if code.startswith("00") or code.startswith("001") or code.startswith("002"):
+        return "sz_main"
+    return None
+
+
+def _pick_first_share_value(
+    item: dict[str, Any], keys: tuple[str, ...]
+) -> float | None:
+    for key in keys:
+        if key not in item:
+            continue
+        value = _safe_float(item.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 class GmProvider:
     """掘金量化数据 provider，封装 BridgeAdapter 为统一 ProviderResult。"""
 
@@ -65,6 +121,72 @@ class GmProvider:
         if self._bridge is None:
             self._bridge = _make_bridge()
         return self._bridge
+
+    def _persist_security_instruments(self, rows: list[dict[str, Any]]) -> None:
+        payload = []
+        for row in rows:
+            symbol = str(row.get("code") or "").strip()
+            if not symbol:
+                continue
+            payload.append(
+                {
+                    "symbol": symbol,
+                    "name": str(row.get("name") or "").strip() or None,
+                    "exchange": str(row.get("exchange") or "").strip() or None,
+                    "board": str(row.get("board") or "").strip() or None,
+                    "listed_date": _normalize_date_string(row.get("listed_date")),
+                    "total_shares": _safe_float(row.get("total_shares")),
+                    "float_shares": _safe_float(row.get("float_shares")),
+                    "source": self.provider_name,
+                }
+            )
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO security_instruments (
+                        symbol,
+                        name,
+                        exchange,
+                        board,
+                        listed_date,
+                        total_shares,
+                        float_shares,
+                        source
+                    ) VALUES (
+                        :symbol,
+                        :name,
+                        :exchange,
+                        :board,
+                        :listed_date,
+                        :total_shares,
+                        :float_shares,
+                        :source
+                    )
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        exchange = EXCLUDED.exchange,
+                        board = EXCLUDED.board,
+                        listed_date = EXCLUDED.listed_date,
+                        total_shares = EXCLUDED.total_shares,
+                        float_shares = EXCLUDED.float_shares,
+                        source = EXCLUDED.source,
+                        cached_at = NOW(),
+                        updated_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("security_instruments 落库失败", exc_info=True)
+        finally:
+            db.close()
 
     # ------------------------------------------------------------------
     # 历史日线
@@ -147,19 +269,21 @@ class GmProvider:
             date_str = str(eob)[:10]
             if not date_str or date_str == "None":
                 continue
-            rows.append({
-                "date": date_str,
-                "open": _safe_float(item.get("open")),
-                "high": _safe_float(item.get("high")),
-                "low": _safe_float(item.get("low")),
-                "close": _safe_float(item.get("close")),
-                "volume": _safe_float(item.get("volume")),
-                "amount": _safe_float(item.get("amount")),
-                "turnover_rate": _safe_float(item.get("turnover_rate")),
-                "amplitude": None,
-                "pct_change": None,
-                "change": None,
-            })
+            rows.append(
+                {
+                    "date": date_str,
+                    "open": _safe_float(item.get("open")),
+                    "high": _safe_float(item.get("high")),
+                    "low": _safe_float(item.get("low")),
+                    "close": _safe_float(item.get("close")),
+                    "volume": _safe_float(item.get("volume")),
+                    "amount": _safe_float(item.get("amount")),
+                    "turnover_rate": _safe_float(item.get("turnover_rate")),
+                    "amplitude": None,
+                    "pct_change": None,
+                    "change": None,
+                }
+            )
         if not rows:
             return pd.DataFrame()
         df = pd.DataFrame(rows)
@@ -240,23 +364,27 @@ class GmProvider:
             )
 
     @staticmethod
-    def _items_to_minute_df(items: list[dict[str, Any]], trade_date: str) -> pd.DataFrame:
+    def _items_to_minute_df(
+        items: list[dict[str, Any]], trade_date: str
+    ) -> pd.DataFrame:
         rows = []
         for item in items:
             eob = item.get("eob") or item.get("bob") or ""
             time_str = str(eob)[:19]  # YYYY-MM-DD HH:MM:SS
             if not time_str or time_str == "None":
                 continue
-            rows.append({
-                "time": time_str,
-                "date": trade_date[:10],
-                "open": _safe_float(item.get("open")),
-                "high": _safe_float(item.get("high")),
-                "low": _safe_float(item.get("low")),
-                "close": _safe_float(item.get("close")),
-                "volume": _safe_float(item.get("volume")),
-                "amount": _safe_float(item.get("amount")),
-            })
+            rows.append(
+                {
+                    "time": time_str,
+                    "date": trade_date[:10],
+                    "open": _safe_float(item.get("open")),
+                    "high": _safe_float(item.get("high")),
+                    "low": _safe_float(item.get("low")),
+                    "close": _safe_float(item.get("close")),
+                    "volume": _safe_float(item.get("volume")),
+                    "amount": _safe_float(item.get("amount")),
+                }
+            )
         if not rows:
             return pd.DataFrame()
         df = pd.DataFrame(rows)
@@ -308,7 +436,9 @@ class GmProvider:
                 if isinstance(item, str):
                     dates.append(item[:10])
                 elif isinstance(item, dict):
-                    val = item.get("trade_date") or item.get("date") or item.get("value")
+                    val = (
+                        item.get("trade_date") or item.get("date") or item.get("value")
+                    )
                     if val:
                         dates.append(str(val)[:10])
             if not dates:
@@ -416,13 +546,44 @@ class GmProvider:
                 if not code or len(code) < 6:
                     continue
                 name = item.get("sec_name") or item.get("symbol_name") or ""
-                rows.append({"code": code, "name": name})
+                exchange = item.get("exchange") or (
+                    symbol.split(".")[0] if "." in symbol else None
+                )
+                rows.append(
+                    {
+                        "code": code,
+                        "name": name,
+                        "exchange": exchange,
+                        "board": item.get("board") or _classify_board(code),
+                        "listed_date": _normalize_date_string(
+                            item.get("listed_date") or item.get("list_date")
+                        ),
+                        "total_shares": _pick_first_share_value(
+                            item,
+                            (
+                                "total_shares",
+                                "total_share",
+                                "shares_total",
+                            ),
+                        ),
+                        "float_shares": _pick_first_share_value(
+                            item,
+                            (
+                                "float_shares",
+                                "float_share",
+                                "circulating_shares",
+                                "shares_float",
+                            ),
+                        ),
+                    }
+                )
             if not rows:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info=query,
                     degrade_reason="gm_provider get_stock_list: 解析后为空",
                 )
+            self._persist_security_instruments(rows)
             df = pd.DataFrame(rows)
             return ProviderResult(
                 status=ProviderStatus.OK,

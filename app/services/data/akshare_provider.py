@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 import akshare as ak
 import pandas as pd
 import requests
+from sqlalchemy import bindparam, text
 
+from app.db.engine import SessionLocal
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.rate_limiter import rate_limited
 
@@ -108,6 +110,360 @@ class AkshareProvider:
 
             self._disk_cache = get_market_cache()
         return self._disk_cache
+
+    def _persist_daily_bars_to_db(self, symbol: str, df: pd.DataFrame | None) -> None:
+        prepared = self._prepare_daily_bars_df(df)
+        if prepared.empty:
+            return
+
+        payload: list[dict[str, Any]] = []
+        for _, row in prepared.iterrows():
+            trade_date = str(row.get("__bt_date_key") or row.get("date") or "").strip()[
+                :10
+            ]
+            if not trade_date:
+                continue
+            payload.append(
+                {
+                    "symbol": str(symbol).strip(),
+                    "trade_date": trade_date,
+                    "open": None
+                    if pd.isna(row.get("open"))
+                    else float(row.get("open")),
+                    "high": None
+                    if pd.isna(row.get("high"))
+                    else float(row.get("high")),
+                    "low": None if pd.isna(row.get("low")) else float(row.get("low")),
+                    "close": None
+                    if pd.isna(row.get("close"))
+                    else float(row.get("close")),
+                    "volume": None
+                    if pd.isna(row.get("volume"))
+                    else int(float(row.get("volume"))),
+                    "amount": None
+                    if pd.isna(row.get("amount"))
+                    else float(row.get("amount")),
+                    "turnover_rate": None
+                    if pd.isna(row.get("turnover_rate"))
+                    else float(row.get("turnover_rate")),
+                    "amplitude": None
+                    if pd.isna(row.get("amplitude"))
+                    else float(row.get("amplitude")),
+                    "pct_change": None
+                    if pd.isna(row.get("pct_change"))
+                    else float(row.get("pct_change")),
+                    "change": None
+                    if pd.isna(row.get("change"))
+                    else float(row.get("change")),
+                }
+            )
+
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO daily_bars (
+                        symbol,
+                        trade_date,
+                        open,
+                        high,
+                        low,
+                        close,
+                        volume,
+                        amount,
+                        turnover_rate,
+                        amplitude,
+                        pct_change,
+                        change
+                    ) VALUES (
+                        :symbol,
+                        :trade_date,
+                        :open,
+                        :high,
+                        :low,
+                        :close,
+                        :volume,
+                        :amount,
+                        :turnover_rate,
+                        :amplitude,
+                        :pct_change,
+                        :change
+                    )
+                    ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                        open = EXCLUDED.open,
+                        high = EXCLUDED.high,
+                        low = EXCLUDED.low,
+                        close = EXCLUDED.close,
+                        volume = EXCLUDED.volume,
+                        amount = EXCLUDED.amount,
+                        turnover_rate = EXCLUDED.turnover_rate,
+                        amplitude = EXCLUDED.amplitude,
+                        pct_change = EXCLUDED.pct_change,
+                        change = EXCLUDED.change,
+                        cached_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("daily_bars 落库失败 | symbol=%s", symbol, exc_info=True)
+        finally:
+            db.close()
+
+    @staticmethod
+    def _normalize_stock_list_date(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        text_value = str(value).strip()
+        if not text_value or text_value.lower() in {"none", "nan", "nat"}:
+            return None
+        text_value = text_value.replace("/", "-")
+        if len(text_value) >= 10:
+            candidate = text_value[:10]
+            try:
+                return date.fromisoformat(candidate).isoformat()
+            except ValueError:
+                pass
+        digits = "".join(ch for ch in text_value if ch.isdigit())
+        if len(digits) == 8:
+            try:
+                return date(
+                    int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+                ).isoformat()
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _safe_float(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _parse_share_value(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        text_value = str(value).strip()
+        if not text_value:
+            return None
+        lowered = text_value.lower()
+        if lowered in {"none", "nan", "nat", "-", "--", ""}:
+            return None
+
+        normalized = (
+            text_value.replace(",", "")
+            .replace("，", "")
+            .replace(" ", "")
+            .replace("股", "")
+        )
+        unit_multiplier = 1.0
+        if normalized.endswith("万亿"):
+            unit_multiplier = 1e12
+            normalized = normalized[:-2]
+        elif normalized.endswith("亿"):
+            unit_multiplier = 1e8
+            normalized = normalized[:-1]
+        elif normalized.endswith("万"):
+            unit_multiplier = 1e4
+            normalized = normalized[:-1]
+
+        number = cls._safe_float(normalized)
+        if number is None:
+            return None
+        return number * unit_multiplier
+
+    @staticmethod
+    def _extract_share_info_rows(df: pd.DataFrame | None) -> dict[str, Any]:
+        if df is None or df.empty:
+            return {}
+
+        key_col = None
+        value_col = None
+        for col in df.columns:
+            lowered = str(col).strip().lower()
+            if lowered in {"item", "name", "指标", "项目"}:
+                key_col = col
+            elif lowered in {"value", "val", "值", "最新值"}:
+                value_col = col
+
+        if key_col is None and len(df.columns) >= 1:
+            key_col = df.columns[0]
+        if value_col is None and len(df.columns) >= 2:
+            value_col = df.columns[1]
+        if key_col is None or value_col is None:
+            return {}
+
+        result: dict[str, Any] = {}
+        for _, row in df.iterrows():
+            key = str(row.get(key_col) if key_col else "").strip()
+            if not key:
+                continue
+            result[key] = row.get(value_col)
+        return result
+
+    @staticmethod
+    def _pick_first_value(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
+        for key in keys:
+            if key in item:
+                value = item.get(key)
+                if value is None:
+                    continue
+                text_value = str(value).strip()
+                if text_value and text_value.lower() not in {
+                    "none",
+                    "nan",
+                    "nat",
+                    "-",
+                    "--",
+                }:
+                    return value
+        return None
+
+    @staticmethod
+    def _classify_stock_board(symbol_6: str) -> str | None:
+        if symbol_6.startswith("688"):
+            return "star"
+        if symbol_6.startswith(("300", "301")):
+            return "chinext"
+        if symbol_6.startswith(("8", "4", "92")):
+            return "bse"
+        if symbol_6.startswith("60"):
+            return "sh_main"
+        if symbol_6.startswith(("00", "001", "002")):
+            return "sz_main"
+        return None
+
+    @classmethod
+    def _prepare_stock_list_df(cls, df: pd.DataFrame | None) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame(
+                columns=["code", "name", "exchange", "board", "listed_date"]
+            )
+
+        code_col = None
+        name_col = None
+        exchange_col = None
+        board_col = None
+        listed_date_col = None
+        for col in df.columns:
+            lower = str(col).strip().lower()
+            if lower in {"code", "代码", "股票代码", "symbol", "证券代码"}:
+                code_col = col
+            elif lower in {
+                "name",
+                "名称",
+                "股票名称",
+                "sec_name",
+                "symbol_name",
+                "证券简称",
+            }:
+                name_col = col
+            elif lower in {"exchange", "交易所"}:
+                exchange_col = col
+            elif lower in {"board", "板块"}:
+                board_col = col
+            elif lower in {"listed_date", "listeddate", "list_date", "上市日期"}:
+                listed_date_col = col
+
+        rows: list[dict[str, Any]] = []
+        for _, row in df.iterrows():
+            raw_code = str(row.get(code_col) if code_col else "").strip()
+            if not raw_code:
+                continue
+            code = cls._to_symbol_6(raw_code).zfill(6)
+            if len(code) != 6 or not code.isdigit():
+                continue
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(row.get(name_col) if name_col else "").strip(),
+                    "exchange": str(
+                        row.get(exchange_col) if exchange_col else ""
+                    ).strip()
+                    or None,
+                    "board": str(row.get(board_col) if board_col else "")
+                    .strip()
+                    .lower()
+                    or cls._classify_stock_board(code),
+                    "listed_date": cls._normalize_stock_list_date(
+                        row.get(listed_date_col) if listed_date_col else None
+                    ),
+                }
+            )
+        prepared = pd.DataFrame(rows)
+        if prepared.empty:
+            return pd.DataFrame(
+                columns=["code", "name", "exchange", "board", "listed_date"]
+            )
+        prepared = prepared.drop_duplicates(subset=["code"], keep="last")
+        return prepared.reset_index(drop=True)
+
+    def _enrich_stock_list_from_db(self, df: pd.DataFrame | None) -> pd.DataFrame:
+        prepared = self._prepare_stock_list_df(df)
+        if prepared.empty:
+            return prepared
+
+        symbols = prepared["code"].astype(str).str.strip().tolist()
+        if not symbols:
+            return prepared
+
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT
+                        symbol AS code,
+                        name,
+                        exchange,
+                        board,
+                        listed_date
+                    FROM security_instruments
+                    WHERE symbol IN :symbols
+                    """
+                ).bindparams(bindparam("symbols", expanding=True)),
+                {"symbols": symbols},
+            ).mappings()
+            snapshot = pd.DataFrame(list(rows))
+        except Exception:
+            db.rollback()
+            logger.debug(
+                "security_instruments 查询失败，股票列表按原始结果返回", exc_info=True
+            )
+            return prepared
+        finally:
+            db.close()
+
+        if snapshot.empty:
+            return prepared
+
+        merged = prepared.merge(snapshot, on="code", how="left", suffixes=("", "_db"))
+        for field in ("name", "exchange", "board", "listed_date"):
+            db_field = f"{field}_db"
+            if db_field not in merged.columns:
+                continue
+            merged[field] = merged[field].where(
+                merged[field].notna() & (merged[field].astype(str).str.strip() != ""),
+                merged[db_field],
+            )
+            merged = merged.drop(columns=[db_field])
+        return self._prepare_stock_list_df(merged)
 
     @staticmethod
     def _safe_repr(value: Any, limit: int = 180) -> str:
@@ -366,6 +722,8 @@ class AkshareProvider:
         cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
         cached = self._get_cache(cache_key)
         if cached is not None:
+            if cached.available and cached.data is not None and not cached.data.empty:
+                self._persist_daily_bars_to_db(symbol_6, cached.data)
             return cached
 
         # GM 前置：优先通过掘金 bridge 获取日线数据
@@ -379,6 +737,7 @@ class AkshareProvider:
             ):
                 prepared = self._prepare_daily_bars_df(gm_result.data)
                 if not prepared.empty:
+                    self._persist_daily_bars_to_db(symbol_6, prepared)
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=prepared,
@@ -416,6 +775,7 @@ class AkshareProvider:
             and expected_trade_dates is not None
             and set(expected_trade_dates).issubset(actual_cached_dates)
         ):
+            self._persist_daily_bars_to_db(symbol_6, partial_disk_df)
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=partial_disk_df,
@@ -522,6 +882,7 @@ class AkshareProvider:
                         },
                         degrade_reason=degrade_reason,
                     )
+                    self._persist_daily_bars_to_db(symbol_6, merged_df)
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     try:
                         disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
@@ -540,6 +901,7 @@ class AkshareProvider:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
         # 写入磁盘缓存（仅成功或降级时）
         if result.available and result.data is not None and not result.data.empty:
+            self._persist_daily_bars_to_db(symbol_6, result.data)
             try:
                 disk_cache.put_daily_bars(symbol_6, adjust, result.data)
             except Exception:
@@ -1515,6 +1877,213 @@ class AkshareProvider:
                 query_info=query,
             )
 
+    # ------------------------------------------------------------------
+    # 单股静态基础信息（股本缺失回填）
+    # ------------------------------------------------------------------
+
+    def get_individual_share_info(self, symbol: str) -> ProviderResult:
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "stock_individual_info_em",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        try:
+            df = self._call_with_retry(ak.stock_individual_info_em, symbol=symbol_6)
+            item_map = self._extract_share_info_rows(df)
+            if not item_map:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_individual_info_em 返回空或不可解析",
+                )
+
+            total_raw = self._pick_first_value(
+                item_map,
+                (
+                    "总股本",
+                    "总股本(股)",
+                    "A股总股本",
+                    "总股本（股）",
+                ),
+            )
+            float_raw = self._pick_first_value(
+                item_map,
+                (
+                    "流通股",
+                    "流通股本",
+                    "流通A股",
+                    "A股流通股",
+                    "流通股（股）",
+                ),
+            )
+            listed_date_raw = self._pick_first_value(
+                item_map,
+                (
+                    "上市时间",
+                    "上市日期",
+                ),
+            )
+
+            total_shares = self._parse_share_value(total_raw)
+            float_shares = self._parse_share_value(float_raw)
+            listed_date = self._normalize_stock_list_date(listed_date_raw)
+
+            if total_shares is None and float_shares is None and listed_date is None:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="未提取到 total_shares/float_shares/listed_date",
+                )
+
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "code": symbol_6,
+                    "total_shares": total_shares,
+                    "float_shares": float_shares,
+                    "listed_date": listed_date,
+                },
+                query_info=query,
+            )
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_individual_share_info(stock_individual_info_em)", query, e
+                ),
+                query_info=query,
+            )
+
+    def upsert_security_instrument_shares(self, rows: list[dict[str, Any]]) -> int:
+        payload: list[dict[str, Any]] = []
+        for row in rows:
+            symbol = self._to_symbol_6(
+                str(row.get("code") or row.get("symbol") or "")
+            ).zfill(6)
+            if len(symbol) != 6 or not symbol.isdigit():
+                continue
+
+            total_shares = self._parse_share_value(row.get("total_shares"))
+            float_shares = self._parse_share_value(row.get("float_shares"))
+            listed_date = self._normalize_stock_list_date(row.get("listed_date"))
+            if total_shares is None and float_shares is None and listed_date is None:
+                continue
+
+            payload.append(
+                {
+                    "symbol": symbol,
+                    "total_shares": total_shares,
+                    "float_shares": float_shares,
+                    "listed_date": listed_date,
+                    "source": self.provider_name,
+                }
+            )
+
+        if not payload:
+            return 0
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO security_instruments (
+                        symbol,
+                        total_shares,
+                        float_shares,
+                        listed_date,
+                        source
+                    ) VALUES (
+                        :symbol,
+                        :total_shares,
+                        :float_shares,
+                        :listed_date,
+                        :source
+                    )
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        total_shares = COALESCE(EXCLUDED.total_shares, security_instruments.total_shares),
+                        float_shares = COALESCE(EXCLUDED.float_shares, security_instruments.float_shares),
+                        listed_date = COALESCE(EXCLUDED.listed_date, security_instruments.listed_date),
+                        source = COALESCE(EXCLUDED.source, security_instruments.source),
+                        cached_at = NOW(),
+                        updated_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+            return len(payload)
+        except Exception:
+            db.rollback()
+            logger.warning("security_instruments 股本回填落库失败", exc_info=True)
+            return 0
+        finally:
+            db.close()
+
+    def backfill_missing_share_fields(self, limit: int = 30) -> dict[str, Any]:
+        hard_limit = max(1, min(int(limit), 100))
+        summary: dict[str, Any] = {
+            "requested_limit": int(limit),
+            "hard_limit": hard_limit,
+            "candidates": 0,
+            "processed": 0,
+            "updated": 0,
+            "missing_data": 0,
+            "failed": 0,
+            "errors": [],
+        }
+
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT symbol
+                    FROM security_instruments
+                    WHERE total_shares IS NULL OR float_shares IS NULL
+                    ORDER BY updated_at ASC
+                    LIMIT :limit
+                    """
+                ),
+                {"limit": hard_limit},
+            ).mappings()
+            symbols = [str(row.get("symbol") or "").strip() for row in rows]
+        except Exception:
+            db.rollback()
+            summary["errors"].append("query_missing_symbols_failed")
+            return summary
+        finally:
+            db.close()
+
+        symbols = [s for s in symbols if s]
+        summary["candidates"] = len(symbols)
+        if not symbols:
+            return summary
+
+        upsert_rows: list[dict[str, Any]] = []
+        for symbol in symbols:
+            result = self.get_individual_share_info(symbol)
+            summary["processed"] += 1
+            if result.status == ProviderStatus.OK and isinstance(result.data, dict):
+                upsert_rows.append(result.data)
+            elif result.status == ProviderStatus.MISSING_DATA:
+                summary["missing_data"] += 1
+            else:
+                summary["failed"] += 1
+                message = (
+                    result.error_message or result.degrade_reason or "unknown_error"
+                )
+                summary["errors"].append(f"{symbol}: {message}")
+            time.sleep(0.25)
+
+        summary["updated"] = self.upsert_security_instrument_shares(upsert_rows)
+        if len(summary["errors"]) > 10:
+            summary["errors"] = summary["errors"][:10]
+            summary["errors_truncated"] = True
+        return summary
+
     @staticmethod
     def _get_industry_board_map_baostock() -> dict[str, Any] | None:
         """通过 BaoStock query_stock_industry 构建行业板块映射（降级路径）。"""
@@ -1576,13 +2145,20 @@ class AkshareProvider:
                 and gm_result.data is not None
                 and not gm_result.data.empty
             ):
+                prepared_df = self._enrich_stock_list_from_db(gm_result.data)
                 result = ProviderResult(
                     status=ProviderStatus.OK,
-                    data=gm_result.data,
+                    data=prepared_df,
                     query_info={**query, "source": "gm_provider"},
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                logger.info("get_stock_list GM 命中 | rows=%d", len(gm_result.data))
+                try:
+                    self._get_disk_cache().put_static(
+                        "stock_list", prepared_df.to_dict(orient="records")
+                    )
+                except Exception:
+                    logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
+                logger.info("get_stock_list GM 命中 | rows=%d", len(prepared_df))
                 return result
         except Exception as exc:
             logger.debug("get_stock_list GM 前置失败，降级 AkShare | err=%s", exc)
@@ -1592,7 +2168,7 @@ class AkshareProvider:
         disk_data = disk_cache.get_static("stock_list", ttl_seconds=24 * 60 * 60)
         if disk_data is not None:
             try:
-                df = pd.DataFrame(disk_data)
+                df = self._enrich_stock_list_from_db(pd.DataFrame(disk_data))
                 if not df.empty:
                     result = ProviderResult(
                         status=ProviderStatus.OK,
@@ -1600,6 +2176,12 @@ class AkshareProvider:
                         query_info={**query, "source": "disk_cache"},
                     )
                     self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                    try:
+                        disk_cache.put_static(
+                            "stock_list", df.to_dict(orient="records")
+                        )
+                    except Exception:
+                        logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
                     return result
             except Exception:
                 logger.debug("股票列表磁盘缓存反序列化失败", exc_info=True)
@@ -1608,6 +2190,7 @@ class AkshareProvider:
             df = self._call_with_retry(ak.stock_info_a_code_name)
             if df is None or df.empty:
                 raise ValueError("stock_info_a_code_name 返回空")
+            df = self._enrich_stock_list_from_db(df)
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=df,

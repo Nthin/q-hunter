@@ -96,6 +96,44 @@ class MarketUniverseBaseSnapshotDTO(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+class FieldContractSummaryDTO(BaseModel):
+    total_count: int = 0
+    ready_count: int = 0
+    degraded_count: int = 0
+    unknown_count: int = 0
+    coverage_ratio: float | None = None
+    overall_status: str = "ready"
+
+
+class ContractViolationAuditSummaryDTO(BaseModel):
+    overall_status: str = "ready"
+    violation_count: int = 0
+    degraded_fields: list[str] = Field(default_factory=list)
+    degraded_sources: list[str] = Field(default_factory=list)
+    top_reasons: list[dict[str, int | str]] = Field(default_factory=list)
+    top_reason_codes: list[dict[str, int | str]] = Field(default_factory=list)
+    reason_code_counts: dict[str, int] = Field(default_factory=dict)
+    degraded_reason_codes_by_field: dict[str, list[str]] = Field(default_factory=dict)
+    ready_fields: list[str] = Field(default_factory=list)
+    unknown_fields: list[str] = Field(default_factory=list)
+
+
+class ContractViolationAuditMatrixDTO(BaseModel):
+    violation_count: int = 0
+    source_matrix: list[dict] = Field(default_factory=list)
+    field_matrix: list[dict] = Field(default_factory=list)
+    reason_code_matrix: list[dict] = Field(default_factory=list)
+
+
+class MarketCapCoverageSummaryDTO(BaseModel):
+    candidate_total: int = 0
+    derived_count: int = 0
+    missing_count: int = 0
+    coverage_ratio: float | None = None
+    asof_trade_date: str | None = None
+    status: str = "not_configured"
+
+
 class StrategyGroupCandidateSummaryDTO(BaseModel):
     group_id: int
     group_name: str
@@ -106,7 +144,22 @@ class StrategyGroupCandidateSummaryDTO(BaseModel):
     active_session_id: int | None = None
     held_symbol_count: int = 0
     execution_prefilter_status: str
+    selection_filter_status: str | None = None
+    market_cap_coverage_summary: MarketCapCoverageSummaryDTO = Field(
+        default_factory=MarketCapCoverageSummaryDTO
+    )
+    contract_violation_count: int = 0
+    field_contract_summary: FieldContractSummaryDTO = Field(
+        default_factory=FieldContractSummaryDTO
+    )
+    contract_violation_audit_summary: ContractViolationAuditSummaryDTO = Field(
+        default_factory=ContractViolationAuditSummaryDTO
+    )
+    contract_violation_audit_matrix: ContractViolationAuditMatrixDTO = Field(
+        default_factory=ContractViolationAuditMatrixDTO
+    )
     notes: list[str] = Field(default_factory=list)
+    field_contracts: list[dict] = Field(default_factory=list)
 
 
 class StrategyGroupCandidateSummaryResponse(BaseModel):

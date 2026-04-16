@@ -1,4 +1,5 @@
 """模拟交易接口（T9 完整实现）。"""
+
 import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -6,8 +7,15 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.dependencies import get_db
-from app.db.models import PaperDailySnapshot, PaperPosition, PaperTrade, PaperTradingSession, StrategyGroup
+from app.db.models import (
+    PaperDailySnapshot,
+    PaperPosition,
+    PaperTrade,
+    PaperTradingSession,
+    StrategyGroup,
+)
 from app.schemas.paper_trading import (
     PaperDecisionSignalSnapshotDTO,
     PaperDailySnapshotDTO,
@@ -52,10 +60,7 @@ def _derive_trade_pnl(trade: PaperTrade) -> tuple[float | None, float | None]:
 
 def _extract_trade_rejection_reason(trade: PaperTrade) -> str | None:
     extra = trade.extra if isinstance(trade.extra, dict) else {}
-    return (
-        extra.get("rejection_reason")
-        or extra.get("submission_error")
-    )
+    return extra.get("rejection_reason") or extra.get("submission_error")
 
 
 def _is_market_session(now_cst: datetime) -> bool:
@@ -69,7 +74,9 @@ def _is_market_session(now_cst: datetime) -> bool:
     )
 
 
-def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradingSessionDTO:
+def _session_dto_with_group_name(
+    session: PaperTradingSession, db
+) -> PaperTradingSessionDTO:
     dto = PaperTradingSessionDTO.model_validate(session)
     updates = _build_session_equity_metrics(session, db)
     group = db.get(StrategyGroup, session.group_id)
@@ -79,8 +86,8 @@ def _session_dto_with_group_name(session: PaperTradingSession, db) -> PaperTradi
 
 
 def _build_session_equity_metrics(
-        session: PaperTradingSession,
-        db: Session,
+    session: PaperTradingSession,
+    db: Session,
 ) -> dict[str, float | int]:
     """统一会话权益聚合口径。"""
     positions = (
@@ -107,8 +114,8 @@ def _build_session_equity_metrics(
 
 @router.post("/sessions", response_model=PaperTradingSessionDTO, status_code=201)
 def create_session(
-        payload: PaperTradingCreatePayload,
-        db: Session = Depends(get_db),
+    payload: PaperTradingCreatePayload,
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """创建模拟交易会话。"""
     svc = PaperTradingService(db)
@@ -125,7 +132,9 @@ def create_session(
     now_cst = datetime.now(_CST)
     if _is_market_session(now_cst):
         input_manifest = dict(session.input_manifest or {})
-        input_manifest["initial_execute_skipped_reason"] = "盘中创建会话，跳过自动 execute_daily"
+        input_manifest["initial_execute_skipped_reason"] = (
+            "盘中创建会话，跳过自动 execute_daily"
+        )
         input_manifest["initial_execute_trade_date"] = trade_date
         session.input_manifest = input_manifest
         db.commit()
@@ -153,7 +162,7 @@ def create_session(
 
 @router.get("/sessions", response_model=PaperTradingSessionListResponse)
 def list_sessions(
-        db: Session = Depends(get_db),
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionListResponse:
     """列出所有模拟交易会话。"""
     rows = (
@@ -167,8 +176,8 @@ def list_sessions(
 
 @router.get("/sessions/{session_id}", response_model=PaperTradingSessionDetailDTO)
 def get_session(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionDetailDTO:
     """获取模拟交易会话详情（含运行快照）。"""
     session = db.get(PaperTradingSession, session_id)
@@ -189,8 +198,8 @@ def get_session(
 
 @router.post("/sessions/{session_id}/pause", response_model=PaperTradingSessionDTO)
 def pause_session(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """暂停会话。"""
     svc = PaperTradingService(db)
@@ -203,8 +212,8 @@ def pause_session(
 
 @router.post("/sessions/{session_id}/resume", response_model=PaperTradingSessionDTO)
 def resume_session(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """恢复会话。"""
     svc = PaperTradingService(db)
@@ -217,8 +226,8 @@ def resume_session(
 
 @router.post("/sessions/{session_id}/close", response_model=PaperTradingSessionDTO)
 def close_session(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradingSessionDTO:
     """关闭会话。"""
     svc = PaperTradingService(db)
@@ -236,9 +245,9 @@ def close_session(
 
 @router.post("/sessions/{session_id}/execute-daily")
 def execute_daily(
-        session_id: int,
-        payload: PaperTradingExecuteDailyPayload,
-        db: Session = Depends(get_db),
+    session_id: int,
+    payload: PaperTradingExecuteDailyPayload,
+    db: Session = Depends(get_db),
 ) -> dict:
     """执行单日模拟交易。"""
     svc = PaperTradingService(db)
@@ -253,14 +262,16 @@ def execute_daily(
 
 @router.post("/sessions/{session_id}/execute-intraday")
 def execute_intraday(
-        session_id: int,
-        payload: PaperTradingExecuteIntradayPayload,
-        db: Session = Depends(get_db),
+    session_id: int,
+    payload: PaperTradingExecuteIntradayPayload,
+    db: Session = Depends(get_db),
 ) -> dict:
     """执行一次盘中模拟交易评估。"""
     svc = PaperTradingService(db)
     try:
-        result = svc.execute_intraday(session_id, force=payload.force, now_cst=payload.now_cst)
+        result = svc.execute_intraday(
+            session_id, force=payload.force, now_cst=payload.now_cst
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -271,8 +282,11 @@ def execute_intraday(
 @router.get("/intraday/runtime", response_model=PaperTradingIntradayRuntimeDTO)
 def get_intraday_runtime() -> PaperTradingIntradayRuntimeDTO:
     scheduler = get_paper_trading_scheduler()
-    runtime_enabled = scheduler.intraday_enabled if scheduler else False
-    from app.core.config import settings
+    runtime_enabled = (
+        scheduler.intraday_enabled
+        if scheduler
+        else settings.paper_trading_intraday_enabled
+    )
 
     return PaperTradingIntradayRuntimeDTO(
         runtime_enabled=runtime_enabled,
@@ -283,11 +297,9 @@ def get_intraday_runtime() -> PaperTradingIntradayRuntimeDTO:
 
 @router.post("/intraday/runtime", response_model=PaperTradingIntradayRuntimeDTO)
 def set_intraday_runtime(
-        payload: PaperTradingIntradayRuntimePayload,
+    payload: PaperTradingIntradayRuntimePayload,
 ) -> PaperTradingIntradayRuntimeDTO:
-    from app.core.config import settings
-
-    runtime_enabled = set_paper_trading_intraday_enabled(payload.enabled)
+    runtime_enabled = set_paper_trading_intraday_enabled(True)
     return PaperTradingIntradayRuntimeDTO(
         runtime_enabled=runtime_enabled,
         config_enabled=settings.paper_trading_intraday_enabled,
@@ -297,8 +309,8 @@ def set_intraday_runtime(
 
 @router.post("/intraday/execute")
 def execute_intraday_active_session(
-        payload: PaperTradingExecuteIntradayPayload,
-        db: Session = Depends(get_db),
+    payload: PaperTradingExecuteIntradayPayload,
+    db: Session = Depends(get_db),
 ) -> dict:
     active_sessions = (
         db.query(PaperTradingSession)
@@ -309,10 +321,15 @@ def execute_intraday_active_session(
     if not active_sessions:
         raise HTTPException(status_code=400, detail="当前无 active 模拟交易会话")
     if len(active_sessions) > 1:
-        raise HTTPException(status_code=400, detail="存在多个 active 模拟交易会话，请先收敛为单 active 会话")
+        raise HTTPException(
+            status_code=400,
+            detail="存在多个 active 模拟交易会话，请先收敛为单 active 会话",
+        )
     svc = PaperTradingService(db)
     try:
-        return svc.execute_intraday(active_sessions[0].id, force=payload.force, now_cst=payload.now_cst)
+        return svc.execute_intraday(
+            active_sessions[0].id, force=payload.force, now_cst=payload.now_cst
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -321,8 +338,8 @@ def execute_intraday_active_session(
 
 @router.post("/sessions/{session_id}/sync")
 def sync_positions(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> dict:
     """从 bridge 同步持仓。"""
     svc = PaperTradingService(db)
@@ -335,8 +352,8 @@ def sync_positions(
 
 @router.post("/sessions/{session_id}/reconcile")
 def reconcile_orders(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> dict:
     """对账：更新未终态订单状态。"""
     svc = PaperTradingService(db)
@@ -354,8 +371,8 @@ def reconcile_orders(
 
 @router.get("/sessions/{session_id}/trades", response_model=PaperTradeListResponse)
 def list_trades(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradeListResponse:
     """查询会话交易记录。"""
     rows = (
@@ -388,7 +405,8 @@ def list_trades(
                 update={
                     "gross_pnl": gross_pnl,
                     "net_pnl": net_pnl,
-                    "rejection_reason": outcome.get("rejection_reason") or _extract_trade_rejection_reason(trade),
+                    "rejection_reason": outcome.get("rejection_reason")
+                    or _extract_trade_rejection_reason(trade),
                     "rejection_category": outcome.get("rejection_category"),
                     "recommended_action": outcome.get("recommended_action"),
                     "ord_rej_reason": normalized_ord_rej_reason,
@@ -405,9 +423,9 @@ def list_trades(
     response_model=PaperTradeDecisionSnapshotDTO,
 )
 def get_trade_decision_snapshot(
-        session_id: int,
-        trade_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    trade_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperTradeDecisionSnapshotDTO:
     """获取单笔模拟交易决策快照。优先 linked_trade_id，历史数据回退按 symbol+交易日匹配。"""
     session = db.get(PaperTradingSession, session_id)
@@ -452,8 +470,8 @@ def get_trade_decision_snapshot(
     "/sessions/{session_id}/positions", response_model=PaperPositionListResponse
 )
 def list_positions(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperPositionListResponse:
     """查询会话持仓。"""
     rows = (
@@ -473,8 +491,8 @@ def list_positions(
     response_model=PaperDailySnapshotListResponse,
 )
 def list_daily_snapshots(
-        session_id: int,
-        db: Session = Depends(get_db),
+    session_id: int,
+    db: Session = Depends(get_db),
 ) -> PaperDailySnapshotListResponse:
     """查询会话日快照。"""
     rows = (

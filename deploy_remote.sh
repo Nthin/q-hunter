@@ -34,7 +34,6 @@ QH_OPTIONAL_ENV_KEYS=(
     PAPER_TRADING_EXECUTE_HOUR
     PAPER_TRADING_EXECUTE_MINUTE
     PAPER_TRADING_MAX_BACKFILL_DAYS
-    PAPER_TRADING_INTRADAY_ENABLED
     PAPER_TRADING_INTRADAY_INTERVAL_SECONDS
     PAPER_TRADING_INTRADAY_ENTRY_START
     PAPER_TRADING_INTRADAY_ENTRY_END
@@ -61,11 +60,26 @@ tar() {
 }
 
 load_local_env_defaults() {
-    if [[ ! -f "$LOCAL_ENV_FILE" ]]; then
+    local env_file="$LOCAL_ENV_FILE"
+
+    if [[ ! -f "$env_file" ]]; then
+        local search_dir="$ROOT_DIR"
+        while [[ "$search_dir" != "/" ]]; do
+            if [[ -f "$search_dir/.env" ]]; then
+                env_file="$search_dir/.env"
+                break
+            fi
+            search_dir="$(dirname "$search_dir")"
+        done
+    fi
+
+    if [[ ! -f "$env_file" ]]; then
         return
     fi
 
-    eval "$(${PYTHON_BIN:-python3} - "$LOCAL_ENV_FILE" "${QH_OPTIONAL_ENV_KEYS[@]}" <<'PY'
+    LOCAL_ENV_FILE="$env_file"
+
+    eval "$(${PYTHON_BIN:-python3} - "$env_file" "${QH_OPTIONAL_ENV_KEYS[@]}" <<'PY'
 import os
 import shlex
 import sys

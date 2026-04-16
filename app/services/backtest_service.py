@@ -51,6 +51,7 @@ from app.services.strategy_runtime import (
     extract_stock_entries,
     filter_coarse_candidates,
     is_symbol_in_cooldown,
+    resolve_selection_filters_with_contracts,
     resolve_strategy_data_requirements,
 )
 
@@ -182,6 +183,7 @@ class BacktestEngine:
         self.registry = get_registry()
         self._event_provider = None
         self._baostock_provider = None
+        self._xueqiu_provider = None
 
     def _materialize_frozen_group(
         self,
@@ -242,6 +244,38 @@ class BacktestEngine:
 
             self._baostock_provider = BaostockProvider()
         return self._baostock_provider
+
+    def _get_xueqiu_provider(self):
+        if self._xueqiu_provider is None:
+            from app.services.data.xueqiu_provider import XueqiuProvider
+
+            self._xueqiu_provider = XueqiuProvider()
+        return self._xueqiu_provider
+
+    def _get_xueqiu_candidate_scores(
+        self, selection_filters: dict[str, Any] | None = None
+    ) -> dict[str, float]:
+        filters = dict(selection_filters or {})
+        raw_limit = filters.get("candidate_limit", filters.get("limit"))
+        try:
+            parsed_limit = int(raw_limit) if raw_limit is not None else None
+        except (TypeError, ValueError):
+            parsed_limit = None
+        candidate_limit = (
+            parsed_limit
+            if parsed_limit is not None and parsed_limit > 0
+            else _DEFAULT_COARSE_CANDIDATE_LIMIT
+        )
+        fetch_size = min(500, max(200, candidate_limit * 2))
+        try:
+            result = self._get_xueqiu_provider().get_screener_rank_map(size=fetch_size)
+        except Exception:
+            logger.debug("回测雪球 screener 排序加载失败", exc_info=True)
+            return {}
+        if not result.available or not isinstance(result.data, dict):
+            return {}
+        score_by_symbol = result.data.get("score_by_symbol")
+        return score_by_symbol if isinstance(score_by_symbol, dict) else {}
 
     def _needs_minute_bars(self, strategies: dict[str, Any]) -> bool:
         """检查当前策略组是否包含需要分钟线的策略。"""
@@ -1062,10 +1096,17 @@ class BacktestEngine:
         if universe is not None:
             return self._resolve_universe_symbols(universe, df)
 
+        selection_resolution = resolve_selection_filters_with_contracts(
+            df,
+            group.selection_filters,
+            db=self.db,
+        )
+
         return filter_coarse_candidates(
             df,
-            selection_filters=group.selection_filters,
+            selection_filters=selection_resolution.effective_filters,
             default_limit=_DEFAULT_COARSE_CANDIDATE_LIMIT,
+            candidate_scores=self._get_xueqiu_candidate_scores(group.selection_filters),
         )
 
     def get_universe_catalog(self) -> list[dict[str, str]]:

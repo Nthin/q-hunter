@@ -6,17 +6,36 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
-from datetime import date as date_type
-from typing import Any, Iterable, Mapping
+from datetime import date as date_type, datetime
+from datetime import timedelta
+from typing import Any, Iterable, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import bindparam, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyResult
 from app.domain.strategies.registry import StrategyRegistry
 from app.domain.strategies.signal_aggregator import AggregatedSignal, aggregate_signals
+from app.services.field_data_contracts import (
+    build_field_contract_dicts,
+    build_field_contract_runtime_dict,
+)
+
+logger = logging.getLogger("strategy_runtime")
 
 DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 # 回测与模拟盘当前统一收口到沪深主板；显式传入的非主板 board/stock 也会被过滤。
 MAIN_BOARD_ALLOWLIST: set[str] = {"sh_main", "sz_main"}
+SELECTION_FILTERS_READY_STATUS = "selection_filters_ready"
+SELECTION_FILTERS_DEGRADED_STATUS = "selection_filters_contract_degraded"
+_NEW_LISTING_CUTOFF_FILTER_KEY = "__new_listing_cutoff_trade_date"
+_MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_market_cap_by_symbol"
+_FLOAT_MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_float_market_cap_by_symbol"
+_MARKET_CAP_ASOF_FILTER_KEY = "__derived_market_cap_asof_trade_date"
+_MARKET_CAP_UNIT_FACTOR = 100000000.0
 
 
 @dataclass(frozen=True)
@@ -33,9 +52,113 @@ class StrategyEvaluationOutcome:
     aggregated: AggregatedSignal
 
 
+@dataclass(frozen=True)
+class SelectionFilterResolution:
+    effective_filters: dict[str, Any]
+    status: str
+    notes: list[str]
+    field_contracts: list[dict[str, Any]]
+    market_cap_coverage_summary: dict[str, Any]
+
+
+def _build_market_cap_coverage_scope_symbols(
+    stock_df: Any,
+    selection_filters: Mapping[str, Any] | None,
+) -> list[str]:
+    filters = dict(selection_filters or {})
+    selected_boards = {
+        str(board).strip().lower()
+        for board in (filters.get("boards") or [])
+        if str(board).strip().lower() in MAIN_BOARD_ALLOWLIST
+    }
+    allowed_boards = selected_boards or MAIN_BOARD_ALLOWLIST
+    exclude_st_raw = filters.get("exclude_st")
+    exclude_st = True if exclude_st_raw is None else bool(exclude_st_raw)
+    exclude_new_listing_days = _extract_new_listing_days_threshold(filters)
+    cutoff_trade_date = str(filters.get(_NEW_LISTING_CUTOFF_FILTER_KEY) or "").strip()
+
+    symbols: list[str] = []
+    for row in extract_stock_rows(stock_df):
+        code = row.get("code") or ""
+        if not code:
+            continue
+        name = row.get("name") or ""
+        board = str(row.get("board") or "").strip().lower() or classify_board(code)
+        if board is None or board not in allowed_boards:
+            continue
+        if exclude_st and "ST" in name.upper():
+            continue
+        if exclude_new_listing_days > 0:
+            listed_date_raw = row.get("listed_date")
+            if not listed_date_raw or not cutoff_trade_date:
+                continue
+            try:
+                listed_date = date_type.fromisoformat(listed_date_raw)
+            except ValueError:
+                continue
+            if listed_date.isoformat() > cutoff_trade_date:
+                continue
+        symbols.append(code)
+    return sorted(set(symbols))
+
+
+def build_market_cap_coverage_summary(
+    stock_df: Any,
+    selection_filters: Mapping[str, Any] | None,
+    *,
+    market_cap_by_symbol: Mapping[str, float] | None = None,
+    asof_trade_date: str | None = None,
+    status: str = "not_configured",
+) -> dict[str, Any]:
+    scope_symbols = _build_market_cap_coverage_scope_symbols(
+        stock_df, selection_filters
+    )
+    candidate_total = len(scope_symbols)
+    derived_map = {
+        str(symbol).strip(): value
+        for symbol, value in dict(market_cap_by_symbol or {}).items()
+        if str(symbol).strip()
+    }
+    derived_count = sum(1 for symbol in scope_symbols if symbol in derived_map)
+    missing_count = max(0, candidate_total - derived_count)
+    coverage_ratio = (
+        round(derived_count / candidate_total, 6) if candidate_total > 0 else None
+    )
+    return {
+        "candidate_total": candidate_total,
+        "derived_count": derived_count,
+        "missing_count": missing_count,
+        "coverage_ratio": coverage_ratio,
+        "asof_trade_date": asof_trade_date,
+        "status": status,
+    }
+
+
 def stable_candidate_order_key(symbol: str) -> tuple[str, str]:
     digest = hashlib.sha256(symbol.encode("utf-8")).hexdigest()
     return digest, symbol
+
+
+def rank_coarse_candidates(
+    candidates: Iterable[str],
+    candidate_scores: Mapping[str, float] | None = None,
+) -> list[str]:
+    unique_candidates = sorted(set(candidates), key=stable_candidate_order_key)
+    if not candidate_scores:
+        return unique_candidates
+
+    def _sort_key(symbol: str) -> tuple[int, float, str, str]:
+        raw_score = candidate_scores.get(symbol)
+        digest, normalized = stable_candidate_order_key(symbol)
+        if raw_score is None:
+            return (1, 0.0, digest, normalized)
+        try:
+            parsed = float(raw_score)
+        except (TypeError, ValueError):
+            return (1, 0.0, digest, normalized)
+        return (0, -parsed, digest, normalized)
+
+    return sorted(unique_candidates, key=_sort_key)
 
 
 def classify_board(code: str) -> str | None:
@@ -52,40 +175,499 @@ def classify_board(code: str) -> str | None:
     return None
 
 
-def extract_stock_entries(stock_df: Any) -> list[tuple[str, str]]:
-    code_col = None
-    name_col = None
+def _find_stock_df_column(stock_df: Any, aliases: set[str]) -> Any | None:
     for col in stock_df.columns:
-        col_lower = str(col).lower()
-        if col_lower in ("code", "股票代码", "代码"):
-            code_col = col
-        if col_lower in ("name", "股票名称", "名称"):
-            name_col = col
+        if str(col).strip().lower() in aliases:
+            return col
+    return None
+
+
+def _normalize_optional_date(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date_type):
+        return value.isoformat()
+    text_value = str(value).strip()
+    if not text_value or text_value.lower() in {"none", "nan", "nat"}:
+        return None
+    text_value = text_value.replace("/", "-")
+    if len(text_value) >= 10:
+        candidate = text_value[:10]
+        try:
+            return date_type.fromisoformat(candidate).isoformat()
+        except ValueError:
+            pass
+    digits = "".join(ch for ch in text_value if ch.isdigit())
+    if len(digits) == 8:
+        try:
+            return date_type(
+                int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+            ).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_reference_date(trade_date: str | None) -> date_type:
+    if trade_date:
+        return date_type.fromisoformat(str(trade_date)[:10])
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
+def _extract_new_listing_days_threshold(filters: Mapping[str, Any]) -> int:
+    raw_value = filters.get("exclude_new_listing_days_lt")
+    if raw_value in (None, "", False):
+        return 0
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _extract_min_market_cap_threshold(filters: Mapping[str, Any]) -> float:
+    raw_value = filters.get("min_market_cap")
+    if raw_value in (None, "", False):
+        return 0.0
+    try:
+        parsed = float(raw_value)
+    except (TypeError, ValueError):
+        return 0.0
+    return parsed if parsed > 0 else 0.0
+
+
+def _to_positive_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed <= 0:
+        return None
+    return parsed
+
+
+def _derive_market_caps_by_symbol(
+    db: Session,
+    symbols: Sequence[str],
+    *,
+    trade_date: str,
+) -> tuple[dict[str, float], dict[str, float], str, str | None]:
+    normalized_symbols = [
+        str(symbol).strip().zfill(6) for symbol in symbols if str(symbol).strip()
+    ]
+    normalized_symbols = [
+        symbol
+        for symbol in sorted(set(normalized_symbols))
+        if len(symbol) == 6 and symbol.isdigit()
+    ]
+    if not normalized_symbols:
+        return {}, {}, "degraded", "候选股票列表为空，已跳过 min_market_cap 过滤。"
+
+    stmt = text(
+        """
+        WITH latest_close AS (
+            SELECT
+                symbol,
+                close,
+                ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+            FROM daily_bars
+            WHERE symbol IN :symbols
+              AND trade_date <= :trade_date
+        )
+        SELECT
+            s.symbol,
+            s.total_shares,
+            s.float_shares,
+            lc.close
+        FROM security_instruments s
+        LEFT JOIN latest_close lc
+          ON lc.symbol = s.symbol
+         AND lc.rn = 1
+        WHERE s.symbol IN :symbols
+        """
+    ).bindparams(bindparam("symbols", expanding=True))
+
+    try:
+        rows = db.execute(
+            stmt,
+            {
+                "symbols": normalized_symbols,
+                "trade_date": trade_date,
+            },
+        ).mappings()
+    except SQLAlchemyError as exc:
+        message = str(exc).lower()
+        if "does not exist" in message and (
+            "daily_bars" in message or "security_instruments" in message
+        ):
+            db.rollback()
+            return (
+                {},
+                {},
+                "degraded",
+                "daily_bars 或 security_instruments 不可用，已降级跳过 min_market_cap 过滤。",
+            )
+        db.rollback()
+        logger.warning(
+            "动态市值派生查询失败，已降级跳过 min_market_cap 过滤", exc_info=True
+        )
+        return (
+            {},
+            {},
+            "degraded",
+            f"市值派生查询异常，已降级跳过 min_market_cap 过滤：{exc}",
+        )
+
+    market_cap_by_symbol: dict[str, float] = {}
+    float_market_cap_by_symbol: dict[str, float] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        close = _to_positive_float(row.get("close"))
+        if close is None:
+            continue
+
+        total_shares = _to_positive_float(row.get("total_shares"))
+        float_shares = _to_positive_float(row.get("float_shares"))
+        if total_shares is not None:
+            market_cap_by_symbol[symbol] = (
+                close * total_shares / _MARKET_CAP_UNIT_FACTOR
+            )
+        if float_shares is not None:
+            float_market_cap_by_symbol[symbol] = (
+                close * float_shares / _MARKET_CAP_UNIT_FACTOR
+            )
+
+    if not market_cap_by_symbol:
+        return (
+            {},
+            float_market_cap_by_symbol,
+            "degraded",
+            "daily_bars.close 或 security_instruments.total_shares 缺失，已降级跳过 min_market_cap 过滤。",
+        )
+
+    return market_cap_by_symbol, float_market_cap_by_symbol, "ready", None
+
+
+def build_new_listing_cutoff_trade_date(
+    *,
+    trade_dates: Sequence[str] | None,
+    threshold: int,
+    reference_date: str | None = None,
+) -> str | None:
+    if threshold <= 0 or not trade_dates:
+        return None
+    ref_date = _resolve_reference_date(reference_date).isoformat()
+    normalized = sorted({str(item)[:10] for item in trade_dates if str(item).strip()})
+    eligible = [item for item in normalized if item <= ref_date]
+    if len(eligible) < threshold:
+        return None
+    return eligible[-threshold]
+
+
+def build_trade_calendar_window_start(
+    reference_date: str | None, threshold: int
+) -> str:
+    ref = _resolve_reference_date(reference_date)
+    lookback_days = max(threshold * 2 + 30, 120)
+    return (ref - timedelta(days=lookback_days)).isoformat()
+
+
+def extract_stock_rows(stock_df: Any) -> list[dict[str, str | None]]:
+    code_col = _find_stock_df_column(
+        stock_df, {"code", "股票代码", "代码", "symbol", "证券代码"}
+    )
+    name_col = _find_stock_df_column(
+        stock_df, {"name", "股票名称", "名称", "sec_name", "symbol_name", "证券简称"}
+    )
+    listed_date_col = _find_stock_df_column(
+        stock_df, {"listed_date", "listeddate", "list_date", "上市日期"}
+    )
+    board_col = _find_stock_df_column(stock_df, {"board", "板块"})
+    exchange_col = _find_stock_df_column(stock_df, {"exchange", "交易所"})
 
     if code_col is None and len(stock_df.columns) >= 1:
         code_col = stock_df.columns[0]
     if name_col is None and len(stock_df.columns) >= 2:
         name_col = stock_df.columns[1]
 
-    entries: list[tuple[str, str]] = []
+    rows: list[dict[str, str | None]] = []
     for _, row in stock_df.iterrows():
         raw_code = str(row[code_col]).strip() if code_col else ""
         if not raw_code:
             continue
         code = raw_code.zfill(6)
-        name = str(row[name_col]).strip() if name_col else ""
         if not code or len(code) != 6 or not code.isdigit():
             continue
-        entries.append((code, name))
-    return entries
+        name = str(row[name_col]).strip() if name_col else ""
+        board = str(row[board_col]).strip().lower() if board_col else ""
+        exchange = str(row[exchange_col]).strip() if exchange_col else ""
+        listed_date = _normalize_optional_date(
+            row[listed_date_col] if listed_date_col else None
+        )
+        rows.append(
+            {
+                "code": code,
+                "name": name,
+                "board": board or classify_board(code),
+                "exchange": exchange or None,
+                "listed_date": listed_date,
+            }
+        )
+    return rows
+
+
+def extract_stock_entries(stock_df: Any) -> list[tuple[str, str]]:
+    return [
+        (row["code"] or "", row["name"] or "") for row in extract_stock_rows(stock_df)
+    ]
+
+
+def resolve_selection_filters_with_contracts(
+    stock_df: Any,
+    selection_filters: Mapping[str, Any] | None = None,
+    *,
+    db: Session | None = None,
+    trade_dates: Sequence[str] | None = None,
+    trade_date: str | None = None,
+) -> SelectionFilterResolution:
+    filters = dict(selection_filters or {})
+    notes: list[str] = []
+    status = SELECTION_FILTERS_READY_STATUS
+    market_cap_contracts: list[dict[str, Any]] = []
+    asof_trade_date = (trade_date or "")[:10] or _resolve_reference_date(
+        None
+    ).isoformat()
+    market_cap_coverage_status = "not_configured"
+
+    min_turnover_rate = _to_positive_float(filters.get("min_turnover_rate"))
+    if min_turnover_rate is not None:
+        filters.pop("min_turnover_rate", None)
+        status = SELECTION_FILTERS_DEGRADED_STATUS
+        notes.append(
+            "selection_filters.min_turnover_rate 当前未实现硬过滤，已降级跳过；"
+            "换手率筛选目前仅由 execution_prefilter 按其内置阈值独立生效，与此处配置值无关。"
+        )
+
+    min_market_cap = _extract_min_market_cap_threshold(filters)
+    if min_market_cap > 0:
+        market_cap_coverage_status = "degraded"
+        market_cap_runtime_status = "degraded"
+        market_cap_runtime_note = (
+            "当前市值派生链路不可用，已降级跳过 min_market_cap 过滤。"
+        )
+        float_market_cap_runtime_status = "degraded"
+        float_market_cap_runtime_note = "当前流通市值派生链路不可用，仅保留契约提示。"
+
+        symbol_candidates = [
+            row.get("code") or "" for row in extract_stock_rows(stock_df)
+        ]
+        if db is None:
+            filters.pop("min_market_cap", None)
+            status = SELECTION_FILTERS_DEGRADED_STATUS
+            notes.append("当前缺少数据库会话，已按字段契约降级跳过市值过滤。")
+            market_cap_runtime_note = "缺少数据库会话，无法查询 daily_bars.close 与 security_instruments.total_shares。"
+            float_market_cap_runtime_note = "缺少数据库会话，无法查询 daily_bars.close 与 security_instruments.float_shares。"
+        else:
+            (
+                market_cap_by_symbol,
+                float_market_cap_by_symbol,
+                derive_status,
+                derive_note,
+            ) = _derive_market_caps_by_symbol(
+                db,
+                symbol_candidates,
+                trade_date=asof_trade_date,
+            )
+
+            if derive_status == "ready":
+                filters[_MARKET_CAP_BY_SYMBOL_FILTER_KEY] = market_cap_by_symbol
+                filters[_FLOAT_MARKET_CAP_BY_SYMBOL_FILTER_KEY] = (
+                    float_market_cap_by_symbol
+                )
+                filters[_MARKET_CAP_ASOF_FILTER_KEY] = asof_trade_date
+                market_cap_runtime_status = "ready"
+                market_cap_coverage_status = "ready"
+                market_cap_runtime_note = (
+                    f"已基于 security_instruments.total_shares + daily_bars.close 动态派生市值（截至 {asof_trade_date}），"
+                    "按亿元口径执行 min_market_cap 硬过滤。"
+                )
+                float_market_cap_runtime_status = "ready"
+                float_market_cap_runtime_note = (
+                    f"已基于 security_instruments.float_shares + daily_bars.close 动态派生流通市值（截至 {asof_trade_date}），"
+                    "当前作为运行时可读派生字段。"
+                )
+                notes.append(
+                    "min_market_cap 已恢复为真实硬过滤；当单标的缺少 close/股本时仅该标的跳过市值比较，不抛异常。"
+                )
+                notes.append(
+                    f"当前市值派生覆盖 {len(market_cap_by_symbol)}/{len([symbol for symbol in symbol_candidates if str(symbol).strip()])} 只候选标的；未覆盖标的跳过市值比较。"
+                )
+                if len(market_cap_by_symbol) < len(
+                    [symbol for symbol in symbol_candidates if str(symbol).strip()]
+                ):
+                    notes.append(
+                        "min_market_cap 当前仅对已派生出市值的标的生效；未覆盖标的跳过市值比较，可能放宽实际筛选口径。"
+                    )
+            else:
+                filters.pop("min_market_cap", None)
+                status = SELECTION_FILTERS_DEGRADED_STATUS
+                if derive_note:
+                    notes.append(derive_note)
+                    market_cap_runtime_note = derive_note
+                    float_market_cap_runtime_note = derive_note
+
+        market_cap_contract = build_field_contract_runtime_dict(
+            "security_instruments.market_cap",
+            runtime_status=market_cap_runtime_status,
+            runtime_note=market_cap_runtime_note,
+        )
+        if market_cap_contract:
+            market_cap_contracts.append(market_cap_contract)
+        float_market_cap_contract = build_field_contract_runtime_dict(
+            "security_instruments.float_market_cap",
+            runtime_status=float_market_cap_runtime_status,
+            runtime_note=float_market_cap_runtime_note,
+        )
+        if float_market_cap_contract:
+            market_cap_contracts.append(float_market_cap_contract)
+
+    market_cap_coverage_summary = build_market_cap_coverage_summary(
+        stock_df,
+        filters,
+        market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
+        asof_trade_date=asof_trade_date,
+        status=market_cap_coverage_status,
+    )
+
+    listed_date_contract = build_field_contract_runtime_dict(
+        "security_instruments.listed_date",
+        runtime_status="ready",
+        runtime_note="股票列表链路已提供 listed_date，可参与上市天数过滤。",
+    )
+    field_contracts = [
+        *market_cap_contracts,
+        *([listed_date_contract] if listed_date_contract else []),
+    ]
+
+    exclude_new_listing_days = _extract_new_listing_days_threshold(filters)
+    if exclude_new_listing_days <= 0:
+        return SelectionFilterResolution(
+            filters,
+            status,
+            notes,
+            field_contracts,
+            market_cap_coverage_summary,
+        )
+
+    has_listed_date = any(
+        row.get("listed_date") for row in extract_stock_rows(stock_df)
+    )
+    if not has_listed_date:
+        filters.pop("exclude_new_listing_days_lt", None)
+        status = SELECTION_FILTERS_DEGRADED_STATUS
+        notes.append("股票列表链路缺少上市日期字段，已按字段契约降级跳过上市天数过滤。")
+        listed_date_contract = build_field_contract_runtime_dict(
+            "security_instruments.listed_date",
+            runtime_status="degraded",
+            runtime_note="股票列表链路缺少 listed_date，已跳过上市天数过滤。",
+        )
+        field_contracts = [
+            *market_cap_contracts,
+            *([listed_date_contract] if listed_date_contract else []),
+        ]
+        market_cap_coverage_summary = build_market_cap_coverage_summary(
+            stock_df,
+            filters,
+            market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
+            asof_trade_date=asof_trade_date,
+            status=market_cap_coverage_status,
+        )
+        return SelectionFilterResolution(
+            filters,
+            status,
+            notes,
+            field_contracts,
+            market_cap_coverage_summary,
+        )
+
+    cutoff_trade_date = build_new_listing_cutoff_trade_date(
+        trade_dates=trade_dates,
+        threshold=exclude_new_listing_days,
+        reference_date=trade_date,
+    )
+    if not cutoff_trade_date:
+        filters.pop("exclude_new_listing_days_lt", None)
+        status = SELECTION_FILTERS_DEGRADED_STATUS
+        notes.append("交易日历不可用或覆盖不足，已按字段契约降级跳过上市天数过滤。")
+        listed_date_contract = build_field_contract_runtime_dict(
+            "security_instruments.listed_date",
+            runtime_status="degraded",
+            runtime_note="交易日历不可用或覆盖不足，当前无法按交易日口径执行上市天数过滤。",
+        )
+        field_contracts = [
+            *market_cap_contracts,
+            *([listed_date_contract] if listed_date_contract else []),
+        ]
+        market_cap_coverage_summary = build_market_cap_coverage_summary(
+            stock_df,
+            filters,
+            market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
+            asof_trade_date=asof_trade_date,
+            status=market_cap_coverage_status,
+        )
+        return SelectionFilterResolution(
+            filters,
+            status,
+            notes,
+            field_contracts,
+            market_cap_coverage_summary,
+        )
+
+    filters[_NEW_LISTING_CUTOFF_FILTER_KEY] = cutoff_trade_date
+
+    listed_date_contract = build_field_contract_runtime_dict(
+        "security_instruments.listed_date",
+        runtime_status="ready",
+        runtime_note=f"已按交易日口径执行上市天数过滤，当前 cutoff_trade_date={cutoff_trade_date}。",
+    )
+    field_contracts = [
+        *market_cap_contracts,
+        *([listed_date_contract] if listed_date_contract else []),
+    ]
+    notes.append(
+        f"当前已按交易日口径执行新股天数过滤：上市未满 {exclude_new_listing_days} 个交易日的标的不进入主板基础池。"
+    )
+    market_cap_coverage_summary = build_market_cap_coverage_summary(
+        stock_df,
+        filters,
+        market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
+        asof_trade_date=asof_trade_date,
+        status=market_cap_coverage_status,
+    )
+    return SelectionFilterResolution(
+        filters,
+        status,
+        notes,
+        field_contracts,
+        market_cap_coverage_summary,
+    )
 
 
 def filter_coarse_candidates(
     stock_df: Any,
     selection_filters: Mapping[str, Any] | None = None,
     *,
+    trade_date: str | None = None,
     default_limit: int = DEFAULT_COARSE_CANDIDATE_LIMIT,
+    candidate_scores: Mapping[str, float] | None = None,
 ) -> list[str]:
+    _ = trade_date
     filters = dict(selection_filters or {})
     selected_boards = {
         str(board).strip().lower()
@@ -107,16 +689,44 @@ def filter_coarse_candidates(
         if parsed_limit > 0:
             limit = parsed_limit
 
+    exclude_new_listing_days = _extract_new_listing_days_threshold(filters)
+    min_market_cap = _extract_min_market_cap_threshold(filters)
+    cutoff_trade_date = str(filters.get(_NEW_LISTING_CUTOFF_FILTER_KEY) or "").strip()
+    market_cap_by_symbol = {
+        str(symbol).strip(): _to_positive_float(value)
+        for symbol, value in dict(
+            filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {}
+        ).items()
+        if str(symbol).strip()
+    }
+
     candidates: list[str] = []
-    for code, name in extract_stock_entries(stock_df):
-        board = classify_board(code)
+    for row in extract_stock_rows(stock_df):
+        code = row.get("code") or ""
+        name = row.get("name") or ""
+        board = str(row.get("board") or "").strip().lower() or classify_board(code)
         if board is None or board not in allowed_boards:
             continue
         if exclude_st and "ST" in name.upper():
             continue
+        if exclude_new_listing_days > 0:
+            listed_date_raw = row.get("listed_date")
+            if not listed_date_raw or not cutoff_trade_date:
+                continue
+            try:
+                listed_date = date_type.fromisoformat(listed_date_raw)
+            except ValueError:
+                continue
+            if listed_date.isoformat() > cutoff_trade_date:
+                continue
+        if min_market_cap > 0 and market_cap_by_symbol:
+            market_cap = market_cap_by_symbol.get(code)
+            if market_cap is not None and market_cap < min_market_cap:
+                continue
         candidates.append(code)
 
-    return sorted(set(candidates), key=stable_candidate_order_key)[:limit]
+    ranked = rank_coarse_candidates(candidates, candidate_scores=candidate_scores)
+    return ranked[:limit]
 
 
 def resolve_strategy_data_requirements(

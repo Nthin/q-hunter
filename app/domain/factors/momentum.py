@@ -1,7 +1,44 @@
 """动量因子：ret_20 / turnover_rate / crowding_score。"""
+
 from __future__ import annotations
 
+from typing import Any
+
 from app.domain.factors.base import FactorContext, FactorResult, missing, ok_result
+
+
+def _resolve_xueqiu_hot_stock_score(ctx: FactorContext) -> float | None:
+    hot_stock = ctx.extra.get("xueqiu_hot_stock")
+    if hot_stock is None:
+        loader = ctx.extra.get("xueqiu_hot_stock_loader")
+        if not callable(loader):
+            return None
+        try:
+            result: Any = loader()
+        except Exception:
+            return None
+        if not bool(getattr(result, "available", False)) or not getattr(
+            result, "data", None
+        ):
+            return None
+        hot_stock = result.data
+        ctx.extra["xueqiu_hot_stock"] = hot_stock
+
+    score_by_symbol = hot_stock
+    if isinstance(hot_stock, dict) and isinstance(
+        hot_stock.get("score_by_symbol"), dict
+    ):
+        score_by_symbol = hot_stock.get("score_by_symbol")
+    if not isinstance(score_by_symbol, dict):
+        return None
+
+    raw_value = score_by_symbol.get(ctx.symbol)
+    if raw_value is None:
+        return None
+    try:
+        return min(1.0, max(0.0, float(raw_value)))
+    except (TypeError, ValueError):
+        return None
 
 
 def compute_ret_20(ctx: FactorContext) -> FactorResult:
@@ -23,6 +60,7 @@ def compute_ret_20(ctx: FactorContext) -> FactorResult:
         return ok_result("ret_20", value)
     except Exception as e:
         from app.domain.factors.base import FactorStatus
+
         return FactorResult(name="ret_20", status=FactorStatus.ERROR, reason=str(e))
 
 
@@ -39,12 +77,17 @@ def compute_turnover_rate(ctx: FactorContext) -> FactorResult:
             return missing("turnover_rate", "日线数据为空")
         last = df.iloc[-1]
         if "turnover_rate" not in last.index:
-            return missing("turnover_rate", "daily_bars 中无 turnover_rate 字段，T6 确认字段名")
+            return missing(
+                "turnover_rate", "daily_bars 中无 turnover_rate 字段，T6 确认字段名"
+            )
         value = float(last["turnover_rate"])
         return ok_result("turnover_rate", value)
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="turnover_rate", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="turnover_rate", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 def compute_crowding_score(ctx: FactorContext) -> FactorResult:
@@ -60,6 +103,7 @@ def compute_crowding_score(ctx: FactorContext) -> FactorResult:
         ret_result = compute_ret_20(ctx)
         # rsi_14
         from app.domain.factors.technical import compute_rsi_14
+
         rsi_result = compute_rsi_14(ctx)
 
         scores = []
@@ -75,14 +119,28 @@ def compute_crowding_score(ctx: FactorContext) -> FactorResult:
         if rsi_result.ok and rsi_result.value is not None:
             rsiv = float(rsi_result.value)
             scores.append(min(1.0, max(0.0, (rsiv - 50) / 40)))
+        # 雪球热榜：低频热度补充，按榜单相对排名映射到 0~1
+        xueqiu_hot_score = _resolve_xueqiu_hot_stock_score(ctx)
+        if xueqiu_hot_score is not None:
+            scores.append(xueqiu_hot_score)
 
         if not scores:
             return missing("crowding_score", "子因子均不可用")
         value = sum(scores) / len(scores)
-        return ok_result("crowding_score", value, {"components": len(scores)})
+        return ok_result(
+            "crowding_score",
+            value,
+            {
+                "components": len(scores),
+                "has_xueqiu_hot_stock": xueqiu_hot_score is not None,
+            },
+        )
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="crowding_score", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="crowding_score", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 # 因子名称到计算函数的注册映射

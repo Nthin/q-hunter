@@ -16,7 +16,8 @@
 
 - **不支持**用户自定义策略（初期），仅提供内置策略
 - **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
-- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线由 GM Provider 前置获取，失败后回退 pytdx / BaoStock，并落到 TimescaleDB `minute_bars`，由 scheduler
+- **不做全量行情同步**，回测时按需从外部 API 查询；分钟线由 GM Provider 前置获取，失败后回退 pytdx / BaoStock，并落到
+  TimescaleDB `minute_bars`，由 scheduler
   预下载热点数据
 
 ---
@@ -97,14 +98,36 @@
 
 ### 3.1 2026-04 Phase A：Universe 与候选池执行架构
 
-- **回测入口已收紧**：`app/schemas/backtest.py` 与 `app/services/backtest_service.py` 双层校验，`universe` 必填且仅接受 `scope="custom" + stocks`；单次回测最多 5 只股票，且必须全部属于沪深主板；时间区间必须完整落在最近 3 个月内，实际交易日最多 15 天；不再允许 `scope=all` / `boards` 扩大回测范围。
-- **模拟盘采用两层候选池**：业务 universe 为沪深主板全量；盘中执行只消费 `execution candidates ∪ 当前持仓`。Phase A 下 `execution_prefilter` 尚未真正落地，`execution_candidate_count` 暂与 `base_coarse_count` 保持一致，并通过 `selection_filters_only` 明示当前口径。
+- **回测入口已收紧**：`app/schemas/backtest.py` 与 `app/services/backtest_service.py` 双层校验，`universe` 必填且仅接受
+  `scope="custom" + stocks`；单次回测最多 5 只股票，且必须全部属于沪深主板；时间区间必须完整落在最近 3 个月内，实际交易日最多
+  15 天；不再允许 `scope=all` / `boards` 扩大回测范围。
+- **模拟盘采用两层候选池**：业务 universe 为沪深主板全量；盘中执行只消费 `execution candidates ∪ 当前持仓`。Phase A 的
+  `execution_prefilter` 已落地：按组使用最近 10 个交易日的换手率 / 成交额做流动性预筛，`execution_candidate_count` 不再固定等于
+  `base_coarse_count`；仅当 `daily_bars` 缺表、空表或查询异常时，才自动降级为 `selection_filters_only`。
 - **候选池统计接口已上线**：
-  - `GET /market-universe/base-snapshot`
-  - `GET /strategy-groups/candidate-summary`
-  - `GET /strategy-groups/{group_id}/execution-candidates/preview`
-- **前端已同步接线**：回测弹窗增加前端预校验（1~5 只、最近 3 个月、最多 15 个交易日）；策略组页展示 `base_coarse_count / execution_candidate_count / runtime_candidate_count`；策略组详情抽屉展示执行候选与持仓补入明细；模拟盘详情展示 runtime candidate 摘要。
-- **Phase A 性能保护**：`StrategyGroupService` 对股票列表 provider 结果增加 300 秒进程内缓存，减少候选统计与前端重复查询时的外部源压力；持仓相关 `runtime_candidate_count` 仍按请求实时合成，避免缓存造成盘中持仓口径滞后。
+    - `GET /market-universe/base-snapshot`
+    - `GET /strategy-groups/candidate-summary`
+    - `GET /strategy-groups/{group_id}/execution-candidates/preview`
+- **前端已同步接线**：回测弹窗增加前端预校验（1~5 只、最近 3 个月、最多 15 个交易日）；策略组页展示
+  `base_coarse_count / execution_candidate_count / runtime_candidate_count`；策略组详情抽屉展示执行候选与持仓补入明细；模拟盘详情展示
+  runtime candidate 摘要。
+- **Phase A 性能保护**：`StrategyGroupService` 对股票列表 provider 结果增加 300 秒进程内缓存，减少候选统计与前端重复查询时的外部源压力；持仓相关
+  `runtime_candidate_count` 仍按请求实时合成，避免缓存造成盘中持仓口径滞后。
+- **日线持久化链路已补齐**：`app/db/engine.py:init_db()` 会自动创建 `daily_bars`；`AkshareProvider.get_daily_bars()`
+  在命中内存缓存、Redis 缓存、GM provider 或 AkShare 成功返回日线后，都会将同一份 DataFrame upsert 到 Postgres。Redis
+  继续承担缓存职责，`execution_prefilter` 与候选摘要统一读取 `daily_bars` 作为持久化数据源。
+- **上市天数、字段契约与动态市值已接入最小实现**：`gm_provider.get_stock_list()` 会保留并持久化 `listed_date` 到
+  `security_instruments`，`selection_filters.exclude_new_listing_days_lt` 已接入主板基础池过滤，但仍依赖 `listed_date`
+  覆盖率与交易日历；当 `listed_date` 缺失或交易日历不可用时，会降级跳过该过滤并透出说明。系统同时新增代码内字段契约注册表，为
+  `security_instruments.listed_date`、`security_instruments.market_cap`、`security_instruments.float_market_cap`、
+  `daily_bars.turnover_rate`、`daily_bars.amount` 统一定义来源、更新频率、新鲜度与缺失降级语义，并以 ready / degraded
+  运行态透出到候选摘要、preview 接口与模拟盘运行态 manifest。`min_market_cap` 已在字段契约 ready 时恢复为真实硬过滤：按
+  `trade_date` 使用 `daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）后执行；若
+  `daily_bars` / `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过过滤并透出契约说明；若仅单个标的缺少
+  `close` 或 `total_shares`，则会跳过该标的的市值比较，意味着在覆盖率不足时实际筛选口径会放宽。
+  `selection_filters.min_turnover_rate` 当前仍未实现硬过滤，属于配置保留项；当前换手率筛选仅由 Phase A
+  `execution_prefilter` 按组内置阈值独立执行，与该配置值无关。当前还会同步返回 `field_contract_summary`、
+  `contract_violation_count` 与审计矩阵，作为最小覆盖率/违约摘要。
 
 ---
 
@@ -869,23 +892,23 @@ bridge 返回状态统一映射为：
 
 ## 10. 技术栈
 
-| 层级     | 技术选型                         | 说明                                            |
-|--------|------------------------------|-----------------------------------------------|
-| Web框架  | FastAPI                      | 保持不变                                          |
-| ORM    | SQLAlchemy 2.0               | 保持不变，使用 Mapped 风格                             |
-| 数据库    | TimescaleDB（PostgreSQL 协议兼容） | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化  |
-| 行情数据   | AkShare                      | 日线、交易日历、北向标的级、龙虎榜、A股列表；北向/龙虎榜带短熔断 |
+| 层级     | 技术选型                                         | 说明                                                          |
+|--------|----------------------------------------------|-------------------------------------------------------------|
+| Web框架  | FastAPI                                      | 保持不变                                                        |
+| ORM    | SQLAlchemy 2.0                               | 保持不变，使用 Mapped 风格                                           |
+| 数据库    | TimescaleDB（PostgreSQL 协议兼容）                 | psycopg 驱动；日快照与 `minute_bars` 已 hypertable 化                |
+| 行情数据   | AkShare                                      | 日线、交易日历、北向标的级、龙虎榜、A股列表；北向/龙虎榜带短熔断                           |
 | 历史分钟线  | GM Provider + pytdx + BaoStock + TimescaleDB | GM 前置，pytdx/BaoStock 回退；TimescaleDB `minute_bars` 持久化 + 预下载 |
-| 实时行情   | bridge `/quotes/snapshot` + pytdx | 盘中实时快照主链路；Eastmoney 实时源已从主链路移除 |
-| 行业分类   | BaoStock                     | 证监会行业分类主路径；东财行业板块接口已移除 |
-| 缓存层    | 内存 dict + Redis + 磁盘降级       | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存                 |
-| 公告数据   | 巨潮资讯网 HTTP API + AkShare     | 巨潮首选，AkShare 降级                               |
-| L2数据   | iTick API                    | 预留接口，初期可选                                     |
-| 事件分类   | 关键词规则引擎 + LLM 精判             | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结         |
-| LLM集成  | OpenAI 兼容协议                  | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API     |
-| 数值计算   | pandas + numpy               | 因子计算                                          |
-| 定时任务   | 自定义 daemon thread scheduler  | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）                 |
-| 模拟交易执行 | gmtrade_bridge               | 保持现有实现，通过 HTTP 接口对接                           |
+| 实时行情   | bridge `/quotes/snapshot` + pytdx            | 盘中实时快照主链路；Eastmoney 实时源已从主链路移除                              |
+| 行业分类   | BaoStock                                     | 证监会行业分类主路径；东财行业板块接口已移除                                      |
+| 缓存层    | 内存 dict + Redis + 磁盘降级                       | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存                               |
+| 公告数据   | 巨潮资讯网 HTTP API + AkShare                     | 巨潮首选，AkShare 降级                                             |
+| L2数据   | iTick API                                    | 预留接口，初期可选                                                   |
+| 事件分类   | 关键词规则引擎 + LLM 精判                             | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结                       |
+| LLM集成  | OpenAI 兼容协议                                  | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API                   |
+| 数值计算   | pandas + numpy                               | 因子计算                                                        |
+| 定时任务   | 自定义 daemon thread scheduler                  | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）                               |
+| 模拟交易执行 | gmtrade_bridge                               | 保持现有实现，通过 HTTP 接口对接                                         |
 
 ---
 
@@ -968,25 +991,25 @@ experimental** 的方案。
 
 ### 13.2 当前启用状态（13 个 enabled）
 
-| 策略ID                           | 类别    | 主要依赖               | 当前状态         |
-|--------------------------------|-------|--------------------|--------------|
-| `opening_auction_continuation` | hunt  | 日线                 | enabled      |
-| `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）       | enabled      |
-| `tail_execution_continuation`  | hunt  | GM Provider / pytdx / BaoStock 5 分钟线 | enabled      |
-| `announcement_event`           | hunt  | 巨潮公告 + LLM 评分      | enabled      |
+| 策略ID                           | 类别    | 主要依赖                                              | 当前状态         |
+|--------------------------------|-------|---------------------------------------------------|--------------|
+| `opening_auction_continuation` | hunt  | 日线                                                | enabled      |
+| `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）                                      | enabled      |
+| `tail_execution_continuation`  | hunt  | GM Provider / pytdx / BaoStock 5 分钟线              | enabled      |
+| `announcement_event`           | hunt  | 巨潮公告 + LLM 评分                                     | enabled      |
 | `northbound_flow`              | hunt  | 北向标的级（短熔断）/ 可选 `money_flow_main` 确认（仅 live/paper） | enabled      |
-| `index_rebalance`              | hunt  | 巨潮事件 + 北向          | enabled      |
-| `dragon_tiger`                 | hunt  | 龙虎榜（短熔断；分钟线可降级） | enabled      |
-| `sector_leader_diffusion`      | hunt  | BaoStock 行业映射 + 龙虎榜 + 北向 + 板块统计 | enabled      |
-| `false_breakout_trap`          | avoid | 日线                 | enabled      |
-| `high_distribution_divergence` | avoid | GM Provider / pytdx / BaoStock 5 分钟线 | enabled      |
-| `crowded_momentum_terminal`    | avoid | 日线/板块热度            | enabled      |
-| `machine_oscillation_harvest`  | avoid | 日线（分钟线降级可运行）       | enabled      |
-| `regulatory_risk_suppression`  | avoid | 巨潮公告 + LLM 评分      | enabled      |
-| `impact_sweep_recovery`        | hunt  | 逐笔 / OFI           | experimental |
-| `liquidity_crash_recovery`     | hunt  | 盘口/分钟线/事件          | experimental |
-| `intraday_execution_follow`    | hunt  | 连续 ABR / 分钟线       | experimental |
-| `liquidity_toxicity_alert`     | avoid | L2 / VPIN / Spread | experimental |
+| `index_rebalance`              | hunt  | 巨潮事件 + 北向                                         | enabled      |
+| `dragon_tiger`                 | hunt  | 龙虎榜（短熔断；分钟线可降级）                                   | enabled      |
+| `sector_leader_diffusion`      | hunt  | BaoStock 行业映射 + 龙虎榜 + 北向 + 板块统计                   | enabled      |
+| `false_breakout_trap`          | avoid | 日线                                                | enabled      |
+| `high_distribution_divergence` | avoid | GM Provider / pytdx / BaoStock 5 分钟线              | enabled      |
+| `crowded_momentum_terminal`    | avoid | 日线/板块热度                                           | enabled      |
+| `machine_oscillation_harvest`  | avoid | 日线（分钟线降级可运行）                                      | enabled      |
+| `regulatory_risk_suppression`  | avoid | 巨潮公告 + LLM 评分                                     | enabled      |
+| `impact_sweep_recovery`        | hunt  | 逐笔 / OFI                                          | experimental |
+| `liquidity_crash_recovery`     | hunt  | 盘口/分钟线/事件                                         | experimental |
+| `intraday_execution_follow`    | hunt  | 连续 ABR / 分钟线                                      | experimental |
+| `liquidity_toxicity_alert`     | avoid | L2 / VPIN / Spread                                | experimental |
 
 > `experimental` 表示：完成注册与契约建模，但默认不进入回测/模拟盘正式可选列表。当前 4 个 experimental 均依赖
 > tick_data（Phase 3）。

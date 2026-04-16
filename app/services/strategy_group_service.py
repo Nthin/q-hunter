@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -38,22 +40,84 @@ from app.schemas.strategy import (
     MemberUpdatePayload,
 )
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.execution_prefilter import (
+    PHASE_A_EXECUTION_NOTES,
+    PHASE_A_EXECUTION_PREFILTER_STATUS,
+    SELECTION_FILTERS_ONLY_NOTES,
+    SELECTION_FILTERS_ONLY_STATUS,
+    build_phase_a_execution_candidates,
+)
+from app.services.field_data_contracts import (
+    build_field_contract_runtime_dict,
+    summarize_contract_violation_audit,
+    summarize_contract_violation_audit_matrix,
+    summarize_field_contracts,
+)
 from app.services.strategy_runtime import (
     MAIN_BOARD_ALLOWLIST,
+    build_trade_calendar_window_start,
     classify_board,
     extract_stock_entries,
     filter_coarse_candidates,
+    resolve_selection_filters_with_contracts,
 )
 
 
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
-_PHASE_A_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
+_PHASE_A_EXECUTION_PREFILTER_STATUS = PHASE_A_EXECUTION_PREFILTER_STATUS
+_SELECTION_FILTERS_ONLY_STATUS = SELECTION_FILTERS_ONLY_STATUS
 _PHASE_A_CACHE_TTL_SECONDS = 300
-_PHASE_A_EXECUTION_NOTES = [
-    "Phase A 当前仅基于沪深主板、ST 过滤与 candidate_limit 生成候选池。",
-    "selection_filters 中 min_market_cap / min_turnover_rate / exclude_new_listing_days_lt 仍未进入稳定硬过滤。",
-]
+_PHASE_A_EXECUTION_NOTES = PHASE_A_EXECUTION_NOTES
+_SELECTION_FILTERS_ONLY_NOTES = SELECTION_FILTERS_ONLY_NOTES
 _PHASE_A_RUNTIME_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _load_selection_trade_dates(
+    provider: AkshareProvider,
+    selection_filters: dict[str, Any] | None,
+    trade_date: str | None,
+) -> list[str] | None:
+    threshold_raw = (selection_filters or {}).get("exclude_new_listing_days_lt")
+    if threshold_raw in (None, "", False):
+        return None
+    try:
+        threshold = int(threshold_raw)
+    except (TypeError, ValueError):
+        return None
+    if threshold <= 0:
+        return None
+
+    end_date = (trade_date or "")[:10] or datetime.now(
+        ZoneInfo("Asia/Shanghai")
+    ).date().isoformat()
+    start_date = build_trade_calendar_window_start(end_date, threshold)
+    result = provider.get_trade_calendar(start_date, end_date)
+    if not result.available or not result.data:
+        return None
+    return [str(item)[:10] for item in result.data if str(item).strip()]
+
+
+def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
+    runtime_status = (
+        "ready"
+        if execution_prefilter_status == _PHASE_A_EXECUTION_PREFILTER_STATUS
+        else "degraded"
+    )
+    runtime_note = (
+        "daily_bars 已可用于最近10日换手率/成交额执行预筛。"
+        if runtime_status == "ready"
+        else "daily_bars 当前不可用或覆盖不足，已降级为 selection_filters_only。"
+    )
+    items: list[dict[str, Any]] = []
+    for field_key in ("daily_bars.turnover_rate", "daily_bars.amount"):
+        item = build_field_contract_runtime_dict(
+            field_key,
+            runtime_status=runtime_status,
+            runtime_note=runtime_note,
+        )
+        if item:
+            items.append(item)
+    return items
 
 
 def _get_phase_a_cache(key: str) -> Any | None:
@@ -97,6 +161,8 @@ def _build_market_universe_base_snapshot(
 
 
 def _build_group_candidate_snapshot(
+    db: Session,
+    provider: AkshareProvider,
     stock_df: Any,
     selection_filters: dict[str, Any] | None,
     *,
@@ -106,26 +172,69 @@ def _build_group_candidate_snapshot(
     trade_date: str | None = None,
     active_session_id: int | None = None,
 ) -> dict[str, Any]:
-    candidate_symbols = filter_coarse_candidates(
-        stock_df, selection_filters=selection_filters
+    selection_trade_dates = _load_selection_trade_dates(
+        provider,
+        selection_filters,
+        trade_date,
+    )
+    selection_resolution = resolve_selection_filters_with_contracts(
+        stock_df,
+        selection_filters,
+        db=db,
+        trade_dates=selection_trade_dates,
+        trade_date=trade_date,
+    )
+    base_candidate_symbols = filter_coarse_candidates(
+        stock_df,
+        selection_filters=selection_resolution.effective_filters,
+        trade_date=trade_date,
+    )
+    (
+        execution_candidate_symbols,
+        execution_prefilter_status,
+        execution_prefilter_notes,
+    ) = build_phase_a_execution_candidates(
+        db,
+        base_candidate_symbols,
+        group_id=group_id,
+        trade_date=trade_date,
     )
     held = sorted(
         {str(symbol).strip() for symbol in (held_symbols or []) if str(symbol).strip()}
     )
-    runtime_symbols = list(dict.fromkeys([*held, *candidate_symbols]))
+    runtime_symbols = list(dict.fromkeys([*held, *execution_candidate_symbols]))
+    notes = [*selection_resolution.notes, *execution_prefilter_notes]
+    field_contracts = [
+        *selection_resolution.field_contracts,
+        *_build_execution_contracts(execution_prefilter_status),
+    ]
+    field_contract_summary = summarize_field_contracts(field_contracts)
+    contract_violation_audit_summary = summarize_contract_violation_audit(
+        field_contracts
+    )
+    contract_violation_audit_matrix = summarize_contract_violation_audit_matrix(
+        field_contracts
+    )
     return {
         "group_id": group_id,
         "group_name": group_name,
         "trade_date": trade_date,
-        "base_coarse_count": len(candidate_symbols),
-        # Phase A: execution_prefilter 尚未落地，先与 base_coarse_count 保持一致。
-        "execution_candidate_count": len(candidate_symbols),
+        "base_coarse_count": len(base_candidate_symbols),
+        "execution_candidate_count": len(execution_candidate_symbols),
         "runtime_candidate_count": len(runtime_symbols),
         "active_session_id": active_session_id,
         "held_symbol_count": len(held),
-        "execution_prefilter_status": _PHASE_A_EXECUTION_PREFILTER_STATUS,
-        "notes": list(_PHASE_A_EXECUTION_NOTES),
-        "candidate_symbols": candidate_symbols,
+        "selection_filter_status": selection_resolution.status,
+        "market_cap_coverage_summary": selection_resolution.market_cap_coverage_summary,
+        "selection_filter_notes": list(selection_resolution.notes),
+        "execution_prefilter_status": execution_prefilter_status,
+        "contract_violation_count": int(field_contract_summary["degraded_count"]),
+        "field_contract_summary": field_contract_summary,
+        "contract_violation_audit_summary": contract_violation_audit_summary,
+        "contract_violation_audit_matrix": contract_violation_audit_matrix,
+        "notes": notes,
+        "field_contracts": field_contracts,
+        "candidate_symbols": execution_candidate_symbols,
         "held_symbols": held,
     }
 
@@ -393,6 +502,8 @@ class StrategyGroupService:
             )
             items.append(
                 _build_group_candidate_snapshot(
+                    self.db,
+                    self.provider,
                     stock_df,
                     group.selection_filters,
                     held_symbols=held_symbols,
@@ -419,6 +530,8 @@ class StrategyGroupService:
             group_id
         )
         snapshot = _build_group_candidate_snapshot(
+            self.db,
+            self.provider,
             stock_df,
             group.selection_filters,
             held_symbols=held_symbols,

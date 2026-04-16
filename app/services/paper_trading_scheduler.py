@@ -38,7 +38,7 @@ class PaperTradingScheduler:
         self._calendar_cache_date: str = ""
         self._today_executed: set[tuple[int, str]] = set()
         self._intraday_executed: set[tuple[int, str]] = set()
-        self._intraday_runtime_enabled = settings.paper_trading_intraday_enabled
+        self._intraday_runtime_enabled = True
         self._last_recovery_date: str = ""
 
     def start(self) -> None:
@@ -70,7 +70,9 @@ class PaperTradingScheduler:
         return self._intraday_runtime_enabled
 
     def set_intraday_enabled(self, enabled: bool) -> bool:
-        self._intraday_runtime_enabled = bool(enabled)
+        if not enabled:
+            logger.warning("盘中模拟交易已改为默认常开，忽略停用请求")
+        self._intraday_runtime_enabled = True
         return self._intraday_runtime_enabled
 
     # ------------------------------------------------------------------
