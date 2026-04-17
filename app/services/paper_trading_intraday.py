@@ -25,6 +25,7 @@ from app.services.paper_trading_service import (
 from app.services.strategy_runtime import (
     compute_reserved_cash,
     evaluate_symbol_strategies,
+    resolve_symbol_sector_data,
     resolve_strategy_data_requirements,
 )
 
@@ -62,6 +63,9 @@ _SECTOR_INTRADAY_STRATEGIES = {
 
 # 模块级按 trade_date 缓存，依赖盘中执行 guard 的串行保证，避免每分钟重复 IO/评分
 _event_cache: dict[str, tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]] = {}
+_symbol_event_view_cache: dict[
+    tuple[str, str], tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]
+] = {}
 
 # 北向标的级缓存：trade_date → (data_dict, fetched_monotonic)
 # TTL 30 分钟，由 intraday 自行管理，绕过 provider 的长 TTL 内存/磁盘缓存。
@@ -73,11 +77,20 @@ _northbound_cache: dict[str, tuple[dict[str, float], float]] = {}
 # 龙虎榜是盘后数据，盘中取前一交易日数据；静态数据，按 trade_date 维度缓存一天即可
 _dragon_tiger_cache: dict[str, tuple[str, list[Any]]] = {}
 
-# 板块统计缓存：trade_date → (industry_map, day_sector_stats, fetched_monotonic)
+# 板块统计缓存：trade_date → (industry_map, day_sector_stats, ths_sector_map, day_ths_sector_stats, fetched_monotonic)
 # TTL 15 分钟；仅保留当天 key。
 # 语义：TTL 过期后优先刷新；刷新异常时回退到最近一次成功缓存（stale-while-revalidate）。
 _SECTOR_INTRADAY_TTL = 15 * 60  # 秒
-_sector_cache: dict[str, tuple[dict[str, Any], dict[str, dict[str, Any]], float]] = {}
+_sector_cache: dict[
+    str,
+    tuple[
+        dict[str, Any],
+        dict[str, dict[str, Any]],
+        dict[str, Any],
+        dict[str, dict[str, Any]],
+        float,
+    ],
+] = {}
 
 
 def execute_intraday(
@@ -218,6 +231,7 @@ def execute_intraday(
                         day_events,
                         context_type="paper_trading",
                         context_id=session.id,
+                        use_business_context=False,
                     )
                 event_cacheable = True
         except Exception:
@@ -227,6 +241,7 @@ def execute_intraday(
         if event_cacheable:
             # 清除过期日期缓存，仅保留当天；失败场景不写缓存，允许后续 tick 重试
             _event_cache.clear()
+            _symbol_event_view_cache.clear()
             _event_cache[trade_date] = (day_events, day_event_scores)
 
     for e in day_events:
@@ -318,43 +333,70 @@ def execute_intraday(
     # ------------------------------------------------------------------
     industry_map: dict[str, Any] | None = None
     day_sector_stats: dict[str, dict[str, Any]] | None = None
+    ths_sector_map: dict[str, Any] | None = None
+    day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
     need_sector = requirements.need_sector_data
     if need_sector:
         sc_cached = _sector_cache.get(trade_date)
         if sc_cached is not None:
-            sc_imap, sc_stats, sc_fetched_at = sc_cached
+            sc_imap, sc_stats, sc_ths_map, sc_ths_stats, sc_fetched_at = sc_cached
             if (_time_mod.monotonic() - sc_fetched_at) < _SECTOR_INTRADAY_TTL:
                 industry_map = sc_imap
                 day_sector_stats = sc_stats
+                ths_sector_map = sc_ths_map
+                day_ths_sector_stats = sc_ths_stats
             else:
                 sc_cached = None  # 过期，重新拉取
 
         if sc_cached is None:
             try:
                 board_result = service.provider.get_industry_board_map()
+                ths_result = service.provider.get_ths_sector_map()
+                if ths_result.available and ths_result.data:
+                    ths_sector_map = ths_result.data
                 if board_result.available and board_result.data:
                     industry_map = board_result.data
-                    realtime_returns = _build_realtime_returns_from_gateway(
-                        gateway, candidates
-                    )
+                realtime_returns = _build_realtime_returns_from_gateway(
+                    gateway, candidates
+                )
+                if (
+                    board_result.available
+                    and board_result.data
+                    and industry_map is not None
+                ):
                     day_sector_stats = service._compute_sector_stats_simple(
                         industry_map=industry_map,
                         day_northbound=day_northbound,
                         day_dragon_tiger=day_dragon_tiger,
                         realtime_returns=realtime_returns,
                     )
-                    if day_sector_stats:
-                        _sector_cache.clear()
-                        _sector_cache[trade_date] = (
-                            industry_map,
-                            day_sector_stats,
-                            _time_mod.monotonic(),
-                        )
-                    else:
-                        old = _sector_cache.get(trade_date)
-                        if old is not None:
-                            industry_map = old[0]
-                            day_sector_stats = old[1]
+                if ths_sector_map is not None:
+                    day_ths_sector_stats = service._compute_sector_stats_simple(
+                        industry_map={
+                            "industry_to_symbols": ths_sector_map.get(
+                                "sector_to_symbols", {}
+                            ),
+                        },
+                        day_northbound=day_northbound,
+                        day_dragon_tiger=day_dragon_tiger,
+                        realtime_returns=realtime_returns,
+                    )
+                if day_sector_stats or day_ths_sector_stats:
+                    _sector_cache.clear()
+                    _sector_cache[trade_date] = (
+                        industry_map or {},
+                        day_sector_stats or {},
+                        ths_sector_map or {},
+                        day_ths_sector_stats or {},
+                        _time_mod.monotonic(),
+                    )
+                else:
+                    old = _sector_cache.get(trade_date)
+                    if old is not None:
+                        industry_map = old[0]
+                        day_sector_stats = old[1]
+                        ths_sector_map = old[2]
+                        day_ths_sector_stats = old[3]
             except Exception:
                 logger.debug(
                     "盘中板块统计加载失败 | trade_date=%s",
@@ -366,6 +408,8 @@ def execute_intraday(
                 if old is not None:
                     industry_map = old[0]
                     day_sector_stats = old[1]
+                    ths_sector_map = old[2]
+                    day_ths_sector_stats = old[3]
 
     open_signals: list[tuple[str, float, str, Any]] = []
     add_signals: list[tuple[str, float, str, Any]] = []
@@ -396,23 +440,35 @@ def execute_intraday(
                 minute_bars = _patch_minute_bars(minute_result.data, snapshot)
 
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
-        sector_data = None
-        if day_sector_stats is not None and industry_map is not None:
-            sym_industry = industry_map.get("symbol_to_industry", {}).get(symbol)
-            if sym_industry and sym_industry in day_sector_stats:
-                stats = day_sector_stats[sym_industry]
-                sym_rank = None
-                for rank_idx, (s, _) in enumerate(stats.get("returns_sorted", []), 1):
-                    if s == symbol:
-                        sym_rank = rank_idx
-                        break
-                sector_data = {
-                    "symbol_sector": sym_industry,
-                    "sector_leader": stats.get("leader"),
-                    "sector_breadth": stats.get("breadth", 0.0),
-                    "symbol_sector_rank": sym_rank,
-                    "sector_size": stats.get("size", 0),
-                }
+        symbol_event_cache_key = (trade_date, symbol)
+        if symbol_event_cache_key in _symbol_event_view_cache:
+            symbol_events, symbol_event_scores = _symbol_event_view_cache[
+                symbol_event_cache_key
+            ]
+        else:
+            symbol_events, symbol_event_scores = (
+                service._get_event_provider().build_symbol_event_view(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    base_events=events_by_symbol.get(symbol, []),
+                    base_scores=scores_by_symbol.get(symbol, {}),
+                    context_type="paper_trading",
+                    context_id=session.id,
+                )
+            )
+            _symbol_event_view_cache[symbol_event_cache_key] = (
+                symbol_events,
+                symbol_event_scores,
+            )
+
+        # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
+        sector_data = resolve_symbol_sector_data(
+            symbol=symbol,
+            baostock_map=industry_map,
+            baostock_stats=day_sector_stats,
+            ths_sector_map=ths_sector_map,
+            ths_sector_stats=day_ths_sector_stats,
+        )
 
         evaluation = evaluate_symbol_strategies(
             symbol=symbol,
@@ -421,8 +477,8 @@ def execute_intraday(
             minute_bars=minute_bars,
             northbound=day_northbound.get(symbol) if day_northbound else None,
             dragon_tiger=day_dragon_tiger,
-            events=events_by_symbol.get(symbol, []),
-            event_scores=scores_by_symbol.get(symbol, {}),
+            events=symbol_events,
+            event_scores=symbol_event_scores,
             sector_data=sector_data,
             extra_context=service._build_strategy_extra_context(
                 symbol,

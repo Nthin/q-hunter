@@ -78,6 +78,10 @@ class AkshareProvider:
     """Phase 1 主 market data provider，调用 AkShare 真实接口。"""
 
     provider_name = "akshare"
+    THS_SECTOR_MAP_TTL_SECONDS = 12 * 60 * 60
+    THS_SECTOR_MAP_EMPTY_TTL_SECONDS = 2 * 60 * 60
+    THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD = 3
+    THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS = 8.0
 
     def __init__(self) -> None:
         # 简单内存缓存：cache_key -> (expire_ts, ProviderResult)
@@ -333,6 +337,17 @@ class AkshareProvider:
                     "--",
                 }:
                     return value
+        return None
+
+    @staticmethod
+    def _pick_df_column(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+        if df is None or df.empty:
+            return None
+        lowered_map = {str(col).strip().lower(): col for col in df.columns}
+        for candidate in candidates:
+            col = lowered_map.get(candidate.lower())
+            if col is not None:
+                return col
         return None
 
     @staticmethod
@@ -1221,6 +1236,537 @@ class AkshareProvider:
                     "| 建议由 event_provider 补充"
                 ),
             )
+
+    def get_stock_business_info(self, symbol: str) -> ProviderResult:
+        """获取同花顺主营介绍（最小字段规范）。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "stock_zyjs_ths",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("stock_business_info", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_zyjs_ths", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_zyjs_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_zyjs_ths 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+
+            row = df.iloc[0].to_dict()
+            code = self._pick_first_value(
+                row,
+                ("股票代码", "代码", "证券代码", "symbol", "code"),
+            )
+            main_business = self._pick_first_value(
+                row,
+                ("主营业务", "主营", "主营范围"),
+            )
+            product_type = self._pick_first_value(row, ("产品类型", "业务类型"))
+            product_name = self._pick_first_value(row, ("产品名称", "主要产品"))
+            business_scope = self._pick_first_value(row, ("经营范围", "经营范围描述"))
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "股票代码": str(code).strip() if code is not None else symbol_6,
+                    "主营业务": None
+                    if main_business is None
+                    else str(main_business).strip(),
+                    "产品类型": None
+                    if product_type is None
+                    else str(product_type).strip(),
+                    "产品名称": None
+                    if product_name is None
+                    else str(product_name).strip(),
+                    "经营范围": None
+                    if business_scope is None
+                    else str(business_scope).strip(),
+                },
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_stock_business_info(stock_zyjs_ths)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_ths_sector_map(self) -> ProviderResult:
+        """最小 THS 板块映射：symbol→[sectors] / sector→[symbols]。"""
+        query = {"provider": self.provider_name, "operation": "ths_sector_map"}
+        cache_key = ("ths_sector_map",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        disk_cache = self._get_disk_cache()
+        disk_key = "ths_sector_map_v1"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=12 * 60 * 60)
+        if isinstance(disk_data, dict):
+            s2s = disk_data.get("symbol_to_sectors")
+            s2m = disk_data.get("sector_to_symbols")
+            if isinstance(s2s, dict) and isinstance(s2m, dict) and s2m:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=disk_data,
+                    query_info={
+                        **query,
+                        "source": "disk_cache",
+                        "sector_count": len(s2m),
+                        "symbol_count": len(s2s),
+                    },
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+        name_api_func = getattr(ak, "stock_board_concept_name_ths", None)
+        if not callable(name_api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_board_concept_name_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        cons_api_func = getattr(ak, "stock_board_concept_cons_ths", None)
+        if not callable(cons_api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_board_concept_cons_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            sector_df = self._call_with_retry(name_api_func)
+            if sector_df is None or sector_df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_board_concept_name_ths 返回空数据",
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_EMPTY_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+            sector_col = self._pick_df_column(
+                sector_df,
+                ("概念名称", "板块名称", "name", "概念", "symbol"),
+            )
+            if sector_col is None:
+                sector_col = sector_df.columns[0]
+
+            sector_to_symbols: dict[str, list[str]] = {}
+            symbol_to_sectors: dict[str, list[str]] = {}
+            failed_sectors: list[str] = []
+            consecutive_failures = 0
+            build_started = time.monotonic()
+            terminated_reason: str | None = None
+
+            for raw_sector in sector_df[sector_col].tolist():
+                if (
+                    time.monotonic() - build_started
+                    >= self.THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS
+                ):
+                    terminated_reason = "THS 板块映射构建达到时间预算，提前终止"
+                    break
+
+                sector = str(raw_sector).strip()
+                if not sector:
+                    continue
+                try:
+                    cons_df = self._call_with_retry(
+                        cons_api_func,
+                        symbol=sector,
+                    )
+                except Exception:
+                    failed_sectors.append(sector)
+                    consecutive_failures += 1
+                    if (
+                        consecutive_failures
+                        >= self.THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD
+                    ):
+                        terminated_reason = "THS 板块映射构建连续失败达到阈值，提前终止"
+                        break
+                    continue
+
+                consecutive_failures = 0
+
+                if cons_df is None or cons_df.empty:
+                    continue
+
+                code_col = self._pick_df_column(
+                    cons_df,
+                    ("代码", "股票代码", "证券代码", "code", "symbol"),
+                )
+                if code_col is None:
+                    code_col = cons_df.columns[0]
+
+                symbols: list[str] = []
+                for raw_code in cons_df[code_col].tolist():
+                    symbol_6 = self._to_symbol_6(str(raw_code)).zfill(6)
+                    if len(symbol_6) != 6 or not symbol_6.isdigit():
+                        continue
+                    symbols.append(symbol_6)
+                    symbol_to_sectors.setdefault(symbol_6, [])
+                    if sector not in symbol_to_sectors[symbol_6]:
+                        symbol_to_sectors[symbol_6].append(sector)
+                if symbols:
+                    sector_to_symbols[sector] = list(dict.fromkeys(symbols))
+
+            if not sector_to_symbols:
+                reasons = ["未构建出有效 THS 板块映射"]
+                if terminated_reason:
+                    reasons.append(terminated_reason)
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=" | ".join(reasons),
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_EMPTY_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+            payload = {
+                "symbol_to_sectors": symbol_to_sectors,
+                "sector_to_symbols": sector_to_symbols,
+            }
+            try:
+                disk_cache.put_static(disk_key, payload)
+            except Exception:
+                logger.debug("THS 板块映射磁盘缓存写入失败", exc_info=True)
+
+            status = (
+                ProviderStatus.OK
+                if (not failed_sectors and terminated_reason is None)
+                else ProviderStatus.DEGRADED
+            )
+            degrade_reasons: list[str] = []
+            if failed_sectors:
+                degrade_reasons.append(
+                    f"部分 THS 板块请求失败，failed_count={len(failed_sectors)}"
+                )
+            if terminated_reason:
+                degrade_reasons.append(terminated_reason)
+            result = ProviderResult(
+                status=status,
+                data=payload,
+                query_info={
+                    **query,
+                    "source": "akshare_ths",
+                    "sector_count": len(sector_to_symbols),
+                    "symbol_count": len(symbol_to_sectors),
+                },
+                degrade_reason=(
+                    None if not degrade_reasons else " | ".join(degrade_reasons)
+                ),
+            )
+            self._set_cache(
+                cache_key,
+                ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+                result=result,
+            )
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_ths_sector_map(stock_board_concept_name_ths/cons_ths)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_ths_sectors_by_symbol(self, symbol: str) -> ProviderResult:
+        """symbol -> THS sectors。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "ths_sectors_by_symbol",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        map_result = self.get_ths_sector_map()
+        if not map_result.available:
+            return ProviderResult(
+                status=map_result.status,
+                query_info=query,
+                error_message=map_result.error_message,
+                degrade_reason=map_result.degrade_reason,
+            )
+
+        symbol_to_sectors = (map_result.data or {}).get("symbol_to_sectors") or {}
+        sectors = symbol_to_sectors.get(symbol_6) or []
+        if not sectors:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=f"symbol={symbol_6} 无 THS 板块映射",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=sectors,
+            query_info=query,
+        )
+
+    def get_ths_sector_symbols(self, sector: str) -> ProviderResult:
+        """THS sector -> symbols。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "ths_sector_symbols",
+            "sector": sector,
+        }
+        map_result = self.get_ths_sector_map()
+        if not map_result.available:
+            return ProviderResult(
+                status=map_result.status,
+                query_info=query,
+                error_message=map_result.error_message,
+                degrade_reason=map_result.degrade_reason,
+            )
+
+        sector_to_symbols = (map_result.data or {}).get("sector_to_symbols") or {}
+        symbols = sector_to_symbols.get(sector) or []
+        if not symbols:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=f"THS 板块 '{sector}' 无成分股",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=symbols,
+            query_info=query,
+        )
+
+    def get_ths_sector_summary(self, sector: str) -> ProviderResult:
+        """THS 板块最小摘要信息。"""
+        result = self.get_ths_sector_symbols(sector)
+        if not result.available:
+            return result
+        symbols = result.data or []
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "sector": sector,
+                "symbol_count": len(symbols),
+            },
+            query_info={**result.query_info, "operation": "ths_sector_summary"},
+        )
+
+    def get_management_change(self, symbol: str) -> ProviderResult:
+        """获取高管持股变动。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "management_change",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("management_change", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_ggcg_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_ggcg_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_ggcg_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_ggcg_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_management_change(stock_ggcg_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_shareholder_change(self, symbol: str) -> ProviderResult:
+        """获取股东持股变动。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "shareholder_change",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("shareholder_change", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_gdfx_holding_change_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_gdfx_holding_change_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_gdfx_holding_change_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_gdfx_holding_change_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_shareholder_change(stock_gdfx_holding_change_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_profit_forecast(self, symbol: str, indicator: str) -> ProviderResult:
+        """获取盈利预测数据。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "profit_forecast",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "indicator": indicator,
+        }
+        cache_key = ("profit_forecast", symbol_6, indicator)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_profit_forecast_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_profit_forecast_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            try:
+                df = self._call_with_retry(
+                    api_func, symbol=symbol_6, indicator=indicator
+                )
+            except TypeError:
+                logger.debug(
+                    "get_profit_forecast indicator 参数不兼容，降级为 symbol-only 调用 | symbol=%s indicator=%s",
+                    symbol_6,
+                    indicator,
+                )
+                df = self._call_with_retry(api_func, symbol=symbol_6)
+
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_profit_forecast_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_profit_forecast_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_profit_forecast(stock_profit_forecast_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
 
     # ------------------------------------------------------------------
     # 交易日历

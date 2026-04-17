@@ -70,7 +70,8 @@
 │  │ Provider       │  │ Provider       │  │ Provider       │   │
 │  │ (日线+北向+龙虎│  │ (分钟线历史回退│  │ (巨潮公告API) │   │
 │  │ 榜+指数成分+A股│  │ +行业分类主路径)│  │                │   │
-│  │ 列表；不稳定源短熔断)│               │  │                │   │
+│  │ 列表+THS低频增强；│               │  │                │   │
+│  │ 不稳定源短熔断) │               │  │                │   │
 │  └────────────────┘  └────────────────┘  └────────────────┘   │
 │  ┌────────────────┐  ┌────────────────┐  ┌────────────────┐   │
 │  │ Event          │  │ LLM Scorer     │  │ iTick          │   │
@@ -113,6 +114,9 @@
   runtime candidate 摘要。
 - **Phase A 性能保护**：`StrategyGroupService` 对股票列表 provider 结果增加 300 秒进程内缓存，减少候选统计与前端重复查询时的外部源压力；持仓相关
   `runtime_candidate_count` 仍按请求实时合成，避免缓存造成盘中持仓口径滞后。
+- **THS / AkShare 低频增强已接入**：`AkshareProvider` 新增主营业务、THS 概念板块映射、股东/高管变动、盈利预测能力；`EventDataProvider`
+  会把主营业务上下文拼入评分文本，并把股东/高管/盈利预测转成 symbol 级事件进入 `build_symbol_event_view()`；`resolve_symbol_sector_data()`
+  以 THS 概念板块优先、BaoStock 行业分类兜底生成 `sector_data`。本轮未接入全球资讯。
 - **日线持久化链路已补齐**：`app/db/engine.py:init_db()` 会自动创建 `daily_bars`；`AkshareProvider.get_daily_bars()`
   在命中内存缓存、Redis 缓存、GM provider 或 AkShare 成功返回日线后，都会将同一份 DataFrame upsert 到 Postgres。Redis
   继续承担缓存职责，`execution_prefilter` 与候选摘要统一读取 `daily_bars` 作为持久化数据源。
@@ -182,17 +186,17 @@ app/
 │       ├── order_flow.py                # 订单流因子: ABR, OFI, VPIN, DepthImb, Spread
 │       ├── momentum.py                  # 动量因子: RSI, Ret_x, FactorCrowding, Turnover
 │       ├── technical.py                 # 技术因子: MA, VOLMA, Amp, HHV, LLV
-│       └── event.py                     # 事件因子: EventScore, SentimentScore, RiskFlag
+│       └── event.py                     # 事件因子: EventScore, SentimentScore, RiskFlag + THS低频增强因子
 ├── services/
 │   ├── __init__.py
 │   ├── data/
 │   │   ├── __init__.py
 │   │   ├── provider_base.py             # 数据提供者抽象接口
-│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向/龙虎榜+指数成分+A股列表；不稳定源短熔断)
+│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向/龙虎榜+指数成分+A股列表+THS低频增强；不稳定源短熔断)
 │   │   ├── baostock_provider.py         # BaoStock 实现 (分钟线历史回退+行业分类主路径+TimescaleDB minute_bars)
 │   │   ├── cninfo_provider.py           # 巨潮资讯网公告 API
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
-│   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare) + 关键词分类 + LLM批量评分 + 冻结
+│   │   ├── event_provider.py            # 事件数据采集(巨潮+AkShare 低频增强) + 关键词分类 + LLM批量评分 + 冻结
 │   │   ├── llm_scorer.py                # LLM 事件批量评分器（OpenAI 兼容协议）
 │   │   ├── pytdx_provider.py            # PyTDX 实时快照补齐+分钟线回退，批量预取
 │   │   ├── realtime_market.py           # 盘中行情聚合网关，bridge+PyTDX 主链路

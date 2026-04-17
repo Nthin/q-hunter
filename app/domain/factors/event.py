@@ -1,5 +1,9 @@
-"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth。"""
+"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth / business_relevance / ths_sector_purity / holder_change_signal / earnings_expectation_delta。"""
+
 from __future__ import annotations
+
+import re
+from typing import Any, cast
 
 from app.domain.factors.base import (
     FactorContext,
@@ -9,16 +13,82 @@ from app.domain.factors.base import (
 )
 
 
+def _event_get(event: object, key: str, default=None):
+    if isinstance(event, dict):
+        event_dict = cast(dict[str, Any], event)
+        return event_dict.get(key, default)
+    return getattr(event, key, default)
+
+
+def _extract_event_text(event: object) -> str:
+    return str(
+        _event_get(event, "raw_text")
+        or _event_get(event, "title")
+        or _event_get(event, "content")
+        or ""
+    )
+
+
+def _extract_event_fingerprint(event: object) -> str:
+    return str(
+        _event_get(event, "fingerprint") or _event_get(event, "event_fingerprint") or ""
+    )
+
+
+def _extract_event_source(event: object) -> str:
+    extra = _event_get(event, "extra", {})
+    if isinstance(extra, dict):
+        src = extra.get("source")
+        if src:
+            return str(src)
+    direct_source = _event_get(event, "source")
+    return str(direct_source or "")
+
+
+def _extract_score(score_obj: object) -> float | None:
+    if score_obj is None:
+        return None
+    if isinstance(score_obj, dict):
+        score_dict = cast(dict[str, Any], score_obj)
+        score = score_dict.get("score")
+    else:
+        score = getattr(score_obj, "score", None)
+    if score is None:
+        return None
+    return float(score)
+
+
+def _extract_business_terms(text: str) -> list[str]:
+    stopwords = {"主营", "业务", "公司", "相关", "包括", "以及", "等", "的", "和"}
+    parts = re.split(r"[，,。；;：:\s/|、()（）]+", str(text))
+    terms = [
+        p.strip() for p in parts if len(p.strip()) >= 2 and p.strip() not in stopwords
+    ]
+    return list(dict.fromkeys(terms))
+
+
+def _term_matches_event_text(term: str, event_text: str) -> bool:
+    if term in event_text:
+        return True
+    for n in (4, 3, 2):
+        if len(term) >= n and term[:n] in event_text:
+            return True
+    return False
+
+
 def compute_event_score(ctx: FactorContext) -> FactorResult:
     """
     综合事件情感评分（基于 LLM 评分的加权聚合）。
     依赖：event_scores（非空）
     """
     if not ctx.event_scores:
-        return missing("event_score", "无事件评分数据，事件 provider 返回空或 T3 骨架占位")
+        return missing(
+            "event_score", "无事件评分数据，事件 provider 返回空或 T3 骨架占位"
+        )
     try:
         scores = [
-            v.score for v in ctx.event_scores.values()
+            v.score
+            for v in ctx.event_scores.values()
             if hasattr(v, "score") and v.score is not None
         ]
         if not scores:
@@ -27,7 +97,10 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
         return ok_result("event_score", value, {"count": len(scores)})
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="event_score", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="event_score", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 def compute_risk_flag(ctx: FactorContext) -> FactorResult:
@@ -38,13 +111,11 @@ def compute_risk_flag(ctx: FactorContext) -> FactorResult:
     if not ctx.event_scores:
         return missing("risk_flag", "无事件评分数据")
     try:
-        flagged = any(
-            getattr(v, "risk_flag", False)
-            for v in ctx.event_scores.values()
-        )
+        flagged = any(getattr(v, "risk_flag", False) for v in ctx.event_scores.values())
         return ok_result("risk_flag", flagged)
     except Exception as e:
         from app.domain.factors.base import FactorStatus
+
         return FactorResult(name="risk_flag", status=FactorStatus.ERROR, reason=str(e))
 
 
@@ -76,13 +147,18 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
                 if key in dt:
                     value = min(1.0, max(0.0, float(dt[key]) / 50000000))
                     return ok_result("dragon_tiger_strength", value)
-            return ok_result("dragon_tiger_strength", 0.0, {"note": "上榜但无净买入数据"})
+            return ok_result(
+                "dragon_tiger_strength", 0.0, {"note": "上榜但无净买入数据"}
+            )
         # list[dict] 兼容：筛选当前 symbol 的条目
         if isinstance(dt, list):
             if len(dt) == 0:
-                return ok_result("dragon_tiger_strength", 0.0, {"note": "龙虎榜列表为空"})
+                return ok_result(
+                    "dragon_tiger_strength", 0.0, {"note": "龙虎榜列表为空"}
+                )
             entries = [
-                e for e in dt
+                e
+                for e in dt
                 if isinstance(e, dict) and e.get("symbol", e.get("code", "")) == symbol
             ]
             if not entries:
@@ -92,11 +168,16 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
                 float(e.get("net_buy", e.get("net_buy_amount", 0))) for e in entries
             )
             value = min(1.0, max(0.0, net_total / 50000000))
-            return ok_result("dragon_tiger_strength", value, {"net_buy_total": net_total})
+            return ok_result(
+                "dragon_tiger_strength", value, {"net_buy_total": net_total}
+            )
         return missing("dragon_tiger_strength", f"dragon_tiger 类型不识别：{type(dt)}")
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="dragon_tiger_strength", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="dragon_tiger_strength", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
@@ -107,16 +188,19 @@ def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
         return ok_result("index_rebalance_score", 0.0, {"rebalance_events": 0})
     try:
         rebalance_events = [
-            e for e in ctx.events
+            e
+            for e in ctx.events
             if (hasattr(e, "event_type") and e.event_type == "index_rebalance")
-               or (isinstance(e, dict) and e.get("event_type") == "index_rebalance")
+            or (isinstance(e, dict) and e.get("event_type") == "index_rebalance")
         ]
         if not rebalance_events:
             return ok_result("index_rebalance_score", 0.0, {"rebalance_events": 0})
         # 尝试从 event_scores 取分数
         scored = []
         for e in rebalance_events:
-            fp = getattr(e, "fingerprint", None) or (e.get("fingerprint") if isinstance(e, dict) else None)
+            fp = getattr(e, "fingerprint", None) or (
+                e.get("fingerprint") if isinstance(e, dict) else None
+            )
             if fp and fp in ctx.event_scores:
                 score_obj = ctx.event_scores[fp]
                 s = getattr(score_obj, "score", None)
@@ -129,10 +213,15 @@ def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
         else:
             # presence score：有事件即给 0.5
             value = min(1.0, 0.5 + 0.1 * (len(rebalance_events) - 1))
-        return ok_result("index_rebalance_score", value, {"rebalance_events": len(rebalance_events)})
+        return ok_result(
+            "index_rebalance_score", value, {"rebalance_events": len(rebalance_events)}
+        )
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="index_rebalance_score", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="index_rebalance_score", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 def compute_leader_strength(ctx: FactorContext) -> FactorResult:
@@ -148,13 +237,20 @@ def compute_leader_strength(ctx: FactorContext) -> FactorResult:
         if leader is None:
             return ok_result("leader_strength", 0.0, {"note": "无板块龙头"})
         strength = float(leader.get("strength", 0.0))
-        return ok_result("leader_strength", strength, {
-            "leader_symbol": leader.get("symbol"),
-            "leader_ret": leader.get("ret"),
-        })
+        return ok_result(
+            "leader_strength",
+            strength,
+            {
+                "leader_symbol": leader.get("symbol"),
+                "leader_ret": leader.get("ret"),
+            },
+        )
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="leader_strength", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="leader_strength", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 def compute_sector_breadth(ctx: FactorContext) -> FactorResult:
@@ -168,13 +264,220 @@ def compute_sector_breadth(ctx: FactorContext) -> FactorResult:
         breadth = ctx.sector_data.get("sector_breadth")
         if breadth is None:
             return missing("sector_breadth", "sector_data 中无 breadth 值")
-        return ok_result("sector_breadth", float(breadth), {
-            "sector_name": ctx.sector_data.get("symbol_sector"),
-            "sector_size": ctx.sector_data.get("sector_size"),
-        })
+        return ok_result(
+            "sector_breadth",
+            float(breadth),
+            {
+                "sector_name": ctx.sector_data.get("symbol_sector"),
+                "sector_size": ctx.sector_data.get("sector_size"),
+            },
+        )
     except Exception as e:
         from app.domain.factors.base import FactorStatus
-        return FactorResult(name="sector_breadth", status=FactorStatus.ERROR, reason=str(e))
+
+        return FactorResult(
+            name="sector_breadth", status=FactorStatus.ERROR, reason=str(e)
+        )
+
+
+def compute_business_relevance(ctx: FactorContext) -> FactorResult:
+    """
+    事件与主营业务相关性（0~1）。
+    依赖：extra 中主营信息 + events 文本。
+    """
+    business_info = (
+        ctx.extra.get("stock_business_info")
+        or ctx.extra.get("business_info")
+        or ctx.extra.get("main_business")
+    )
+    if not business_info:
+        return missing(
+            "business_relevance", "缺少主营信息（extra.stock_business_info）"
+        )
+    if not ctx.events:
+        return missing("business_relevance", "缺少事件文本（events）")
+
+    try:
+        terms = _extract_business_terms(str(business_info))
+        if not terms:
+            return missing("business_relevance", "主营信息可用词为空")
+
+        event_text = "\n".join(_extract_event_text(e) for e in ctx.events)
+        if not event_text.strip():
+            return missing("business_relevance", "事件文本为空")
+
+        matched_terms = [t for t in terms if _term_matches_event_text(t, event_text)]
+        value = len(matched_terms) / max(1, len(terms))
+        value = min(1.0, max(0.0, float(value)))
+        return ok_result(
+            "business_relevance",
+            value,
+            {
+                "matched_terms": matched_terms,
+                "business_term_count": len(terms),
+                "event_count": len(ctx.events),
+            },
+        )
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+
+        return FactorResult(
+            name="business_relevance", status=FactorStatus.ERROR, reason=str(e)
+        )
+
+
+def compute_ths_sector_purity(ctx: FactorContext) -> FactorResult:
+    """
+    THS 板块归属聚焦度（0~1）：候选板块越少，聚焦度越高。
+    """
+    if ctx.sector_data is None:
+        return missing("ths_sector_purity", "sector_data 未加载")
+    try:
+        source = str(ctx.sector_data.get("symbol_sector_source", "") or "")
+        if not source.lower().startswith("ths"):
+            return missing(
+                "ths_sector_purity", f"当前板块来源非 THS: {source or 'unknown'}"
+            )
+
+        candidates = ctx.sector_data.get("symbol_sector_candidates")
+        if isinstance(candidates, list):
+            candidate_count = len(candidates)
+        elif candidates:
+            candidate_count = 1
+            candidates = [str(candidates)]
+        else:
+            candidate_count = 0
+            candidates = []
+
+        if candidate_count <= 0:
+            value = 0.0
+        else:
+            value = 1.0 / float(candidate_count)
+
+        return ok_result(
+            "ths_sector_purity",
+            min(1.0, max(0.0, value)),
+            {
+                "sector_source": source,
+                "candidate_count": candidate_count,
+                "sector_size": ctx.sector_data.get("sector_size"),
+                "candidates": candidates,
+            },
+        )
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+
+        return FactorResult(
+            name="ths_sector_purity", status=FactorStatus.ERROR, reason=str(e)
+        )
+
+
+def _text_sentiment_hint(text: str, neutral: float = 0.0) -> float:
+    txt = str(text)
+    pos_keywords = ("增持", "增", "上调", "看好", "增长", "提高", "买入")
+    neg_keywords = ("减持", "减", "下调", "下修", "下滑", "亏损", "卖出")
+    pos = sum(1 for k in pos_keywords if k in txt)
+    neg = sum(1 for k in neg_keywords if k in txt)
+    if pos == neg:
+        return neutral
+    return 1.0 if pos > neg else -1.0
+
+
+def compute_holder_change_signal(ctx: FactorContext) -> FactorResult:
+    """
+    股东/高管持股变动信号（-1~1）。
+    基于 akshare_management_change / akshare_shareholder_change 相关事件与评分。
+    """
+    if not ctx.events:
+        return ok_result("holder_change_signal", 0.0, {"matched_events": 0})
+    try:
+        target_sources = {"akshare_management_change", "akshare_shareholder_change"}
+        matched = [e for e in ctx.events if _extract_event_source(e) in target_sources]
+        if not matched:
+            return ok_result("holder_change_signal", 0.0, {"matched_events": 0})
+
+        signals: list[float] = []
+        scored_events = 0
+        heuristic_events = 0
+        for e in matched:
+            fp = _extract_event_fingerprint(e)
+            s = _extract_score(ctx.event_scores.get(fp)) if fp else None
+            if s is not None:
+                signals.append(max(-1.0, min(1.0, float(s))))
+                scored_events += 1
+                continue
+            signals.append(_text_sentiment_hint(_extract_event_text(e), neutral=0.0))
+            heuristic_events += 1
+
+        value = sum(signals) / max(1, len(signals))
+        value = max(-1.0, min(1.0, float(value)))
+        return ok_result(
+            "holder_change_signal",
+            value,
+            {
+                "matched_events": len(matched),
+                "scored_events": scored_events,
+                "heuristic_events": heuristic_events,
+                "sources": sorted({_extract_event_source(e) for e in matched}),
+            },
+        )
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+
+        return FactorResult(
+            name="holder_change_signal", status=FactorStatus.ERROR, reason=str(e)
+        )
+
+
+def compute_earnings_expectation_delta(ctx: FactorContext) -> FactorResult:
+    """
+    盈利预期变化信号（0~1，0.5 为中性）。
+    基于 akshare_profit_forecast 相关事件与评分。
+    """
+    if not ctx.events:
+        return ok_result("earnings_expectation_delta", 0.5, {"matched_events": 0})
+    try:
+        matched = [
+            e
+            for e in ctx.events
+            if _extract_event_source(e) == "akshare_profit_forecast"
+        ]
+        if not matched:
+            return ok_result("earnings_expectation_delta", 0.5, {"matched_events": 0})
+
+        deltas: list[float] = []
+        scored_events = 0
+        heuristic_events = 0
+        for e in matched:
+            fp = _extract_event_fingerprint(e)
+            s = _extract_score(ctx.event_scores.get(fp)) if fp else None
+            if s is not None:
+                # 将 -1~1 映射为 0~1
+                deltas.append(max(0.0, min(1.0, (float(s) + 1.0) / 2.0)))
+                scored_events += 1
+                continue
+            hint = _text_sentiment_hint(_extract_event_text(e), neutral=0.0)
+            deltas.append(max(0.0, min(1.0, (hint + 1.0) / 2.0)))
+            heuristic_events += 1
+
+        value = sum(deltas) / max(1, len(deltas))
+        value = max(0.0, min(1.0, float(value)))
+        return ok_result(
+            "earnings_expectation_delta",
+            value,
+            {
+                "matched_events": len(matched),
+                "scored_events": scored_events,
+                "heuristic_events": heuristic_events,
+                "source": "akshare_profit_forecast",
+            },
+        )
+    except Exception as e:
+        from app.domain.factors.base import FactorStatus
+
+        return FactorResult(
+            name="earnings_expectation_delta", status=FactorStatus.ERROR, reason=str(e)
+        )
 
 
 # 因子名称到计算函数的注册映射
@@ -185,4 +488,8 @@ REGISTRY: dict[str, object] = {
     "index_rebalance_score": compute_index_rebalance_score,
     "leader_strength": compute_leader_strength,
     "sector_breadth": compute_sector_breadth,
+    "business_relevance": compute_business_relevance,
+    "ths_sector_purity": compute_ths_sector_purity,
+    "holder_change_signal": compute_holder_change_signal,
+    "earnings_expectation_delta": compute_earnings_expectation_delta,
 }

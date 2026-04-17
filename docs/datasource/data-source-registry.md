@@ -1,6 +1,6 @@
 # 数据源全景登记表
 
-更新时间：2026-04-14
+更新时间：2026-04-16
 
 > 本文档记录系统各维度数据的实际使用数据源链路（含降级路径）、缓存策略，以及因部署环境网络限制而执行的数据源替换。
 >
@@ -94,6 +94,17 @@
 | 代码入口     | `event_provider.py:score_events`               |
 | 消费方      | announcement_event、regulatory_risk_suppression |
 
+### 8.1 标的级 THS 低频事件增强
+
+| 项目       | 说明                                                                                              |
+|----------|-------------------------------------------------------------------------------------------------|
+| 主数据源     | AkShare THS / Eastmoney 低频接口：`stock_zyjs_ths`、`stock_ggcg_em`、`stock_gdfx_holding_change_em`、`stock_profit_forecast_em` |
+| Fallback | 无；不可用时跳过该低频增强，不影响公告主链                                                                      |
+| 缓存层级     | 内存 TTL；主营业务按日级缓存，高管/股东/盈利预测按 4 小时缓存                                                              |
+| 代码入口     | `akshare_provider.py:get_stock_business_info/get_management_change/get_shareholder_change/get_profit_forecast` → `event_provider.py:fetch_events/build_symbol_event_view/score_events` |
+| 消费方      | `announcement_event`、`regulatory_risk_suppression`，以及 backtest / paper / intraday 共享的 symbol 事件视图 |
+| 备注       | 属低频增强源；主营业务进入评分文本，股东/高管/盈利预测转成 symbol 级 `RawEventItem` 后参与增量评分；**全球资讯未接入本轮主链**               |
+
 ### 9. 行业板块映射
 
 | 项目       | 说明                                                                                    |
@@ -104,6 +115,17 @@
 | 代码入口     | `akshare_provider.py:get_industry_board_map` → `_get_industry_board_map_baostock`     |
 | 消费方      | sector_leader_diffusion 策略                                                            |
 | 备注       | 东财 `stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除，历史原因见第二、三部分 |
+
+### 9.1 THS 概念板块映射与语义增强
+
+| 项目       | 说明                                                                                      |
+|----------|-----------------------------------------------------------------------------------------|
+| 主数据源     | AkShare `stock_board_concept_name_ths` + `stock_board_concept_cons_ths`                 |
+| Fallback | BaoStock 行业映射继续作为 `sector_data` 兜底来源                                                      |
+| 缓存层级     | 进程内缓存 + 磁盘静态缓存（12 小时 TTL）；构建期带时间预算与连续失败阈值                                               |
+| 代码入口     | `akshare_provider.py:get_ths_sector_map/get_ths_sectors_by_symbol` → `strategy_runtime.py:resolve_symbol_sector_data` |
+| 消费方      | `paper_trading_service.py`、`paper_trading_intraday.py`、`backtest_service.py` 的 `sector_data` 构建；`sector_leader_diffusion`、`leader_strength`、`sector_breadth` |
+| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类                                         |
 
 ### 10. 板块涨跌幅统计
 
@@ -240,6 +262,7 @@
 │
 ├── announcement_event / regulatory_risk_suppression
 │   ├── 公告 ← CnInfo API → [fallback] AkShare stock_notice_report
+│   ├── THS 低频增强 ← stock_zyjs_ths / stock_ggcg_em / stock_gdfx_holding_change_em / stock_profit_forecast_em
 │   └── LLM 评分 ← OpenAI 兼容 → [fallback] 关键词粗分
 │
 ├── northbound_flow
@@ -250,7 +273,8 @@
 │   └── 龙虎榜 ← AkShare stock_lhb_detail_em（ali 不稳定，短熔断）
 │
 ├── sector_leader_diffusion
-│   ├── 行业映射 ← BaoStock query_stock_industry
+│   ├── 题材语义 ← THS concept map
+│   ├── [fallback] 行业映射 ← BaoStock query_stock_industry
 │   └── 板块涨跌幅 ← bridge /quotes/snapshot + pytdx
 │
 ├── index_rebalance

@@ -51,6 +51,7 @@ from app.services.strategy_runtime import (
     extract_stock_entries,
     filter_coarse_candidates,
     is_symbol_in_cooldown,
+    resolve_symbol_sector_data,
     resolve_selection_filters_with_contracts,
     resolve_strategy_data_requirements,
 )
@@ -176,10 +177,10 @@ class BacktestEngine:
     def __init__(
         self,
         db: Session,
-        provider: MarketDataProvider | None = None,
+        provider: AkshareProvider | None = None,
     ) -> None:
         self.db = db
-        self.provider = provider or AkshareProvider()
+        self.provider: AkshareProvider = provider or AkshareProvider()
         self.registry = get_registry()
         self._event_provider = None
         self._baostock_provider = None
@@ -577,6 +578,7 @@ class BacktestEngine:
 
             # 预加载行业板块映射（板块龙头扩散策略需要）
             industry_map: dict[str, Any] | None = None
+            ths_sector_map: dict[str, Any] | None = None
             if self._needs_sector_data(strategies):
                 try:
                     board_result = self.provider.get_industry_board_map()
@@ -589,6 +591,14 @@ class BacktestEngine:
                         )
                 except Exception:
                     logger.debug("行业板块映射加载失败，板块策略将降级", exc_info=True)
+                try:
+                    ths_result = self.provider.get_ths_sector_map()
+                    if ths_result.available and ths_result.data:
+                        ths_sector_map = ths_result.data
+                except Exception:
+                    logger.debug(
+                        "THS 板块映射加载失败，自动回退 BaoStock 行业", exc_info=True
+                    )
 
             # 5. 遍历每个交易日
             if _resume_from_date is None:
@@ -684,6 +694,7 @@ class BacktestEngine:
                             strategies=strategies,
                             recent_buy_dates=recent_buy_dates,
                             industry_map=industry_map,
+                            ths_sector_map=ths_sector_map,
                             progress_callback=lambda chunk_done, _chunk_total, day_index=idx: (
                                 self._update_progress(
                                     run,
@@ -1246,6 +1257,7 @@ class BacktestEngine:
         progress_callback: Callable[[int, int], None] | None = None,
         date_index: dict[str, Any] | None = None,
         industry_map: dict[str, Any] | None = None,
+        ths_sector_map: dict[str, Any] | None = None,
     ) -> tuple[float, dict[str, Any], list[BacktestTrade], dict[str, float]]:
         """处理单个交易日。返回 (new_cash, new_positions, trades, close_price_map)。"""
         all_trades: list[BacktestTrade] = []
@@ -1268,8 +1280,8 @@ class BacktestEngine:
         day_dragon_tiger: list[dict[str, Any]] = []
 
         # 事件数据
+        ep = self._get_event_provider()
         try:
-            ep = self._get_event_provider()
             market_events_result = ep.fetch_market_events(trade_date, page_size=50)
             if market_events_result.available and market_events_result.data:
                 day_events = market_events_result.data
@@ -1277,6 +1289,7 @@ class BacktestEngine:
                     day_events,
                     context_type="backtest",
                     context_id=run.id,
+                    use_business_context=False,
                 )
         except Exception:
             logger.debug("事件数据加载失败 | trade_date=%s", trade_date, exc_info=True)
@@ -1315,11 +1328,22 @@ class BacktestEngine:
         # 板块级统计预计算（板块龙头扩散策略需要）
         # ------------------------------------------------------------------
         day_sector_stats: dict[str, dict[str, Any]] | None = None
+        day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
         if industry_map is not None and date_index is not None:
             day_sector_stats = self._compute_sector_stats(
                 trade_date=trade_date,
                 date_index=date_index,
                 industry_map=industry_map,
+                day_northbound=day_northbound,
+                day_dragon_tiger=day_dragon_tiger,
+            )
+        if ths_sector_map is not None and date_index is not None:
+            day_ths_sector_stats = self._compute_sector_stats(
+                trade_date=trade_date,
+                date_index=date_index,
+                industry_map={
+                    "industry_to_symbols": ths_sector_map.get("sector_to_symbols", {}),
+                },
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
             )
@@ -1370,12 +1394,15 @@ class BacktestEngine:
                 day_event_scores=day_event_scores,
                 events_by_symbol=events_by_symbol,
                 scores_by_symbol=scores_by_symbol,
+                event_provider=ep,
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
                 need_minute_bars=need_minute,
                 minute_cache=minute_cache,
                 day_sector_stats=day_sector_stats,
                 industry_map=industry_map,
+                day_ths_sector_stats=day_ths_sector_stats,
+                ths_sector_map=ths_sector_map,
             )
             open_signals.extend(batch_open_signals)
             add_signals.extend(batch_add_signals)
@@ -1579,12 +1606,15 @@ class BacktestEngine:
         day_event_scores: dict[str, Any] | None = None,
         events_by_symbol: dict[str, list[Any]] | None = None,
         scores_by_symbol: dict[str, dict[str, Any]] | None = None,
+        event_provider: Any | None = None,
         day_northbound: dict[str, float] | None = None,
         day_dragon_tiger: list[dict[str, Any]] | None = None,
         need_minute_bars: bool = False,
         minute_cache: dict[str, Any] | None = None,
         day_sector_stats: dict[str, dict[str, Any]] | None = None,
         industry_map: dict[str, Any] | None = None,
+        day_ths_sector_stats: dict[str, dict[str, Any]] | None = None,
+        ths_sector_map: dict[str, Any] | None = None,
     ) -> tuple[
         list[tuple[str, float, str]],
         list[tuple[str, float, str]],
@@ -1627,6 +1657,17 @@ class BacktestEngine:
             # 过滤该标的相关事件（使用预构建索引，O(1) 查找）
             symbol_events = _events_by_symbol.get(symbol, [])
             symbol_event_scores = _scores_by_symbol.get(symbol, {})
+            if event_provider is not None:
+                symbol_events, symbol_event_scores = (
+                    event_provider.build_symbol_event_view(
+                        symbol=symbol,
+                        trade_date=trade_date,
+                        base_events=symbol_events,
+                        base_scores=symbol_event_scores,
+                        context_type="backtest",
+                        context_id=run.id,
+                    )
+                )
 
             # 北向资金：标的级 dict 直接传给因子
             northbound_data = _day_northbound.get(symbol)
@@ -1637,25 +1678,13 @@ class BacktestEngine:
                 minute_bars = _minute_cache.get(symbol)
 
             # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
-            sector_data = None
-            if day_sector_stats is not None and industry_map is not None:
-                sym_industry = industry_map.get("symbol_to_industry", {}).get(symbol)
-                if sym_industry and sym_industry in day_sector_stats:
-                    stats = day_sector_stats[sym_industry]
-                    # 计算该标的在板块中的排名
-                    sym_rank = None
-                    returns_list = stats.get("returns_sorted", [])
-                    for rank_idx, (s, _) in enumerate(returns_list, 1):
-                        if s == symbol:
-                            sym_rank = rank_idx
-                            break
-                    sector_data = {
-                        "symbol_sector": sym_industry,
-                        "sector_leader": stats.get("leader"),
-                        "sector_breadth": stats.get("breadth", 0.0),
-                        "symbol_sector_rank": sym_rank,
-                        "sector_size": stats.get("size", 0),
-                    }
+            sector_data = resolve_symbol_sector_data(
+                symbol=symbol,
+                baostock_map=industry_map,
+                baostock_stats=day_sector_stats,
+                ths_sector_map=ths_sector_map,
+                ths_sector_stats=day_ths_sector_stats,
+            )
 
             try:
                 evaluation = evaluate_symbol_strategies(

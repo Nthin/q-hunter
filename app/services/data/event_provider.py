@@ -3,6 +3,7 @@
 评分链路：关键词粗分 → LLM 精判（当 llm_enabled 时）→ 持久化冻结到 event_score_snapshots。
 同一 event_fingerprint 只评分一次，后续从冻结快照读取。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -24,6 +25,7 @@ logger = logging.getLogger("data.event_provider")
 @dataclass
 class RawEventItem:
     """单条原始事件文本。"""
+
     event_fingerprint: str
     symbol: str
     event_type: str  # announcement_positive | announcement_negative | regulatory | index_rebalance | neutral
@@ -41,6 +43,7 @@ class RawEventItem:
 @dataclass
 class EventScoreResult:
     """单条事件的评分结果。"""
+
     event_fingerprint: str
     symbol: str
     event_type: str
@@ -60,6 +63,7 @@ class EventScoreResult:
 @dataclass
 class ScoreFreezeManifest:
     """一次查询涉及的评分冻结信息。"""
+
     requested: int = 0
     from_cache: int = 0
     newly_scored: int = 0
@@ -71,23 +75,60 @@ class ScoreFreezeManifest:
 # ---------------------------------------------------------------------------
 
 _REGULATORY_KEYWORDS = [
-    "处罚", "立案", "问询", "ST", "风险提示", "退市", "警示",
-    "违规", "调查", "监管", "责令", "整改", "暂停", "行政",
+    "处罚",
+    "立案",
+    "问询",
+    "ST",
+    "风险提示",
+    "退市",
+    "警示",
+    "违规",
+    "调查",
+    "监管",
+    "责令",
+    "整改",
+    "暂停",
+    "行政",
 ]
 
 _POSITIVE_KEYWORDS = [
-    "增持", "回购", "业绩预增", "中标", "合同", "战略合作",
-    "收购", "并购", "定增", "利润增长", "营收增长", "分红",
-    "首次覆盖", "上调评级", "买入评级",
+    "增持",
+    "回购",
+    "业绩预增",
+    "中标",
+    "合同",
+    "战略合作",
+    "收购",
+    "并购",
+    "定增",
+    "利润增长",
+    "营收增长",
+    "分红",
+    "首次覆盖",
+    "上调评级",
+    "买入评级",
 ]
 
 _NEGATIVE_KEYWORDS = [
-    "减持", "亏损", "业绩预减", "诉讼", "仲裁", "担保",
-    "质押", "违约", "计提", "商誉减值", "下调评级",
+    "减持",
+    "亏损",
+    "业绩预减",
+    "诉讼",
+    "仲裁",
+    "担保",
+    "质押",
+    "违约",
+    "计提",
+    "商誉减值",
+    "下调评级",
 ]
 
 _INDEX_REBALANCE_KEYWORDS = [
-    "成分股调整", "调入", "调出", "指数样本", "纳入指数",
+    "成分股调整",
+    "调入",
+    "调出",
+    "指数样本",
+    "纳入指数",
 ]
 
 
@@ -124,6 +165,29 @@ def _make_fingerprint(symbol: str, title: str, date: str) -> str:
     return hashlib.md5(raw.encode()).hexdigest()
 
 
+def _pick_first_row_value(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in row:
+            value = row.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text and text.lower() not in {"none", "nan", "nat", "-", "--"}:
+                return value
+    return None
+
+
+def _normalize_symbol_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = "".join(ch for ch in str(value).strip() if ch.isdigit())
+    if not text:
+        return None
+    if len(text) > 6:
+        text = text[-6:]
+    return text.zfill(6)
+
+
 # ---------------------------------------------------------------------------
 # EventProvider 实现
 # ---------------------------------------------------------------------------
@@ -142,20 +206,192 @@ class EventDataProvider:
     def _get_cninfo(self):
         if self._cninfo is None:
             from app.services.data.cninfo_provider import CninfoProvider
+
             self._cninfo = CninfoProvider()
         return self._cninfo
 
     def _get_akshare(self):
         if self._akshare is None:
             from app.services.data.akshare_provider import AkshareProvider
+
             self._akshare = AkshareProvider()
         return self._akshare
 
     def _get_llm_scorer(self):
         if self._llm_scorer is None:
             from app.services.data.llm_scorer import LLMEventScorer
+
             self._llm_scorer = LLMEventScorer()
         return self._llm_scorer
+
+    @staticmethod
+    def _build_business_context_text(business_data: dict[str, Any] | None) -> str:
+        if not business_data:
+            return ""
+        parts: list[str] = []
+        for key in ("主营业务", "产品类型", "产品名称", "经营范围"):
+            value = business_data.get(key)
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                parts.append(f"{key}:{text}")
+        return "；".join(parts)
+
+    def _get_symbol_business_context(self, symbol: str) -> str:
+        try:
+            akshare = self._get_akshare()
+            result = akshare.get_stock_business_info(symbol)
+            if result.available and isinstance(result.data, dict):
+                return self._build_business_context_text(result.data)
+        except Exception:
+            logger.debug("主营业务上下文获取失败 | symbol=%s", symbol, exc_info=True)
+        return ""
+
+    @staticmethod
+    def _build_scoring_text(raw_text: str, business_context: str) -> str:
+        if not business_context:
+            return raw_text
+        return f"{raw_text}\n公司主营信息: {business_context}"
+
+    @staticmethod
+    def _row_to_text(
+        row: dict[str, Any], ordered_keys: tuple[str, ...], fallback: str
+    ) -> str:
+        parts: list[str] = []
+        for key in ordered_keys:
+            value = _pick_first_row_value(row, (key,))
+            if value is None:
+                continue
+            parts.append(f"{key}:{str(value).strip()}")
+        if parts:
+            return "；".join(parts)
+        return fallback
+
+    def _append_df_events(
+        self,
+        events: list[RawEventItem],
+        df: Any,
+        trade_date: str,
+        source: str,
+        text_builder,
+        default_symbol: str | None = None,
+        symbol_required: bool = True,
+    ) -> None:
+        if df is None or getattr(df, "empty", True):
+            return
+        for _, row_series in df.iterrows():
+            row = row_series.to_dict()
+            row_symbol = _normalize_symbol_text(
+                _pick_first_row_value(
+                    row, ("代码", "股票代码", "证券代码", "code", "symbol", "sec_code")
+                )
+            )
+            event_symbol = row_symbol or (
+                _normalize_symbol_text(default_symbol) if default_symbol else None
+            )
+            if symbol_required and not event_symbol:
+                continue
+            raw_text = text_builder(row)
+            event_type, _, _ = _classify_event(raw_text)
+            fp = _make_fingerprint(event_symbol or "MARKET", raw_text, trade_date)
+            extra: dict[str, Any] = {"source": source}
+            if row_symbol is None:
+                extra["market_level"] = True
+            events.append(
+                RawEventItem(
+                    event_fingerprint=fp,
+                    symbol=event_symbol or "MARKET",
+                    event_type=event_type,
+                    raw_text=raw_text,
+                    publish_time=trade_date,
+                    extra=extra,
+                )
+            )
+
+    def _append_symbol_akshare_events(
+        self, events: list[RawEventItem], symbol: str, trade_date: str
+    ) -> None:
+        try:
+            akshare = self._get_akshare()
+        except Exception:
+            return
+
+        try:
+            management = akshare.get_management_change(symbol)
+            if management.available:
+                self._append_df_events(
+                    events,
+                    management.data,
+                    trade_date,
+                    source="akshare_management_change",
+                    text_builder=lambda row: (
+                        "高管持股变动；"
+                        + self._row_to_text(
+                            row,
+                            (
+                                "变动人",
+                                "董监高姓名",
+                                "变动方向",
+                                "变动股数",
+                                "变动数量",
+                                "变动日期",
+                            ),
+                            fallback="高管持股变动",
+                        )
+                    ),
+                    default_symbol=symbol,
+                )
+        except Exception:
+            logger.debug("高管持股变动接入失败 | symbol=%s", symbol, exc_info=True)
+
+        try:
+            shareholder = akshare.get_shareholder_change(symbol)
+            if shareholder.available:
+                self._append_df_events(
+                    events,
+                    shareholder.data,
+                    trade_date,
+                    source="akshare_shareholder_change",
+                    text_builder=lambda row: (
+                        "股东持股变动；"
+                        + self._row_to_text(
+                            row,
+                            (
+                                "股东名称",
+                                "变动方向",
+                                "变动数量",
+                                "变动股数",
+                                "变动日期",
+                            ),
+                            fallback="股东持股变动",
+                        )
+                    ),
+                    default_symbol=symbol,
+                )
+        except Exception:
+            logger.debug("股东持股变动接入失败 | symbol=%s", symbol, exc_info=True)
+
+        try:
+            profit = akshare.get_profit_forecast(symbol, indicator="盈利预测详表")
+            if profit.available:
+                self._append_df_events(
+                    events,
+                    profit.data,
+                    trade_date,
+                    source="akshare_profit_forecast",
+                    text_builder=lambda row: (
+                        "盈利预测；"
+                        + self._row_to_text(
+                            row,
+                            ("机构", "预测机构", "每股收益", "净利润", "年份", "评级"),
+                            fallback="盈利预测更新",
+                        )
+                    ),
+                    default_symbol=symbol,
+                )
+        except Exception:
+            logger.debug("盈利预测接入失败 | symbol=%s", symbol, exc_info=True)
 
     # ------------------------------------------------------------------
     # 评分冻结：读
@@ -169,6 +405,7 @@ class EventDataProvider:
         try:
             from app.db.engine import SessionLocal
             from app.db.models import EventScoreSnapshot
+
             db = SessionLocal()
             try:
                 rows = (
@@ -205,9 +442,9 @@ class EventDataProvider:
 
     @staticmethod
     def _persist_scores_batch(
-            score_results: list[tuple[EventScoreResult, str]],
-            context_type: str | None = None,
-            context_id: int | None = None,
+        score_results: list[tuple[EventScoreResult, str]],
+        context_type: str | None = None,
+        context_id: int | None = None,
     ) -> set[str]:
         """批量将评分结果持久化到 event_score_snapshots 表（单次事务）。"""
         if not score_results:
@@ -216,30 +453,36 @@ class EventDataProvider:
             from app.db.engine import SessionLocal
             from app.db.models import EventScoreSnapshot
             from sqlalchemy.dialects.postgresql import insert as pg_insert
+
             db = SessionLocal()
             try:
                 deduped_results: dict[str, tuple[EventScoreResult, str]] = {}
                 for score_result, raw_text in score_results:
-                    deduped_results[score_result.event_fingerprint] = (score_result, raw_text)
+                    deduped_results[score_result.event_fingerprint] = (
+                        score_result,
+                        raw_text,
+                    )
 
                 fps = list(deduped_results.keys())
                 payloads = []
                 for score_result, raw_text in deduped_results.values():
-                    payloads.append({
-                        "context_type": context_type,
-                        "context_id": context_id,
-                        "event_fingerprint": score_result.event_fingerprint,
-                        "symbol": score_result.symbol,
-                        "event_type": score_result.event_type,
-                        "raw_text": raw_text,
-                        "score": score_result.score,
-                        "llm_model": score_result.llm_model,
-                        "llm_response": {
-                            **(score_result.llm_response or {}),
-                            "risk_flag": score_result.risk_flag,
-                        },
-                        "frozen": True,
-                    })
+                    payloads.append(
+                        {
+                            "context_type": context_type,
+                            "context_id": context_id,
+                            "event_fingerprint": score_result.event_fingerprint,
+                            "symbol": score_result.symbol,
+                            "event_type": score_result.event_type,
+                            "raw_text": raw_text,
+                            "score": score_result.score,
+                            "llm_model": score_result.llm_model,
+                            "llm_response": {
+                                **(score_result.llm_response or {}),
+                                "risk_flag": score_result.risk_flag,
+                            },
+                            "frozen": True,
+                        }
+                    )
 
                 if payloads:
                     stmt = pg_insert(EventScoreSnapshot).values(payloads)
@@ -250,8 +493,8 @@ class EventDataProvider:
                     db.commit()
 
                 frozen_fps = set(
-                    row[0] for row in
-                    db.query(EventScoreSnapshot.event_fingerprint)
+                    row[0]
+                    for row in db.query(EventScoreSnapshot.event_fingerprint)
                     .filter(
                         EventScoreSnapshot.event_fingerprint.in_(fps),
                         EventScoreSnapshot.frozen.is_(True),
@@ -274,9 +517,9 @@ class EventDataProvider:
     # ------------------------------------------------------------------
 
     def fetch_events(
-            self,
-            symbol: str,
-            trade_date: str,
+        self,
+        symbol: str,
+        trade_date: str,
     ) -> ProviderResult:
         """抓取指定标的当日事件列表，转为 RawEventItem。"""
         events: list[RawEventItem] = []
@@ -299,15 +542,20 @@ class EventDataProvider:
                 for ann in result.data:
                     event_type, _, _ = _classify_event(ann.title)
                     fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
-                    events.append(RawEventItem(
-                        event_fingerprint=fp,
-                        symbol=ann.sec_code.zfill(6),
-                        event_type=event_type,
-                        raw_text=ann.title,
-                        source_url=ann.pdf_url,
-                        publish_time=ann.announcement_time,
-                        extra={"source": "cninfo", "announcement_id": ann.announcement_id},
-                    ))
+                    events.append(
+                        RawEventItem(
+                            event_fingerprint=fp,
+                            symbol=ann.sec_code.zfill(6),
+                            event_type=event_type,
+                            raw_text=ann.title,
+                            source_url=ann.pdf_url,
+                            publish_time=ann.announcement_time,
+                            extra={
+                                "source": "cninfo",
+                                "announcement_id": ann.announcement_id,
+                            },
+                        )
+                    )
         except Exception:
             logger.debug("巨潮公告获取失败，降级到 AkShare", exc_info=True)
 
@@ -316,7 +564,11 @@ class EventDataProvider:
             try:
                 akshare = self._get_akshare()
                 result = akshare.get_announcements(symbol, trade_date, trade_date)
-                if result.available and result.data is not None and not result.data.empty:
+                if (
+                    result.available
+                    and result.data is not None
+                    and not result.data.empty
+                ):
                     df = result.data
                     title_col = None
                     for col in df.columns:
@@ -332,16 +584,20 @@ class EventDataProvider:
                                 continue
                             event_type, _, _ = _classify_event(title)
                             fp = _make_fingerprint(symbol, title, trade_date)
-                            events.append(RawEventItem(
-                                event_fingerprint=fp,
-                                symbol=str(symbol).zfill(6),
-                                event_type=event_type,
-                                raw_text=title,
-                                publish_time=trade_date,
-                                extra={"source": "akshare"},
-                            ))
+                            events.append(
+                                RawEventItem(
+                                    event_fingerprint=fp,
+                                    symbol=str(symbol).zfill(6),
+                                    event_type=event_type,
+                                    raw_text=title,
+                                    publish_time=trade_date,
+                                    extra={"source": "akshare"},
+                                )
+                            )
             except Exception:
                 logger.debug("AkShare 公告获取也失败", exc_info=True)
+
+        self._append_symbol_akshare_events(events, symbol=symbol, trade_date=trade_date)
 
         if not events:
             return ProviderResult(
@@ -358,9 +614,9 @@ class EventDataProvider:
         )
 
     def fetch_market_events(
-            self,
-            trade_date: str,
-            page_size: int = 50,
+        self,
+        trade_date: str,
+        page_size: int = 50,
     ) -> ProviderResult:
         """抓取全市场当日公告事件（不限定标的）。"""
         query_info = {
@@ -381,15 +637,20 @@ class EventDataProvider:
                 for ann in result.data:
                     event_type, _, _ = _classify_event(ann.title)
                     fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
-                    events.append(RawEventItem(
-                        event_fingerprint=fp,
-                        symbol=ann.sec_code.zfill(6),
-                        event_type=event_type,
-                        raw_text=ann.title,
-                        source_url=ann.pdf_url,
-                        publish_time=ann.announcement_time,
-                        extra={"source": "cninfo", "announcement_id": ann.announcement_id},
-                    ))
+                    events.append(
+                        RawEventItem(
+                            event_fingerprint=fp,
+                            symbol=ann.sec_code.zfill(6),
+                            event_type=event_type,
+                            raw_text=ann.title,
+                            source_url=ann.pdf_url,
+                            publish_time=ann.announcement_time,
+                            extra={
+                                "source": "cninfo",
+                                "announcement_id": ann.announcement_id,
+                            },
+                        )
+                    )
                 return ProviderResult(
                     status=ProviderStatus.OK,
                     data=events,
@@ -405,15 +666,86 @@ class EventDataProvider:
             degrade_reason=f"{trade_date} 全市场公告获取失败",
         )
 
+    def build_symbol_event_view(
+        self,
+        symbol: str,
+        trade_date: str,
+        base_events: list[RawEventItem] | None = None,
+        base_scores: dict[str, EventScoreResult] | None = None,
+        context_type: str | None = None,
+        context_id: int | None = None,
+    ) -> tuple[list[RawEventItem], dict[str, EventScoreResult]]:
+        """构建标的级事件视图：合并市场级基线 + symbol 专属补充，并增量评分。"""
+        normalized_symbol = _normalize_symbol_text(symbol)
+        merged_events: list[RawEventItem] = []
+        merged_scores: dict[str, EventScoreResult] = {}
+        seen_fps: set[str] = set()
+
+        for event in base_events or []:
+            if normalized_symbol and event.symbol != normalized_symbol:
+                continue
+            if event.event_fingerprint in seen_fps:
+                continue
+            seen_fps.add(event.event_fingerprint)
+            merged_events.append(event)
+
+        for fp, score in (base_scores or {}).items():
+            if normalized_symbol and score.symbol != normalized_symbol:
+                continue
+            merged_scores[fp] = score
+
+        try:
+            symbol_result = self.fetch_events(symbol, trade_date)
+            symbol_events = symbol_result.data or [] if symbol_result.available else []
+        except Exception:
+            logger.debug(
+                "构建标的事件视图时拉取 symbol 事件失败 | symbol=%s trade_date=%s",
+                symbol,
+                trade_date,
+                exc_info=True,
+            )
+            symbol_events = []
+
+        incremental_events: list[RawEventItem] = []
+        for event in symbol_events:
+            if normalized_symbol and event.symbol != normalized_symbol:
+                continue
+            if event.event_fingerprint in seen_fps:
+                continue
+            seen_fps.add(event.event_fingerprint)
+            merged_events.append(event)
+            if event.event_fingerprint not in merged_scores:
+                incremental_events.append(event)
+
+        if incremental_events:
+            try:
+                incremental_scores = self.score_events(
+                    incremental_events,
+                    context_type=context_type,
+                    context_id=context_id,
+                    use_business_context=True,
+                )
+                merged_scores.update(incremental_scores)
+            except Exception:
+                logger.debug(
+                    "标的增量事件评分失败，回退已有评分 | symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )
+
+        return merged_events, merged_scores
+
     # ------------------------------------------------------------------
     # 评分（含冻结 + LLM 精判）
     # ------------------------------------------------------------------
 
     def score_events(
-            self,
-            events: list[RawEventItem],
-            context_type: str | None = None,
-            context_id: int | None = None,
+        self,
+        events: list[RawEventItem],
+        context_type: str | None = None,
+        context_id: int | None = None,
+        use_business_context: bool = True,
     ) -> dict[str, EventScoreResult]:
         """对事件列表评分，带冻结机制。
 
@@ -443,17 +775,38 @@ class EventDataProvider:
 
         # 2. 对未冻结事件评分
         from app.core.config import settings
+
         llm_enabled = settings.llm_enabled
         scorer = self._get_llm_scorer() if llm_enabled else None
 
         # LLM 只评分非 neutral 事件（regulatory/positive/negative/index_rebalance）
         # neutral 事件（年报/季报/股东大会通知等）只用关键词评分，不浪费 LLM 调用
-        _LLM_WORTHY_TYPES = {"regulatory", "announcement_positive", "announcement_negative", "index_rebalance"}
+        _LLM_WORTHY_TYPES = {
+            "regulatory",
+            "announcement_positive",
+            "announcement_negative",
+            "index_rebalance",
+        }
 
         to_persist: list[tuple[EventScoreResult, str]] = []
 
         llm_candidates: list[tuple[int, RawEventItem]] = []
         llm_batch_results: dict[int, dict[str, Any]] = {}
+        business_context_cache: dict[str, str] = {}
+        scoring_text_map: dict[str, str] = {}
+
+        for event in events_to_score:
+            if use_business_context:
+                context_text = business_context_cache.get(event.symbol)
+                if context_text is None:
+                    context_text = self._get_symbol_business_context(event.symbol)
+                    business_context_cache[event.symbol] = context_text
+            else:
+                context_text = ""
+            scoring_text_map[event.event_fingerprint] = self._build_scoring_text(
+                event.raw_text,
+                context_text,
+            )
 
         if llm_enabled and scorer is not None:
             for idx, event in enumerate(events_to_score):
@@ -467,15 +820,21 @@ class EventDataProvider:
                     {
                         "index": idx,
                         "symbol": event.symbol,
-                        "title": event.raw_text,
+                        "title": scoring_text_map.get(
+                            event.event_fingerprint, event.raw_text
+                        ),
                         "event_type": event.event_type,
                         "fingerprint": event.event_fingerprint,
                     }
                     for idx, event in llm_candidates
                 ]
-                total_batches = (len(llm_requests) + llm_batch_size - 1) // llm_batch_size
-                for batch_no, start in enumerate(range(0, len(llm_requests), llm_batch_size), start=1):
-                    batch = llm_requests[start:start + llm_batch_size]
+                total_batches = (
+                    len(llm_requests) + llm_batch_size - 1
+                ) // llm_batch_size
+                for batch_no, start in enumerate(
+                    range(0, len(llm_requests), llm_batch_size), start=1
+                ):
+                    batch = llm_requests[start : start + llm_batch_size]
                     try:
                         batch_results = scorer.score_batch(batch)
                         llm_batch_results.update(batch_results)
@@ -499,7 +858,8 @@ class EventDataProvider:
 
         for idx, event in enumerate(events_to_score):
             # 关键词粗分
-            _, kw_score, kw_risk_flag = _classify_event(event.raw_text)
+            scoring_text = scoring_text_map.get(event.event_fingerprint, event.raw_text)
+            _, kw_score, kw_risk_flag = _classify_event(scoring_text)
 
             score = kw_score
             risk_flag = kw_risk_flag
@@ -507,7 +867,11 @@ class EventDataProvider:
             llm_response: dict[str, Any] = {"method": "keyword_classification"}
 
             # LLM 精判：仅对非 neutral 事件调用
-            if llm_enabled and scorer is not None and event.event_type in _LLM_WORTHY_TYPES:
+            if (
+                llm_enabled
+                and scorer is not None
+                and event.event_type in _LLM_WORTHY_TYPES
+            ):
                 llm_result = llm_batch_results.get(idx)
                 if llm_result is not None:
                     score = llm_result["score"]
@@ -550,16 +914,18 @@ class EventDataProvider:
 
         logger.debug(
             "事件评分完成 | requested=%d from_cache=%d newly_scored=%d",
-            manifest.requested, manifest.from_cache, manifest.newly_scored,
+            manifest.requested,
+            manifest.from_cache,
+            manifest.newly_scored,
         )
         return scores
 
     def score_event(
-            self,
-            event_fingerprint: str,
-            raw_text: str,
-            symbol: str,
-            event_type: str,
+        self,
+        event_fingerprint: str,
+        raw_text: str,
+        symbol: str,
+        event_type: str,
     ) -> ProviderResult:
         """对单条事件评分。"""
         event = RawEventItem(
@@ -573,7 +939,10 @@ class EventDataProvider:
         if result is None:
             return ProviderResult(
                 status=ProviderStatus.ERROR,
-                query_info={"provider": self.provider_name, "event_fingerprint": event_fingerprint},
+                query_info={
+                    "provider": self.provider_name,
+                    "event_fingerprint": event_fingerprint,
+                },
                 error_message="评分失败",
             )
         return ProviderResult(
@@ -587,8 +956,8 @@ class EventDataProvider:
         )
 
     def get_frozen_score(
-            self,
-            event_fingerprint: str,
+        self,
+        event_fingerprint: str,
     ) -> ProviderResult:
         """从数据库读取已冻结的评分快照。"""
         frozen = self._load_frozen_scores([event_fingerprint])
@@ -611,8 +980,8 @@ class EventDataProvider:
         )
 
     def get_score_freeze_manifest(
-            self,
-            symbol: str,
-            trade_date: str,
+        self,
+        symbol: str,
+        trade_date: str,
     ) -> ScoreFreezeManifest:
         return ScoreFreezeManifest()

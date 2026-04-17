@@ -50,6 +50,7 @@ from app.services.strategy_runtime import (
     evaluate_symbol_strategies,
     filter_coarse_candidates,
     is_symbol_in_cooldown,
+    resolve_symbol_sector_data,
     resolve_selection_filters_with_contracts,
     resolve_strategy_data_requirements,
 )
@@ -1258,8 +1259,8 @@ class PaperTradingService:
         day_dragon_tiger: list[dict[str, Any]] = []
 
         # 事件数据 + LLM 评分
+        ep = self._get_event_provider()
         try:
-            ep = self._get_event_provider()
             market_events_result = ep.fetch_market_events(trade_date, page_size=50)
             if market_events_result.available and market_events_result.data:
                 day_events = market_events_result.data
@@ -1267,6 +1268,7 @@ class PaperTradingService:
                     day_events,
                     context_type="paper_trading",
                     context_id=session.id,
+                    use_business_context=False,
                 )
         except Exception:
             logger.debug(
@@ -1309,7 +1311,9 @@ class PaperTradingService:
         )
         need_sector = requirements.need_sector_data
         industry_map: dict[str, Any] | None = None
+        ths_sector_map: dict[str, Any] | None = None
         day_sector_stats: dict[str, dict[str, Any]] | None = None
+        day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
         if need_sector:
             try:
                 board_result = self.provider.get_industry_board_map()
@@ -1317,11 +1321,27 @@ class PaperTradingService:
                     industry_map = board_result.data
             except Exception:
                 logger.debug("模拟盘行业板块映射加载失败", exc_info=True)
+            try:
+                ths_result = self.provider.get_ths_sector_map()
+                if ths_result.available and ths_result.data:
+                    ths_sector_map = ths_result.data
+            except Exception:
+                logger.debug(
+                    "模拟盘 THS 板块映射加载失败，自动回退 BaoStock 行业", exc_info=True
+                )
 
         # 板块统计预计算（需要候选股当日涨跌幅）
         if need_sector and industry_map is not None:
             day_sector_stats = self._compute_sector_stats_simple(
                 industry_map=industry_map,
+                day_northbound=day_northbound,
+                day_dragon_tiger=day_dragon_tiger,
+            )
+        if need_sector and ths_sector_map is not None:
+            day_ths_sector_stats = self._compute_sector_stats_simple(
+                industry_map={
+                    "industry_to_symbols": ths_sector_map.get("sector_to_symbols", {}),
+                },
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
             )
@@ -1360,6 +1380,14 @@ class PaperTradingService:
             # 按标的过滤事件和评分
             symbol_events = events_by_symbol.get(symbol, [])
             symbol_event_scores = scores_by_symbol.get(symbol, {})
+            symbol_events, symbol_event_scores = ep.build_symbol_event_view(
+                symbol=symbol,
+                trade_date=trade_date,
+                base_events=symbol_events,
+                base_scores=symbol_event_scores,
+                context_type="paper_trading",
+                context_id=session.id,
+            )
             northbound_data = day_northbound.get(symbol)
 
             # 分钟线按需加载
@@ -1374,25 +1402,13 @@ class PaperTradingService:
                     pass
 
             # 板块数据
-            sector_data = None
-            if day_sector_stats is not None and industry_map is not None:
-                sym_industry = industry_map.get("symbol_to_industry", {}).get(symbol)
-                if sym_industry and sym_industry in day_sector_stats:
-                    stats = day_sector_stats[sym_industry]
-                    sym_rank = None
-                    for rank_idx, (s, _) in enumerate(
-                        stats.get("returns_sorted", []), 1
-                    ):
-                        if s == symbol:
-                            sym_rank = rank_idx
-                            break
-                    sector_data = {
-                        "symbol_sector": sym_industry,
-                        "sector_leader": stats.get("leader"),
-                        "sector_breadth": stats.get("breadth", 0.0),
-                        "symbol_sector_rank": sym_rank,
-                        "sector_size": stats.get("size", 0),
-                    }
+            sector_data = resolve_symbol_sector_data(
+                symbol=symbol,
+                baostock_map=industry_map,
+                baostock_stats=day_sector_stats,
+                ths_sector_map=ths_sector_map,
+                ths_sector_stats=day_ths_sector_stats,
+            )
 
             try:
                 evaluation = evaluate_symbol_strategies(

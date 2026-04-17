@@ -971,6 +971,109 @@ def compute_sector_stats(
     return stats
 
 
+def _resolve_sector_rank(
+    symbol: str, returns_sorted: Sequence[tuple[str, float]]
+) -> int | None:
+    for rank_idx, (candidate_symbol, _) in enumerate(returns_sorted, 1):
+        if candidate_symbol == symbol:
+            return rank_idx
+    return None
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def resolve_symbol_sector_data(
+    *,
+    symbol: str,
+    baostock_map: Mapping[str, Any] | None,
+    baostock_stats: Mapping[str, dict[str, Any]] | None,
+    ths_sector_map: Mapping[str, Any] | None = None,
+    ths_sector_stats: Mapping[str, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """按 THS 优先、BaoStock 兜底规则解析 symbol 的板块语义。"""
+    candidates: list[dict[str, Any]] = []
+    selected_sector: str | None = None
+    selected_source: str | None = None
+    selected_stats: dict[str, Any] | None = None
+
+    ths_stats_map = dict(ths_sector_stats or {})
+    symbol_to_ths = dict((ths_sector_map or {}).get("symbol_to_sectors") or {})
+    ths_sectors = [str(item).strip() for item in (symbol_to_ths.get(symbol) or [])]
+    ths_sectors = [item for item in ths_sectors if item]
+
+    ths_stat_candidates: list[
+        tuple[tuple[float, float, float, str], str, dict[str, Any]]
+    ] = []
+    for sector in ths_sectors:
+        stats = ths_stats_map.get(sector)
+        stats_map = dict(stats) if isinstance(stats, Mapping) else None
+        has_stats = stats_map is not None
+        candidate: dict[str, Any] = {
+            "sector": sector,
+            "source": "ths_concept",
+            "has_stats": bool(has_stats),
+        }
+        if has_stats:
+            assert stats_map is not None
+            leader = dict(stats_map.get("leader") or {})
+            leader_strength = _safe_float(leader.get("strength"), 0.0)
+            breadth = _safe_float(stats_map.get("breadth"), 0.0)
+            size = _safe_float(stats_map.get("size"), 0.0)
+            candidate.update(
+                {
+                    "leader_strength": leader_strength,
+                    "breadth": breadth,
+                    "size": int(size),
+                }
+            )
+            ths_stat_candidates.append(
+                ((-leader_strength, -breadth, -size, sector), sector, stats_map)
+            )
+        candidates.append(candidate)
+
+    if ths_stat_candidates:
+        ths_stat_candidates.sort(key=lambda item: item[0])
+        _, selected_sector, selected_stats = ths_stat_candidates[0]
+        selected_source = "ths_concept"
+
+    baostock_stats_map = dict(baostock_stats or {})
+    symbol_to_industry = dict((baostock_map or {}).get("symbol_to_industry") or {})
+    baostock_sector_raw = symbol_to_industry.get(symbol)
+    baostock_sector = str(baostock_sector_raw).strip() if baostock_sector_raw else ""
+    if baostock_sector:
+        baostock_sector_stats = baostock_stats_map.get(baostock_sector)
+        candidates.append(
+            {
+                "sector": baostock_sector,
+                "source": "baostock_industry",
+                "has_stats": isinstance(baostock_sector_stats, Mapping),
+            }
+        )
+        if selected_stats is None and isinstance(baostock_sector_stats, Mapping):
+            selected_sector = baostock_sector
+            selected_source = "baostock_industry"
+            selected_stats = dict(baostock_sector_stats)
+
+    if not selected_sector or selected_stats is None or not selected_source:
+        return None
+
+    returns_sorted = selected_stats.get("returns_sorted", [])
+    return {
+        "symbol_sector": selected_sector,
+        "sector_leader": selected_stats.get("leader"),
+        "sector_breadth": selected_stats.get("breadth", 0.0),
+        "symbol_sector_rank": _resolve_sector_rank(symbol, returns_sorted),
+        "sector_size": selected_stats.get("size", 0),
+        "symbol_sector_source": selected_source,
+        "symbol_sector_candidates": candidates,
+    }
+
+
 def compute_reserved_cash(
     risk_budget: Mapping[str, Any] | None,
     portfolio_value: float,
