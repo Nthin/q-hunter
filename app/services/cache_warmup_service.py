@@ -215,7 +215,7 @@ class CacheWarmupService:
                 f.result()
         summary["minute_bars"] = done_min
 
-        # 低频缺失回填：仅补 security_instruments 中缺失 total_shares/float_shares 的前 N 只
+        # 低频缺失回填：补 security_instruments 中缺失股本字段/上市日期的前 N 只
         try:
             summary["shares_backfill"] = self._akshare.backfill_missing_share_fields(
                 limit=_DAILY_SHARES_BACKFILL_LIMIT
@@ -400,7 +400,7 @@ def start_warmup(start_date: str, end_date: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _POLL_INTERVAL_SECONDS = 60
-_DAILY_SHARES_BACKFILL_LIMIT = 30
+_DAILY_SHARES_BACKFILL_LIMIT = 100
 
 
 class CacheScheduler:

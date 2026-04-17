@@ -82,6 +82,7 @@ class AkshareProvider:
     THS_SECTOR_MAP_EMPTY_TTL_SECONDS = 2 * 60 * 60
     THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD = 3
     THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS = 8.0
+    _baostock_lock = threading.Lock()
 
     def __init__(self) -> None:
         # 简单内存缓存：cache_key -> (expire_ts, ProviderResult)
@@ -106,6 +107,13 @@ class AkshareProvider:
         result: ProviderResult,
     ) -> None:
         self._cache[cache_key] = (time.time() + ttl_seconds, result)
+
+    @staticmethod
+    def _to_baostock_code(symbol_6: str) -> str:
+        normalized = str(symbol_6).strip().zfill(6)
+        if normalized.startswith("6"):
+            return f"sh.{normalized}"
+        return f"sz.{normalized}"
 
     def _get_disk_cache(self) -> Any:
         """延迟获取磁盘缓存单例。"""
@@ -217,6 +225,77 @@ class AkshareProvider:
         except Exception:
             db.rollback()
             logger.warning("daily_bars 落库失败 | symbol=%s", symbol, exc_info=True)
+        finally:
+            db.close()
+
+    def _persist_stock_list_to_security_instruments(
+        self,
+        df: pd.DataFrame | None,
+        *,
+        source: str | None = None,
+    ) -> None:
+        prepared = self._prepare_stock_list_df(df)
+        if prepared.empty:
+            return
+
+        payload: list[dict[str, Any]] = []
+        for _, row in prepared.iterrows():
+            symbol = str(row.get("code") or "").strip().zfill(6)
+            if len(symbol) != 6 or not symbol.isdigit():
+                continue
+            payload.append(
+                {
+                    "symbol": symbol,
+                    "name": str(row.get("name") or "").strip() or None,
+                    "exchange": str(row.get("exchange") or "").strip() or None,
+                    "board": str(row.get("board") or "").strip() or None,
+                    "listed_date": self._normalize_stock_list_date(
+                        row.get("listed_date")
+                    ),
+                    "source": str(source or self.provider_name).strip()
+                    or self.provider_name,
+                }
+            )
+
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO security_instruments (
+                        symbol,
+                        name,
+                        exchange,
+                        board,
+                        listed_date,
+                        source
+                    ) VALUES (
+                        :symbol,
+                        :name,
+                        :exchange,
+                        :board,
+                        :listed_date,
+                        :source
+                    )
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        name = COALESCE(EXCLUDED.name, security_instruments.name),
+                        exchange = COALESCE(EXCLUDED.exchange, security_instruments.exchange),
+                        board = COALESCE(EXCLUDED.board, security_instruments.board),
+                        listed_date = COALESCE(EXCLUDED.listed_date, security_instruments.listed_date),
+                        source = COALESCE(EXCLUDED.source, security_instruments.source),
+                        cached_at = NOW(),
+                        updated_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("security_instruments 基础信息落库失败", exc_info=True)
         finally:
             db.close()
 
@@ -713,6 +792,231 @@ class AkshareProvider:
                 ),
             )
 
+    def _fetch_daily_bars_baostock(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult:
+        try:
+            import baostock as bs
+
+            with self._baostock_lock:
+                login_result = bs.login()
+                if login_result.error_code != "0":
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info=query,
+                        error_message=(
+                            "get_daily_bars(baostock) 登录失败 | "
+                            f"error: {login_result.error_code}: {login_result.error_msg}"
+                        ),
+                    )
+                try:
+                    adjustflag = {"hfq": "1", "qfq": "2", "": "3", None: "3"}.get(
+                        adjust,
+                        "1",
+                    )
+                    rs = bs.query_history_k_data_plus(
+                        self._to_baostock_code(symbol_6),
+                        "date,open,high,low,close,volume,amount,turn",
+                        start_date=start_date[:10],
+                        end_date=end_date[:10],
+                        frequency="d",
+                        adjustflag=adjustflag,
+                    )
+                    if rs.error_code != "0":
+                        return ProviderResult(
+                            status=ProviderStatus.ERROR,
+                            query_info=query,
+                            error_message=(
+                                "get_daily_bars(baostock) 查询失败 | "
+                                f"error: {rs.error_code}: {rs.error_msg}"
+                            ),
+                        )
+
+                    rows: list[list[Any]] = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    if not rows:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 未返回日线数据",
+                        )
+
+                    df = pd.DataFrame(rows, columns=rs.fields)
+                    for column in (
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "volume",
+                        "amount",
+                        "turn",
+                    ):
+                        if column in df.columns:
+                            df[column] = pd.to_numeric(df[column], errors="coerce")
+                    df["turnover_rate"] = (
+                        pd.to_numeric(df.get("turn"), errors="coerce") / 100.0
+                    )
+                    df["amplitude"] = None
+                    df["pct_change"] = None
+                    df["change"] = None
+                    if "date" in df.columns:
+                        df["date"] = df["date"].astype(str).str.slice(0, 10)
+                    df["__bt_date_key"] = df.get("date")
+                    if "turn" in df.columns:
+                        df = df.drop(columns=["turn"])
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "baostock"},
+                    )
+                finally:
+                    try:
+                        bs.logout()
+                    except Exception:
+                        logger.debug(
+                            "BaoStock 登出失败 | symbol=%s", symbol_6, exc_info=True
+                        )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_daily_bars(baostock)", query, exc
+                ),
+            )
+
+    def _fetch_daily_bars_with_fallbacks(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult:
+        """历史日线优先走 BaoStock，保证 amount/turnover_rate 在 ali 可稳定落库。"""
+        baostock_result = self._fetch_daily_bars_baostock(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+            query,
+        )
+        if baostock_result.available:
+            return baostock_result
+
+        sina_result = self._fetch_daily_bars_sina(
+            symbol_6,
+            start_date.replace("-", ""),
+            end_date.replace("-", ""),
+            adjust,
+            query,
+        )
+        if sina_result.available or sina_result.status == ProviderStatus.MISSING_DATA:
+            return sina_result
+        if baostock_result.status == ProviderStatus.MISSING_DATA:
+            return baostock_result
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info=query,
+            error_message=(
+                f"{baostock_result.error_message or baostock_result.degrade_reason or 'baostock_failed'}"
+                " | fallback_sina="
+                f"{sina_result.error_message or sina_result.degrade_reason or 'sina_failed'}"
+            ),
+        )
+
+    def _get_individual_share_info_baostock(self, symbol_6: str) -> ProviderResult:
+        query = {
+            "provider": "baostock",
+            "operation": "query_stock_basic",
+            "symbol_6": symbol_6,
+        }
+        try:
+            import baostock as bs
+
+            with self._baostock_lock:
+                login_result = bs.login()
+                if login_result.error_code != "0":
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info=query,
+                        error_message=(
+                            "get_individual_share_info(query_stock_basic) 登录失败 | "
+                            f"error: {login_result.error_code}: {login_result.error_msg}"
+                        ),
+                    )
+                try:
+                    rs = bs.query_stock_basic(code=self._to_baostock_code(symbol_6))
+                    if rs.error_code != "0":
+                        return ProviderResult(
+                            status=ProviderStatus.ERROR,
+                            query_info=query,
+                            error_message=(
+                                "get_individual_share_info(query_stock_basic) 查询失败 | "
+                                f"error: {rs.error_code}: {rs.error_msg}"
+                            ),
+                        )
+                    rows: list[list[Any]] = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    if not rows:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 未返回个股基础信息",
+                        )
+
+                    df = pd.DataFrame(rows, columns=rs.fields)
+                    row = df.iloc[0].to_dict()
+                    listed_date = self._normalize_stock_list_date(
+                        self._pick_first_value(
+                            row,
+                            (
+                                "ipoDate",
+                                "上市时间",
+                                "上市日期",
+                            ),
+                        )
+                    )
+                    if listed_date is None:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 个股基础信息缺少上市日期",
+                        )
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data={
+                            "code": symbol_6,
+                            "total_shares": None,
+                            "float_shares": None,
+                            "listed_date": listed_date,
+                            "source": "baostock",
+                        },
+                        query_info=query,
+                    )
+                finally:
+                    try:
+                        bs.logout()
+                    except Exception:
+                        logger.debug(
+                            "BaoStock 登出失败 | symbol=%s", symbol_6, exc_info=True
+                        )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_individual_share_info(query_stock_basic)", query, exc
+                ),
+            )
+
     def get_daily_bars(
         self,
         symbol: str,
@@ -752,11 +1056,66 @@ class AkshareProvider:
             ):
                 prepared = self._prepare_daily_bars_df(gm_result.data)
                 if not prepared.empty:
+                    # GM 返回的 turnover_rate 全空时，用 BaoStock 补充
+                    turnover_all_null = (
+                        "turnover_rate" not in prepared.columns
+                        or prepared["turnover_rate"].isna().all()
+                    )
+                    bs_patched = False
+                    if turnover_all_null:
+                        try:
+                            bs_result = self._fetch_daily_bars_baostock(
+                                symbol_6,
+                                start_date,
+                                end_date,
+                                adjust,
+                                query,
+                            )
+                            if (
+                                bs_result.available
+                                and bs_result.data is not None
+                                and not bs_result.data.empty
+                            ):
+                                bs_df = self._prepare_daily_bars_df(bs_result.data)
+                                if not bs_df.empty and "turnover_rate" in bs_df.columns:
+                                    # 用 BaoStock 的 turnover_rate 回填 GM 数据
+                                    key_col = (
+                                        "__bt_date_key"
+                                        if "__bt_date_key" in bs_df.columns
+                                        else "trade_date"
+                                        if "trade_date" in bs_df.columns
+                                        else None
+                                    )
+                                    if key_col and key_col in prepared.columns:
+                                        bs_map = dict(
+                                            zip(
+                                                bs_df[key_col].astype(str),
+                                                bs_df["turnover_rate"],
+                                            )
+                                        )
+                                        prepared["turnover_rate"] = (
+                                            prepared[key_col].astype(str).map(bs_map)
+                                        )
+                                        bs_patched = True
+                                    logger.info(
+                                        "get_daily_bars GM turnover_rate 全空，BaoStock 补充 | symbol=%s patched=%s",
+                                        symbol_6,
+                                        bs_patched,
+                                    )
+                        except Exception as bs_exc:
+                            logger.debug(
+                                "get_daily_bars BaoStock 补充 turnover_rate 失败 | symbol=%s err=%s",
+                                symbol_6,
+                                bs_exc,
+                            )
                     self._persist_daily_bars_to_db(symbol_6, prepared)
+                    _source = "gm_provider" + (
+                        "+baostock_turnover" if bs_patched else ""
+                    )
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=prepared,
-                        query_info={**query, "source": "gm_provider"},
+                        query_info={**query, "source": _source},
                     )
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     logger.info(
@@ -847,10 +1206,10 @@ class AkshareProvider:
                             )
 
             for range_start, range_end in missing_ranges:
-                fetch_result = self._fetch_daily_bars_sina(
+                fetch_result = self._fetch_daily_bars_with_fallbacks(
                     symbol_6,
-                    range_start.replace("-", ""),
-                    range_end.replace("-", ""),
+                    range_start,
+                    range_end,
                     adjust,
                     query,
                 )
@@ -907,11 +1266,13 @@ class AkshareProvider:
                         )
                     return result
 
-        # akshare 要求 YYYYMMDD 格式
-        _sd = start_date.replace("-", "")
-        _ed = end_date.replace("-", "")
-
-        result = self._fetch_daily_bars_sina(symbol_6, _sd, _ed, adjust, query)
+        result = self._fetch_daily_bars_with_fallbacks(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+            query,
+        )
         if result.status != ProviderStatus.ERROR:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
         # 写入磁盘缓存（仅成功或降级时）
@@ -2435,72 +2796,99 @@ class AkshareProvider:
             "symbol": symbol,
             "symbol_6": symbol_6,
         }
+        ak_error_message: str | None = None
+        total_shares: float | None = None
+        float_shares: float | None = None
+        listed_date: str | None = None
         try:
             df = self._call_with_retry(ak.stock_individual_info_em, symbol=symbol_6)
             item_map = self._extract_share_info_rows(df)
-            if not item_map:
-                return ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="stock_individual_info_em 返回空或不可解析",
+            if item_map:
+                total_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "总股本",
+                        "总股本(股)",
+                        "A股总股本",
+                        "总股本（股）",
+                    ),
+                )
+                float_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "流通股",
+                        "流通股本",
+                        "流通A股",
+                        "A股流通股",
+                        "流通股（股）",
+                    ),
+                )
+                listed_date_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "上市时间",
+                        "上市日期",
+                    ),
                 )
 
-            total_raw = self._pick_first_value(
-                item_map,
-                (
-                    "总股本",
-                    "总股本(股)",
-                    "A股总股本",
-                    "总股本（股）",
-                ),
-            )
-            float_raw = self._pick_first_value(
-                item_map,
-                (
-                    "流通股",
-                    "流通股本",
-                    "流通A股",
-                    "A股流通股",
-                    "流通股（股）",
-                ),
-            )
-            listed_date_raw = self._pick_first_value(
-                item_map,
-                (
-                    "上市时间",
-                    "上市日期",
-                ),
-            )
-
-            total_shares = self._parse_share_value(total_raw)
-            float_shares = self._parse_share_value(float_raw)
-            listed_date = self._normalize_stock_list_date(listed_date_raw)
-
-            if total_shares is None and float_shares is None and listed_date is None:
-                return ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="未提取到 total_shares/float_shares/listed_date",
-                )
-
-            return ProviderResult(
-                status=ProviderStatus.OK,
-                data={
-                    "code": symbol_6,
-                    "total_shares": total_shares,
-                    "float_shares": float_shares,
-                    "listed_date": listed_date,
-                },
-                query_info=query,
-            )
+                total_shares = self._parse_share_value(total_raw)
+                float_shares = self._parse_share_value(float_raw)
+                listed_date = self._normalize_stock_list_date(listed_date_raw)
         except Exception as e:
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_individual_share_info(stock_individual_info_em)", query, e
-                ),
-                query_info=query,
+            ak_error_message = self._build_error_message(
+                "get_individual_share_info(stock_individual_info_em)", query, e
             )
+
+        baostock_result: ProviderResult | None = None
+        if listed_date is None:
+            baostock_result = self._get_individual_share_info_baostock(symbol_6)
+            if baostock_result.status == ProviderStatus.OK and isinstance(
+                baostock_result.data, dict
+            ):
+                listed_date = self._normalize_stock_list_date(
+                    baostock_result.data.get("listed_date")
+                )
+
+        if total_shares is None and float_shares is None and listed_date is None:
+            if (
+                ak_error_message
+                and baostock_result is not None
+                and baostock_result.status == ProviderStatus.ERROR
+            ):
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    error_message=(
+                        f"{ak_error_message} | fallback_baostock="
+                        f"{baostock_result.error_message or baostock_result.degrade_reason or 'unknown_error'}"
+                    ),
+                    query_info=query,
+                )
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="未提取到 total_shares/float_shares/listed_date",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "code": symbol_6,
+                "total_shares": total_shares,
+                "float_shares": float_shares,
+                "listed_date": listed_date,
+                "source": (
+                    baostock_result.data.get("source")
+                    if baostock_result is not None
+                    and baostock_result.status == ProviderStatus.OK
+                    and isinstance(baostock_result.data, dict)
+                    and listed_date is not None
+                    and total_shares is None
+                    and float_shares is None
+                    else self.provider_name
+                ),
+            },
+            query_info=query,
+        )
 
     def upsert_security_instrument_shares(self, rows: list[dict[str, Any]]) -> int:
         payload: list[dict[str, Any]] = []
@@ -2523,7 +2911,7 @@ class AkshareProvider:
                     "total_shares": total_shares,
                     "float_shares": float_shares,
                     "listed_date": listed_date,
-                    "source": self.provider_name,
+                    "source": str(row.get("source") or self.provider_name),
                 }
             )
 
@@ -2569,7 +2957,7 @@ class AkshareProvider:
             db.close()
 
     def backfill_missing_share_fields(self, limit: int = 30) -> dict[str, Any]:
-        hard_limit = max(1, min(int(limit), 100))
+        hard_limit = max(1, min(int(limit), 200))
         summary: dict[str, Any] = {
             "requested_limit": int(limit),
             "hard_limit": hard_limit,
@@ -2588,7 +2976,9 @@ class AkshareProvider:
                     """
                     SELECT symbol
                     FROM security_instruments
-                    WHERE total_shares IS NULL OR float_shares IS NULL
+                    WHERE total_shares IS NULL
+                       OR float_shares IS NULL
+                       OR listed_date IS NULL
                     ORDER BY updated_at ASC
                     LIMIT :limit
                     """
@@ -2692,6 +3082,10 @@ class AkshareProvider:
                 and not gm_result.data.empty
             ):
                 prepared_df = self._enrich_stock_list_from_db(gm_result.data)
+                self._persist_stock_list_to_security_instruments(
+                    prepared_df,
+                    source=str(gm_result.query_info.get("source") or "gm_provider"),
+                )
                 result = ProviderResult(
                     status=ProviderStatus.OK,
                     data=prepared_df,
@@ -2716,6 +3110,10 @@ class AkshareProvider:
             try:
                 df = self._enrich_stock_list_from_db(pd.DataFrame(disk_data))
                 if not df.empty:
+                    self._persist_stock_list_to_security_instruments(
+                        df,
+                        source="stock_list_disk_cache",
+                    )
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=df,
@@ -2737,6 +3135,7 @@ class AkshareProvider:
             if df is None or df.empty:
                 raise ValueError("stock_info_a_code_name 返回空")
             df = self._enrich_stock_list_from_db(df)
+            self._persist_stock_list_to_security_instruments(df, source="akshare")
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=df,

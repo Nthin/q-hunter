@@ -186,15 +186,6 @@ function getCandidateMetricLabel(key) {
 function getExecutionPrefilterStatusLabel(status) {
 	const labels = {
 		selection_filters_only: "仅基础筛选（Phase A）",
-		phase_a_liquidity_prefilter: "10日流动性预筛（Phase A）",
-	};
-	return labels[status] || status || "-";
-}
-
-function getSelectionFilterStatusLabel(status) {
-	const labels = {
-		ready: "基础筛选正常",
-		selection_filters_contract_degraded: "基础筛选已降级",
 	};
 	return labels[status] || status || "-";
 }
@@ -204,126 +195,6 @@ function getRuntimeModeLabel(mode) {
 		positions_plus_selection_filters: "当前持仓 ∪ 执行候选（去重）",
 	};
 	return labels[mode] || mode || "-";
-}
-
-function getContractOverallStatusLabel(status) {
-	const labels = {
-		ready: "正常",
-		degraded: "已降级",
-	};
-	return labels[status] || status || "-";
-}
-
-function renderContractSummaryInline(summary, violationCount) {
-	const payload = summary || {};
-	const total = Number(payload.total_count || 0);
-	const ready = Number(payload.ready_count || 0);
-	const degraded = Number(
-		violationCount != null ? violationCount : payload.degraded_count || 0,
-	);
-	if (!total) return "契约摘要 -";
-	return `契约 ${ready}/${total} 正常 · 降级 ${degraded}`;
-}
-
-function normalizeNoticeList(notices) {
-	return [
-		...new Set(
-			(notices || []).map((item) => fmt(item, "").trim()).filter(Boolean),
-		),
-	];
-}
-
-function hasTurnoverSelectionFilterGap(payload) {
-	const notePool = [
-		...(payload?.selection_filter_notes || []),
-		...(payload?.notes || []),
-	];
-	return notePool.some((note) =>
-		String(note || "").includes("min_turnover_rate 当前未实现硬过滤"),
-	);
-}
-
-function buildCandidateReliabilityNotices(payload) {
-	if (!payload) return [];
-	const notices = [];
-	if (
-		payload.selection_filter_status === "selection_filters_contract_degraded"
-	) {
-		notices.push(
-			"基础筛选存在降级：部分配置项因数据覆盖不足或依赖不可用被跳过，当前候选数不代表所有基础筛选条件都已严格执行。",
-		);
-	}
-	if (hasTurnoverSelectionFilterGap(payload)) {
-		notices.push(
-			"“换手率”条件暂未全局强制过滤，目前仅在“10日流动性预筛”中生效。",
-		);
-	}
-	const marketCapCoverage = payload.market_cap_coverage_summary || {};
-	const candidateTotal = Number(marketCapCoverage.candidate_total || 0);
-	const derivedCount = Number(marketCapCoverage.derived_count || 0);
-	const missingCount = Number(marketCapCoverage.missing_count || 0);
-	if (marketCapCoverage.status === "degraded") {
-		notices.push(
-			"最小市值过滤当前已降级跳过：相关数据源或派生链路暂不可用，候选池未严格执行该条件。",
-		);
-	} else if (candidateTotal > 0 && missingCount > 0) {
-		notices.push(
-			`“最小市值”过滤仅部分生效（已覆盖 ${derivedCount}/${candidateTotal}）：缺失市值数据的标的将直接放行，可能导致实际候选池偏大。`,
-		);
-	}
-	if (payload.execution_prefilter_status === "selection_filters_only") {
-		notices.push(
-			"当前仅执行基础筛选，10日流动性预筛未生效；页面数字不代表已完成换手率/成交额预筛。",
-		);
-	}
-	if (Number(payload.contract_violation_count || 0) > 0) {
-		notices.push(
-			`字段契约当前存在 ${fmt(payload.contract_violation_count)} 项降级，系统会尽量降级运行，但部分筛选条件只能按“部分可靠”理解。`,
-		);
-	}
-	return normalizeNoticeList(notices);
-}
-
-function buildSummaryPanelReliabilityNotices(items, base) {
-	const notices = [];
-	if (
-		(items || []).some(
-			(item) =>
-				item.selection_filter_status === "selection_filters_contract_degraded",
-		)
-	) {
-		notices.push(
-			"部分策略组基础筛选已降级：因数据或服务缺失，部分条件被跳过，当前候选池并未严格过滤。",
-		);
-	}
-	if ((items || []).some((item) => hasTurnoverSelectionFilterGap(item))) {
-		notices.push(
-			"“换手率”条件暂未作为基础候选池的强制过滤，目前仅在“10日流动性预筛”中生效。",
-		);
-	}
-	if (
-		(items || []).some(
-			(item) =>
-				Number(item?.market_cap_coverage_summary?.candidate_total || 0) > 0 &&
-				Number(item?.market_cap_coverage_summary?.missing_count || 0) > 0,
-		)
-	) {
-		notices.push(
-			"“最小市值”过滤当前仅部分生效：缺失市值数据的标的会直接放行，因此候选池可能偏大。",
-		);
-	}
-	if (base?.execution_prefilter_status === "selection_filters_only") {
-		notices.push(
-			"当前页面只展示基础筛选结果，10日流动性预筛暂未生效；若数据链路恢复，执行候选数会再按换手率/成交额收窄。",
-		);
-	}
-	return normalizeNoticeList(notices);
-}
-
-function renderNoticeList(notices, className = "candidate-summary-notes") {
-	const items = normalizeNoticeList(notices);
-	if (!items.length) return "";
-	return `<ul class="${className}">${items.map((note) => `<li>${note}</li>`).join("")}</ul>`;
 }
 
 function renderGroupCandidateSummaryPanel() {
@@ -346,7 +217,6 @@ function renderGroupCandidateSummaryPanel() {
 							<th>${getCandidateMetricLabel("execution_candidate_count")}</th>
 							<th>${getCandidateMetricLabel("runtime_candidate_count")}</th>
 							<th>当前持仓数</th>
-							<th>字段契约</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -359,7 +229,6 @@ function renderGroupCandidateSummaryPanel() {
 									<td>${fmt(item.execution_candidate_count)}</td>
 									<td>${fmt(item.runtime_candidate_count)}</td>
 									<td>${fmt(item.held_symbol_count)}</td>
-									<td>${renderContractSummaryInline(item.field_contract_summary, item.contract_violation_count)}</td>
 								</tr>`,
 							)
 							.join("")}
@@ -367,10 +236,9 @@ function renderGroupCandidateSummaryPanel() {
 				</table>
 			</div>`
 		: '<div class="empty-state">暂无策略组候选摘要</div>';
-	const noteHtml = renderNoticeList([
-		...buildSummaryPanelReliabilityNotices(items, base),
-		...(base?.notes || items[0]?.notes || []),
-	]);
+	const noteHtml = (base?.notes || items[0]?.notes || [])
+		.map((note) => `<li>${note}</li>`)
+		.join("");
 	panel.innerHTML = `
 		<div class="candidate-summary-head">
 			<div>
@@ -384,7 +252,7 @@ function renderGroupCandidateSummaryPanel() {
 			</div>
 		</div>
 		${summaryRows}
-		${noteHtml}
+		${noteHtml ? `<ul class="candidate-summary-notes">${noteHtml}</ul>` : ""}
 	`;
 }
 
@@ -392,13 +260,6 @@ function renderSessionRuntimeSummary(session) {
 	const container = document.getElementById("pt-runtime-summary");
 	if (!container) return;
 	const manifest = session?.input_manifest || {};
-	const runtimeNoticeHtml = renderNoticeList(
-		[
-			...buildCandidateReliabilityNotices(manifest),
-			...(manifest.selection_filter_notes || []),
-		],
-		"candidate-summary-notes runtime-summary-notes",
-	);
 	container.innerHTML = `
 		<div class="runtime-summary-card">
 			<span>${getCandidateMetricLabel("base_coarse_count")}</span>
@@ -416,15 +277,6 @@ function renderSessionRuntimeSummary(session) {
 			<span>运行口径</span>
 			<strong>${getRuntimeModeLabel(manifest.candidate_runtime_mode)}</strong>
 		</div>
-		<div class="runtime-summary-card">
-			<span>字段契约</span>
-			<strong>${renderContractSummaryInline(manifest.field_contract_summary, manifest.contract_violation_count)}</strong>
-		</div>
-		<div class="runtime-summary-card">
-			<span>基础筛选状态</span>
-			<strong>${getSelectionFilterStatusLabel(manifest.selection_filter_status)}</strong>
-		</div>
-		${runtimeNoticeHtml ? `<div class="runtime-summary-notes-wrap">${runtimeNoticeHtml}</div>` : ""}
 	`;
 }
 
@@ -449,8 +301,6 @@ function renderGroupCandidatePreview(preview) {
 			<div class="metric-box"><span>${getCandidateMetricLabel("execution_candidate_count")}</span><strong>${fmt(preview?.execution_candidate_count)}</strong></div>
 			<div class="metric-box"><span>${getCandidateMetricLabel("runtime_candidate_count")}</span><strong>${fmt(preview?.runtime_candidate_count)}</strong></div>
 			<div class="metric-box"><span>当前持仓数</span><strong>${fmt(preview?.held_symbol_count)}</strong></div>
-			<div class="metric-box"><span>字段契约</span><strong>${renderContractSummaryInline(preview?.field_contract_summary, preview?.contract_violation_count)}</strong></div>
-			<div class="metric-box"><span>契约状态</span><strong>${getContractOverallStatusLabel(preview?.field_contract_summary?.overall_status)}</strong></div>
 		`;
 	}
 	renderSymbolChipList(
@@ -464,15 +314,10 @@ function renderGroupCandidatePreview(preview) {
 		"当前无持仓补入",
 	);
 	if (notesEl) {
-		const notes = [
-			...buildCandidateReliabilityNotices(preview),
-			...(preview?.selection_filter_notes || []),
-			...(preview?.notes || []),
-		];
-		notesEl.innerHTML = renderNoticeList(notes).replace(
-			/^<ul class="candidate-summary-notes">|<\/ul>$/g,
-			"",
-		);
+		const notes = preview?.notes || [];
+		notesEl.innerHTML = notes.length
+			? notes.map((note) => `<li>${note}</li>`).join("")
+			: "";
 	}
 }
 
@@ -1096,7 +941,9 @@ async function loadSettings() {
 				? statusInline("运行中", "ok")
 				: statusInline("已停用", "inactive");
 		document.getElementById("cfg-intraday-status-note").textContent =
-			"固定常开，不再受 runtime.env 开关控制";
+			config.paper_trading_intraday_enabled
+				? "runtime.env 默认启用"
+				: "runtime.env 默认关闭";
 		document.getElementById("cfg-intraday-interval").textContent =
 			`${fmt(config.paper_trading_intraday_interval_seconds)}s`;
 		document.getElementById("cfg-intraday-windows").textContent =
@@ -1130,9 +977,31 @@ async function loadSettings() {
 			bridge?.terminal?.terminal?.message ||
 			bridge?.terminal?.quote_context?.symbol ||
 			"依赖 gmtrade_bridge terminal quote";
-		document.getElementById("cfg-intraday-default").textContent = "常开";
+		document.getElementById("cfg-intraday-default").textContent =
+			config.paper_trading_intraday_enabled ? "默认开" : "默认关";
+		const toggleBtn = document.getElementById("btn-toggle-intraday");
+		if (toggleBtn) {
+			toggleBtn.textContent = intradayRuntimeEnabled
+				? "停用盘中调度"
+				: "启用盘中调度";
+		}
 	} catch (err) {
 		console.error("Settings load error:", err);
+	}
+}
+
+async function toggleIntradayRuntime() {
+	if (!state.systemConfig) await loadSettings();
+	const enabled = !Boolean(
+		state.systemConfig?.paper_trading_intraday_runtime_enabled ??
+			state.systemConfig?.paper_trading_intraday_enabled,
+	);
+	try {
+		await API.post("/paper-trading/intraday/runtime", { enabled });
+		showToast(enabled ? "已启用盘中调度" : "已停用盘中调度", "success");
+		await loadSettings();
+	} catch (err) {
+		showToast(`切换失败: ${err.message}`, "error");
 	}
 }
 
@@ -3652,6 +3521,9 @@ document.addEventListener("DOMContentLoaded", () => {
 	document
 		.getElementById("btn-check-health")
 		?.addEventListener("click", checkHealth);
+	document
+		.getElementById("btn-toggle-intraday")
+		?.addEventListener("click", toggleIntradayRuntime);
 	document
 		.getElementById("btn-trigger-intraday")
 		?.addEventListener("click", triggerIntradayExecution);
