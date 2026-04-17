@@ -50,8 +50,9 @@ _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
 _PHASE_A_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
 _PHASE_A_CACHE_TTL_SECONDS = 300
 _PHASE_A_EXECUTION_NOTES = [
-    "Phase A 当前仅基于沪深主板、ST 过滤与 candidate_limit 生成候选池。",
-    "selection_filters 中 min_market_cap / min_turnover_rate / exclude_new_listing_days_lt 仍未进入稳定硬过滤。",
+    "当前阶段仅基于沪深主板、非 ST 与候选上限生成候选池。",
+    "策略组配置中的市值、换手率、上市天数等约束尚未进入稳定硬过滤。",
+    "运行池数量 = 执行候选与当前持仓的去重并集；若持仓已在候选池内，运行池数量不会额外增加。",
 ]
 _PHASE_A_RUNTIME_CACHE: dict[str, dict[str, Any]] = {}
 

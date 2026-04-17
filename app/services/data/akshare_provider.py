@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 import akshare as ak
 import pandas as pd
 import requests
+from sqlalchemy import bindparam, text
 
+from app.db.engine import SessionLocal
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.rate_limiter import rate_limited
 
@@ -76,6 +78,11 @@ class AkshareProvider:
     """Phase 1 主 market data provider，调用 AkShare 真实接口。"""
 
     provider_name = "akshare"
+    THS_SECTOR_MAP_TTL_SECONDS = 12 * 60 * 60
+    THS_SECTOR_MAP_EMPTY_TTL_SECONDS = 2 * 60 * 60
+    THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD = 3
+    THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS = 8.0
+    _baostock_lock = threading.Lock()
 
     def __init__(self) -> None:
         # 简单内存缓存：cache_key -> (expire_ts, ProviderResult)
@@ -101,6 +108,13 @@ class AkshareProvider:
     ) -> None:
         self._cache[cache_key] = (time.time() + ttl_seconds, result)
 
+    @staticmethod
+    def _to_baostock_code(symbol_6: str) -> str:
+        normalized = str(symbol_6).strip().zfill(6)
+        if normalized.startswith("6"):
+            return f"sh.{normalized}"
+        return f"sz.{normalized}"
+
     def _get_disk_cache(self) -> Any:
         """延迟获取磁盘缓存单例。"""
         if self._disk_cache is None:
@@ -108,6 +122,442 @@ class AkshareProvider:
 
             self._disk_cache = get_market_cache()
         return self._disk_cache
+
+    def _persist_daily_bars_to_db(self, symbol: str, df: pd.DataFrame | None) -> None:
+        prepared = self._prepare_daily_bars_df(df)
+        if prepared.empty:
+            return
+
+        payload: list[dict[str, Any]] = []
+        for _, row in prepared.iterrows():
+            trade_date = str(row.get("__bt_date_key") or row.get("date") or "").strip()[
+                :10
+            ]
+            if not trade_date:
+                continue
+            payload.append(
+                {
+                    "symbol": str(symbol).strip(),
+                    "trade_date": trade_date,
+                    "open": None
+                    if pd.isna(row.get("open"))
+                    else float(row.get("open")),
+                    "high": None
+                    if pd.isna(row.get("high"))
+                    else float(row.get("high")),
+                    "low": None if pd.isna(row.get("low")) else float(row.get("low")),
+                    "close": None
+                    if pd.isna(row.get("close"))
+                    else float(row.get("close")),
+                    "volume": None
+                    if pd.isna(row.get("volume"))
+                    else int(float(row.get("volume"))),
+                    "amount": None
+                    if pd.isna(row.get("amount"))
+                    else float(row.get("amount")),
+                    "turnover_rate": None
+                    if pd.isna(row.get("turnover_rate"))
+                    else float(row.get("turnover_rate")),
+                    "amplitude": None
+                    if pd.isna(row.get("amplitude"))
+                    else float(row.get("amplitude")),
+                    "pct_change": None
+                    if pd.isna(row.get("pct_change"))
+                    else float(row.get("pct_change")),
+                    "change": None
+                    if pd.isna(row.get("change"))
+                    else float(row.get("change")),
+                }
+            )
+
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO daily_bars (
+                        symbol,
+                        trade_date,
+                        open,
+                        high,
+                        low,
+                        close,
+                        volume,
+                        amount,
+                        turnover_rate,
+                        amplitude,
+                        pct_change,
+                        change
+                    ) VALUES (
+                        :symbol,
+                        :trade_date,
+                        :open,
+                        :high,
+                        :low,
+                        :close,
+                        :volume,
+                        :amount,
+                        :turnover_rate,
+                        :amplitude,
+                        :pct_change,
+                        :change
+                    )
+                    ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                        open = EXCLUDED.open,
+                        high = EXCLUDED.high,
+                        low = EXCLUDED.low,
+                        close = EXCLUDED.close,
+                        volume = EXCLUDED.volume,
+                        amount = EXCLUDED.amount,
+                        turnover_rate = EXCLUDED.turnover_rate,
+                        amplitude = EXCLUDED.amplitude,
+                        pct_change = EXCLUDED.pct_change,
+                        change = EXCLUDED.change,
+                        cached_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("daily_bars 落库失败 | symbol=%s", symbol, exc_info=True)
+        finally:
+            db.close()
+
+    def _persist_stock_list_to_security_instruments(
+        self,
+        df: pd.DataFrame | None,
+        *,
+        source: str | None = None,
+    ) -> None:
+        prepared = self._prepare_stock_list_df(df)
+        if prepared.empty:
+            return
+
+        payload: list[dict[str, Any]] = []
+        for _, row in prepared.iterrows():
+            symbol = str(row.get("code") or "").strip().zfill(6)
+            if len(symbol) != 6 or not symbol.isdigit():
+                continue
+            payload.append(
+                {
+                    "symbol": symbol,
+                    "name": str(row.get("name") or "").strip() or None,
+                    "exchange": str(row.get("exchange") or "").strip() or None,
+                    "board": str(row.get("board") or "").strip() or None,
+                    "listed_date": self._normalize_stock_list_date(
+                        row.get("listed_date")
+                    ),
+                    "source": str(source or self.provider_name).strip()
+                    or self.provider_name,
+                }
+            )
+
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO security_instruments (
+                        symbol,
+                        name,
+                        exchange,
+                        board,
+                        listed_date,
+                        source
+                    ) VALUES (
+                        :symbol,
+                        :name,
+                        :exchange,
+                        :board,
+                        :listed_date,
+                        :source
+                    )
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        name = COALESCE(EXCLUDED.name, security_instruments.name),
+                        exchange = COALESCE(EXCLUDED.exchange, security_instruments.exchange),
+                        board = COALESCE(EXCLUDED.board, security_instruments.board),
+                        listed_date = COALESCE(EXCLUDED.listed_date, security_instruments.listed_date),
+                        source = COALESCE(EXCLUDED.source, security_instruments.source),
+                        cached_at = NOW(),
+                        updated_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("security_instruments 基础信息落库失败", exc_info=True)
+        finally:
+            db.close()
+
+    @staticmethod
+    def _normalize_stock_list_date(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return value.date().isoformat()
+        if isinstance(value, date):
+            return value.isoformat()
+        text_value = str(value).strip()
+        if not text_value or text_value.lower() in {"none", "nan", "nat"}:
+            return None
+        text_value = text_value.replace("/", "-")
+        if len(text_value) >= 10:
+            candidate = text_value[:10]
+            try:
+                return date.fromisoformat(candidate).isoformat()
+            except ValueError:
+                pass
+        digits = "".join(ch for ch in text_value if ch.isdigit())
+        if len(digits) == 8:
+            try:
+                return date(
+                    int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+                ).isoformat()
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
+    def _safe_float(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _parse_share_value(cls, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            return float(value)
+        text_value = str(value).strip()
+        if not text_value:
+            return None
+        lowered = text_value.lower()
+        if lowered in {"none", "nan", "nat", "-", "--", ""}:
+            return None
+
+        normalized = (
+            text_value.replace(",", "")
+            .replace("，", "")
+            .replace(" ", "")
+            .replace("股", "")
+        )
+        unit_multiplier = 1.0
+        if normalized.endswith("万亿"):
+            unit_multiplier = 1e12
+            normalized = normalized[:-2]
+        elif normalized.endswith("亿"):
+            unit_multiplier = 1e8
+            normalized = normalized[:-1]
+        elif normalized.endswith("万"):
+            unit_multiplier = 1e4
+            normalized = normalized[:-1]
+
+        number = cls._safe_float(normalized)
+        if number is None:
+            return None
+        return number * unit_multiplier
+
+    @staticmethod
+    def _extract_share_info_rows(df: pd.DataFrame | None) -> dict[str, Any]:
+        if df is None or df.empty:
+            return {}
+
+        key_col = None
+        value_col = None
+        for col in df.columns:
+            lowered = str(col).strip().lower()
+            if lowered in {"item", "name", "指标", "项目"}:
+                key_col = col
+            elif lowered in {"value", "val", "值", "最新值"}:
+                value_col = col
+
+        if key_col is None and len(df.columns) >= 1:
+            key_col = df.columns[0]
+        if value_col is None and len(df.columns) >= 2:
+            value_col = df.columns[1]
+        if key_col is None or value_col is None:
+            return {}
+
+        result: dict[str, Any] = {}
+        for _, row in df.iterrows():
+            key = str(row.get(key_col) if key_col else "").strip()
+            if not key:
+                continue
+            result[key] = row.get(value_col)
+        return result
+
+    @staticmethod
+    def _pick_first_value(item: dict[str, Any], keys: tuple[str, ...]) -> Any:
+        for key in keys:
+            if key in item:
+                value = item.get(key)
+                if value is None:
+                    continue
+                text_value = str(value).strip()
+                if text_value and text_value.lower() not in {
+                    "none",
+                    "nan",
+                    "nat",
+                    "-",
+                    "--",
+                }:
+                    return value
+        return None
+
+    @staticmethod
+    def _pick_df_column(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+        if df is None or df.empty:
+            return None
+        lowered_map = {str(col).strip().lower(): col for col in df.columns}
+        for candidate in candidates:
+            col = lowered_map.get(candidate.lower())
+            if col is not None:
+                return col
+        return None
+
+    @staticmethod
+    def _classify_stock_board(symbol_6: str) -> str | None:
+        if symbol_6.startswith("688"):
+            return "star"
+        if symbol_6.startswith(("300", "301")):
+            return "chinext"
+        if symbol_6.startswith(("8", "4", "92")):
+            return "bse"
+        if symbol_6.startswith("60"):
+            return "sh_main"
+        if symbol_6.startswith(("00", "001", "002")):
+            return "sz_main"
+        return None
+
+    @classmethod
+    def _prepare_stock_list_df(cls, df: pd.DataFrame | None) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame(
+                columns=["code", "name", "exchange", "board", "listed_date"]
+            )
+
+        code_col = None
+        name_col = None
+        exchange_col = None
+        board_col = None
+        listed_date_col = None
+        for col in df.columns:
+            lower = str(col).strip().lower()
+            if lower in {"code", "代码", "股票代码", "symbol", "证券代码"}:
+                code_col = col
+            elif lower in {
+                "name",
+                "名称",
+                "股票名称",
+                "sec_name",
+                "symbol_name",
+                "证券简称",
+            }:
+                name_col = col
+            elif lower in {"exchange", "交易所"}:
+                exchange_col = col
+            elif lower in {"board", "板块"}:
+                board_col = col
+            elif lower in {"listed_date", "listeddate", "list_date", "上市日期"}:
+                listed_date_col = col
+
+        rows: list[dict[str, Any]] = []
+        for _, row in df.iterrows():
+            raw_code = str(row.get(code_col) if code_col else "").strip()
+            if not raw_code:
+                continue
+            code = cls._to_symbol_6(raw_code).zfill(6)
+            if len(code) != 6 or not code.isdigit():
+                continue
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(row.get(name_col) if name_col else "").strip(),
+                    "exchange": str(
+                        row.get(exchange_col) if exchange_col else ""
+                    ).strip()
+                    or None,
+                    "board": str(row.get(board_col) if board_col else "")
+                    .strip()
+                    .lower()
+                    or cls._classify_stock_board(code),
+                    "listed_date": cls._normalize_stock_list_date(
+                        row.get(listed_date_col) if listed_date_col else None
+                    ),
+                }
+            )
+        prepared = pd.DataFrame(rows)
+        if prepared.empty:
+            return pd.DataFrame(
+                columns=["code", "name", "exchange", "board", "listed_date"]
+            )
+        prepared = prepared.drop_duplicates(subset=["code"], keep="last")
+        return prepared.reset_index(drop=True)
+
+    def _enrich_stock_list_from_db(self, df: pd.DataFrame | None) -> pd.DataFrame:
+        prepared = self._prepare_stock_list_df(df)
+        if prepared.empty:
+            return prepared
+
+        symbols = prepared["code"].astype(str).str.strip().tolist()
+        if not symbols:
+            return prepared
+
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT
+                        symbol AS code,
+                        name,
+                        exchange,
+                        board,
+                        listed_date
+                    FROM security_instruments
+                    WHERE symbol IN :symbols
+                    """
+                ).bindparams(bindparam("symbols", expanding=True)),
+                {"symbols": symbols},
+            ).mappings()
+            snapshot = pd.DataFrame(list(rows))
+        except Exception:
+            db.rollback()
+            logger.debug(
+                "security_instruments 查询失败，股票列表按原始结果返回", exc_info=True
+            )
+            return prepared
+        finally:
+            db.close()
+
+        if snapshot.empty:
+            return prepared
+
+        merged = prepared.merge(snapshot, on="code", how="left", suffixes=("", "_db"))
+        for field in ("name", "exchange", "board", "listed_date"):
+            db_field = f"{field}_db"
+            if db_field not in merged.columns:
+                continue
+            merged[field] = merged[field].where(
+                merged[field].notna() & (merged[field].astype(str).str.strip() != ""),
+                merged[db_field],
+            )
+            merged = merged.drop(columns=[db_field])
+        return self._prepare_stock_list_df(merged)
 
     @staticmethod
     def _safe_repr(value: Any, limit: int = 180) -> str:
@@ -342,6 +792,231 @@ class AkshareProvider:
                 ),
             )
 
+    def _fetch_daily_bars_baostock(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult:
+        try:
+            import baostock as bs
+
+            with self._baostock_lock:
+                login_result = bs.login()
+                if login_result.error_code != "0":
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info=query,
+                        error_message=(
+                            "get_daily_bars(baostock) 登录失败 | "
+                            f"error: {login_result.error_code}: {login_result.error_msg}"
+                        ),
+                    )
+                try:
+                    adjustflag = {"hfq": "1", "qfq": "2", "": "3", None: "3"}.get(
+                        adjust,
+                        "1",
+                    )
+                    rs = bs.query_history_k_data_plus(
+                        self._to_baostock_code(symbol_6),
+                        "date,open,high,low,close,volume,amount,turn",
+                        start_date=start_date[:10],
+                        end_date=end_date[:10],
+                        frequency="d",
+                        adjustflag=adjustflag,
+                    )
+                    if rs.error_code != "0":
+                        return ProviderResult(
+                            status=ProviderStatus.ERROR,
+                            query_info=query,
+                            error_message=(
+                                "get_daily_bars(baostock) 查询失败 | "
+                                f"error: {rs.error_code}: {rs.error_msg}"
+                            ),
+                        )
+
+                    rows: list[list[Any]] = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    if not rows:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 未返回日线数据",
+                        )
+
+                    df = pd.DataFrame(rows, columns=rs.fields)
+                    for column in (
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "volume",
+                        "amount",
+                        "turn",
+                    ):
+                        if column in df.columns:
+                            df[column] = pd.to_numeric(df[column], errors="coerce")
+                    df["turnover_rate"] = (
+                        pd.to_numeric(df.get("turn"), errors="coerce") / 100.0
+                    )
+                    df["amplitude"] = None
+                    df["pct_change"] = None
+                    df["change"] = None
+                    if "date" in df.columns:
+                        df["date"] = df["date"].astype(str).str.slice(0, 10)
+                    df["__bt_date_key"] = df.get("date")
+                    if "turn" in df.columns:
+                        df = df.drop(columns=["turn"])
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "baostock"},
+                    )
+                finally:
+                    try:
+                        bs.logout()
+                    except Exception:
+                        logger.debug(
+                            "BaoStock 登出失败 | symbol=%s", symbol_6, exc_info=True
+                        )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_daily_bars(baostock)", query, exc
+                ),
+            )
+
+    def _fetch_daily_bars_with_fallbacks(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult:
+        """历史日线优先走 BaoStock，保证 amount/turnover_rate 在 ali 可稳定落库。"""
+        baostock_result = self._fetch_daily_bars_baostock(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+            query,
+        )
+        if baostock_result.available:
+            return baostock_result
+
+        sina_result = self._fetch_daily_bars_sina(
+            symbol_6,
+            start_date.replace("-", ""),
+            end_date.replace("-", ""),
+            adjust,
+            query,
+        )
+        if sina_result.available or sina_result.status == ProviderStatus.MISSING_DATA:
+            return sina_result
+        if baostock_result.status == ProviderStatus.MISSING_DATA:
+            return baostock_result
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info=query,
+            error_message=(
+                f"{baostock_result.error_message or baostock_result.degrade_reason or 'baostock_failed'}"
+                " | fallback_sina="
+                f"{sina_result.error_message or sina_result.degrade_reason or 'sina_failed'}"
+            ),
+        )
+
+    def _get_individual_share_info_baostock(self, symbol_6: str) -> ProviderResult:
+        query = {
+            "provider": "baostock",
+            "operation": "query_stock_basic",
+            "symbol_6": symbol_6,
+        }
+        try:
+            import baostock as bs
+
+            with self._baostock_lock:
+                login_result = bs.login()
+                if login_result.error_code != "0":
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info=query,
+                        error_message=(
+                            "get_individual_share_info(query_stock_basic) 登录失败 | "
+                            f"error: {login_result.error_code}: {login_result.error_msg}"
+                        ),
+                    )
+                try:
+                    rs = bs.query_stock_basic(code=self._to_baostock_code(symbol_6))
+                    if rs.error_code != "0":
+                        return ProviderResult(
+                            status=ProviderStatus.ERROR,
+                            query_info=query,
+                            error_message=(
+                                "get_individual_share_info(query_stock_basic) 查询失败 | "
+                                f"error: {rs.error_code}: {rs.error_msg}"
+                            ),
+                        )
+                    rows: list[list[Any]] = []
+                    while rs.next():
+                        rows.append(rs.get_row_data())
+                    if not rows:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 未返回个股基础信息",
+                        )
+
+                    df = pd.DataFrame(rows, columns=rs.fields)
+                    row = df.iloc[0].to_dict()
+                    listed_date = self._normalize_stock_list_date(
+                        self._pick_first_value(
+                            row,
+                            (
+                                "ipoDate",
+                                "上市时间",
+                                "上市日期",
+                            ),
+                        )
+                    )
+                    if listed_date is None:
+                        return ProviderResult(
+                            status=ProviderStatus.MISSING_DATA,
+                            query_info=query,
+                            degrade_reason="BaoStock 个股基础信息缺少上市日期",
+                        )
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data={
+                            "code": symbol_6,
+                            "total_shares": None,
+                            "float_shares": None,
+                            "listed_date": listed_date,
+                            "source": "baostock",
+                        },
+                        query_info=query,
+                    )
+                finally:
+                    try:
+                        bs.logout()
+                    except Exception:
+                        logger.debug(
+                            "BaoStock 登出失败 | symbol=%s", symbol_6, exc_info=True
+                        )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_individual_share_info(query_stock_basic)", query, exc
+                ),
+            )
+
     def get_daily_bars(
         self,
         symbol: str,
@@ -366,6 +1041,8 @@ class AkshareProvider:
         cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
         cached = self._get_cache(cache_key)
         if cached is not None:
+            if cached.available and cached.data is not None and not cached.data.empty:
+                self._persist_daily_bars_to_db(symbol_6, cached.data)
             return cached
 
         # GM 前置：优先通过掘金 bridge 获取日线数据
@@ -379,10 +1056,66 @@ class AkshareProvider:
             ):
                 prepared = self._prepare_daily_bars_df(gm_result.data)
                 if not prepared.empty:
+                    # GM 返回的 turnover_rate 全空时，用 BaoStock 补充
+                    turnover_all_null = (
+                        "turnover_rate" not in prepared.columns
+                        or prepared["turnover_rate"].isna().all()
+                    )
+                    bs_patched = False
+                    if turnover_all_null:
+                        try:
+                            bs_result = self._fetch_daily_bars_baostock(
+                                symbol_6,
+                                start_date,
+                                end_date,
+                                adjust,
+                                query,
+                            )
+                            if (
+                                bs_result.available
+                                and bs_result.data is not None
+                                and not bs_result.data.empty
+                            ):
+                                bs_df = self._prepare_daily_bars_df(bs_result.data)
+                                if not bs_df.empty and "turnover_rate" in bs_df.columns:
+                                    # 用 BaoStock 的 turnover_rate 回填 GM 数据
+                                    key_col = (
+                                        "__bt_date_key"
+                                        if "__bt_date_key" in bs_df.columns
+                                        else "trade_date"
+                                        if "trade_date" in bs_df.columns
+                                        else None
+                                    )
+                                    if key_col and key_col in prepared.columns:
+                                        bs_map = dict(
+                                            zip(
+                                                bs_df[key_col].astype(str),
+                                                bs_df["turnover_rate"],
+                                            )
+                                        )
+                                        prepared["turnover_rate"] = (
+                                            prepared[key_col].astype(str).map(bs_map)
+                                        )
+                                        bs_patched = True
+                                    logger.info(
+                                        "get_daily_bars GM turnover_rate 全空，BaoStock 补充 | symbol=%s patched=%s",
+                                        symbol_6,
+                                        bs_patched,
+                                    )
+                        except Exception as bs_exc:
+                            logger.debug(
+                                "get_daily_bars BaoStock 补充 turnover_rate 失败 | symbol=%s err=%s",
+                                symbol_6,
+                                bs_exc,
+                            )
+                    self._persist_daily_bars_to_db(symbol_6, prepared)
+                    _source = "gm_provider" + (
+                        "+baostock_turnover" if bs_patched else ""
+                    )
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=prepared,
-                        query_info={**query, "source": "gm_provider"},
+                        query_info={**query, "source": _source},
                     )
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     logger.info(
@@ -416,6 +1149,7 @@ class AkshareProvider:
             and expected_trade_dates is not None
             and set(expected_trade_dates).issubset(actual_cached_dates)
         ):
+            self._persist_daily_bars_to_db(symbol_6, partial_disk_df)
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=partial_disk_df,
@@ -472,10 +1206,10 @@ class AkshareProvider:
                             )
 
             for range_start, range_end in missing_ranges:
-                fetch_result = self._fetch_daily_bars_sina(
+                fetch_result = self._fetch_daily_bars_with_fallbacks(
                     symbol_6,
-                    range_start.replace("-", ""),
-                    range_end.replace("-", ""),
+                    range_start,
+                    range_end,
                     adjust,
                     query,
                 )
@@ -522,6 +1256,7 @@ class AkshareProvider:
                         },
                         degrade_reason=degrade_reason,
                     )
+                    self._persist_daily_bars_to_db(symbol_6, merged_df)
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     try:
                         disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
@@ -531,15 +1266,18 @@ class AkshareProvider:
                         )
                     return result
 
-        # akshare 要求 YYYYMMDD 格式
-        _sd = start_date.replace("-", "")
-        _ed = end_date.replace("-", "")
-
-        result = self._fetch_daily_bars_sina(symbol_6, _sd, _ed, adjust, query)
+        result = self._fetch_daily_bars_with_fallbacks(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+            query,
+        )
         if result.status != ProviderStatus.ERROR:
             self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
         # 写入磁盘缓存（仅成功或降级时）
         if result.available and result.data is not None and not result.data.empty:
+            self._persist_daily_bars_to_db(symbol_6, result.data)
             try:
                 disk_cache.put_daily_bars(symbol_6, adjust, result.data)
             except Exception:
@@ -859,6 +1597,537 @@ class AkshareProvider:
                     "| 建议由 event_provider 补充"
                 ),
             )
+
+    def get_stock_business_info(self, symbol: str) -> ProviderResult:
+        """获取同花顺主营介绍（最小字段规范）。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "stock_zyjs_ths",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("stock_business_info", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_zyjs_ths", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_zyjs_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_zyjs_ths 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+
+            row = df.iloc[0].to_dict()
+            code = self._pick_first_value(
+                row,
+                ("股票代码", "代码", "证券代码", "symbol", "code"),
+            )
+            main_business = self._pick_first_value(
+                row,
+                ("主营业务", "主营", "主营范围"),
+            )
+            product_type = self._pick_first_value(row, ("产品类型", "业务类型"))
+            product_name = self._pick_first_value(row, ("产品名称", "主要产品"))
+            business_scope = self._pick_first_value(row, ("经营范围", "经营范围描述"))
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "股票代码": str(code).strip() if code is not None else symbol_6,
+                    "主营业务": None
+                    if main_business is None
+                    else str(main_business).strip(),
+                    "产品类型": None
+                    if product_type is None
+                    else str(product_type).strip(),
+                    "产品名称": None
+                    if product_name is None
+                    else str(product_name).strip(),
+                    "经营范围": None
+                    if business_scope is None
+                    else str(business_scope).strip(),
+                },
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_stock_business_info(stock_zyjs_ths)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_ths_sector_map(self) -> ProviderResult:
+        """最小 THS 板块映射：symbol→[sectors] / sector→[symbols]。"""
+        query = {"provider": self.provider_name, "operation": "ths_sector_map"}
+        cache_key = ("ths_sector_map",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        disk_cache = self._get_disk_cache()
+        disk_key = "ths_sector_map_v1"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=12 * 60 * 60)
+        if isinstance(disk_data, dict):
+            s2s = disk_data.get("symbol_to_sectors")
+            s2m = disk_data.get("sector_to_symbols")
+            if isinstance(s2s, dict) and isinstance(s2m, dict) and s2m:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=disk_data,
+                    query_info={
+                        **query,
+                        "source": "disk_cache",
+                        "sector_count": len(s2m),
+                        "symbol_count": len(s2s),
+                    },
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+        name_api_func = getattr(ak, "stock_board_concept_name_ths", None)
+        if not callable(name_api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_board_concept_name_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        cons_api_func = getattr(ak, "stock_board_concept_cons_ths", None)
+        if not callable(cons_api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_board_concept_cons_ths 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            sector_df = self._call_with_retry(name_api_func)
+            if sector_df is None or sector_df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_board_concept_name_ths 返回空数据",
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_EMPTY_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+            sector_col = self._pick_df_column(
+                sector_df,
+                ("概念名称", "板块名称", "name", "概念", "symbol"),
+            )
+            if sector_col is None:
+                sector_col = sector_df.columns[0]
+
+            sector_to_symbols: dict[str, list[str]] = {}
+            symbol_to_sectors: dict[str, list[str]] = {}
+            failed_sectors: list[str] = []
+            consecutive_failures = 0
+            build_started = time.monotonic()
+            terminated_reason: str | None = None
+
+            for raw_sector in sector_df[sector_col].tolist():
+                if (
+                    time.monotonic() - build_started
+                    >= self.THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS
+                ):
+                    terminated_reason = "THS 板块映射构建达到时间预算，提前终止"
+                    break
+
+                sector = str(raw_sector).strip()
+                if not sector:
+                    continue
+                try:
+                    cons_df = self._call_with_retry(
+                        cons_api_func,
+                        symbol=sector,
+                    )
+                except Exception:
+                    failed_sectors.append(sector)
+                    consecutive_failures += 1
+                    if (
+                        consecutive_failures
+                        >= self.THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD
+                    ):
+                        terminated_reason = "THS 板块映射构建连续失败达到阈值，提前终止"
+                        break
+                    continue
+
+                consecutive_failures = 0
+
+                if cons_df is None or cons_df.empty:
+                    continue
+
+                code_col = self._pick_df_column(
+                    cons_df,
+                    ("代码", "股票代码", "证券代码", "code", "symbol"),
+                )
+                if code_col is None:
+                    code_col = cons_df.columns[0]
+
+                symbols: list[str] = []
+                for raw_code in cons_df[code_col].tolist():
+                    symbol_6 = self._to_symbol_6(str(raw_code)).zfill(6)
+                    if len(symbol_6) != 6 or not symbol_6.isdigit():
+                        continue
+                    symbols.append(symbol_6)
+                    symbol_to_sectors.setdefault(symbol_6, [])
+                    if sector not in symbol_to_sectors[symbol_6]:
+                        symbol_to_sectors[symbol_6].append(sector)
+                if symbols:
+                    sector_to_symbols[sector] = list(dict.fromkeys(symbols))
+
+            if not sector_to_symbols:
+                reasons = ["未构建出有效 THS 板块映射"]
+                if terminated_reason:
+                    reasons.append(terminated_reason)
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=" | ".join(reasons),
+                )
+                self._set_cache(
+                    cache_key,
+                    ttl_seconds=self.THS_SECTOR_MAP_EMPTY_TTL_SECONDS,
+                    result=result,
+                )
+                return result
+
+            payload = {
+                "symbol_to_sectors": symbol_to_sectors,
+                "sector_to_symbols": sector_to_symbols,
+            }
+            try:
+                disk_cache.put_static(disk_key, payload)
+            except Exception:
+                logger.debug("THS 板块映射磁盘缓存写入失败", exc_info=True)
+
+            status = (
+                ProviderStatus.OK
+                if (not failed_sectors and terminated_reason is None)
+                else ProviderStatus.DEGRADED
+            )
+            degrade_reasons: list[str] = []
+            if failed_sectors:
+                degrade_reasons.append(
+                    f"部分 THS 板块请求失败，failed_count={len(failed_sectors)}"
+                )
+            if terminated_reason:
+                degrade_reasons.append(terminated_reason)
+            result = ProviderResult(
+                status=status,
+                data=payload,
+                query_info={
+                    **query,
+                    "source": "akshare_ths",
+                    "sector_count": len(sector_to_symbols),
+                    "symbol_count": len(symbol_to_sectors),
+                },
+                degrade_reason=(
+                    None if not degrade_reasons else " | ".join(degrade_reasons)
+                ),
+            )
+            self._set_cache(
+                cache_key,
+                ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+                result=result,
+            )
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_ths_sector_map(stock_board_concept_name_ths/cons_ths)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_ths_sectors_by_symbol(self, symbol: str) -> ProviderResult:
+        """symbol -> THS sectors。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "ths_sectors_by_symbol",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        map_result = self.get_ths_sector_map()
+        if not map_result.available:
+            return ProviderResult(
+                status=map_result.status,
+                query_info=query,
+                error_message=map_result.error_message,
+                degrade_reason=map_result.degrade_reason,
+            )
+
+        symbol_to_sectors = (map_result.data or {}).get("symbol_to_sectors") or {}
+        sectors = symbol_to_sectors.get(symbol_6) or []
+        if not sectors:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=f"symbol={symbol_6} 无 THS 板块映射",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=sectors,
+            query_info=query,
+        )
+
+    def get_ths_sector_symbols(self, sector: str) -> ProviderResult:
+        """THS sector -> symbols。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "ths_sector_symbols",
+            "sector": sector,
+        }
+        map_result = self.get_ths_sector_map()
+        if not map_result.available:
+            return ProviderResult(
+                status=map_result.status,
+                query_info=query,
+                error_message=map_result.error_message,
+                degrade_reason=map_result.degrade_reason,
+            )
+
+        sector_to_symbols = (map_result.data or {}).get("sector_to_symbols") or {}
+        symbols = sector_to_symbols.get(sector) or []
+        if not symbols:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=f"THS 板块 '{sector}' 无成分股",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=symbols,
+            query_info=query,
+        )
+
+    def get_ths_sector_summary(self, sector: str) -> ProviderResult:
+        """THS 板块最小摘要信息。"""
+        result = self.get_ths_sector_symbols(sector)
+        if not result.available:
+            return result
+        symbols = result.data or []
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "sector": sector,
+                "symbol_count": len(symbols),
+            },
+            query_info={**result.query_info, "operation": "ths_sector_summary"},
+        )
+
+    def get_management_change(self, symbol: str) -> ProviderResult:
+        """获取高管持股变动。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "management_change",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("management_change", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_ggcg_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_ggcg_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_ggcg_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_ggcg_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_management_change(stock_ggcg_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_shareholder_change(self, symbol: str) -> ProviderResult:
+        """获取股东持股变动。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "shareholder_change",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        cache_key = ("shareholder_change", symbol_6)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_gdfx_holding_change_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_gdfx_holding_change_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(api_func, symbol=symbol_6)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_gdfx_holding_change_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_gdfx_holding_change_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_shareholder_change(stock_gdfx_holding_change_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+    def get_profit_forecast(self, symbol: str, indicator: str) -> ProviderResult:
+        """获取盈利预测数据。"""
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "profit_forecast",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "indicator": indicator,
+        }
+        cache_key = ("profit_forecast", symbol_6, indicator)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        api_func = getattr(ak, "stock_profit_forecast_em", None)
+        if not callable(api_func):
+            result = ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message="ak.stock_profit_forecast_em 不可用",
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
+
+        try:
+            try:
+                df = self._call_with_retry(
+                    api_func, symbol=symbol_6, indicator=indicator
+                )
+            except TypeError:
+                logger.debug(
+                    "get_profit_forecast indicator 参数不兼容，降级为 symbol-only 调用 | symbol=%s indicator=%s",
+                    symbol_6,
+                    indicator,
+                )
+                df = self._call_with_retry(api_func, symbol=symbol_6)
+
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stock_profit_forecast_em 返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info={**query, "source": "stock_profit_forecast_em"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            result = ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_profit_forecast(stock_profit_forecast_em)", query, e
+                ),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
+            return result
 
     # ------------------------------------------------------------------
     # 交易日历
@@ -1515,6 +2784,242 @@ class AkshareProvider:
                 query_info=query,
             )
 
+    # ------------------------------------------------------------------
+    # 单股静态基础信息（股本缺失回填）
+    # ------------------------------------------------------------------
+
+    def get_individual_share_info(self, symbol: str) -> ProviderResult:
+        symbol_6 = self._to_symbol_6(symbol).zfill(6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "stock_individual_info_em",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        ak_error_message: str | None = None
+        total_shares: float | None = None
+        float_shares: float | None = None
+        listed_date: str | None = None
+        try:
+            df = self._call_with_retry(ak.stock_individual_info_em, symbol=symbol_6)
+            item_map = self._extract_share_info_rows(df)
+            if item_map:
+                total_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "总股本",
+                        "总股本(股)",
+                        "A股总股本",
+                        "总股本（股）",
+                    ),
+                )
+                float_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "流通股",
+                        "流通股本",
+                        "流通A股",
+                        "A股流通股",
+                        "流通股（股）",
+                    ),
+                )
+                listed_date_raw = self._pick_first_value(
+                    item_map,
+                    (
+                        "上市时间",
+                        "上市日期",
+                    ),
+                )
+
+                total_shares = self._parse_share_value(total_raw)
+                float_shares = self._parse_share_value(float_raw)
+                listed_date = self._normalize_stock_list_date(listed_date_raw)
+        except Exception as e:
+            ak_error_message = self._build_error_message(
+                "get_individual_share_info(stock_individual_info_em)", query, e
+            )
+
+        baostock_result: ProviderResult | None = None
+        if listed_date is None:
+            baostock_result = self._get_individual_share_info_baostock(symbol_6)
+            if baostock_result.status == ProviderStatus.OK and isinstance(
+                baostock_result.data, dict
+            ):
+                listed_date = self._normalize_stock_list_date(
+                    baostock_result.data.get("listed_date")
+                )
+
+        if total_shares is None and float_shares is None and listed_date is None:
+            if (
+                ak_error_message
+                and baostock_result is not None
+                and baostock_result.status == ProviderStatus.ERROR
+            ):
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    error_message=(
+                        f"{ak_error_message} | fallback_baostock="
+                        f"{baostock_result.error_message or baostock_result.degrade_reason or 'unknown_error'}"
+                    ),
+                    query_info=query,
+                )
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="未提取到 total_shares/float_shares/listed_date",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "code": symbol_6,
+                "total_shares": total_shares,
+                "float_shares": float_shares,
+                "listed_date": listed_date,
+                "source": (
+                    baostock_result.data.get("source")
+                    if baostock_result is not None
+                    and baostock_result.status == ProviderStatus.OK
+                    and isinstance(baostock_result.data, dict)
+                    and listed_date is not None
+                    and total_shares is None
+                    and float_shares is None
+                    else self.provider_name
+                ),
+            },
+            query_info=query,
+        )
+
+    def upsert_security_instrument_shares(self, rows: list[dict[str, Any]]) -> int:
+        payload: list[dict[str, Any]] = []
+        for row in rows:
+            symbol = self._to_symbol_6(
+                str(row.get("code") or row.get("symbol") or "")
+            ).zfill(6)
+            if len(symbol) != 6 or not symbol.isdigit():
+                continue
+
+            total_shares = self._parse_share_value(row.get("total_shares"))
+            float_shares = self._parse_share_value(row.get("float_shares"))
+            listed_date = self._normalize_stock_list_date(row.get("listed_date"))
+            if total_shares is None and float_shares is None and listed_date is None:
+                continue
+
+            payload.append(
+                {
+                    "symbol": symbol,
+                    "total_shares": total_shares,
+                    "float_shares": float_shares,
+                    "listed_date": listed_date,
+                    "source": str(row.get("source") or self.provider_name),
+                }
+            )
+
+        if not payload:
+            return 0
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO security_instruments (
+                        symbol,
+                        total_shares,
+                        float_shares,
+                        listed_date,
+                        source
+                    ) VALUES (
+                        :symbol,
+                        :total_shares,
+                        :float_shares,
+                        :listed_date,
+                        :source
+                    )
+                    ON CONFLICT (symbol) DO UPDATE SET
+                        total_shares = COALESCE(EXCLUDED.total_shares, security_instruments.total_shares),
+                        float_shares = COALESCE(EXCLUDED.float_shares, security_instruments.float_shares),
+                        listed_date = COALESCE(EXCLUDED.listed_date, security_instruments.listed_date),
+                        source = COALESCE(EXCLUDED.source, security_instruments.source),
+                        cached_at = NOW(),
+                        updated_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+            return len(payload)
+        except Exception:
+            db.rollback()
+            logger.warning("security_instruments 股本回填落库失败", exc_info=True)
+            return 0
+        finally:
+            db.close()
+
+    def backfill_missing_share_fields(self, limit: int = 30) -> dict[str, Any]:
+        hard_limit = max(1, min(int(limit), 200))
+        summary: dict[str, Any] = {
+            "requested_limit": int(limit),
+            "hard_limit": hard_limit,
+            "candidates": 0,
+            "processed": 0,
+            "updated": 0,
+            "missing_data": 0,
+            "failed": 0,
+            "errors": [],
+        }
+
+        db = SessionLocal()
+        try:
+            rows = db.execute(
+                text(
+                    """
+                    SELECT symbol
+                    FROM security_instruments
+                    WHERE total_shares IS NULL
+                       OR float_shares IS NULL
+                       OR listed_date IS NULL
+                    ORDER BY updated_at ASC
+                    LIMIT :limit
+                    """
+                ),
+                {"limit": hard_limit},
+            ).mappings()
+            symbols = [str(row.get("symbol") or "").strip() for row in rows]
+        except Exception:
+            db.rollback()
+            summary["errors"].append("query_missing_symbols_failed")
+            return summary
+        finally:
+            db.close()
+
+        symbols = [s for s in symbols if s]
+        summary["candidates"] = len(symbols)
+        if not symbols:
+            return summary
+
+        upsert_rows: list[dict[str, Any]] = []
+        for symbol in symbols:
+            result = self.get_individual_share_info(symbol)
+            summary["processed"] += 1
+            if result.status == ProviderStatus.OK and isinstance(result.data, dict):
+                upsert_rows.append(result.data)
+            elif result.status == ProviderStatus.MISSING_DATA:
+                summary["missing_data"] += 1
+            else:
+                summary["failed"] += 1
+                message = (
+                    result.error_message or result.degrade_reason or "unknown_error"
+                )
+                summary["errors"].append(f"{symbol}: {message}")
+            time.sleep(0.25)
+
+        summary["updated"] = self.upsert_security_instrument_shares(upsert_rows)
+        if len(summary["errors"]) > 10:
+            summary["errors"] = summary["errors"][:10]
+            summary["errors_truncated"] = True
+        return summary
+
     @staticmethod
     def _get_industry_board_map_baostock() -> dict[str, Any] | None:
         """通过 BaoStock query_stock_industry 构建行业板块映射（降级路径）。"""
@@ -1576,13 +3081,24 @@ class AkshareProvider:
                 and gm_result.data is not None
                 and not gm_result.data.empty
             ):
+                prepared_df = self._enrich_stock_list_from_db(gm_result.data)
+                self._persist_stock_list_to_security_instruments(
+                    prepared_df,
+                    source=str(gm_result.query_info.get("source") or "gm_provider"),
+                )
                 result = ProviderResult(
                     status=ProviderStatus.OK,
-                    data=gm_result.data,
+                    data=prepared_df,
                     query_info={**query, "source": "gm_provider"},
                 )
                 self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                logger.info("get_stock_list GM 命中 | rows=%d", len(gm_result.data))
+                try:
+                    self._get_disk_cache().put_static(
+                        "stock_list", prepared_df.to_dict(orient="records")
+                    )
+                except Exception:
+                    logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
+                logger.info("get_stock_list GM 命中 | rows=%d", len(prepared_df))
                 return result
         except Exception as exc:
             logger.debug("get_stock_list GM 前置失败，降级 AkShare | err=%s", exc)
@@ -1592,14 +3108,24 @@ class AkshareProvider:
         disk_data = disk_cache.get_static("stock_list", ttl_seconds=24 * 60 * 60)
         if disk_data is not None:
             try:
-                df = pd.DataFrame(disk_data)
+                df = self._enrich_stock_list_from_db(pd.DataFrame(disk_data))
                 if not df.empty:
+                    self._persist_stock_list_to_security_instruments(
+                        df,
+                        source="stock_list_disk_cache",
+                    )
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=df,
                         query_info={**query, "source": "disk_cache"},
                     )
                     self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                    try:
+                        disk_cache.put_static(
+                            "stock_list", df.to_dict(orient="records")
+                        )
+                    except Exception:
+                        logger.debug("股票列表磁盘缓存写入失败", exc_info=True)
                     return result
             except Exception:
                 logger.debug("股票列表磁盘缓存反序列化失败", exc_info=True)
@@ -1608,6 +3134,8 @@ class AkshareProvider:
             df = self._call_with_retry(ak.stock_info_a_code_name)
             if df is None or df.empty:
                 raise ValueError("stock_info_a_code_name 返回空")
+            df = self._enrich_stock_list_from_db(df)
+            self._persist_stock_list_to_security_instruments(df, source="akshare")
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=df,

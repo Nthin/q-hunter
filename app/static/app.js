@@ -32,6 +32,7 @@ const state = {
 	backtestPollTimer: null,
 	backtestRunStartedAt: null,
 	sessionPollTimer: null,
+	strategyGroupPollTimer: null,
 	sessionMetricSnapshot: {},
 	// Snapshot drawer
 	snapshotOpen: false,
@@ -173,6 +174,29 @@ function getGroupCandidateSummary(groupId) {
 	);
 }
 
+function getCandidateMetricLabel(key) {
+	const labels = {
+		base_coarse_count: "基础候选数",
+		execution_candidate_count: "执行候选数",
+		runtime_candidate_count: "运行池数量",
+	};
+	return labels[key] || key || "-";
+}
+
+function getExecutionPrefilterStatusLabel(status) {
+	const labels = {
+		selection_filters_only: "仅基础筛选（Phase A）",
+	};
+	return labels[status] || status || "-";
+}
+
+function getRuntimeModeLabel(mode) {
+	const labels = {
+		positions_plus_selection_filters: "当前持仓 ∪ 执行候选（去重）",
+	};
+	return labels[mode] || mode || "-";
+}
+
 function renderGroupCandidateSummaryPanel() {
 	const panel = document.getElementById("group-candidate-summary-panel");
 	if (!panel) return;
@@ -189,10 +213,10 @@ function renderGroupCandidateSummaryPanel() {
 					<thead>
 						<tr>
 							<th>策略组</th>
-							<th>base_coarse_count</th>
-							<th>execution_candidate_count</th>
-							<th>runtime_candidate_count</th>
-							<th>持仓补入</th>
+							<th>${getCandidateMetricLabel("base_coarse_count")}</th>
+							<th>${getCandidateMetricLabel("execution_candidate_count")}</th>
+							<th>${getCandidateMetricLabel("runtime_candidate_count")}</th>
+							<th>当前持仓数</th>
 						</tr>
 					</thead>
 					<tbody>
@@ -224,7 +248,7 @@ function renderGroupCandidateSummaryPanel() {
 			<div class="candidate-summary-stats">
 				<span>主板总数 ${fmt(base?.main_board_total)}</span>
 				<span>非 ST ${fmt(base?.non_st_total)}</span>
-				<span>口径 ${fmt(base?.execution_prefilter_status, "selection_filters_only")}</span>
+				<span>当前口径 ${getExecutionPrefilterStatusLabel(base?.execution_prefilter_status)}</span>
 			</div>
 		</div>
 		${summaryRows}
@@ -238,20 +262,20 @@ function renderSessionRuntimeSummary(session) {
 	const manifest = session?.input_manifest || {};
 	container.innerHTML = `
 		<div class="runtime-summary-card">
-			<span>base_coarse_count</span>
+			<span>${getCandidateMetricLabel("base_coarse_count")}</span>
 			<strong>${fmt(manifest.base_coarse_count)}</strong>
 		</div>
 		<div class="runtime-summary-card">
-			<span>execution_candidate_count</span>
+			<span>${getCandidateMetricLabel("execution_candidate_count")}</span>
 			<strong>${fmt(manifest.execution_candidate_count)}</strong>
 		</div>
 		<div class="runtime-summary-card">
-			<span>runtime_candidate_count</span>
+			<span>${getCandidateMetricLabel("runtime_candidate_count")}</span>
 			<strong>${fmt(manifest.runtime_candidate_count)}</strong>
 		</div>
 		<div class="runtime-summary-card">
 			<span>运行口径</span>
-			<strong>${fmt(manifest.candidate_runtime_mode)}</strong>
+			<strong>${getRuntimeModeLabel(manifest.candidate_runtime_mode)}</strong>
 		</div>
 	`;
 }
@@ -273,10 +297,10 @@ function renderGroupCandidatePreview(preview) {
 	const notesEl = document.getElementById("group-detail-candidate-notes");
 	if (kpiEl) {
 		kpiEl.innerHTML = `
-			<div class="metric-box"><span>base_coarse_count</span><strong>${fmt(preview?.base_coarse_count)}</strong></div>
-			<div class="metric-box"><span>execution_candidate_count</span><strong>${fmt(preview?.execution_candidate_count)}</strong></div>
-			<div class="metric-box"><span>runtime_candidate_count</span><strong>${fmt(preview?.runtime_candidate_count)}</strong></div>
-			<div class="metric-box"><span>持仓补入</span><strong>${fmt(preview?.held_symbol_count)}</strong></div>
+			<div class="metric-box"><span>${getCandidateMetricLabel("base_coarse_count")}</span><strong>${fmt(preview?.base_coarse_count)}</strong></div>
+			<div class="metric-box"><span>${getCandidateMetricLabel("execution_candidate_count")}</span><strong>${fmt(preview?.execution_candidate_count)}</strong></div>
+			<div class="metric-box"><span>${getCandidateMetricLabel("runtime_candidate_count")}</span><strong>${fmt(preview?.runtime_candidate_count)}</strong></div>
+			<div class="metric-box"><span>当前持仓数</span><strong>${fmt(preview?.held_symbol_count)}</strong></div>
 		`;
 	}
 	renderSymbolChipList(
@@ -361,6 +385,24 @@ function clearSessionPollTimer() {
 	}
 }
 
+function clearStrategyGroupPollTimer() {
+	if (state.strategyGroupPollTimer) {
+		clearInterval(state.strategyGroupPollTimer);
+		state.strategyGroupPollTimer = null;
+	}
+}
+
+function ensureStrategyGroupPollTimer() {
+	if (state.strategyGroupPollTimer) return;
+	state.strategyGroupPollTimer = setInterval(async () => {
+		if (state.currentPage !== "strategy-groups") {
+			clearStrategyGroupPollTimer();
+			return;
+		}
+		await loadStrategyGroups({ silent: true });
+	}, 60000);
+}
+
 function fmtDuration(seconds) {
 	const sec = Math.max(0, Math.floor(Number(seconds) || 0));
 	const h = Math.floor(sec / 3600);
@@ -403,6 +445,9 @@ function navigateTo(page) {
 	}
 	if (page !== "paper-trading") {
 		clearSessionPollTimer();
+	}
+	if (page !== "strategy-groups") {
+		clearStrategyGroupPollTimer();
 	}
 
 	state.currentPage = page;
@@ -581,7 +626,8 @@ function renderStrategyCards(strategies) {
 		.join("");
 }
 
-async function loadStrategyGroups() {
+async function loadStrategyGroups(options = {}) {
+	const { silent = false } = options;
 	try {
 		const [groupData, sessionData, candidateSummary, marketBaseSnapshot] =
 			await Promise.all([
@@ -596,13 +642,16 @@ async function loadStrategyGroups() {
 		state.sessions = sessionData.items || [];
 		state.strategyGroupCandidateSummary = candidateSummary?.items || [];
 		state.marketUniverseBaseSnapshot = marketBaseSnapshot;
+		ensureStrategyGroupPollTimer();
 		renderGroupCandidateSummaryPanel();
 		renderGroupCards(state.strategyGroups);
 	} catch (err) {
 		console.error("Groups load error:", err);
 		renderGroupCandidateSummaryPanel();
-		document.getElementById("group-cards-grid").innerHTML =
-			'<div class="empty-state">加载失败</div>';
+		if (!silent) {
+			document.getElementById("group-cards-grid").innerHTML =
+				'<div class="empty-state">加载失败</div>';
+		}
 	}
 }
 
@@ -659,7 +708,7 @@ function renderGroupCards(groups) {
       </div>
       ${pnlHtml}
       <p class="strategy-card-desc">${fmt(g.description)}</p>
-	  ${candidateSummary ? `<div class="group-candidate-meta"><span>Base ${fmt(candidateSummary.base_coarse_count)}</span><span>Exec ${fmt(candidateSummary.execution_candidate_count)}</span><span>Runtime ${fmt(candidateSummary.runtime_candidate_count)}</span></div>` : ""}
+	  ${candidateSummary ? `<div class="group-candidate-meta"><span>基础 ${fmt(candidateSummary.base_coarse_count)}</span><span>执行 ${fmt(candidateSummary.execution_candidate_count)}</span><span>运行池 ${fmt(candidateSummary.runtime_candidate_count)}</span></div>` : ""}
       <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted)">
         <span>成员: ${fmt(g.member_count || g.member_codes?.length || 0)}</span>
         <span>创建: ${fmtDate(g.created_at)}</span>
