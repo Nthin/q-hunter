@@ -2,7 +2,7 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-04-16
+> 最后更新：2026-04-18
 
 ## 1. 系统定位
 
@@ -252,7 +252,7 @@ class StrategyMeta:
 │──────────────────│      │───────────────────────│
 │ id (PK)          │      │ id (PK)               │
 │ name (UNIQUE)    │      │ group_id (FK)          │
-│ description      │      │ strategy_id            │ ← 引用内置策略 code
+│ description      │      │ strategy_code          │ ← 引用内置策略 code
 │ created_at       │      │ weight                 │
 │ updated_at       │      │ enabled                │
 └──────┬───────────┘      │ role / notes(optional) │
@@ -265,7 +265,7 @@ class StrategyMeta:
 │─────────────│       │─────────────────────│
 │ id (PK)     │       │ id (PK)             │
 │ group_id(FK)│       │ run_id (FK)         │
-│ start_date  │       │ strategy_id         │
+│ start_date  │       │ trigger_strategy_code │
 │ end_date    │       │ stock_code          │
 │ initial_cap │       │ trade_date          │
 │ status      │       │ direction           │
@@ -308,7 +308,7 @@ class StrategyMeta:
 │──────────────│      │──────────────────────────│
 │ id (PK)      │      │ id (PK)                   │
 │ session_id   │      │ session_id (FK)           │
-│ strategy_id  │      │ date                      │
+│ trigger_strategy_code │      │ date                  │
 │ stock_code   │      │ total_value, cash         │
 │ trade_date   │      │ positions (JSON)          │
 │ direction    │      │ daily_return              │
@@ -367,7 +367,7 @@ Phase 1 允许用户调整的有：
 至少要持久化：
 
 - `group_snapshot`：运行时的完整策略组快照
-- `strategy_fingerprints`：内置策略版本指纹（例如策略 ID + code hash + 参数版本）
+- `strategy_fingerprints`：内置策略版本指纹（例如策略 code + code hash + 参数版本）
 - `provider_manifest`：运行时绑定的数据源清单
 - `action_policy_snapshot`：动作优先级与成交约束快照
 - `input_manifest`：本次运行的查询窗口、失败处理策略、事件评分冻结配置
@@ -380,7 +380,7 @@ Phase 1 允许用户调整的有：
 
 ### 5.4 决策快照与运行审计模型
 
-仅靠 `backtest_trade.strategy_id` / `paper_trade.strategy_id` 无法表达“多策略聚合后为什么买/为什么没买”。
+仅靠 `backtest_trade.trigger_strategy_code` / `paper_trade.trigger_strategy_code` 无法表达“多策略聚合后为什么买/为什么没买”。
 
 因此需要引入两类审计对象，并把它们视为 **Phase 1 必选持久化对象**。
 
@@ -845,6 +845,52 @@ Phase 1 统一采用以下落位：
 
 禁止在本系统中脱离 bridge 独立维护另一套“更权威”的现金/持仓账本。
 
+#### 9.4.1 当前访问链路（2026-04-18 校准）
+
+当前线上访问链路固定为：
+
+```
+q_hunter_app (Docker, ali)
+  → bridge_adapter / HTTP
+  → host.docker.internal:47001
+  → ali 宿主机 FRP 映射
+  → frps / frpc 转发
+  → Windows:4400 gmtrade_bridge
+  → gm.api / gmtrade SDK
+  → 掘金终端本地行情/交易服务 (当前 serv_addr=127.0.0.1:7001)
+```
+
+其中：
+
+- `q_hunter_app` 容器内通过 `GMTRADE_BRIDGE_BASE_URL=http://host.docker.internal:47001` 访问宿主机映射端口。
+- Windows 侧 `gmtrade_bridge` 是 **唯一 bridge 边界**；FRP 只负责端口转发，不承载业务逻辑。
+- `gmtrade_bridge` 内部同时承接两类能力：
+  - `gmtrade`：订单、资产、持仓
+  - `gm.api`：终端行情、交易日历、只读查询
+
+#### 9.4.2 本次排障沉淀的有效判断
+
+2026-04-18 针对 bridge 异常链路的排查，确认了以下可复用结论：
+
+- `/health` 成功仅代表 bridge 进程在线，**不能**证明 `gm.api` 只读查询链路可用。
+- `/terminal/health` 与 `/quotes/snapshot` 成功，仅能证明“终端行情探活链路”可用，**不能**覆盖 `query_executor` 所走的只读查询导入路径。
+- 若同时出现以下特征：
+  - `/health` 正常
+  - `/terminal/health` 正常
+  - `/quotes/snapshot` 正常
+  - `/account` 正常
+  - 但 `/market/current`、`/instruments/trading-dates` 返回 500
+
+  则应优先怀疑 **Windows 侧 bridge 启动上下文/包导入路径**，而不是优先怀疑 ali→Windows 的网络链路、FRP、token 或掘金终端本身。
+- 本次实际 traceback 已确认过一类高频故障特征：
+
+  ```
+  ModuleNotFoundError: No module named 'gmtrade_bridge'
+  ```
+
+  该错误发生在 `main.py` 的 `_execute_readonly_query_with_http_mapping()` 导入
+  `from gmtrade_bridge.query_executor import execute_query` 时，说明 bridge 进程是以“脚本模块”而非“包上下文”启动，导致只读查询链路独占性报错。
+
 ### 9.5 Bridge Adapter Contract
 
 为了让 `gmtrade_bridge` 真正成为可对接边界，而不是口头上的“事实源”，本系统侧必须冻结桥接契约。
@@ -862,6 +908,50 @@ Phase 1 统一采用以下落位：
 - `get_order(bridge_order_id)`：查询订单状态
 - `list_positions(session/account)`：查询持仓
 - `get_account_snapshot(session/account)`：查询现金与总资产
+
+#### 9.5.1 运行探针与最小验活集合
+
+为了区分“bridge 在线”和“bridge 全链路可用”，Windows 本机与 ali 容器侧的最小验活集合应固定为：
+
+1. `GET /health`
+2. `GET /terminal/health`
+3. `GET /quotes/snapshot?symbol=SHSE.600000`
+4. `GET /market/current?symbol=SHSE.600000`
+5. `GET /instruments/trading-dates?exchange=SHSE&start_date=YYYY-01-01&end_date=YYYY-12-31`
+6. `GET /account?account_id=...`
+
+解释：
+
+- 1/2 用于确认 bridge 进程在线、终端行情探活可达；
+- 3 用于确认快照主链路可用；
+- 4/5 用于覆盖 `query_executor` 的只读查询路径；
+- 6 用于确认 `gmtrade` 账户/持仓链路可用。
+
+若 1/2/3/6 正常而 4/5 失败，优先检查 bridge 启动方式与 Python 包导入上下文。
+
+#### 9.5.2 Windows 启动约束（2026-04-18 校准）
+
+Windows 侧 `gmtrade_bridge` 当前采用 `uvicorn main:app` 启动，但由于 `main.py` 内部存在绝对导入：
+
+```python
+from gmtrade_bridge.query_executor import execute_query
+```
+
+因此启动时必须同时满足两点：
+
+1. 工作目录位于 `C:\Users\Administrator\Downloads\gmtrade_bridge`（保证 `uv run` 使用项目自己的 `.venv`）
+2. `PYTHONPATH` 包含其父目录 `C:\Users\Administrator\Downloads`（保证 `gmtrade_bridge` 包名可见）
+
+当前已验证可用的启动脚本形态为：
+
+```bat
+@echo off
+cd /d "C:\Users\Administrator\Downloads\gmtrade_bridge"
+set PYTHONPATH=C:\Users\Administrator\Downloads
+uv run python -m uvicorn main:app --host 0.0.0.0 --port 4400
+```
+
+若改为直接在父目录执行 `uv run python -m uvicorn gmtrade_bridge.main:app ...`，则需要额外保证该目录下存在可解析到 `uvicorn` 的项目环境；否则会退化为使用全局 Python 并触发 `No module named uvicorn`。
 
 #### 订单状态归一化
 
@@ -995,7 +1085,7 @@ experimental** 的方案。
 
 ### 13.2 当前启用状态（13 个 enabled）
 
-| 策略ID                           | 类别    | 主要依赖                                              | 当前状态         |
+| 策略编码                         | 类别    | 主要依赖                                              | 当前状态         |
 |--------------------------------|-------|---------------------------------------------------|--------------|
 | `opening_auction_continuation` | hunt  | 日线                                                | enabled      |
 | `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）                                      | enabled      |

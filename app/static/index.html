@@ -248,7 +248,7 @@
                             <tr>
                                 <th>策略组</th>
                                 <th>基准资产</th>
-                                <th>当前权益</th>
+                                <th>总资产</th>
                                 <th>收益率</th>
                                 <th>状态</th>
                                 <th>创建时间</th>
@@ -436,7 +436,7 @@
                     <tr>
                         <th>策略组</th>
                         <th>基准资产</th>
-                        <th>当前权益</th>
+                        <th>总资产</th>
                         <th>收益率</th>
                         <th>状态</th>
                         <th>操作</th>
@@ -721,11 +721,11 @@
     </div>
     <div class="slideout-body session-detail-body">
         <div class="metric-grid metric-grid--four" id="pt-detail-kpis">
-            <div class="metric-box"><span>当前权益</span><strong id="pt-kpi-equity">-</strong><small>-</small></div>
-            <div class="metric-box"><span>可用资金</span><strong id="pt-kpi-cash">-</strong><small>-</small></div>
+            <div class="metric-box"><span>总资产</span><strong id="pt-kpi-equity">-</strong><small>-</small></div>
+            <div class="metric-box"><span>浮动盈亏</span><strong id="pt-kpi-floating-pnl">-</strong><small>-</small></div>
             <div class="metric-box"><span>持仓市值</span><strong id="pt-kpi-market-value">-</strong><small>-</small>
             </div>
-            <div class="metric-box"><span>累计收益</span><strong id="pt-kpi-total-return">-</strong><small>-</small>
+            <div class="metric-box"><span>可用资金</span><strong id="pt-kpi-cash">-</strong><small>-</small>
             </div>
         </div>
         <div class="runtime-summary-grid" id="pt-runtime-summary"></div>
@@ -737,43 +737,39 @@
             <table class="events-table">
                 <thead>
                 <tr>
-                    <th>标的</th>
+                    <th>代码</th>
                     <th>名称</th>
                     <th>数量</th>
-                    <th>成本价</th>
-                    <th>当前价</th>
+                    <th>可平</th>
+                    <th>最新价</th>
+                    <th>持仓均价</th>
+                    <th>持仓市值</th>
                     <th>浮动盈亏</th>
+                    <th>收益率</th>
                 </tr>
                 </thead>
                 <tbody id="pt-positions-body">
                 <tr>
-                    <td class="empty-row" colspan="6">暂无持仓</td>
+                    <td class="empty-row" colspan="9">暂无持仓</td>
                 </tr>
                 </tbody>
             </table>
         </div>
         <div class="detail-section-header" style="margin-top:16px">
-            <div><p class="section-kicker">交易记录</p><h4>逐笔成交</h4></div>
+            <div><p class="section-kicker">交易与委托</p><h4>终端口径记录</h4></div>
+            <div class="strategy-filter-tabs session-record-tabs">
+                <button class="strategy-tab is-active" id="pt-record-tab-fills" type="button" onclick="switchSessionRecordTab('fills')">最近成交</button>
+                <button class="strategy-tab" id="pt-record-tab-orders" type="button" onclick="switchSessionRecordTab('orders')">最近委托</button>
+                <button class="strategy-tab" id="pt-record-tab-open-orders" type="button" onclick="switchSessionRecordTab('open_orders')">未结委托</button>
+                <button class="strategy-tab" id="pt-record-tab-rejected" type="button" onclick="switchSessionRecordTab('rejected')">拒绝记录</button>
+            </div>
         </div>
         <div class="table-wrap session-table-wrap session-table-wrap--trades">
             <table class="events-table">
-                <thead>
-                <tr>
-                    <th>时间</th>
-                    <th>标的</th>
-                    <th>名称</th>
-                    <th>方向</th>
-                    <th>状态</th>
-                    <th>触发策略</th>
-                    <th>价格</th>
-                    <th>数量</th>
-                    <th>收益</th>
-                    <th>操作</th>
-                </tr>
-                </thead>
+                <thead id="pt-records-head"></thead>
                 <tbody id="pt-trades-body">
                 <tr>
-                    <td class="empty-row" colspan="10">暂无交易记录</td>
+                    <td class="empty-row" colspan="8">暂无交易记录</td>
                 </tr>
                 </tbody>
             </table>

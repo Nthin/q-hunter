@@ -18,6 +18,7 @@ class PaperTradingSessionDTO(BaseModel):
     current_equity: float | None = None
     available_cash: float | None = None
     market_value: float | None = None
+    floating_pnl: float | None = None
     position_count: int = 0
     total_return: float | None = None
     max_drawdown: float | None = None
@@ -105,9 +106,13 @@ class PaperPositionDTO(BaseModel):
     session_id: int
     symbol: str
     quantity: int
+    sellable_quantity: int | None = None
+    latest_price: float | None = None
     avg_cost: float | None = None
+    cost_amount: float | None = None
     market_value: float | None = None
     unrealized_pnl: float | None = None
+    pnl_ratio: float | None = None
     updated_at: datetime
 
     model_config = {"from_attributes": True}

@@ -107,8 +107,9 @@
 - `selection_filters.exclude_new_listing_days_lt` 已可基于 `listed_date` 进入主板基础池过滤，但仍依赖 `listed_date`
   覆盖率与交易日历；任一前提不可用时，会降级跳过该过滤。
 - 字段级数据契约已落最小实现：为 `security_instruments.listed_date`、`daily_bars.turnover_rate`、`daily_bars.amount`
-  注册来源、更新频率、新鲜度、缺失行为等约束，并在 selection filters / execution prefilter 的返回结果与运行态 manifest 中透出
-  ready / degraded 运行态；同时补充 `field_contract_summary` 与 `contract_violation_count` 作为最小覆盖率/违约摘要。
+  注册来源、更新频率、新鲜度、缺失行为等约束，并在 selection filters / execution prefilter 的运行时解析结果与模拟盘 / 回测运行态中透出
+  ready / degraded 运行态；当前 `field_contract_summary` 与 `contract_violation_count` 已在运行态摘要层落最小实现。
+- `strategy_group_service` 对外的 candidate summary / preview / base snapshot 接口仍沿用旧 Phase A 摘要路径，尚未接入字段级数据契约透出。
 
 ### 当前仍属于配置保留项、不能按“已稳定支撑”理解的维度
 
@@ -299,7 +300,7 @@
 
 - 主板 / ST / 10 日平均换手率 / 10 日平均成交额已进入第一阶段稳定执行链路
 - `daily_bars` 已完成建表、持续落库与缓存回填，成为 Phase A execution prefilter 的持久化数据底座
-- 三组 candidate summary 的统计与展示已上线
+- 三组 candidate summary / preview / base snapshot 接口已上线，但当前仍是旧 Phase A 摘要口径，尚未接入字段级数据契约透出
 
 ### P1
 
@@ -315,8 +316,8 @@
     - 主要阻塞：当前仍是运行时动态派生，尚未前移到独立日级摘要层，也缺覆盖率统计、批量审计与统一市值快照口径。
 - 字段级数据契约
     - 当前状态：最小实现已落地
-    - 已实现：代码内契约注册表与运行时降级逻辑已接入，候选摘要 / preview / 模拟盘运行态 manifest 会透出字段契约信息。
-    - 主要阻塞：尚无独立契约表、统一配置中心、契约违约审计与覆盖率日报；当前仍属于“代码内注册表 + 运行时提示”的第一版实现。
+    - 已实现：代码内契约注册表与运行时降级逻辑已接入；`resolve_selection_filters_with_contracts()` 返回结果以及模拟盘 / 回测运行态已接入字段契约信息。
+    - 主要阻塞：尚无独立契约表、统一配置中心、契约违约审计与覆盖率日报；`candidate summary` / `preview` / `base snapshot` 接口仍未接入字段契约透出，当前仍属于“代码内注册表 + 运行时提示”的第一版实现。
 
 ### P2
 

@@ -15,6 +15,7 @@ from app.api.strategy_groups import (
 )
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
 from app.services.paper_trading_scheduler import get_paper_trading_scheduler
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,6 @@ def get_system_config() -> dict:
         "llm_enabled": settings.llm_enabled,
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
         "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
-        "gmtrade_bridge_strategy_id": settings.gmtrade_bridge_strategy_id,
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
         "paper_trading_scheduler_enabled": settings.paper_trading_scheduler_enabled,
         "paper_trading_scheduler_running": scheduler.is_running if scheduler else False,
@@ -78,7 +78,6 @@ def bridge_health_proxy() -> dict:
         base_url=settings.gmtrade_bridge_base_url,
         bearer_token=settings.gmtrade_bridge_bearer_token,
         account_id=settings.gmtrade_bridge_account_id,
-        strategy_id=settings.gmtrade_bridge_strategy_id,
     )
     start = time.monotonic()
     try:
@@ -94,17 +93,14 @@ def bridge_health_proxy() -> dict:
         try:
             snapshot = adapter.get_account_snapshot()
             if snapshot:
+                normalized_account = normalize_bridge_account_snapshot(snapshot)
                 result["account"] = {
-                    "total_assets": snapshot.get("total_equity"),
-                    "available_cash": snapshot.get("available_cash"),
-                    "market_value": snapshot.get("market_value"),
-                    "frozen_cash": (
-                        (snapshot.get("cash") or 0)
-                        - (snapshot.get("available_cash") or 0)
-                    )
-                    if snapshot.get("cash") is not None
-                    else None,
-                    "position_count": snapshot.get("position_count"),
+                    "total_assets": normalized_account.get("total_assets"),
+                    "available_cash": normalized_account.get("available_cash"),
+                    "market_value": normalized_account.get("holding_market_value"),
+                    "floating_pnl": normalized_account.get("floating_pnl"),
+                    "frozen_cash": normalized_account.get("frozen_cash"),
+                    "position_count": normalized_account.get("position_count"),
                 }
         except Exception as acct_exc:
             logger.warning("bridge account snapshot failed: %s", acct_exc)

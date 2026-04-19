@@ -3,6 +3,3 @@ account id
 
 token
 0a5b3df23c0adb054a538b1c4efb7f337f9aa493
-
-strategy_id
-4864d584-28cb-11f1-bcdd-5254003db0a5

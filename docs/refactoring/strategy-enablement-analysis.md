@@ -19,7 +19,7 @@
 | #  | 策略 code                        | 名称       | 当前状态         | 主执行链路 | 盘中白名单 | 备注                              |
 |----|--------------------------------|----------|--------------|-------|-------|---------------------------------|
 | 1  | `opening_auction_continuation` | 竞价延续     | ✅ ENABLED    | 已实现   | ✅     | 日线 + 实时快照                       |
-| 2  | `hidden_accumulation`          | 隐蔽吸筹     | ✅ ENABLED    | 已实现   | ✅     | 日线 + 分钟线                        |
+| 2  | `hidden_accumulation`          | 隐蔽吸筹     | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；仅在 `pytdx` 可用时进入盘中白名单 |
 | 3  | `index_rebalance`              | 指数调仓流入   | ✅ ENABLED    | 已实现   | ✅     | 事件 + 北向                         |
 | 4  | `announcement_event`           | 公告事件驱动   | ✅ ENABLED    | 已实现   | ✅     | 公告 + LLM 评分                     |
 | 5  | `northbound_flow`              | 北向资金跟踪   | ✅ ENABLED    | 已实现   | ✅     | 北向标的级；可选叠加 `money_flow_main` 确认 |
@@ -27,9 +27,9 @@
 | 7  | `sector_leader_diffusion`      | 板块龙头扩散   | ✅ ENABLED    | 已实现   | ✅     | BaoStock 行业映射 + 板块统计            |
 | 8  | `tail_execution_continuation`  | 尾盘量价延续   | ✅ ENABLED    | 已实现   | ❌     | 策略已实现，但当前未纳入盘中白名单               |
 | 9  | `false_breakout_trap`          | 假突破陷阱规避  | ✅ ENABLED    | 已实现   | ✅     | 日线 + 实时快照                       |
-| 10 | `high_distribution_divergence` | 高位出货背离规避 | ✅ ENABLED    | 已实现   | ✅     | 日线 + 分钟线                        |
+| 10 | `high_distribution_divergence` | 高位出货背离规避 | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；仅在 `pytdx` 可用时进入盘中白名单 |
 | 11 | `crowded_momentum_terminal`    | 拥挤动量末端规避 | ✅ ENABLED    | 已实现   | ❌     | 慢变量规避策略，当前未纳入盘中白名单              |
-| 12 | `machine_oscillation_harvest`  | 机器震荡收割规避 | ✅ ENABLED    | 已实现   | ✅     | 日线 + 分钟线                        |
+| 12 | `machine_oscillation_harvest`  | 机器震荡收割规避 | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；仅在 `pytdx` 可用时进入盘中白名单 |
 | 13 | `regulatory_risk_suppression`  | 监管风险压制规避 | ✅ ENABLED    | 已实现   | ✅     | 公告 + LLM 评分                     |
 | 14 | `impact_sweep_recovery`        | 冲击清扫恢复   | EXPERIMENTAL | 未实现   | ❌     | 依赖 tick_data                    |
 | 15 | `liquidity_crash_recovery`     | 流动性崩溃恢复  | EXPERIMENTAL | 未实现   | ❌     | 依赖 tick_data                    |
@@ -39,19 +39,10 @@
 ### 当前结论
 
 1. **13 个 ENABLED 策略均已实现并注册。**
-2. **盘中白名单当前覆盖其中 11 个**：
-    - `opening_auction_continuation`
-    - `false_breakout_trap`
-    - `hidden_accumulation`
-    - `high_distribution_divergence`
-    - `machine_oscillation_harvest`
-    - `announcement_event`
-    - `regulatory_risk_suppression`
-    - `index_rebalance`
-    - `northbound_flow`
-    - `dragon_tiger`
-    - `sector_leader_diffusion`
-3. **当前未纳入盘中白名单的 ENABLED 策略有 2 个**：
+2. **盘中白名单固定覆盖 8 个 ENABLED 策略；当 `pytdx` 可用时，额外加载 3 个分钟线策略，总计 11 个**：
+    - 固定加载：`opening_auction_continuation`、`false_breakout_trap`、`announcement_event`、`regulatory_risk_suppression`、`index_rebalance`、`northbound_flow`、`dragon_tiger`、`sector_leader_diffusion`
+    - 条件加载（需 `pytdx` 可用）：`hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`
+3. **固定未纳入盘中白名单的 ENABLED 策略有 2 个**：
     - `tail_execution_continuation`
     - `crowded_momentum_terminal`
 4. **4 个 EXPERIMENTAL 策略仍然都卡在 tick_data / abr 因子依赖上。**
@@ -65,10 +56,10 @@
 | 策略 code                        | 状态      | 盘中是否可执行 | 盘中数据来源说明                                                                                                             |
 |--------------------------------|---------|---------|----------------------------------------------------------------------------------------------------------------------|
 | `opening_auction_continuation` | ENABLED | ✅       | 日线 + bridge `/quotes/snapshot` / pytdx 实时快照                                                                          |
-| `hidden_accumulation`          | ENABLED | ✅       | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）                                                                           |
+| `hidden_accumulation`          | ENABLED | 条件性 ✅ | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）；仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载                           |
 | `false_breakout_trap`          | ENABLED | ✅       | 日线 + bridge `/quotes/snapshot` / pytdx 实时快照                                                                          |
-| `high_distribution_divergence` | ENABLED | ✅       | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）                                                                           |
-| `machine_oscillation_harvest`  | ENABLED | ✅       | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）                                                                           |
+| `high_distribution_divergence` | ENABLED | 条件性 ✅ | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）；仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载                         |
+| `machine_oscillation_harvest`  | ENABLED | 条件性 ✅ | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）；仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载                         |
 | `announcement_event`           | ENABLED | ✅       | 盘中公告抓取 + LLM 评分缓存                                                                                                    |
 | `regulatory_risk_suppression`  | ENABLED | ✅       | 盘中公告抓取 + LLM 评分缓存                                                                                                    |
 | `index_rebalance`              | ENABLED | ✅       | 事件链路 + 北向标的级短 TTL 缓存                                                                                                 |
@@ -80,7 +71,7 @@
 
 ### 盘中链路结论
 
-- **enabled ≠ intraday enabled**：当前有 2 个已启用策略未进入盘中白名单。
+- **enabled ≠ intraday enabled**：固定有 2 个已启用策略未进入盘中白名单，另有 3 个分钟线策略受 `pytdx` 可用性约束。
 - `northbound_flow` 已不再只是“北向标的级短 TTL 缓存”这一条旧链路；现在还支持可选的 `money_flow_main` 资金流确认，但仅在
   live/paper 运行模式可用，未接入 backtest。
 - `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **BaoStock 主路径**。

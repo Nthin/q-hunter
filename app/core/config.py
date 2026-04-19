@@ -86,7 +86,6 @@ class Settings(BaseSettings):
     gmtrade_bridge_base_url: str = "http://127.0.0.1:47001"
     gmtrade_bridge_bearer_token: str = ""
     gmtrade_bridge_account_id: str = ""
-    gmtrade_bridge_strategy_id: str = ""
 
     # ---------- 模拟交易调度器 ----------
     paper_trading_scheduler_enabled: bool = True

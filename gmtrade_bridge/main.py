@@ -35,7 +35,6 @@ _TERMINAL_HEALTHCHECK_SYMBOL = os.getenv(
 class BridgeRuntimeConfig(BaseModel):
     terminal_enabled: bool = False
     serv_addr: str | None = None
-    strategy_id: str | None = None
     terminal_mode: str = "remote"
     quote_cache_ttl_seconds: float = 3.0
     quote_timeout_seconds: float = 5.0
@@ -137,7 +136,6 @@ class OrderRequest(BaseModel):
     order_type: str = "LIMIT"
     requested_quantity: int = 0
     limit_price: float | None = None
-    strategy_id: str | None = None
     policy_hint: str | None = None
     operation_profile: str | None = None
     strategy_template: str | None = None
@@ -253,16 +251,6 @@ def _get_gmtrade_api(
                 status_code=401,
                 detail=f"gmtrade login failed for {account_id}: {exc}",
             ) from exc
-
-        # 尝试设置 strategy_id（若 SDK 支持且配置了值）
-        config, _ = _load_bridge_runtime_config()
-        if config.strategy_id:
-            _set_strategy_id = getattr(gm_api, "set_strategy_id", None)
-            if callable(_set_strategy_id):
-                try:
-                    _set_strategy_id(config.strategy_id)
-                except Exception:
-                    pass  # 不阻断主流程
 
     get_positions = getattr(gm_api, "get_positions", None)
     if get_positions is None:
@@ -405,7 +393,6 @@ def _build_terminal_config_summary(config: BridgeRuntimeConfig) -> dict[str, Any
     return {
         "terminal_enabled": config.terminal_enabled,
         "serv_addr": config.serv_addr,
-        "strategy_id": config.strategy_id,
         "terminal_mode": config.terminal_mode,
         "quote_cache_ttl_seconds": config.quote_cache_ttl_seconds,
         "quote_timeout_seconds": config.quote_timeout_seconds,
@@ -435,7 +422,6 @@ def _build_quote_unavailable_result(
             "quote_ts": None,
             "terminal_enabled": config.terminal_enabled,
             "serv_addr": config.serv_addr,
-            "strategy_id": config.strategy_id,
         },
         "limit_price": None,
         "requested_limit_price": None,
@@ -681,7 +667,6 @@ def _fetch_quote_context(
         "quote_ts": _utcnow_iso(),
         "terminal_enabled": config.terminal_enabled,
         "serv_addr": config.serv_addr,
-        "strategy_id": config.strategy_id,
     }
     _set_quote_cache(symbol, quote_context)
     return quote_context
@@ -837,7 +822,9 @@ def _fetch_flat_quote_snapshot(
         )
     )
     open_px = _coerce_optional_float(
-        _extract_snapshot_value(snapshot, ("open", "open_px", "open_price", "today_open"))
+        _extract_snapshot_value(
+            snapshot, ("open", "open_px", "open_price", "today_open")
+        )
     )
     high_px = _coerce_optional_float(
         _extract_snapshot_value(snapshot, ("high", "high_px", "high_price", "day_high"))
@@ -883,7 +870,9 @@ def _fetch_flat_quote_snapshot(
         )
     ):
         ts = _utcnow_millis()
-        ts_warning = "gm snapshot missing observation_ts; fallback to bridge receive time"
+        ts_warning = (
+            "gm snapshot missing observation_ts; fallback to bridge receive time"
+        )
 
     missing_fields: list[str] = []
     if ts is None:
@@ -1765,7 +1754,9 @@ def cancel_order(
     session_key = str(session_payload.get("session_key") or "")
     cancel_api = api.get("order_cancel")
     if not callable(cancel_api):
-        raise HTTPException(status_code=501, detail="gmtrade SDK missing order_cancel API")
+        raise HTTPException(
+            status_code=501, detail="gmtrade SDK missing order_cancel API"
+        )
 
     cancel_payload = {
         "cl_ord_id": provider_order_id,
@@ -1791,7 +1782,9 @@ def cancel_order(
     )
     if not isinstance(cancel_row, dict):
         cancel_row = {}
-    if not cancel_row or not (cancel_row.get("status") or cancel_row.get("order_status")):
+    if not cancel_row or not (
+        cancel_row.get("status") or cancel_row.get("order_status")
+    ):
         for order_row in _load_order_rows(api, account_id):
             if _extract_provider_order_id(order_row) == provider_order_id:
                 cancel_row = order_row

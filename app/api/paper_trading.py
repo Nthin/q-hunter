@@ -43,8 +43,10 @@ from app.services.paper_trading_scheduler import (
     get_paper_trading_scheduler,
     set_paper_trading_intraday_enabled,
 )
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
 from app.services.paper_trading_service import (
     PaperTradingService,
+    estimate_sellable_quantity_from_trade_log,
     derive_trade_pnl_from_snapshot,
     extract_trade_execution_outcome,
 )
@@ -99,10 +101,19 @@ def _build_session_equity_metrics(
         .all()
     )
     total_market_value = sum(p.market_value or 0 for p in positions)
+    floating_pnl = sum(p.unrealized_pnl or 0 for p in positions)
+    terminal_account = {}
+    if isinstance(session.metrics_json, dict):
+        terminal_account = session.metrics_json.get("terminal_account") or {}
+    available_cash = float(terminal_account.get("available_cash", session.current_cash))
+    total_assets = float(
+        terminal_account.get("total_assets", available_cash + total_market_value)
+    )
     return {
         "market_value": total_market_value,
-        "available_cash": session.current_cash,
-        "current_equity": session.current_cash + total_market_value,
+        "available_cash": available_cash,
+        "current_equity": total_assets,
+        "floating_pnl": floating_pnl,
         "position_count": len(positions),
     }
 
@@ -297,7 +308,7 @@ def get_intraday_runtime() -> PaperTradingIntradayRuntimeDTO:
 
 @router.post("/intraday/runtime", response_model=PaperTradingIntradayRuntimeDTO)
 def set_intraday_runtime(
-    payload: PaperTradingIntradayRuntimePayload,
+    _payload: PaperTradingIntradayRuntimePayload,
 ) -> PaperTradingIntradayRuntimeDTO:
     runtime_enabled = set_paper_trading_intraday_enabled(True)
     return PaperTradingIntradayRuntimeDTO(
@@ -474,6 +485,9 @@ def list_positions(
     db: Session = Depends(get_db),
 ) -> PaperPositionListResponse:
     """查询会话持仓。"""
+    session = db.get(PaperTradingSession, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
     rows = (
         db.query(PaperPosition)
         .filter(
@@ -482,7 +496,78 @@ def list_positions(
         )
         .all()
     )
-    items = [PaperPositionDTO.model_validate(r) for r in rows]
+    svc = PaperTradingService(db)
+    trade_date = datetime.now(_CST).date().isoformat()
+    live_positions_by_symbol: dict[str, dict] = {}
+    try:
+        live_snapshot = svc.bridge.get_account_snapshot()
+        if live_snapshot is not None:
+            live_positions_by_symbol = {
+                item["symbol"]: item
+                for item in normalize_bridge_account_snapshot(live_snapshot).get(
+                    "positions", []
+                )
+                if item.get("symbol")
+            }
+    except Exception:
+        live_positions_by_symbol = {}
+    items = []
+    for row in rows:
+        dto_data = PaperPositionDTO.model_validate(row).model_dump()
+        quantity = int(row.quantity or 0)
+        live_position = live_positions_by_symbol.get(row.symbol) or {}
+        market_value_source = live_position.get("market_value", row.market_value)
+        market_value = (
+            float(market_value_source) if market_value_source is not None else None
+        )
+        latest_price_source = live_position.get("latest_price")
+        latest_price = (
+            float(latest_price_source)
+            if latest_price_source is not None
+            else (
+                market_value / quantity
+                if market_value is not None and quantity > 0
+                else None
+            )
+        )
+        live_cost_amount = live_position.get("cost_amount")
+        cost_amount = (
+            float(live_cost_amount)
+            if live_cost_amount is not None
+            else (
+                float(row.avg_cost) * quantity
+                if row.avg_cost is not None and quantity > 0
+                else None
+            )
+        )
+        live_unrealized_pnl = live_position.get("unrealized_pnl")
+        unrealized_pnl = (
+            float(live_unrealized_pnl)
+            if live_unrealized_pnl is not None
+            else (float(row.unrealized_pnl) if row.unrealized_pnl is not None else None)
+        )
+        pnl_ratio = (
+            round(unrealized_pnl / cost_amount, 6)
+            if cost_amount not in (None, 0.0) and unrealized_pnl is not None
+            else None
+        )
+        dto_data.update(
+            {
+                "sellable_quantity": estimate_sellable_quantity_from_trade_log(
+                    svc,
+                    session_id,
+                    row.symbol,
+                    quantity,
+                    trade_date,
+                ),
+                "latest_price": latest_price,
+                "cost_amount": cost_amount,
+                "market_value": market_value,
+                "unrealized_pnl": unrealized_pnl,
+                "pnl_ratio": pnl_ratio,
+            }
+        )
+        items.append(PaperPositionDTO.model_validate(dto_data))
     return PaperPositionListResponse(items=items, total=len(items))
 
 

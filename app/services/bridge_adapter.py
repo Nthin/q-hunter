@@ -3,6 +3,7 @@
 封装对 gmtrade_bridge 的所有 HTTP 调用，统一错误处理和符号转换。
 bridge 是模拟交易执行与账户状态唯一事实源。
 """
+
 from __future__ import annotations
 
 import logging
@@ -29,10 +30,16 @@ _GM_ORDER_STATUS_MAP: dict[int, str] = {
 }
 
 # 终态集合（不再需要对账更新）
-_TERMINAL_STATUSES = frozenset({
-    "filled", "cancelled", "rejected", "expired",
-    "partially_cancelled", "suspended",
-})
+_TERMINAL_STATUSES = frozenset(
+    {
+        "filled",
+        "cancelled",
+        "rejected",
+        "expired",
+        "partially_cancelled",
+        "suspended",
+    }
+)
 
 
 def _to_float(value: Any) -> float:
@@ -108,15 +115,13 @@ class BridgeAdapter:
     """
 
     def __init__(
-            self,
-            base_url: str,
-            bearer_token: str | None = None,
-            account_id: str = "default",
-            strategy_id: str = "",
+        self,
+        base_url: str,
+        bearer_token: str | None = None,
+        account_id: str = "default",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.account_id = account_id
-        self.strategy_id = strategy_id
         self._headers: dict[str, str] = {}
         if bearer_token:
             self._headers["Authorization"] = f"Bearer {bearer_token}"
@@ -154,15 +159,15 @@ class BridgeAdapter:
     # ------------------------------------------------------------------
 
     def place_order(
-            self,
-            *,
-            idempotency_key: str,
-            symbol: str,
-            side: str,
-            quantity: int,
-            price_mode: str = "LIMIT",
-            limit_price: float | None = None,
-            source_decision_id: int | None = None,
+        self,
+        *,
+        idempotency_key: str,
+        symbol: str,
+        side: str,
+        quantity: int,
+        price_mode: str = "LIMIT",
+        limit_price: float | None = None,
+        source_decision_id: int | None = None,
     ) -> dict[str, Any]:
         """POST /orders — 下单。
 
@@ -181,8 +186,6 @@ class BridgeAdapter:
             "requested_quantity": quantity,
             "limit_price": limit_price,
         }
-        if self.strategy_id:
-            payload["strategy_id"] = self.strategy_id
         try:
             resp = requests.post(
                 f"{self.base_url}/orders",
@@ -210,7 +213,9 @@ class BridgeAdapter:
                     "ord_rej_reason": None,
                     "ord_rej_reason_detail": None,
                     "error": f"HTTP {resp.status_code}: {error_detail}",
-                    "error_code": error_code if error_code is not None else resp.status_code,
+                    "error_code": error_code
+                    if error_code is not None
+                    else resp.status_code,
                 }
             data = resp.json()
             if not isinstance(data, dict):
@@ -302,7 +307,9 @@ class BridgeAdapter:
                     "provider_order_id": provider_order_id,
                     "order_status": "bridge_error",
                     "error": f"HTTP {resp.status_code}: {error_detail}",
-                    "error_code": error_code if error_code is not None else resp.status_code,
+                    "error_code": error_code
+                    if error_code is not None
+                    else resp.status_code,
                 }
 
             data = resp.json()
@@ -315,7 +322,9 @@ class BridgeAdapter:
                 if normalized is not None
                 else "pending_cancel"
             )
-            data["provider_order_id"] = data.get("provider_order_id") or provider_order_id
+            data["provider_order_id"] = (
+                data.get("provider_order_id") or provider_order_id
+            )
             data["ord_rej_reason"] = data.get("ord_rej_reason")
             data["ord_rej_reason_detail"] = data.get("ord_rej_reason_detail")
             data["error"] = data.get("error")
@@ -345,13 +354,13 @@ class BridgeAdapter:
     # ------------------------------------------------------------------
 
     def _get_json(
-            self,
-            *,
-            path: str,
-            params: dict[str, Any] | None = None,
-            timeout: int = _REQUEST_TIMEOUT,
-            log_name: str,
-            allow_404: bool = False,
+        self,
+        *,
+        path: str,
+        params: dict[str, Any] | None = None,
+        timeout: int = _REQUEST_TIMEOUT,
+        log_name: str,
+        allow_404: bool = False,
     ) -> Any | None:
         try:
             resp = requests.get(
@@ -443,14 +452,14 @@ class BridgeAdapter:
         )
 
     def get_market_history(
-            self,
-            *,
-            symbol: str,
-            frequency: str,
-            start_time: str,
-            end_time: str,
-            adjust: int | None = None,
-            df: bool = False,
+        self,
+        *,
+        symbol: str,
+        frequency: str,
+        start_time: str,
+        end_time: str,
+        adjust: int | None = None,
+        df: bool = False,
     ) -> Any | None:
         """GET /market/history — 获取历史行情区间。"""
         params: dict[str, Any] = {
@@ -470,14 +479,14 @@ class BridgeAdapter:
         )
 
     def get_market_history_n(
-            self,
-            *,
-            symbol: str,
-            frequency: str,
-            count: int,
-            end_time: str,
-            adjust: int | None = None,
-            df: bool = False,
+        self,
+        *,
+        symbol: str,
+        frequency: str,
+        count: int,
+        end_time: str,
+        adjust: int | None = None,
+        df: bool = False,
     ) -> Any | None:
         """GET /market/history-n — 获取最近 N 条历史行情。"""
         params: dict[str, Any] = {
@@ -497,12 +506,12 @@ class BridgeAdapter:
         )
 
     def get_history_symbol(
-            self,
-            *,
-            symbol: str,
-            start_date: str,
-            end_date: str,
-            df: bool = False,
+        self,
+        *,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        df: bool = False,
     ) -> Any | None:
         """GET /instruments/history-symbol — 获取标的历史符号信息。"""
         return self._get_json(
@@ -518,11 +527,11 @@ class BridgeAdapter:
         )
 
     def get_trading_dates(
-            self,
-            *,
-            exchange: str,
-            start_date: str,
-            end_date: str,
+        self,
+        *,
+        exchange: str,
+        start_date: str,
+        end_date: str,
     ) -> Any | None:
         """GET /instruments/trading-dates — 获取交易日历。"""
         return self._get_json(

@@ -225,7 +225,6 @@
 {
   "terminal_enabled": true,
   "serv_addr": "127.0.0.1:7001",
-  "strategy_id": "4864d584-28cb-11f1-bcdd-5254003db0a5",
   "terminal_mode": "local",
   "quote_cache_ttl_seconds": 3.0,
   "quote_timeout_seconds": 5.0,

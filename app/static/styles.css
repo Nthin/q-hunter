@@ -134,6 +134,12 @@ select,
 textarea {
 	font-variant-numeric: tabular-nums;
 }
+[data-tone="positive"] {
+	color: #dc2626;
+}
+[data-tone="negative"] {
+	color: #16a34a;
+}
 .hidden {
 	display: none !important;
 }

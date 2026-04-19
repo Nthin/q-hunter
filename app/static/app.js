@@ -34,6 +34,10 @@ const state = {
 	sessionPollTimer: null,
 	strategyGroupPollTimer: null,
 	sessionMetricSnapshot: {},
+	sessionRecordTab: "fills",
+	activeSessionDetail: null,
+	activeSessionPositions: [],
+	activeSessionTrades: [],
 	// Snapshot drawer
 	snapshotOpen: false,
 	// Backtest universe
@@ -97,10 +101,11 @@ function fmtCurrency(value) {
 	return new Intl.NumberFormat("zh-CN", {
 		style: "currency",
 		currency: "CNY",
-		minimumFractionDigits: 0,
-		maximumFractionDigits: 0,
+		minimumFractionDigits: 2,
+		maximumFractionDigits: 2,
 	}).format(Number(value));
 }
+
 function fmtDate(value) {
 	if (!value) return "-";
 	const d = new Date(value);
@@ -1295,8 +1300,8 @@ function renderEquityChart(containerId, snapshots, session = null) {
 					const first = Array.isArray(params) ? params[0] : params;
 					if (!first) return "-";
 					const point = first.data || {};
-					const suffix = point.isLive ? "（当前权益）" : "";
-					return `${first.axisValue}${suffix}<br/>${first.marker}权益：${fmtCurrency(point.value ?? first.value)}`;
+					const suffix = point.isLive ? "（当前总资产）" : "";
+					return `${first.axisValue}${suffix}<br/>${first.marker}总资产：${fmtCurrency(point.value ?? first.value)}`;
 				},
 			},
 			grid: { left: 60, right: 20, top: 20, bottom: 30 },
@@ -1349,11 +1354,13 @@ function renderEquityChart(containerId, snapshots, session = null) {
 function getOrderStatusDisplay(status) {
 	const statusMap = {
 		filled: "已成交",
+		partially_cancelled: "部成已撤",
 		rejected: "已拒绝",
 		price_rejected: "价格拒单",
 		submitted: "已提交",
 		pending: "待成交",
 		pending_new: "待受理",
+		pending_cancel: "待撤单",
 		partially_filled: "部分成交",
 		cancelled: "已撤单",
 		bridge_error: "桥接异常",
@@ -1477,6 +1484,176 @@ function formatTradeQuantityDisplay(item) {
 	return fmt(displayQty);
 }
 
+function updateSessionRecordTabButtons() {
+	["fills", "orders", "open_orders", "rejected"].forEach((tab) => {
+		const button = document.getElementById(
+			`pt-record-tab-${tab.replaceAll("_", "-")}`,
+		);
+		if (button) {
+			button.classList.toggle("is-active", state.sessionRecordTab === tab);
+		}
+	});
+}
+
+function switchSessionRecordTab(tab) {
+	state.sessionRecordTab = tab;
+	updateSessionRecordTabButtons();
+	renderSessionTradeRecords(state.activeSessionTrades || []);
+}
+
+function renderSessionTradeRecords(trades) {
+	const head = document.getElementById("pt-records-head");
+	const body = document.getElementById("pt-trades-body");
+	if (!head || !body) return;
+
+	const rows = [...(trades || [])].sort(
+		(a, b) =>
+			new Date(b.filled_at || b.created_at || 0).getTime() -
+			new Date(a.filled_at || a.created_at || 0).getTime(),
+	);
+	const openStatuses = new Set([
+		"pending",
+		"submitted",
+		"pending_new",
+		"partially_filled",
+		"pending_cancel",
+	]);
+	let columns = [];
+	let activeRows = [];
+	let renderRow = () => "";
+	let emptyText = "暂无记录";
+
+	if (state.sessionRecordTab === "fills") {
+		columns = [
+			"成交时间",
+			"代码",
+			"名称",
+			"方向",
+			"数量",
+			"成交价",
+			"成交金额",
+			"委托编号",
+		];
+		activeRows = rows.filter((trade) => Number(trade.filled_quantity || 0) > 0);
+		emptyText = "暂无成交记录";
+		renderRow = (trade) => {
+			const filledQuantity = Number(
+				trade.filled_quantity || trade.quantity || 0,
+			);
+			const filledPrice = Number(
+				trade.filled_price || trade.submitted_price || 0,
+			);
+			const amount =
+				filledQuantity > 0 && filledPrice > 0
+					? filledQuantity * filledPrice
+					: null;
+			return `
+	      <tr>
+	        <td>${fmtDateTime(trade.filled_at || trade.created_at)}</td>
+	        <td>${fmt(trade.symbol)}</td>
+	        <td>${fmtStockName(trade.symbol)}</td>
+	        <td>${trade.direction === "buy" ? "买入" : trade.direction === "sell" ? "卖出" : fmt(trade.direction)}</td>
+	        <td>${fmt(filledQuantity)}</td>
+	        <td>${fmtNumber(trade.filled_price ?? trade.submitted_price, 2)}</td>
+	        <td>${fmtCurrency(amount)}</td>
+	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	      </tr>`;
+		};
+	} else if (state.sessionRecordTab === "orders") {
+		columns = [
+			"委托时间",
+			"代码",
+			"名称",
+			"方向",
+			"状态",
+			"委托价",
+			"委托量",
+			"已成",
+			"委托编号",
+		];
+		activeRows = rows.filter(
+			(trade) =>
+				!["rejected", "price_rejected", "bridge_error"].includes(
+					trade.order_status,
+				),
+		);
+		emptyText = "暂无委托记录";
+		renderRow = (trade) => `
+	      <tr>
+	        <td>${fmtDateTime(trade.created_at)}</td>
+	        <td>${fmt(trade.symbol)}</td>
+	        <td>${fmtStockName(trade.symbol)}</td>
+	        <td>${trade.direction === "buy" ? "买入" : trade.direction === "sell" ? "卖出" : fmt(trade.direction)}</td>
+	        <td>${getOrderStatusDisplay(trade.order_status)}</td>
+	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
+	        <td>${fmt(trade.quantity)}</td>
+	        <td>${fmt(trade.filled_quantity)}</td>
+	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	      </tr>`;
+	} else if (state.sessionRecordTab === "open_orders") {
+		columns = [
+			"委托时间",
+			"代码",
+			"名称",
+			"方向",
+			"状态",
+			"委托价",
+			"委托量",
+			"已成",
+			"委托编号",
+		];
+		activeRows = rows.filter((trade) => openStatuses.has(trade.order_status));
+		emptyText = "暂无未结委托";
+		renderRow = (trade) => `
+	      <tr>
+	        <td>${fmtDateTime(trade.created_at)}</td>
+	        <td>${fmt(trade.symbol)}</td>
+	        <td>${fmtStockName(trade.symbol)}</td>
+	        <td>${trade.direction === "buy" ? "买入" : trade.direction === "sell" ? "卖出" : fmt(trade.direction)}</td>
+	        <td>${getOrderStatusDisplay(trade.order_status)}</td>
+	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
+	        <td>${fmt(trade.quantity)}</td>
+	        <td>${fmt(trade.filled_quantity)}</td>
+	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	      </tr>`;
+	} else {
+		columns = [
+			"时间",
+			"代码",
+			"名称",
+			"方向",
+			"状态",
+			"原因",
+			"委托价",
+			"委托量",
+			"委托编号",
+		];
+		activeRows = rows.filter((trade) =>
+			["rejected", "price_rejected", "bridge_error"].includes(
+				trade.order_status,
+			),
+		);
+		emptyText = "暂无拒绝记录";
+		renderRow = (trade) => `
+	      <tr>
+	        <td>${fmtDateTime(trade.created_at)}</td>
+	        <td>${fmt(trade.symbol)}</td>
+	        <td>${fmtStockName(trade.symbol)}</td>
+	        <td>${trade.direction === "buy" ? "买入" : trade.direction === "sell" ? "卖出" : fmt(trade.direction)}</td>
+	        <td>${getOrderStatusDisplay(trade.order_status)}</td>
+	        <td>${escapeHtml(getTradeRejectReason(trade) || getTradeRejectDetail(trade) || "-")}</td>
+	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
+	        <td>${fmt(trade.quantity)}</td>
+	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	      </tr>`;
+	}
+
+	head.innerHTML = `<tr>${columns.map((label) => `<th>${label}</th>`).join("")}</tr>`;
+	body.innerHTML = activeRows.length
+		? activeRows.map((trade) => renderRow(trade)).join("")
+		: `<tr><td colspan="${columns.length}" class="empty-row">${emptyText}</td></tr>`;
+}
+
 // ═══════════════════════════════════════════════════════════
 // Session Detail
 // ═══════════════════════════════════════════════════════════
@@ -1510,105 +1687,35 @@ function updateSessionRefreshInfo() {
 	}
 }
 
-function renderSessionDetailTables(sessionId, positions, trades) {
+function renderSessionDetailTables(positions, trades) {
 	const posBody = document.getElementById("pt-positions-body");
 	const activePositions = (positions || []).filter(
 		(p) => Number(p.quantity || 0) > 0,
 	);
 	if (!activePositions.length) {
 		posBody.innerHTML =
-			'<tr><td colspan="6" class="empty-row">暂无持仓</td></tr>';
+			'<tr><td colspan="9" class="empty-row">暂无持仓</td></tr>';
 	} else {
 		posBody.innerHTML = activePositions
 			.map((p) => {
-				const currentPrice =
-					p.market_value != null && p.quantity
-						? p.market_value / p.quantity
-						: null;
 				return `
       <tr>
         <td>${fmt(p.symbol)}</td>
         <td>${fmtStockName(p.symbol)}</td>
         <td>${fmt(p.quantity)}</td>
+        <td>${fmt(p.sellable_quantity)}</td>
+        <td>${fmtNumber(p.latest_price, 2)}</td>
         <td>${fmtNumber(p.avg_cost, 2)}</td>
-        <td>${fmtNumber(currentPrice, 2)}</td>
+        <td>${fmtCurrency(p.market_value)}</td>
         <td data-tone="${(p.unrealized_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(p.unrealized_pnl)}</td>
+        <td data-tone="${(p.unrealized_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtPct(p.pnl_ratio, 2)}</td>
       </tr>
     `;
 			})
 			.join("");
 	}
 
-	const tradesBody = document.getElementById("pt-trades-body");
-	const tradeRows = summarizeSessionTrades(trades || []);
-	if (!tradeRows.length) {
-		tradesBody.innerHTML =
-			'<tr><td colspan="10" class="empty-row">暂无交易记录</td></tr>';
-	} else {
-		tradesBody.innerHTML = tradeRows
-			.map((item) => {
-				const t = item.trade;
-				const symbol = item.symbol || t?.symbol;
-				const direction = item.direction || t?.direction;
-				const triggerCode =
-					item.triggerStrategyCode || t?.trigger_strategy_code;
-				const triggerName =
-					item.triggerStrategyName || t?.trigger_strategy_name;
-				const dirLabel =
-					direction === "buy"
-						? "买入"
-						: direction === "sell"
-							? "卖出"
-							: fmt(direction);
-				const timeHtml =
-					item.kind === "rejected_group"
-						? `${fmtDateTime(item.latestAt)}<div class="table-cell-sub">首次 ${fmtDateTime(item.earliestAt)} · 共 ${item.count} 次</div>`
-						: fmtDateTime(t.created_at);
-				const statusLabel =
-					item.kind === "rejected_group"
-						? `已拒绝（合并 ${item.count} 次）${item.rejectReason ? `<div class="table-cell-sub">原因：${escapeHtml(item.rejectReason)}</div>` : ""}`
-						: (() => {
-								const statusText = getOrderStatusDisplay(t.order_status);
-								const shouldShowReason = [
-									"rejected",
-									"price_rejected",
-									"bridge_error",
-								].includes(t.order_status);
-								const categoryLabel = getTradeRejectionCategoryLabel(
-									t.rejection_category,
-								);
-								const reason = shouldShowReason ? getTradeRejectReason(t) : "";
-								const detail = shouldShowReason ? getTradeRejectDetail(t) : "";
-								const subParts = [];
-								if (reason) subParts.push(`原因：${escapeHtml(reason)}`);
-								if (detail) subParts.push(`明细：${escapeHtml(detail)}`);
-								const mainLabel = categoryLabel || statusText;
-								return subParts.length
-									? `${mainLabel}<div class="table-cell-sub">${subParts.join("<br>")}</div>`
-									: mainLabel;
-							})();
-				const pnl = item.kind === "rejected_group" ? null : t.net_pnl;
-				const actionHtml =
-					item.kind === "rejected_group"
-						? `<button class="secondary-button" onclick="openSnapshotDrawer(${item.latestTradeId}, 'paper', ${sessionId})">最新决策</button>`
-						: `<button class="secondary-button" onclick="openSnapshotDrawer(${t.id}, 'paper', ${sessionId})">决策</button>`;
-				return `
-      <tr>
-	        <td>${timeHtml}</td>
-	        <td>${fmt(symbol)}</td>
-	        <td>${fmtStockName(symbol)}</td>
-	        <td>${dirLabel}</td>
-	        <td>${statusLabel}</td>
-	        <td>${getTradeTriggerDisplay(triggerCode, triggerName)}</td>
-	        <td>${formatTradePriceDisplay(item)}</td>
-	        <td>${formatTradeQuantityDisplay(item)}</td>
-	        <td data-tone="${(pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(pnl)}</td>
-	        <td>${actionHtml}</td>
-      </tr>
-    `;
-			})
-			.join("");
-	}
+	renderSessionTradeRecords(trades || []);
 }
 
 async function refreshSessionDetail(sessionId) {
@@ -1628,16 +1735,11 @@ async function refreshSessionDetail(sessionId) {
 	document.getElementById("pt-detail-title").textContent =
 		`${session.group_name || `Group #${session.group_id}`} 模拟会话`;
 
-	const ret =
-		session.baseline_equity != null && session.baseline_equity > 0
-			? (session.current_equity - session.baseline_equity) /
-				session.baseline_equity
-			: null;
 	const metricValues = {
 		"pt-kpi-equity": fmtCurrency(session.current_equity),
-		"pt-kpi-cash": fmtCurrency(session.available_cash),
+		"pt-kpi-floating-pnl": fmtCurrency(session.floating_pnl),
 		"pt-kpi-market-value": fmtCurrency(session.market_value),
-		"pt-kpi-total-return": fmtPct(ret),
+		"pt-kpi-cash": fmtCurrency(session.available_cash),
 	};
 
 	Object.entries(metricValues).forEach(([id, value]) => {
@@ -1651,14 +1753,19 @@ async function refreshSessionDetail(sessionId) {
 		}
 		state.sessionMetricSnapshot[id] = value;
 	});
+	const floatingPnlEl = document.getElementById("pt-kpi-floating-pnl");
+	if (floatingPnlEl) {
+		floatingPnlEl.dataset.tone =
+			(session.floating_pnl || 0) >= 0 ? "positive" : "negative";
+	}
 
 	renderSessionRuntimeSummary(session);
+	state.activeSessionDetail = session;
+	state.activeSessionPositions = positions.items || [];
+	state.activeSessionTrades = trades.items || [];
+	updateSessionRecordTabButtons();
 
-	renderSessionDetailTables(
-		sessionId,
-		positions.items || [],
-		trades.items || [],
-	);
+	renderSessionDetailTables(positions.items || [], trades.items || []);
 	renderEquityChart("pt-equity-chart", snapshots.items || [], session);
 	updateSessionRefreshInfo();
 

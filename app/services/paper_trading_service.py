@@ -43,6 +43,7 @@ from app.services.field_data_contracts import (
     summarize_contract_violation_audit_matrix,
     summarize_field_contracts,
 )
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
 from app.services.strategy_runtime import (
     build_group_snapshot,
     build_trade_calendar_window_start,
@@ -658,7 +659,6 @@ class PaperTradingService:
             base_url=settings.gmtrade_bridge_base_url,
             bearer_token=settings.gmtrade_bridge_bearer_token,
             account_id=settings.gmtrade_bridge_account_id,
-            strategy_id=settings.gmtrade_bridge_strategy_id,
         )
         self._event_provider = None
         self._baostock_provider = None
@@ -1758,33 +1758,37 @@ class PaperTradingService:
         result = []
 
         if bridge_snap is not None:
-            # 更新现金
+            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
             session.current_cash = float(
-                bridge_snap.get("available_cash", session.current_cash)
+                normalized_account.get("available_cash", session.current_cash)
             )
+            session.metrics_json = {
+                **(session.metrics_json or {}),
+                "terminal_account": {
+                    "total_assets": normalized_account.get("total_assets"),
+                    "available_cash": normalized_account.get("available_cash"),
+                    "holding_market_value": normalized_account.get(
+                        "holding_market_value"
+                    ),
+                    "floating_pnl": normalized_account.get("floating_pnl"),
+                    "position_count": normalized_account.get("position_count"),
+                    "synced_at": _utc_now().isoformat(),
+                },
+            }
 
-            bridge_positions = bridge_snap.get("positions", [])
+            bridge_positions = normalized_account.get("positions", [])
             seen_symbols: set[str] = set()
 
             for bp in bridge_positions:
-                raw_symbol = str(bp.get("symbol", ""))
-                # 从 GM 格式转回 6 位
-                symbol = self._from_gm_symbol(raw_symbol)
+                symbol = str(bp.get("symbol", "")).strip()
                 if not symbol:
                     continue
                 seen_symbols.add(symbol)
 
-                qty = int(float(bp.get("volume", bp.get("quantity", 0))))
-                avg_cost = float(bp.get("vwap", bp.get("cost", 0.0)))
-                market_value = float(
-                    bp.get("market_value", bp.get("amount", qty * avg_cost))
-                )
-                unrealized_pnl = float(
-                    bp.get(
-                        "fpnl",
-                        bp.get("unrealized_pnl", market_value - qty * avg_cost),
-                    )
-                )
+                qty = int(float(bp.get("quantity") or 0))
+                avg_cost = float(bp.get("avg_cost") or 0.0)
+                market_value = float(bp.get("market_value") or 0.0)
+                unrealized_pnl = float(bp.get("unrealized_pnl") or 0.0)
 
                 pos = (
                     self.db.query(PaperPosition)
@@ -2889,18 +2893,24 @@ class PaperTradingService:
 
         cash = session.current_cash
         positions_value = 0.0
+        portfolio_value = 0.0
         pos_snapshot: dict[str, Any] = {}
 
         if bridge_snap is not None:
-            cash = float(bridge_snap.get("available_cash", cash))
-            positions_value = float(bridge_snap.get("market_value", 0.0))
-            for bp in bridge_snap.get("positions", []):
-                raw_sym = str(bp.get("symbol", ""))
-                sym = self._from_gm_symbol(raw_sym)
+            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
+            cash = float(normalized_account.get("available_cash", cash))
+            positions_value = float(
+                normalized_account.get("holding_market_value", positions_value)
+            )
+            portfolio_value = float(
+                normalized_account.get("total_assets", cash + positions_value)
+            )
+            for bp in normalized_account.get("positions", []):
+                sym = str(bp.get("symbol", "")).strip()
                 if sym:
                     pos_snapshot[sym] = {
-                        "qty": int(float(bp.get("volume", bp.get("quantity", 0)))),
-                        "avg_cost": float(bp.get("vwap", bp.get("cost", 0.0))),
+                        "qty": int(bp.get("quantity") or 0),
+                        "avg_cost": bp.get("avg_cost"),
                     }
         else:
             # bridge 不可用，从本地持仓估算
@@ -2913,8 +2923,7 @@ class PaperTradingService:
                     "qty": p.quantity,
                     "avg_cost": p.avg_cost,
                 }
-
-        portfolio_value = cash + positions_value
+            portfolio_value = cash + positions_value
 
         # 计算日收益率
         prev_snap = (
