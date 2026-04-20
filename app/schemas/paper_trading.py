@@ -28,6 +28,7 @@ class PaperTradingSessionDTO(BaseModel):
     closed_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    input_manifest: dict = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 
@@ -42,7 +43,6 @@ class PaperTradingSessionDetailDTO(PaperTradingSessionDTO):
     strategy_fingerprints: dict = Field(default_factory=dict)
     provider_manifest: dict = Field(default_factory=dict)
     action_policy_snapshot: dict = Field(default_factory=dict)
-    input_manifest: dict = Field(default_factory=dict)
 
 
 class PaperTradeDTO(BaseModel):

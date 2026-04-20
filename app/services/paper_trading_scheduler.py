@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timedelta
+from datetime import time as time_type
 from threading import Event, Lock, Thread
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -22,6 +23,7 @@ logger = logging.getLogger("paper_trading.scheduler")
 
 _CST = ZoneInfo("Asia/Shanghai")
 _POLL_INTERVAL_SECONDS = 60
+_STANDBY_MAX_SLEEP_SECONDS = 1800
 
 _SCHEDULER: PaperTradingScheduler | None = None
 _SCHEDULER_LOCK = Lock()
@@ -118,7 +120,7 @@ class PaperTradingScheduler:
 
         # 判断是否在执行窗口
         if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
-            self._execute_active_sessions_intraday(trade_date, now_cst)
+            self._execute_active_sessions_intraday(now_cst)
 
         if not self._is_in_execute_window(now_cst):
             return
@@ -298,9 +300,7 @@ class PaperTradingScheduler:
         finally:
             db.close()
 
-    def _execute_active_sessions_intraday(
-        self, trade_date: str, now_cst: datetime
-    ) -> None:
+    def _execute_active_sessions_intraday(self, now_cst: datetime) -> None:
         """执行所有 active 会话的盘中评估。"""
         db = SessionLocal()
         try:
@@ -420,10 +420,79 @@ class PaperTradingScheduler:
         in_afternoon = 13 * 60 <= current_minutes <= 15 * 60
         return in_morning or in_afternoon
 
-    def _sleep_interval_seconds(self) -> int:
-        if self._intraday_runtime_enabled:
+    def _current_runtime_phase(self, now_cst: datetime) -> str:
+        today_str = now_cst.date().isoformat()
+        if self._get_trade_date(today_str) is None:
+            return "standby_non_trading_day"
+        if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
+            return "intraday_active"
+        if self._is_in_execute_window(now_cst):
+            return "daily_execute_window"
+        return "standby_market_closed"
+
+    def _standby_sleep_seconds(self, now_cst: datetime) -> int:
+        today = now_cst.date()
+        next_points: list[datetime] = []
+
+        def _append_if_future(hour: int, minute: int, *, day_offset: int = 0) -> None:
+            candidate = datetime.combine(
+                today + timedelta(days=day_offset),
+                time_type(hour=hour, minute=minute),
+                tzinfo=_CST,
+            )
+            if candidate > now_cst:
+                next_points.append(candidate)
+
+        _append_if_future(9, 30)
+        _append_if_future(13, 0)
+        _append_if_future(
+            settings.paper_trading_execute_hour,
+            settings.paper_trading_execute_minute,
+        )
+        _append_if_future(0, 5, day_offset=1)
+
+        if not next_points:
+            return _POLL_INTERVAL_SECONDS
+
+        seconds = int((min(next_points) - now_cst).total_seconds())
+        return max(
+            _POLL_INTERVAL_SECONDS,
+            min(_STANDBY_MAX_SLEEP_SECONDS, seconds),
+        )
+
+    def _non_trading_day_sleep_seconds(self, now_cst: datetime) -> int:
+        next_day = datetime.combine(
+            now_cst.date() + timedelta(days=1),
+            time_type(hour=0, minute=5),
+            tzinfo=_CST,
+        )
+        seconds = int((next_day - now_cst).total_seconds())
+        return max(
+            _POLL_INTERVAL_SECONDS,
+            min(_STANDBY_MAX_SLEEP_SECONDS, seconds),
+        )
+
+    def get_runtime_status(self) -> dict[str, Any]:
+        now_cst = datetime.now(_CST)
+        phase = self._current_runtime_phase(now_cst)
+        return {
+            "timezone": "GMT+8",
+            "current_phase": phase,
+            "intraday_polling_active": phase == "intraday_active",
+            "next_wake_in_seconds": self._sleep_interval_seconds(now_cst),
+            "now": now_cst.isoformat(),
+        }
+
+    def _sleep_interval_seconds(self, now_cst: datetime | None = None) -> int:
+        now_cst = now_cst or datetime.now(_CST)
+        phase = self._current_runtime_phase(now_cst)
+        if phase == "intraday_active":
             return max(1, settings.paper_trading_intraday_interval_seconds)
-        return _POLL_INTERVAL_SECONDS
+        if phase == "daily_execute_window":
+            return _POLL_INTERVAL_SECONDS
+        if phase == "standby_non_trading_day":
+            return self._non_trading_day_sleep_seconds(now_cst)
+        return self._standby_sleep_seconds(now_cst)
 
 
 # ---------------------------------------------------------------------------
@@ -433,14 +502,6 @@ class PaperTradingScheduler:
 
 def start_paper_trading_scheduler() -> None:
     global _SCHEDULER
-    if not (
-        settings.paper_trading_scheduler_enabled
-        or settings.paper_trading_intraday_enabled
-    ):
-        logger.info(
-            "模拟交易调度器未启用 (paper_trading_scheduler_enabled=false 且 paper_trading_intraday_enabled=false)"
-        )
-        return
     with _SCHEDULER_LOCK:
         if _SCHEDULER is None:
             _SCHEDULER = PaperTradingScheduler()

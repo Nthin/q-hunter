@@ -25,6 +25,7 @@ from app.db.models import (
     PaperPosition,
     PaperTrade,
     PaperTradingSession,
+    StrategyGroupCandidateSnapshot,
     StrategyGroup,
     StrategyGroupMember,
 )
@@ -59,6 +60,7 @@ from app.services.strategy_runtime import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
+_PAPER_TRADING_FULL_UNIVERSE_LIMIT = 10000
 
 
 def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
@@ -1243,6 +1245,18 @@ class PaperTradingService:
             selection_filter_notes=selection_filter_notes,
             field_contracts=field_contracts,
         )
+        self._upsert_group_candidate_snapshot(
+            group_id=session.group_id,
+            trade_date=trade_date,
+            base_candidate_symbols=base_candidates,
+            execution_candidate_symbols=execution_candidates,
+            position_symbols=list(local_positions.keys()),
+            execution_prefilter_status=execution_prefilter_status,
+            selection_filter_status=selection_filter_status,
+            market_cap_coverage_summary=market_cap_coverage_summary,
+            selection_filter_notes=selection_filter_notes,
+            field_contracts=field_contracts,
+        )
 
         # 准备数据
         from datetime import date as date_type
@@ -2173,7 +2187,7 @@ class PaperTradingService:
             result.data,
             selection_filters=selection_resolution.effective_filters,
             trade_date=trade_date,
-            default_limit=_DEFAULT_COARSE_CANDIDATE_LIMIT,
+            default_limit=_PAPER_TRADING_FULL_UNIVERSE_LIMIT,
             candidate_scores=self._get_xueqiu_candidate_scores(selection_filters),
         )
         return (
@@ -2296,6 +2310,67 @@ class PaperTradingService:
             }
         )
         session.input_manifest = manifest
+
+    def _upsert_group_candidate_snapshot(
+        self,
+        *,
+        group_id: int,
+        trade_date: str,
+        base_candidate_symbols: list[str],
+        execution_candidate_symbols: list[str],
+        position_symbols: list[str],
+        execution_prefilter_status: str,
+        selection_filter_status: str,
+        market_cap_coverage_summary: dict[str, Any],
+        selection_filter_notes: list[str],
+        field_contracts: list[dict[str, Any]],
+    ) -> None:
+        runtime_symbols = list(
+            dict.fromkeys([*position_symbols, *execution_candidate_symbols])
+        )
+        held_symbols = [symbol for symbol in dict.fromkeys(position_symbols) if symbol]
+        candidate_symbols = [
+            symbol for symbol in dict.fromkeys(execution_candidate_symbols) if symbol
+        ]
+        field_contract_summary = summarize_field_contracts(field_contracts)
+        contract_violation_audit_summary = summarize_contract_violation_audit(
+            field_contracts
+        )
+        contract_violation_audit_matrix = summarize_contract_violation_audit_matrix(
+            field_contracts
+        )
+        snapshot = (
+            self.db.query(StrategyGroupCandidateSnapshot)
+            .filter(
+                StrategyGroupCandidateSnapshot.group_id == group_id,
+                StrategyGroupCandidateSnapshot.trade_date == trade_date,
+            )
+            .first()
+        )
+        if snapshot is None:
+            snapshot = StrategyGroupCandidateSnapshot(
+                group_id=group_id,
+                trade_date=trade_date,
+            )
+            self.db.add(snapshot)
+        snapshot.base_coarse_count = len(base_candidate_symbols)
+        snapshot.execution_candidate_count = len(candidate_symbols)
+        snapshot.runtime_candidate_count = len(runtime_symbols)
+        snapshot.held_symbol_count = len(held_symbols)
+        snapshot.execution_prefilter_status = execution_prefilter_status
+        snapshot.selection_filter_status = selection_filter_status
+        snapshot.market_cap_coverage_summary = dict(market_cap_coverage_summary)
+        snapshot.selection_filter_notes = list(selection_filter_notes)
+        snapshot.field_contract_summary = field_contract_summary
+        snapshot.contract_violation_count = int(
+            field_contract_summary["degraded_count"]
+        )
+        snapshot.contract_violation_audit_summary = contract_violation_audit_summary
+        snapshot.contract_violation_audit_matrix = contract_violation_audit_matrix
+        snapshot.field_contracts = list(field_contracts)
+        snapshot.candidate_symbols = candidate_symbols
+        snapshot.held_symbols = held_symbols
+        self.db.flush()
 
     def _is_symbol_in_entry_cooldown(
         self,

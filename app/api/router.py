@@ -33,6 +33,17 @@ api_router.include_router(cache_warmup_router)
 @api_router.get("/system/config")
 def get_system_config() -> dict:
     scheduler = get_paper_trading_scheduler()
+    runtime_status = (
+        scheduler.get_runtime_status()
+        if scheduler
+        else {
+            "timezone": "GMT+8",
+            "current_phase": "stopped",
+            "intraday_polling_active": False,
+            "next_wake_in_seconds": None,
+            "now": None,
+        }
+    )
     return {
         "app_name": settings.app_name,
         "app_version": settings.app_version,
@@ -47,7 +58,7 @@ def get_system_config() -> dict:
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
         "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
-        "paper_trading_scheduler_enabled": settings.paper_trading_scheduler_enabled,
+        "paper_trading_scheduler_enabled": True,
         "paper_trading_scheduler_running": scheduler.is_running if scheduler else False,
         "paper_trading_execute_time": f"{settings.paper_trading_execute_hour:02d}:{settings.paper_trading_execute_minute:02d} GMT+8",
         "paper_trading_intraday_enabled": settings.paper_trading_intraday_enabled,
@@ -56,6 +67,13 @@ def get_system_config() -> dict:
             if scheduler
             else settings.paper_trading_intraday_enabled
         ),
+        "paper_trading_runtime_timezone": runtime_status["timezone"],
+        "paper_trading_runtime_phase": runtime_status["current_phase"],
+        "paper_trading_intraday_polling_active": runtime_status[
+            "intraday_polling_active"
+        ],
+        "paper_trading_next_wake_in_seconds": runtime_status["next_wake_in_seconds"],
+        "paper_trading_runtime_now": runtime_status["now"],
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
             f"{settings.paper_trading_intraday_entry_start}-{settings.paper_trading_intraday_entry_end}"

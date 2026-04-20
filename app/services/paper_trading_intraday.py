@@ -100,41 +100,8 @@ def _refresh_manifest_candidate_counts_from_group_snapshot(
     trade_date: str,
     tick_at: datetime,
 ) -> dict[str, Any]:
-    manifest = dict(session.input_manifest or {})
-    _already_attempted = manifest.get("_candidate_refresh_attempted_at")
-    if manifest.get("execution_candidate_count", 0) != 0 or _already_attempted:
-        return manifest
-
-    manifest["_candidate_refresh_attempted_at"] = tick_at.isoformat()
-    try:
-        from app.services.data.akshare_provider import AkshareProvider
-        from app.services.strategy_group_service import (
-            _build_group_candidate_snapshot,
-        )
-
-        provider = AkshareProvider()
-        stock_result = provider.get_stock_list()
-        stock_df = stock_result.data if stock_result.available else None
-        snap = _build_group_candidate_snapshot(
-            stock_df,
-            getattr(group, "selection_filters", None),
-            group_id=group.id,
-            group_name=getattr(group, "name", ""),
-            trade_date=trade_date,
-            active_session_id=session.id,
-        )
-        if snap and snap.get("execution_candidate_count", 0) > 0:
-            manifest["base_coarse_count"] = snap.get("base_coarse_count", 0)
-            manifest["execution_candidate_count"] = snap["execution_candidate_count"]
-            logger.info(
-                "paper intraday manifest refreshed: session=%s execution_candidate_count=%d",
-                session.id,
-                snap["execution_candidate_count"],
-            )
-    except Exception:
-        logger.debug("paper intraday manifest refresh failed", exc_info=True)
-
-    return manifest
+    _ = group, trade_date, tick_at
+    return dict(session.input_manifest or {})
 
 
 def execute_intraday(
@@ -238,6 +205,18 @@ def execute_intraday(
     )
     service._update_runtime_candidate_manifest(
         session,
+        base_candidate_symbols=base_candidates,
+        execution_candidate_symbols=execution_candidates,
+        position_symbols=list(local_positions.keys()),
+        execution_prefilter_status=execution_prefilter_status,
+        selection_filter_status=selection_filter_status,
+        market_cap_coverage_summary=market_cap_coverage_summary,
+        selection_filter_notes=selection_filter_notes,
+        field_contracts=field_contracts,
+    )
+    service._upsert_group_candidate_snapshot(
+        group_id=session.group_id,
+        trade_date=trade_date,
         base_candidate_symbols=base_candidates,
         execution_candidate_symbols=execution_candidates,
         position_symbols=list(local_positions.keys()),

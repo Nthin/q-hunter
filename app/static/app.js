@@ -181,83 +181,153 @@ function getGroupCandidateSummary(groupId) {
 
 function getCandidateMetricLabel(key) {
 	const labels = {
-		base_coarse_count: "基础候选数",
-		execution_candidate_count: "执行候选数",
-		runtime_candidate_count: "运行池数量",
+		base_coarse_count: "全市场基础池",
+		execution_candidate_count: "策略初筛池",
+		runtime_candidate_count: "盘中运行池",
 	};
 	return labels[key] || key || "-";
 }
 
+function getCandidateMetricTitle(key) {
+	const titles = {
+		base_coarse_count:
+			"通用硬过滤后的基础池数量，当前口径已收口到沪深主板并排除 ST。",
+		execution_candidate_count:
+			"叠加策略组执行预筛后的候选数量，用于说明该策略组当日的初筛规模。",
+		runtime_candidate_count:
+			"盘中实际监控的标的数量，等于策略初筛池与当前持仓合并后再经过过载裁剪的结果。",
+	};
+	return titles[key] || "";
+}
+
 function getExecutionPrefilterStatusLabel(status) {
 	const labels = {
-		selection_filters_only: "仅基础筛选（Phase A）",
+		selection_filters_only: "Phase A 基础过滤",
 	};
 	return labels[status] || status || "-";
 }
 
 function getRuntimeModeLabel(mode) {
 	const labels = {
-		positions_plus_selection_filters: "当前持仓 ∪ 执行候选（去重）",
+		positions_plus_selection_filters: "当前持仓并入策略初筛池后去重",
 	};
 	return labels[mode] || mode || "-";
 }
 
-function renderGroupCandidateSummaryPanel() {
-	const panel = document.getElementById("group-candidate-summary-panel");
+function getLatestSessionSortValue(session) {
+	return new Date(
+		session?.last_intraday_tick_at ||
+			session?.updated_at ||
+			session?.created_at ||
+			0,
+	).getTime();
+}
+
+function getActiveGroupSessions() {
+	const latestByGroup = new Map();
+	(state.sessions || []).forEach((session) => {
+		if (session?.status !== "active" || session?.group_id == null) return;
+		const existing = latestByGroup.get(session.group_id);
+		if (
+			!existing ||
+			getLatestSessionSortValue(session) >= getLatestSessionSortValue(existing)
+		) {
+			latestByGroup.set(session.group_id, session);
+		}
+	});
+	return Array.from(latestByGroup.values()).sort((a, b) =>
+		String(a.group_name || a.group_id || "").localeCompare(
+			String(b.group_name || b.group_id || ""),
+			"zh-CN",
+		),
+	);
+}
+
+function renderPaperTradingCandidatePanel() {
+	const panel = document.getElementById("pt-candidate-overview-panel");
 	if (!panel) return;
 	const base = state.marketUniverseBaseSnapshot;
-	const items = state.strategyGroupCandidateSummary || [];
-	if (!base && !items.length) {
-		panel.innerHTML = '<div class="empty-state">候选池摘要加载失败</div>';
+	const activeSessions = getActiveGroupSessions();
+	if (
+		!base &&
+		!activeSessions.length &&
+		!(state.strategyGroupCandidateSummary || []).length
+	) {
+		panel.innerHTML = '<div class="empty-state">暂无运行池数据</div>';
 		return;
 	}
-	const summaryRows = items.length
-		? `
-			<div class="table-wrap">
-				<table class="events-table">
-					<thead>
-						<tr>
-							<th>策略组</th>
-							<th>${getCandidateMetricLabel("base_coarse_count")}</th>
-							<th>${getCandidateMetricLabel("execution_candidate_count")}</th>
-							<th>${getCandidateMetricLabel("runtime_candidate_count")}</th>
-							<th>当前持仓数</th>
-						</tr>
-					</thead>
-					<tbody>
-						${items
-							.map(
-								(item) => `
-								<tr>
-									<td>${fmt(item.group_name)}</td>
-									<td>${fmt(item.base_coarse_count)}</td>
-									<td>${fmt(item.execution_candidate_count)}</td>
-									<td>${fmt(item.runtime_candidate_count)}</td>
-									<td>${fmt(item.held_symbol_count)}</td>
-								</tr>`,
-							)
-							.join("")}
-					</tbody>
-				</table>
-			</div>`
-		: '<div class="empty-state">暂无策略组候选摘要</div>';
-	const noteHtml = (base?.notes || items[0]?.notes || [])
-		.map((note) => `<li>${note}</li>`)
-		.join("");
+	const summaryCards = activeSessions.length
+		? `<div class="pt-candidate-grid">${activeSessions
+				.map((session) => {
+					const summary = getGroupCandidateSummary(session.group_id) || {};
+					const manifest = session.input_manifest || {};
+					const baseCount =
+						summary.base_coarse_count ??
+						manifest.base_coarse_count ??
+						base?.non_st_total;
+					const executionCount =
+						summary.execution_candidate_count ??
+						manifest.execution_candidate_count;
+					const runtimeCount =
+						summary.runtime_candidate_count ?? manifest.runtime_candidate_count;
+					const heldCount =
+						summary.held_symbol_count ??
+						manifest.held_symbol_count ??
+						session.position_count;
+					const noteTitle = [
+						`${getCandidateMetricLabel("base_coarse_count")}：${fmt(baseCount)}`,
+						`${getCandidateMetricLabel("execution_candidate_count")}：${fmt(executionCount)}`,
+						`当前持仓：${fmt(heldCount)}`,
+					]
+						.filter(Boolean)
+						.join("｜");
+					return `
+						<article class="pt-candidate-card">
+							<div class="pt-candidate-card-head">
+								<div>
+									<h4>${fmt(session.group_name || `策略组 #${session.group_id}`)}</h4>
+									<p class="pt-candidate-card-meta">只展示当前进行中的策略组</p>
+								</div>
+								<span class="badge badge--active">进行中</span>
+							</div>
+							<div class="pt-candidate-primary" title="${getCandidateMetricTitle("runtime_candidate_count")}">
+								<span>${getCandidateMetricLabel("runtime_candidate_count")}</span>
+								<strong>${fmt(runtimeCount)}</strong>
+							</div>
+							<div class="pt-candidate-metrics">
+								<div class="pt-candidate-metric" title="${getCandidateMetricTitle("execution_candidate_count")}">
+									<span>${getCandidateMetricLabel("execution_candidate_count")}</span>
+									<strong>${fmt(executionCount)}</strong>
+								</div>
+								<div class="pt-candidate-metric" title="已纳入当前会话监控的持仓标的数量。">
+									<span>当前持仓</span>
+									<strong>${fmt(heldCount)}</strong>
+								</div>
+							</div>
+							<p class="pt-candidate-card-note" title="${noteTitle}">系统当前监控 ${fmt(runtimeCount)} 只标的，已持仓 ${fmt(heldCount)} 只。</p>
+							<div class="button-row">
+								<button class="secondary-button" onclick="showSessionDetail(${session.id})">查看会话详情</button>
+							</div>
+						</article>`;
+				})
+				.join("")}</div>`
+		: '<div class="empty-state">当前没有进行中的模拟会话</div>';
+	const statsTitle = (base?.notes || []).filter(Boolean).join("；");
 	panel.innerHTML = `
 		<div class="candidate-summary-head">
 			<div>
-				<p class="section-kicker">候选池摘要</p>
-				<h4>沪深主板基础池与策略组运行池</h4>
+				<p class="section-kicker">运行池概览</p>
+				<h4>当前模拟交易监控范围</h4>
+				<p class="detail-copy compact">默认只展示进行中的策略组，未启用或未运行的策略组不在此处出现。</p>
 			</div>
 			<div class="candidate-summary-stats">
-				<span>主板总数 ${fmt(base?.main_board_total)}</span>
-				<span>非 ST ${fmt(base?.non_st_total)}</span>
-				<span>当前口径 ${getExecutionPrefilterStatusLabel(base?.execution_prefilter_status)}</span>
+				<span title="已收口到沪深主板后的样本总数。">主板样本 ${fmt(base?.main_board_total)}</span>
+				<span title="排除 ST 后可进入基础池的标的数量。">有效基础标的 ${fmt(base?.non_st_total)}</span>
+				<span title="${fmt(statsTitle, "当前仅应用基础过滤口径。")}">当前口径 ${getExecutionPrefilterStatusLabel(base?.execution_prefilter_status)}</span>
+				<span title="当前处于进行中状态的策略组数量。">运行中策略组 ${fmt(activeSessions.length)}</span>
 			</div>
 		</div>
-		${summaryRows}
-		${noteHtml ? `<ul class="candidate-summary-notes">${noteHtml}</ul>` : ""}
+		${summaryCards}
 	`;
 }
 
@@ -297,35 +367,6 @@ function renderSymbolChipList(elementId, symbols, emptyText) {
 		.join("");
 }
 
-function renderGroupCandidatePreview(preview) {
-	const kpiEl = document.getElementById("group-detail-candidate-kpis");
-	const notesEl = document.getElementById("group-detail-candidate-notes");
-	if (kpiEl) {
-		kpiEl.innerHTML = `
-			<div class="metric-box"><span>${getCandidateMetricLabel("base_coarse_count")}</span><strong>${fmt(preview?.base_coarse_count)}</strong></div>
-			<div class="metric-box"><span>${getCandidateMetricLabel("execution_candidate_count")}</span><strong>${fmt(preview?.execution_candidate_count)}</strong></div>
-			<div class="metric-box"><span>${getCandidateMetricLabel("runtime_candidate_count")}</span><strong>${fmt(preview?.runtime_candidate_count)}</strong></div>
-			<div class="metric-box"><span>当前持仓数</span><strong>${fmt(preview?.held_symbol_count)}</strong></div>
-		`;
-	}
-	renderSymbolChipList(
-		"group-detail-candidate-symbols",
-		preview?.candidate_symbols || [],
-		"暂无执行候选",
-	);
-	renderSymbolChipList(
-		"group-detail-held-symbols",
-		preview?.held_symbols || [],
-		"当前无持仓补入",
-	);
-	if (notesEl) {
-		const notes = preview?.notes || [];
-		notesEl.innerHTML = notes.length
-			? notes.map((note) => `<li>${note}</li>`).join("")
-			: "";
-	}
-}
-
 // 股票名称缓存
 const _stockNameCache = {};
 let _stockNameLoaded = false;
@@ -360,6 +401,239 @@ function fmtStockName(symbol) {
 
 function statusInline(text, tone = "inactive") {
 	return `<span class="status-inline"><span class="status-dot ${tone}"></span>${text}</span>`;
+}
+
+function applyBadgeState(element, text, tone = "neutral") {
+	if (!element) return;
+	const toneClassMap = {
+		ok: "badge--health-ok",
+		warning: "badge--health-warning",
+		error: "badge--health-error",
+		neutral: "badge--health-neutral",
+	};
+	element.className = `badge ${toneClassMap[tone] || toneClassMap.neutral}`;
+	element.textContent = text;
+}
+
+function summarizeBridgeIssue(config, bridge) {
+	if (!config?.gmtrade_bridge_has_token) {
+		return "交易通道未配置登录凭证。";
+	}
+	const raw = String(bridge?.error || bridge?.message || "");
+	if (/401|403|token|令牌|授权|auth/i.test(raw)) {
+		return "交易终端授权失效，请更新登录凭证。";
+	}
+	return "交易通道不可用，请检查桥接服务连接。";
+}
+
+function summarizeMarketIssue(config, bridge) {
+	if (!bridge && !config?.gmtrade_bridge_has_token) {
+		return {
+			label: "受限",
+			tone: "warning",
+			description: "交易桥接未配置，实时报价不可用，历史行情不受影响。",
+		};
+	}
+	if (!bridge) {
+		return {
+			label: "待检查",
+			tone: "warning",
+			description: "行情状态暂时无法获取，请刷新后重试。",
+		};
+	}
+	const terminalStatus = bridge?.terminal?.status || "unknown";
+	const terminalMessage = String(
+		bridge?.terminal?.message ||
+			bridge?.terminal?.terminal?.message ||
+			bridge?.error ||
+			"",
+	);
+	if (terminalStatus === "ok") {
+		return {
+			label: "正常",
+			tone: "ok",
+			description: "行情服务正常。",
+		};
+	}
+	if (terminalStatus === "degraded") {
+		return {
+			label: "降级",
+			tone: "warning",
+			description: "实时行情已切换为降级模式，不影响主流程。",
+		};
+	}
+	if (/1026|更新令牌错误|token|令牌|授权/i.test(terminalMessage)) {
+		return {
+			label: "异常",
+			tone: "error",
+			description: "交易终端授权失效，请更新登录凭证。",
+		};
+	}
+	if (config?.pytdx_enabled) {
+		return {
+			label: "降级",
+			tone: "warning",
+			description: "主行情链路异常，当前由备援行情维持服务。",
+		};
+	}
+	return {
+		label: "异常",
+		tone: "error",
+		description: "行情服务异常，可能影响盘中判断。",
+	};
+}
+
+function getSettingsOverviewConclusion({
+	systemTone,
+	tradingTone,
+	marketTone,
+	schedulerOverview,
+}) {
+	if (systemTone === "error") {
+		return "系统基础异常，请先处理后再继续使用。";
+	}
+	const parts = [];
+	parts.push(
+		tradingTone === "ok"
+			? "交易正常"
+			: tradingTone === "warning"
+				? "交易受限"
+				: "交易异常",
+	);
+	parts.push(
+		marketTone === "ok"
+			? "行情正常"
+			: marketTone === "warning"
+				? "行情降级"
+				: "行情异常",
+	);
+	parts.push(schedulerOverview || "调度待机");
+	return `${parts.join("，")}。`;
+}
+
+function formatSecondsToChinese(seconds) {
+	if (seconds == null || Number.isNaN(Number(seconds))) return "";
+	const total = Math.max(0, Math.round(Number(seconds)));
+	if (total < 60) return `${total} 秒`;
+	const hours = Math.floor(total / 3600);
+	const minutes = Math.floor((total % 3600) / 60);
+	if (hours > 0 && minutes > 0) return `${hours} 小时 ${minutes} 分钟`;
+	if (hours > 0) return `${hours} 小时`;
+	return `${minutes} 分钟`;
+}
+
+function summarizeSchedulerState(config) {
+	const timezone = config.paper_trading_runtime_timezone || "GMT+8";
+	const interval = config.paper_trading_intraday_interval_seconds || "-";
+	const phase = config.paper_trading_runtime_phase || "stopped";
+	const schedulerRunning = Boolean(config.paper_trading_scheduler_running);
+	const nextWakeText = formatSecondsToChinese(
+		config.paper_trading_next_wake_in_seconds,
+	);
+
+	if (!schedulerRunning) {
+		return {
+			badge: "未启动",
+			tone: "error",
+			description: "当前执行状态：调度器未启动。",
+			overview: "调度未启动",
+			technical: "未运行",
+		};
+	}
+
+	if (phase === "intraday_active") {
+		return {
+			badge: "已启动",
+			tone: "ok",
+			description: `当前执行状态：交易时段轮询中（${timezone}），按 ${interval} 秒执行。`,
+			overview: "调度运行中",
+			technical: `交易时段轮询中（${timezone}，${interval} 秒）`,
+		};
+	}
+
+	if (phase === "daily_execute_window") {
+		return {
+			badge: "已启动",
+			tone: "warning",
+			description: `当前执行状态：日终执行窗口处理中（${timezone}），不进行盘中轮询。`,
+			overview: "调度日终处理中",
+			technical: `日终执行窗口（${config.paper_trading_execute_time || timezone}）`,
+		};
+	}
+
+	if (phase === "standby_non_trading_day") {
+		return {
+			badge: "已启动",
+			tone: "warning",
+			description: `当前执行状态：非交易日待机（${timezone}），不进行盘中轮询。`,
+			overview: "调度待机",
+			technical: `非交易日待机（${timezone}）`,
+		};
+	}
+
+	if (phase !== "standby_market_closed") {
+		return {
+			badge: "已启动",
+			tone: "warning",
+			description: `当前执行状态：运行态识别中（${timezone}），暂按待机处理。`,
+			overview: "调度待机",
+			technical: `运行态识别中：${phase}`,
+		};
+	}
+
+	return {
+		badge: "已启动",
+		tone: "warning",
+		description: `当前执行状态：非交易时段待机（${timezone}），仅在交易时段按 ${interval} 秒轮询${
+			nextWakeText ? `，下次唤醒约 ${nextWakeText} 后` : ""
+		}。`,
+		overview: "调度待机",
+		technical: `非交易时段待机（${timezone}）`,
+	};
+}
+
+function renderSettingsLoadFailure(message, now, details = "-") {
+	const overviewIcon = document.getElementById("health-overview-icon");
+	const overviewText = document.getElementById("health-overview-text");
+	const overviewTime = document.getElementById("health-overview-time");
+	if (overviewIcon) overviewIcon.className = "health-overview-icon is-warning";
+	if (overviewText) overviewText.textContent = message;
+	if (overviewTime) overviewTime.textContent = `最后同步: ${now}`;
+
+	[
+		["hc-trading-badge", "hc-trading-desc"],
+		["hc-market-badge", "hc-market-desc"],
+		["hc-scheduling-badge", "hc-scheduling-desc"],
+		["hc-system-badge", "hc-system-desc"],
+	].forEach(([badgeId, descId]) => {
+		applyBadgeState(document.getElementById(badgeId), "待检查", "neutral");
+		const descEl = document.getElementById(descId);
+		if (descEl) descEl.textContent = "当前无法生成可靠判断，请刷新后重试。";
+	});
+
+	[
+		"hc-cfg-version",
+		"hc-cfg-appname",
+		"hc-cfg-market",
+		"hc-cfg-ai",
+		"hc-cfg-window",
+	].forEach((id) => {
+		const el = document.getElementById(id);
+		if (el) el.textContent = "-";
+	});
+
+	const rawErrorEl = document.getElementById("hc-tech-error");
+	if (rawErrorEl) rawErrorEl.textContent = details;
+	const terminalEl = document.getElementById("hc-tech-terminal");
+	if (terminalEl) terminalEl.textContent = "-";
+	const bridgeUrlEl = document.getElementById("hc-tech-bridge-url");
+	if (bridgeUrlEl) bridgeUrlEl.textContent = "-";
+	const providerEl = document.getElementById("hc-tech-market-provider");
+	if (providerEl) providerEl.textContent = "-";
+	const schedulerEl = document.getElementById("hc-tech-scheduler");
+	if (schedulerEl) schedulerEl.textContent = "-";
+	const pytdxEl = document.getElementById("hc-tech-pytdx");
+	if (pytdxEl) pytdxEl.textContent = "-";
 }
 
 function showToast(msg, type = "info") {
@@ -500,6 +774,8 @@ async function loadOverview() {
 		state.strategyGroups = groups.items || [];
 		state.backtests = backtests.items || [];
 		state.sessions = sessions.items || [];
+		// overview 不加载 candidateSummary/baseSnapshot；切到 paper-trading 页时由
+		// loadSessions() 完整刷新模拟交易页所需的数据。
 
 		document.getElementById("ov-group-total").textContent =
 			state.strategyGroups.length;
@@ -634,25 +910,16 @@ function renderStrategyCards(strategies) {
 async function loadStrategyGroups(options = {}) {
 	const { silent = false } = options;
 	try {
-		const [groupData, sessionData, candidateSummary, marketBaseSnapshot] =
-			await Promise.all([
-				API.get("/strategy-groups"),
-				API.get("/paper-trading/sessions").catch(() => ({ items: [] })),
-				API.get("/strategy-groups/candidate-summary").catch(() => ({
-					items: [],
-				})),
-				API.get("/market-universe/base-snapshot").catch(() => null),
-			]);
+		const [groupData, sessionData] = await Promise.all([
+			API.get("/strategy-groups"),
+			API.get("/paper-trading/sessions").catch(() => ({ items: [] })),
+		]);
 		state.strategyGroups = groupData.items || [];
 		state.sessions = sessionData.items || [];
-		state.strategyGroupCandidateSummary = candidateSummary?.items || [];
-		state.marketUniverseBaseSnapshot = marketBaseSnapshot;
 		ensureStrategyGroupPollTimer();
-		renderGroupCandidateSummaryPanel();
 		renderGroupCards(state.strategyGroups);
 	} catch (err) {
 		console.error("Groups load error:", err);
-		renderGroupCandidateSummaryPanel();
 		if (!silent) {
 			document.getElementById("group-cards-grid").innerHTML =
 				'<div class="empty-state">加载失败</div>';
@@ -686,7 +953,6 @@ function renderGroupCards(groups) {
 	grid.innerHTML = groups
 		.map((g) => {
 			const pnl = _getGroupPnl(g.id);
-			const candidateSummary = getGroupCandidateSummary(g.id);
 			let pnlHtml = "";
 			let borderClass = "";
 			if (pnl !== null) {
@@ -713,7 +979,6 @@ function renderGroupCards(groups) {
       </div>
       ${pnlHtml}
       <p class="strategy-card-desc">${fmt(g.description)}</p>
-	  ${candidateSummary ? `<div class="group-candidate-meta"><span>基础 ${fmt(candidateSummary.base_coarse_count)}</span><span>执行 ${fmt(candidateSummary.execution_candidate_count)}</span><span>运行池 ${fmt(candidateSummary.runtime_candidate_count)}</span></div>` : ""}
       <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted)">
         <span>成员: ${fmt(g.member_count || g.member_codes?.length || 0)}</span>
         <span>创建: ${fmtDate(g.created_at)}</span>
@@ -781,13 +1046,23 @@ function renderBacktestList(backtests) {
 
 async function loadSessions() {
 	try {
-		const data = await API.get("/paper-trading/sessions");
+		const [data, marketBaseSnapshot] = await Promise.all([
+			API.get("/paper-trading/sessions"),
+			API.get("/market-universe/base-snapshot").catch(() => null),
+		]);
 		state.sessions = data.items || [];
+		state.strategyGroupCandidateSummary = [];
+		state.marketUniverseBaseSnapshot = marketBaseSnapshot;
+		renderPaperTradingCandidatePanel();
 		renderSessionList(state.sessions);
 	} catch (err) {
 		console.error("Sessions load error:", err);
+		state.sessions = [];
+		state.strategyGroupCandidateSummary = [];
+		state.marketUniverseBaseSnapshot = null;
+		renderPaperTradingCandidatePanel();
 		document.getElementById("session-list-body").innerHTML =
-			'<tr><td colspan="7" class="empty-row">加载失败</td></tr>';
+			'<tr><td colspan="6" class="empty-row">加载失败</td></tr>';
 	}
 }
 
@@ -910,103 +1185,162 @@ function renderSessionList(sessions) {
 
 async function loadSettings() {
 	try {
-		const config = await API.get("/system/config");
-		let bridge = null;
-		try {
-			bridge = await API.get("/bridge/health");
-		} catch {
-			bridge = null;
-		}
+		const [healthRes, configRes, bridgeRes] = await Promise.allSettled([
+			fetch("/health").then((res) => {
+				if (!res.ok) throw new Error(`/health ${res.status}`);
+				return res.json();
+			}),
+			API.get("/system/config"),
+			API.get("/bridge/health"),
+		]);
+
+		const health =
+			healthRes.status === "fulfilled" ? healthRes.value : { status: "error" };
+		const config = configRes.status === "fulfilled" ? configRes.value : {};
+		const bridge = bridgeRes.status === "fulfilled" ? bridgeRes.value : null;
+
 		state.systemConfig = config;
-		document.getElementById("cfg-app-name").textContent = fmt(config.app_name);
-		document.getElementById("cfg-app-version").textContent = fmt(
+
+		const now = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+		if (configRes.status !== "fulfilled") {
+			renderSettingsLoadFailure(
+				"配置信息加载失败，请点击刷新重试。",
+				now,
+				String(configRes.reason?.message || configRes.reason || "-"),
+			);
+			return;
+		}
+		const bridgeStatus = bridge?.status || "unknown";
+		const isSystemOk = health.status === "ok";
+		const tradingTone =
+			bridgeStatus === "ok"
+				? "ok"
+				: config.gmtrade_bridge_has_token
+					? "error"
+					: "warning";
+		const marketState = summarizeMarketIssue(config, bridge);
+		const marketTone = marketState.tone;
+		const schedulerState = summarizeSchedulerState(config);
+		const systemTone = isSystemOk ? "ok" : "error";
+
+		// --- Banner ---
+		const overviewIcon = document.getElementById("health-overview-icon");
+		const overviewText = document.getElementById("health-overview-text");
+		document.getElementById("health-overview-time").textContent =
+			`最后同步: ${now}`;
+
+		if (systemTone === "error") {
+			overviewIcon.className = "health-overview-icon is-error";
+			overviewText.textContent = getSettingsOverviewConclusion({
+				systemTone,
+				tradingTone,
+				marketTone,
+				schedulerOverview: schedulerState.overview,
+			});
+		} else if (
+			tradingTone === "ok" &&
+			marketTone === "ok" &&
+			schedulerState.overview === "调度运行中"
+		) {
+			overviewIcon.className = "health-overview-icon is-ok";
+			overviewText.textContent = "交易正常，行情正常，调度运行中。";
+		} else {
+			overviewIcon.className = "health-overview-icon is-warning";
+			overviewText.textContent = getSettingsOverviewConclusion({
+				systemTone,
+				tradingTone,
+				marketTone,
+				schedulerOverview: schedulerState.overview,
+			});
+		}
+
+		// --- 1. 交易链路 ---
+		const hcTradingBadge = document.getElementById("hc-trading-badge");
+		const hcTradingDesc = document.getElementById("hc-trading-desc");
+		const bridgeUrl = config.gmtrade_bridge_has_token
+			? fmt(config.gmtrade_bridge_base_url)
+			: "未配置";
+
+		if (tradingTone === "ok") {
+			applyBadgeState(hcTradingBadge, "正常", "ok");
+			hcTradingDesc.textContent = "交易通道已连接，可正常接收和执行委托指令。";
+		} else if (tradingTone === "warning") {
+			applyBadgeState(hcTradingBadge, "待配置", "warning");
+			hcTradingDesc.textContent =
+				"交易通道尚未配置登录凭证，当前无法发起委托。";
+		} else {
+			applyBadgeState(hcTradingBadge, "异常", "error");
+			hcTradingDesc.textContent = summarizeBridgeIssue(config, bridge);
+		}
+
+		// --- 2. 行情链路 ---
+		const hcMarketBadge = document.getElementById("hc-market-badge");
+		const hcMarketDesc = document.getElementById("hc-market-desc");
+		applyBadgeState(hcMarketBadge, marketState.label, marketState.tone);
+		hcMarketDesc.textContent = marketState.description;
+
+		// --- 3. 调度执行 ---
+		const hcSchedBadge = document.getElementById("hc-scheduling-badge");
+		const hcSchedDesc = document.getElementById("hc-scheduling-desc");
+		applyBadgeState(hcSchedBadge, schedulerState.badge, schedulerState.tone);
+		hcSchedDesc.textContent = schedulerState.description;
+
+		// --- 4. 系统基础 ---
+		const hcSysBadge = document.getElementById("hc-system-badge");
+		const hcSysDesc = document.getElementById("hc-system-desc");
+		if (isSystemOk) {
+			applyBadgeState(hcSysBadge, "正常", "ok");
+			hcSysDesc.textContent = "基础 API 与核心服务连接正常。";
+		} else {
+			applyBadgeState(hcSysBadge, "异常", "error");
+			hcSysDesc.textContent = "基础 API 或核心服务出现连接问题。";
+		}
+
+		// --- 配置摘要 ---
+		document.getElementById("hc-cfg-version").textContent = fmt(
 			config.app_version,
 		);
-		document.getElementById("cfg-event-provider").textContent =
-			config.akshare_cache_to_local ? "AkShare (本地缓存)" : "AkShare";
-		document.getElementById("cfg-llm-provider").textContent = config.llm_enabled
-			? fmt(config.llm_provider_type)
-			: "未启用";
-		document.getElementById("cfg-bridge-url").textContent =
-			config.gmtrade_bridge_has_token
-				? fmt(config.gmtrade_bridge_base_url)
-				: "未配置";
-		document.getElementById("cfg-scheduler").textContent =
-			config.paper_trading_scheduler_running
-				? `运行中 (每日 ${config.paper_trading_execute_time})`
-				: config.paper_trading_scheduler_enabled
-					? "已启用 (待启动)"
-					: "未启用";
-
-		const intradayRuntimeEnabled =
-			config.paper_trading_intraday_runtime_enabled ??
-			config.paper_trading_intraday_enabled;
-		document.getElementById("cfg-intraday-status").innerHTML =
-			intradayRuntimeEnabled
-				? statusInline("运行中", "ok")
-				: statusInline("已停用", "inactive");
-		document.getElementById("cfg-intraday-status-note").textContent =
-			config.paper_trading_intraday_enabled
-				? "runtime.env 默认启用"
-				: "runtime.env 默认关闭";
-		document.getElementById("cfg-intraday-interval").textContent =
-			`${fmt(config.paper_trading_intraday_interval_seconds)}s`;
-		document.getElementById("cfg-intraday-windows").textContent =
-			`${fmt(config.paper_trading_intraday_entry_window)} / ${fmt(config.paper_trading_intraday_exit_window)}`;
-		document.getElementById("cfg-pytdx-status").innerHTML = config.pytdx_enabled
-			? statusInline("已启用", "ok")
-			: statusInline("未启用", "inactive");
-		document.getElementById("cfg-pytdx-note").textContent =
-			config.pytdx_hosts_configured ? "已配置主站地址" : "未配置 hosts";
-		const terminalStatus = bridge?.terminal?.status || "unknown";
-		const terminalTone =
-			terminalStatus === "ok"
-				? "ok"
-				: terminalStatus === "disabled"
-					? "inactive"
-					: "error";
-		const terminalText =
-			terminalStatus === "ok"
-				? "在线"
-				: terminalStatus === "disabled"
-					? "未启用"
-					: terminalStatus === "degraded"
-						? "降级"
-						: "未知";
-		document.getElementById("cfg-terminal-status").innerHTML = statusInline(
-			terminalText,
-			terminalTone,
+		document.getElementById("hc-cfg-appname").textContent = fmt(
+			config.app_name,
 		);
-		document.getElementById("cfg-terminal-note").textContent =
-			bridge?.terminal?.message ||
-			bridge?.terminal?.terminal?.message ||
-			bridge?.terminal?.quote_context?.symbol ||
-			"依赖 gmtrade_bridge terminal quote";
-		document.getElementById("cfg-intraday-default").textContent =
-			config.paper_trading_intraday_enabled ? "默认开" : "默认关";
-		const toggleBtn = document.getElementById("btn-toggle-intraday");
-		if (toggleBtn) {
-			toggleBtn.textContent = intradayRuntimeEnabled
-				? "停用盘中调度"
-				: "启用盘中调度";
+		document.getElementById("hc-cfg-market").textContent =
+			config.akshare_cache_to_local ? "本地缓存加速" : "在线直连模式";
+		document.getElementById("hc-cfg-ai").textContent = config.llm_enabled
+			? "已启用"
+			: "未启用";
+		document.getElementById("hc-cfg-window").textContent = `${
+			config.paper_trading_intraday_entry_window || "-"
+		} / ${config.paper_trading_intraday_exit_window || "-"}`;
+
+		// --- 技术详情折叠区 ---
+		document.getElementById("hc-tech-bridge-url").textContent = bridgeUrl;
+		document.getElementById("hc-tech-market-provider").textContent =
+			config.akshare_cache_to_local ? "AkShare（本地缓存）" : "AkShare";
+		document.getElementById("hc-tech-scheduler").textContent =
+			schedulerState.technical;
+		document.getElementById("hc-tech-pytdx").textContent = config.pytdx_enabled
+			? config.pytdx_hosts_configured
+				? "已启用，已配置主站"
+				: "已启用，未配置主站"
+			: "未启用";
+		document.getElementById("hc-tech-terminal").textContent = bridge?.terminal
+			?.message
+			? `原始返回：${bridge.terminal.message}`
+			: bridge?.terminal?.terminal?.message
+				? `原始返回：${bridge.terminal.terminal.message}`
+				: bridge?.terminal?.quote_context?.symbol
+					? `原始返回：${bridge.terminal.quote_context.symbol}`
+					: bridge?.terminal?.status || "-";
+
+		let rawError = "-";
+		if (bridgeStatus === "error" && bridge?.error) {
+			rawError = bridge.error;
+		} else if (!isSystemOk) {
+			rawError = "后端健康检查失败";
 		}
+		document.getElementById("hc-tech-error").textContent = rawError;
 	} catch (err) {
 		console.error("Settings load error:", err);
-	}
-}
-
-async function toggleIntradayRuntime() {
-	if (!state.systemConfig) await loadSettings();
-	const enabled = !Boolean(
-		state.systemConfig?.paper_trading_intraday_runtime_enabled ??
-			state.systemConfig?.paper_trading_intraday_enabled,
-	);
-	try {
-		await API.post("/paper-trading/intraday/runtime", { enabled });
-		showToast(enabled ? "已启用盘中调度" : "已停用盘中调度", "success");
-		await loadSettings();
-	} catch (err) {
-		showToast(`切换失败: ${err.message}`, "error");
 	}
 }
 
@@ -3207,18 +3541,8 @@ function showStrategyDetail(code) {
 // ═══════════════════════════════════════════════════════════
 async function showGroupDetail(groupId) {
 	openSlideout("group-detail-panel", "group-slideout-backdrop");
-	renderGroupCandidatePreview(null);
-	renderSymbolChipList("group-detail-candidate-symbols", [], "加载中…");
-	renderSymbolChipList("group-detail-held-symbols", [], "加载中…");
-	const notesEl = document.getElementById("group-detail-candidate-notes");
-	if (notesEl) notesEl.innerHTML = "";
 	try {
-		const [detail, preview] = await Promise.all([
-			API.get(`/strategy-groups/${groupId}`),
-			API.get(`/strategy-groups/${groupId}/execution-candidates/preview`).catch(
-				() => null,
-			),
-		]);
+		const detail = await API.get(`/strategy-groups/${groupId}`);
 		document.getElementById("group-detail-title").textContent = fmt(
 			detail.name,
 		);
@@ -3269,8 +3593,6 @@ async function showGroupDetail(groupId) {
 				})
 				.join("");
 		}
-
-		renderGroupCandidatePreview(preview);
 	} catch (err) {
 		console.error("Group detail error:", err);
 		showToast("加载策略组详情失败", "error");
@@ -3336,19 +3658,9 @@ async function checkHealth() {
 			.classList.toggle("ok", data.status === "ok");
 		document.getElementById("health-text").textContent =
 			`系统状态：${data.status === "ok" ? "正常" : "异常"}`;
-		document.getElementById("health-api-status").textContent =
-			data.status === "ok" ? "正常" : "异常";
-		document.getElementById("health-db-status").textContent = "正常";
-		try {
-			const bridge = await API.get("/bridge/health");
-			document.getElementById("health-bridge-status").textContent =
-				bridge.status === "ok"
-					? "正常"
-					: bridge.status === "error"
-						? "异常"
-						: fmt(bridge.status);
-		} catch {
-			document.getElementById("health-bridge-status").textContent = "异常";
+
+		if (state.currentPage === "settings") {
+			await loadSettings();
 		}
 	} catch {
 		document.getElementById("health-dot").classList.remove("ok");
@@ -3628,9 +3940,6 @@ document.addEventListener("DOMContentLoaded", () => {
 	document
 		.getElementById("btn-check-health")
 		?.addEventListener("click", checkHealth);
-	document
-		.getElementById("btn-toggle-intraday")
-		?.addEventListener("click", toggleIntradayRuntime);
 	document
 		.getElementById("btn-trigger-intraday")
 		?.addEventListener("click", triggerIntradayExecution);

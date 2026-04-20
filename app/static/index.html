@@ -319,10 +319,6 @@
                 </div>
             </div>
 
-            <section class="panel" id="group-candidate-summary-panel">
-                <div class="empty-state">正在加载候选池摘要…</div>
-            </section>
-
             <div class="strategy-cards-grid" id="group-cards-grid">
                 <div class="empty-state">正在加载策略组列表…</div>
             </div>
@@ -417,6 +413,10 @@
                 </div>
             </section>
 
+            <section class="panel pt-candidate-panel" id="pt-candidate-overview-panel">
+                <div class="empty-state">正在加载运行池概览…</div>
+            </section>
+
             <div class="strategy-filter-bar">
                 <div class="strategy-filter-tabs">
                     <button class="strategy-tab is-active" data-session-filter="all" type="button">全部</button>
@@ -458,62 +458,90 @@
             <div class="page-header">
                 <div>
                     <p class="section-kicker">系统接入</p>
-                    <h2>配置与环境</h2>
+                    <h2>链路健康总览</h2>
                 </div>
-                <p class="section-copy">配置数据 Provider、券商 API 密钥与系统全局变量。</p>
+                <p class="section-copy">全局运行状态、数据链路与核心服务健康检查。</p>
             </div>
 
-            <section class="panel">
-                <div class="detail-section-header">
-                    <div><p class="section-kicker">系统配置</p><h4>当前运行环境</h4></div>
+            <!-- 总览条 -->
+            <div class="health-overview-banner" id="health-overview-banner">
+                <div class="health-overview-content">
+                    <span class="health-overview-icon" id="health-overview-icon">●</span>
+                    <strong id="health-overview-text">系统状态：检查中...</strong>
                 </div>
-                <div class="metric-grid metric-grid--two" id="settings-config-grid">
-                    <div class="metric-box"><span>应用名称</span><strong id="cfg-app-name">-</strong><small>-</small>
-                    </div>
-                    <div class="metric-box"><span>应用版本</span><strong id="cfg-app-version">-</strong><small>-</small>
-                    </div>
-                    <div class="metric-box"><span>行情数据源</span><strong id="cfg-event-provider">-</strong><small>股票行情
-                        / 日线 / 北向资金</small></div>
-                    <div class="metric-box"><span>LLM 引擎</span><strong
-                            id="cfg-llm-provider">-</strong><small>公告事件评分</small></div>
-                    <div class="metric-box"><span>掘金交易桥接</span><strong id="cfg-bridge-url">-</strong><small>模拟交易委托执行</small>
-                    </div>
-                    <div class="metric-box"><span>模拟交易调度器</span><strong id="cfg-scheduler">-</strong><small>每日自动执行策略信号</small>
-                    </div>
-                </div>
-            </section>
+                <div class="health-overview-meta" id="health-overview-time">-</div>
+            </div>
 
-            <section class="panel">
+            <!-- 4 张状态卡 -->
+            <div class="health-card-grid">
+                <!-- 交易链路 -->
+                <article class="health-card" id="health-card-trading">
+                    <div class="health-card-header">
+                        <h4>交易链路</h4>
+                        <span class="badge" id="hc-trading-badge">-</span>
+                    </div>
+                    <p class="health-card-desc" id="hc-trading-desc">-</p>
+                </article>
+
+                <!-- 行情链路 -->
+                <article class="health-card" id="health-card-market">
+                    <div class="health-card-header">
+                        <h4>行情链路</h4>
+                        <span class="badge" id="hc-market-badge">-</span>
+                    </div>
+                    <p class="health-card-desc" id="hc-market-desc">-</p>
+                </article>
+
+                <!-- 调度执行 -->
+                <article class="health-card" id="health-card-scheduling">
+                    <div class="health-card-header">
+                        <h4>调度执行</h4>
+                        <span class="badge" id="hc-scheduling-badge">-</span>
+                    </div>
+                    <p class="health-card-desc" id="hc-scheduling-desc">-</p>
+                </article>
+
+                <!-- 系统基础 -->
+                <article class="health-card" id="health-card-system">
+                    <div class="health-card-header">
+                        <h4>系统基础</h4>
+                        <span class="badge" id="hc-system-badge">-</span>
+                    </div>
+                    <p class="health-card-desc" id="hc-system-desc">-</p>
+                </article>
+            </div>
+
+            <!-- 配置摘要 -->
+            <section class="panel health-config-panel">
                 <div class="detail-section-header">
-                    <div><p class="section-kicker">运行时调度</p><h4>盘中模拟交易</h4></div>
+                    <div><p class="section-kicker">配置摘要</p><h4>核心运行参数</h4></div>
                     <div class="settings-action-row">
-                        <button class="secondary-button" id="btn-trigger-intraday" type="button">立即执行评估</button>
+                        <button class="secondary-button" id="btn-trigger-intraday" type="button">盘中调度评估</button>
+                        <button class="secondary-button" id="btn-check-health" type="button">刷新状态</button>
                     </div>
                 </div>
-                <div class="metric-grid metric-grid--three" id="settings-intraday-grid">
-                    <div class="metric-box"><span>调度状态</span><strong id="cfg-intraday-status">-</strong><small id="cfg-intraday-status-note">-</small></div>
-                    <div class="metric-box"><span>执行频率</span><strong id="cfg-intraday-interval">-</strong><small>盘中评估轮询间隔</small></div>
-                    <div class="metric-box"><span>交易时间窗</span><strong id="cfg-intraday-windows">-</strong><small>入场 / 出场窗口</small></div>
-                    <div class="metric-box"><span>PyTDX 备选行情</span><strong id="cfg-pytdx-status">-</strong><small id="cfg-pytdx-note">-</small></div>
-                    <div class="metric-box"><span>GM Terminal 行情</span><strong id="cfg-terminal-status">-</strong><small id="cfg-terminal-note">-</small></div>
-                    <div class="metric-box"><span>默认配置</span><strong id="cfg-intraday-default">-</strong><small>盘中模拟交易固定常开</small></div>
+                <div class="metric-grid metric-grid--four" id="health-config-grid">
+                    <div class="metric-box"><span>应用版本</span><strong id="hc-cfg-version">-</strong><small id="hc-cfg-appname">-</small></div>
+                    <div class="metric-box"><span>行情服务模式</span><strong id="hc-cfg-market">-</strong><small>主流程数据模式</small></div>
+                    <div class="metric-box"><span>AI 功能状态</span><strong id="hc-cfg-ai">-</strong><small>事件评分与辅助分析</small></div>
+                    <div class="metric-box"><span>调度时间窗</span><strong id="hc-cfg-window">-</strong><small>盘中模拟交易窗口</small></div>
                 </div>
             </section>
 
-            <section class="panel">
-                <div class="detail-section-header">
-                    <div><p class="section-kicker">健康检查</p><h4>系统连通性</h4></div>
-                    <button class="secondary-button" id="btn-check-health" type="button">刷新状态</button>
-                </div>
-                <div class="metric-grid metric-grid--three">
-                    <div class="metric-box"><span>API 状态</span><strong
-                            id="health-api-status">-</strong><small>-</small></div>
-                    <div class="metric-box"><span>数据库</span><strong id="health-db-status">-</strong><small>-</small>
+            <!-- 技术详情折叠区 -->
+            <details class="health-tech-details" id="health-tech-details">
+                <summary>技术详情与底层配置</summary>
+                <div class="tech-details-content">
+                    <div class="metric-grid metric-grid--three">
+                        <div class="metric-box"><span>桥接地址</span><strong id="hc-tech-bridge-url">-</strong><small>交易桥接实际连接地址</small></div>
+                        <div class="metric-box"><span>行情来源</span><strong id="hc-tech-market-provider">-</strong><small>底层行情提供方</small></div>
+                        <div class="metric-box"><span>调度器状态</span><strong id="hc-tech-scheduler">-</strong><small>内部任务运行信息</small></div>
+                        <div class="metric-box"><span>PyTDX 备援</span><strong id="hc-tech-pytdx">-</strong><small>备选行情链路</small></div>
+                        <div class="metric-box"><span>终端原始状态</span><strong id="hc-tech-terminal">-</strong><small>终端行情返回信息</small></div>
+                        <div class="metric-box"><span>原始错误</span><strong id="hc-tech-error" class="error-text">-</strong><small>仅用于排查</small></div>
                     </div>
-                    <div class="metric-box"><span>交易桥接</span><strong
-                            id="health-bridge-status">-</strong><small>-</small></div>
                 </div>
-            </section>
+            </details>
         </section>
 
     </main>
@@ -586,30 +614,6 @@
             <div><p class="section-kicker">组合参数</p><h4>运行配置</h4></div>
         </div>
         <div class="metric-grid metric-grid--three" id="group-detail-params"></div>
-        <div class="detail-section-header">
-            <div><p class="section-kicker">候选池预览</p><h4>当前执行口径</h4></div>
-        </div>
-        <div class="metric-grid metric-grid--four" id="group-detail-candidate-kpis">
-            <div class="metric-box"><span>base_coarse_count</span><strong>-</strong></div>
-            <div class="metric-box"><span>execution_candidate_count</span><strong>-</strong></div>
-            <div class="metric-box"><span>runtime_candidate_count</span><strong>-</strong></div>
-            <div class="metric-box"><span>持仓补入</span><strong>-</strong></div>
-        </div>
-        <div class="candidate-preview-block">
-            <div>
-                <div class="candidate-preview-title">执行候选</div>
-                <div class="symbol-chip-list" id="group-detail-candidate-symbols">
-                    <span class="empty-row">加载中…</span>
-                </div>
-            </div>
-            <div>
-                <div class="candidate-preview-title">当前持仓补入</div>
-                <div class="symbol-chip-list" id="group-detail-held-symbols">
-                    <span class="empty-row">加载中…</span>
-                </div>
-            </div>
-        </div>
-        <ul class="candidate-summary-notes" id="group-detail-candidate-notes"></ul>
         <div class="detail-section-header">
             <div><p class="section-kicker">策略成员</p><h4>已选策略列表</h4></div>
         </div>

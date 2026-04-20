@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -17,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     StrategyGroup,
     StrategyGroupMember,
+    StrategyGroupCandidateSnapshot,
     BacktestRun,
     BacktestTrade,
     BacktestDailySnapshot,
@@ -38,18 +41,29 @@ from app.schemas.strategy import (
     MemberUpdatePayload,
 )
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.execution_prefilter import (
+    build_phase_a_execution_candidates,
+)
+from app.services.field_data_contracts import (
+    build_field_contract_runtime_dict,
+    summarize_contract_violation_audit,
+    summarize_contract_violation_audit_matrix,
+    summarize_field_contracts,
+)
 from app.services.strategy_runtime import (
     MAIN_BOARD_ALLOWLIST,
+    build_trade_calendar_window_start,
     classify_board,
     extract_stock_entries,
     filter_coarse_candidates,
+    resolve_selection_filters_with_contracts,
 )
 
 
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
-_PHASE_A_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
 _PHASE_A_CACHE_TTL_SECONDS = 300
-_PHASE_A_EXECUTION_NOTES = [
+_MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
+_MARKET_UNIVERSE_NOTES = [
     "当前阶段仅基于沪深主板、非 ST 与候选上限生成候选池。",
     "策略组配置中的市值、换手率、上市天数等约束尚未进入稳定硬过滤。",
     "运行池数量 = 执行候选与当前持仓的去重并集；若持仓已在候选池内，运行池数量不会额外增加。",
@@ -92,42 +106,229 @@ def _build_market_universe_base_snapshot(
         "main_board_total": len({code for code, _ in main_board}),
         "non_st_total": len(set(non_st)),
         "allowed_boards": sorted(MAIN_BOARD_ALLOWLIST),
-        "execution_prefilter_status": _PHASE_A_EXECUTION_PREFILTER_STATUS,
-        "notes": list(_PHASE_A_EXECUTION_NOTES),
+        "execution_prefilter_status": _MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS,
+        "notes": list(_MARKET_UNIVERSE_NOTES),
     }
 
 
 def _build_group_candidate_snapshot(
+    db: Session,
     stock_df: Any,
     selection_filters: dict[str, Any] | None,
     *,
+    selection_filter_status: str | None = None,
+    market_cap_coverage_summary: dict[str, Any] | None = None,
+    selection_filter_notes: list[str] | None = None,
+    field_contracts: list[dict[str, Any]] | None = None,
     held_symbols: list[str] | None = None,
     group_id: int,
     group_name: str,
     trade_date: str | None = None,
     active_session_id: int | None = None,
+    active_session_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    candidate_symbols = filter_coarse_candidates(
+    base_candidate_symbols = filter_coarse_candidates(
         stock_df, selection_filters=selection_filters
+    )
+    execution_candidates, execution_prefilter_status, execution_prefilter_notes = (
+        build_phase_a_execution_candidates(
+            db,
+            base_candidate_symbols,
+            group_id=group_id,
+            trade_date=trade_date,
+        )
+    )
+    contracts = list(field_contracts or [])
+    contracts.extend(_build_execution_contracts(execution_prefilter_status))
+    field_contract_summary = summarize_field_contracts(contracts)
+    contract_violation_audit_summary = summarize_contract_violation_audit(contracts)
+    contract_violation_audit_matrix = summarize_contract_violation_audit_matrix(
+        contracts
     )
     held = sorted(
         {str(symbol).strip() for symbol in (held_symbols or []) if str(symbol).strip()}
     )
-    runtime_symbols = list(dict.fromkeys([*held, *candidate_symbols]))
+    runtime_symbols = list(dict.fromkeys([*held, *execution_candidates]))
+    notes = list(execution_prefilter_notes)
+    notes.extend(selection_filter_notes or [])
+    snapshot = {
+        "group_id": group_id,
+        "group_name": group_name,
+        "trade_date": trade_date,
+        "base_coarse_count": len(base_candidate_symbols),
+        "execution_candidate_count": len(execution_candidates),
+        "runtime_candidate_count": len(runtime_symbols),
+        "active_session_id": active_session_id,
+        "held_symbol_count": len(held),
+        "execution_prefilter_status": execution_prefilter_status,
+        "selection_filter_status": selection_filter_status,
+        "market_cap_coverage_summary": dict(market_cap_coverage_summary or {}),
+        "contract_violation_count": int(field_contract_summary["degraded_count"]),
+        "field_contract_summary": field_contract_summary,
+        "contract_violation_audit_summary": contract_violation_audit_summary,
+        "contract_violation_audit_matrix": contract_violation_audit_matrix,
+        "notes": notes,
+        "field_contracts": contracts,
+        "candidate_symbols": execution_candidates,
+        "held_symbols": held,
+    }
+    manifest = (
+        dict(active_session_manifest)
+        if isinstance(active_session_manifest, dict)
+        else {}
+    )
+    if active_session_id is not None and manifest:
+        for key in (
+            "base_coarse_count",
+            "execution_candidate_count",
+            "runtime_candidate_count",
+            "execution_prefilter_status",
+            "selection_filter_status",
+            "market_cap_coverage_summary",
+            "field_contract_summary",
+            "contract_violation_audit_summary",
+            "contract_violation_audit_matrix",
+            "contract_violation_count",
+        ):
+            if key in manifest:
+                snapshot[key] = manifest[key]
+    return snapshot
+
+
+def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
+    runtime_status = (
+        "ready"
+        if execution_prefilter_status == "phase_a_liquidity_prefilter"
+        else "degraded"
+    )
+    runtime_note = (
+        "daily_bars 已可用于最近10日换手率/成交额执行预筛。"
+        if runtime_status == "ready"
+        else "daily_bars 当前不可用或覆盖不足，已降级为 selection_filters_only。"
+    )
+    items: list[dict[str, Any]] = []
+    for field_key in ("daily_bars.turnover_rate", "daily_bars.amount"):
+        item = build_field_contract_runtime_dict(
+            field_key,
+            runtime_status=runtime_status,
+            runtime_note=runtime_note,
+        )
+        if item:
+            items.append(item)
+    return items
+
+
+def _normalize_snapshot_json(value: Any, factory):
+    if value is None:
+        return factory()
+    template = factory()
+    expected_type = type(template)
+    if isinstance(value, expected_type):
+        return value
+    if isinstance(value, str):
+        try:
+            loaded = json.loads(value)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return factory()
+        return loaded if isinstance(loaded, expected_type) else factory()
+    return factory()
+
+
+def _manifest_has_candidate_counts(manifest: dict[str, Any]) -> bool:
+    return all(
+        key in manifest
+        for key in (
+            "base_coarse_count",
+            "execution_candidate_count",
+            "runtime_candidate_count",
+        )
+    )
+
+
+def _build_group_snapshot_from_manifest(
+    *,
+    group_id: int,
+    group_name: str,
+    trade_date: str | None,
+    active_session_id: int,
+    held_symbols: list[str],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    notes = _normalize_snapshot_json(manifest.get("selection_filter_notes"), list)
+    field_contracts = _normalize_snapshot_json(manifest.get("field_contracts"), list)
     return {
         "group_id": group_id,
         "group_name": group_name,
         "trade_date": trade_date,
-        "base_coarse_count": len(candidate_symbols),
-        # Phase A: execution_prefilter 尚未落地，先与 base_coarse_count 保持一致。
-        "execution_candidate_count": len(candidate_symbols),
-        "runtime_candidate_count": len(runtime_symbols),
+        "base_coarse_count": int(manifest.get("base_coarse_count") or 0),
+        "execution_candidate_count": int(
+            manifest.get("execution_candidate_count") or 0
+        ),
+        "runtime_candidate_count": int(manifest.get("runtime_candidate_count") or 0),
         "active_session_id": active_session_id,
-        "held_symbol_count": len(held),
-        "execution_prefilter_status": _PHASE_A_EXECUTION_PREFILTER_STATUS,
-        "notes": list(_PHASE_A_EXECUTION_NOTES),
+        "held_symbol_count": len(held_symbols),
+        "execution_prefilter_status": str(
+            manifest.get("execution_prefilter_status") or "selection_filters_only"
+        ),
+        "selection_filter_status": manifest.get("selection_filter_status"),
+        "market_cap_coverage_summary": _normalize_snapshot_json(
+            manifest.get("market_cap_coverage_summary"), dict
+        ),
+        "contract_violation_count": int(manifest.get("contract_violation_count") or 0),
+        "field_contract_summary": _normalize_snapshot_json(
+            manifest.get("field_contract_summary"), dict
+        ),
+        "contract_violation_audit_summary": _normalize_snapshot_json(
+            manifest.get("contract_violation_audit_summary"), dict
+        ),
+        "contract_violation_audit_matrix": _normalize_snapshot_json(
+            manifest.get("contract_violation_audit_matrix"), dict
+        ),
+        "notes": notes,
+        "field_contracts": field_contracts,
+        "candidate_symbols": [],
+        "held_symbols": held_symbols,
+    }
+
+
+def _build_group_snapshot_from_persisted_snapshot(
+    snapshot: StrategyGroupCandidateSnapshot,
+    *,
+    group_name: str,
+    active_session_id: int | None = None,
+) -> dict[str, Any]:
+    candidate_symbols = _normalize_snapshot_json(snapshot.candidate_symbols, list)
+    held_symbols = _normalize_snapshot_json(snapshot.held_symbols, list)
+    return {
+        "group_id": snapshot.group_id,
+        "group_name": group_name,
+        "trade_date": snapshot.trade_date,
+        "base_coarse_count": int(snapshot.base_coarse_count or 0),
+        "execution_candidate_count": int(snapshot.execution_candidate_count or 0),
+        "runtime_candidate_count": int(snapshot.runtime_candidate_count or 0),
+        "active_session_id": active_session_id,
+        "held_symbol_count": int(snapshot.held_symbol_count or 0),
+        "execution_prefilter_status": str(
+            snapshot.execution_prefilter_status or "selection_filters_only"
+        ),
+        "selection_filter_status": snapshot.selection_filter_status,
+        "market_cap_coverage_summary": _normalize_snapshot_json(
+            snapshot.market_cap_coverage_summary, dict
+        ),
+        "contract_violation_count": int(snapshot.contract_violation_count or 0),
+        "field_contract_summary": _normalize_snapshot_json(
+            snapshot.field_contract_summary, dict
+        ),
+        "contract_violation_audit_summary": _normalize_snapshot_json(
+            snapshot.contract_violation_audit_summary, dict
+        ),
+        "contract_violation_audit_matrix": _normalize_snapshot_json(
+            snapshot.contract_violation_audit_matrix, dict
+        ),
+        "notes": _normalize_snapshot_json(snapshot.selection_filter_notes, list),
+        "field_contracts": _normalize_snapshot_json(snapshot.field_contracts, list),
         "candidate_symbols": candidate_symbols,
-        "held_symbols": held,
+        "held_symbols": held_symbols,
     }
 
 
@@ -346,9 +547,9 @@ class StrategyGroupService:
             raise ValueError(f"股票池统计加载失败：{detail}")
         return _set_phase_a_cache("phase_a_stock_list", result.data)
 
-    def _get_active_group_position_symbols(
+    def _get_active_group_session_context(
         self, group_id: int
-    ) -> tuple[int | None, list[str]]:
+    ) -> tuple[int | None, list[str], dict[str, Any]]:
         session = (
             self.db.query(PaperTradingSession)
             .filter(
@@ -359,7 +560,7 @@ class StrategyGroupService:
             .first()
         )
         if session is None:
-            return None, []
+            return None, [], {}
         rows = (
             self.db.query(PaperPosition.symbol)
             .filter(
@@ -368,7 +569,48 @@ class StrategyGroupService:
             )
             .all()
         )
-        return session.id, [row[0] for row in rows if row and row[0]]
+        return (
+            session.id,
+            [row[0] for row in rows if row and row[0]],
+            dict(session.input_manifest or {}),
+        )
+
+    def _load_selection_trade_dates(
+        self,
+        selection_filters: dict[str, Any] | None,
+        *,
+        trade_date: str | None,
+    ) -> list[str] | None:
+        threshold_raw = (selection_filters or {}).get("exclude_new_listing_days_lt")
+        if threshold_raw in (None, "", False):
+            return None
+        try:
+            threshold = int(threshold_raw)
+        except (TypeError, ValueError):
+            return None
+        if threshold <= 0:
+            return None
+
+        end_date = (trade_date or "")[:10] or datetime.now(
+            ZoneInfo("Asia/Shanghai")
+        ).date().isoformat()
+        start_date = build_trade_calendar_window_start(end_date, threshold)
+        result = self.provider.get_trade_calendar(start_date, end_date)
+        if not result.available or not result.data:
+            return None
+        return [str(item)[:10] for item in result.data if str(item).strip()]
+
+    def _get_latest_group_candidate_snapshot(
+        self, group_id: int, *, trade_date: str | None = None
+    ) -> StrategyGroupCandidateSnapshot | None:
+        query = self.db.query(StrategyGroupCandidateSnapshot).filter(
+            StrategyGroupCandidateSnapshot.group_id == group_id
+        )
+        if trade_date:
+            query = query.filter(
+                StrategyGroupCandidateSnapshot.trade_date <= trade_date
+            )
+        return query.order_by(StrategyGroupCandidateSnapshot.trade_date.desc()).first()
 
     def get_market_universe_base_snapshot(
         self, trade_date: str | None = None
@@ -382,25 +624,72 @@ class StrategyGroupService:
         group_ids: list[int] | None = None,
         trade_date: str | None = None,
     ) -> list[dict[str, Any]]:
-        stock_df = self._load_stock_df()
         query = self.db.query(StrategyGroup).order_by(StrategyGroup.id.asc())
         if group_ids:
             query = query.filter(StrategyGroup.id.in_(group_ids))
         groups = query.all()
         items: list[dict[str, Any]] = []
+        stock_df = None
         for group in groups:
-            active_session_id, held_symbols = self._get_active_group_position_symbols(
-                group.id
+            active_session_id, held_symbols, active_session_manifest = (
+                self._get_active_group_session_context(group.id)
+            )
+            if active_session_id and _manifest_has_candidate_counts(
+                active_session_manifest
+            ):
+                items.append(
+                    _build_group_snapshot_from_manifest(
+                        group_id=group.id,
+                        group_name=group.name,
+                        trade_date=trade_date,
+                        active_session_id=active_session_id,
+                        held_symbols=held_symbols,
+                        manifest=active_session_manifest,
+                    )
+                )
+                continue
+            persisted_snapshot = self._get_latest_group_candidate_snapshot(
+                group.id, trade_date=trade_date
+            )
+            if persisted_snapshot is not None:
+                items.append(
+                    _build_group_snapshot_from_persisted_snapshot(
+                        persisted_snapshot,
+                        group_name=group.name,
+                        active_session_id=active_session_id,
+                    )
+                )
+                continue
+            if stock_df is None:
+                stock_df = self._load_stock_df()
+            selection_trade_dates = self._load_selection_trade_dates(
+                group.selection_filters,
+                trade_date=trade_date,
+            )
+            selection_resolution = resolve_selection_filters_with_contracts(
+                stock_df,
+                group.selection_filters,
+                db=self.db,
+                trade_dates=selection_trade_dates,
+                trade_date=trade_date,
             )
             items.append(
                 _build_group_candidate_snapshot(
+                    self.db,
                     stock_df,
-                    group.selection_filters,
+                    selection_resolution.effective_filters,
+                    selection_filter_status=selection_resolution.status,
+                    market_cap_coverage_summary=dict(
+                        selection_resolution.market_cap_coverage_summary
+                    ),
+                    selection_filter_notes=list(selection_resolution.notes),
+                    field_contracts=list(selection_resolution.field_contracts),
                     held_symbols=held_symbols,
                     group_id=group.id,
                     group_name=group.name,
                     trade_date=trade_date,
                     active_session_id=active_session_id,
+                    active_session_manifest=active_session_manifest,
                 )
             )
         return items
@@ -415,13 +704,45 @@ class StrategyGroupService:
         group = self.get_group(group_id)
         if group is None:
             raise ValueError(f"策略组 {group_id} 不存在")
-        stock_df = self._load_stock_df()
-        active_session_id, held_symbols = self._get_active_group_position_symbols(
+        active_session_id, held_symbols, _ = self._get_active_group_session_context(
             group_id
         )
-        snapshot = _build_group_candidate_snapshot(
+        persisted_snapshot = self._get_latest_group_candidate_snapshot(
+            group_id, trade_date=trade_date
+        )
+        if persisted_snapshot is not None:
+            snapshot = _build_group_snapshot_from_persisted_snapshot(
+                persisted_snapshot,
+                group_name=group.name,
+                active_session_id=active_session_id,
+            )
+            preview_limit = max(1, min(int(limit), 200))
+            snapshot["candidate_symbols"] = snapshot["candidate_symbols"][
+                :preview_limit
+            ]
+            return snapshot
+        stock_df = self._load_stock_df()
+        selection_trade_dates = self._load_selection_trade_dates(
+            group.selection_filters,
+            trade_date=trade_date,
+        )
+        selection_resolution = resolve_selection_filters_with_contracts(
             stock_df,
             group.selection_filters,
+            db=self.db,
+            trade_dates=selection_trade_dates,
+            trade_date=trade_date,
+        )
+        snapshot = _build_group_candidate_snapshot(
+            self.db,
+            stock_df,
+            selection_resolution.effective_filters,
+            selection_filter_status=selection_resolution.status,
+            market_cap_coverage_summary=dict(
+                selection_resolution.market_cap_coverage_summary
+            ),
+            selection_filter_notes=list(selection_resolution.notes),
+            field_contracts=list(selection_resolution.field_contracts),
             held_symbols=held_symbols,
             group_id=group.id,
             group_name=group.name,
@@ -745,6 +1066,9 @@ class StrategyGroupService:
         # 审计日志随策略组删除，兼容未执行 ondelete 迁移的历史库
         self.db.query(StrategyGroupAuditLog).filter(
             StrategyGroupAuditLog.group_id == group_id
+        ).delete(synchronize_session=False)
+        self.db.query(StrategyGroupCandidateSnapshot).filter(
+            StrategyGroupCandidateSnapshot.group_id == group_id
         ).delete(synchronize_session=False)
 
         self.db.query(StrategyGroupMember).filter(

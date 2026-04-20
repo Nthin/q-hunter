@@ -88,7 +88,6 @@ class Settings(BaseSettings):
     gmtrade_bridge_account_id: str = ""
 
     # ---------- 模拟交易调度器 ----------
-    paper_trading_scheduler_enabled: bool = True
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5
     paper_trading_max_backfill_days: int = 5

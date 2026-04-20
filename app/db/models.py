@@ -359,6 +359,74 @@ class PaperTradingSession(Base):
     )
 
 
+class StrategyGroupCandidateSnapshot(Base):
+    """策略组日级候选池快照。"""
+
+    __tablename__ = "strategy_group_candidate_snapshot"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id",
+            "trade_date",
+            name="uq_strategy_group_candidate_snapshot_group_date",
+        ),
+        Index("ix_sgcs_group_trade_date", "group_id", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    group_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("strategy_groups.id"), nullable=False, index=True
+    )
+    trade_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    base_coarse_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    execution_candidate_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    runtime_candidate_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    held_symbol_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    execution_prefilter_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    selection_filter_status: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    market_cap_coverage_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    selection_filter_notes: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    field_contract_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    contract_violation_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0
+    )
+    contract_violation_audit_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    contract_violation_audit_matrix: Mapped[dict[str, Any]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
+    field_contracts: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    candidate_symbols: Mapped[list[Any]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    held_symbols: Mapped[list[Any]] = mapped_column(JSON, nullable=False, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
 class PaperTrade(Base):
     """模拟交易会话中产生的单笔订单/成交。"""
 

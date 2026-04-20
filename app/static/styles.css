@@ -323,6 +323,85 @@ body {
 	margin-top: 0;
 	margin-bottom: 0;
 }
+.pt-candidate-panel {
+	margin-bottom: var(--space-xl);
+}
+.pt-candidate-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+	gap: var(--space-md);
+}
+.pt-candidate-card {
+	padding: var(--space-lg);
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-lg);
+	background: var(--bg-surface-low);
+	display: grid;
+	gap: var(--space-md);
+}
+.pt-candidate-card-head {
+	display: flex;
+	justify-content: space-between;
+	align-items: flex-start;
+	gap: var(--space-sm);
+}
+.pt-candidate-card-head h4 {
+	font-size: 16px;
+	font-weight: 600;
+	color: var(--slate-800);
+}
+.pt-candidate-card-meta {
+	margin-top: 4px;
+	font-size: 12px;
+	color: var(--text-muted);
+}
+.pt-candidate-primary {
+	padding: var(--space-md);
+	border-radius: var(--radius-md);
+	border: 1px solid var(--border-default);
+	background: var(--bg-surface);
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.pt-candidate-primary span {
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+.pt-candidate-primary strong {
+	font-size: 28px;
+	line-height: 1;
+	color: var(--slate-900);
+	font-family: var(--font-mono);
+}
+.pt-candidate-metrics {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: var(--space-sm);
+}
+.pt-candidate-metric {
+	padding: 10px 12px;
+	border-radius: var(--radius-md);
+	background: var(--bg-surface);
+	border: 1px solid var(--border-default);
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.pt-candidate-metric span {
+	font-size: 12px;
+	color: var(--text-secondary);
+}
+.pt-candidate-metric strong {
+	font-size: 16px;
+	color: var(--text-primary);
+	font-family: var(--font-mono);
+}
+.pt-candidate-card-note {
+	font-size: 12px;
+	line-height: 1.6;
+	color: var(--text-secondary);
+}
 .bt-universe-note {
 	padding: 10px 12px;
 	border-radius: var(--radius-md);
@@ -800,6 +879,22 @@ button:disabled {
 .badge--running {
 	background: var(--info-bg);
 	color: var(--info);
+}
+.badge--health-ok {
+	background: var(--success-bg);
+	color: var(--success);
+}
+.badge--health-warning {
+	background: var(--warning-bg);
+	color: var(--warning);
+}
+.badge--health-error {
+	background: var(--error-bg);
+	color: var(--error);
+}
+.badge--health-neutral {
+	background: var(--slate-100);
+	color: var(--text-muted);
 }
 
 /* ═══ Tables ═══ */
@@ -2086,6 +2181,10 @@ textarea {
 	.metric-grid--two {
 		grid-template-columns: 1fr;
 	}
+	.pt-candidate-grid,
+	.pt-candidate-metrics {
+		grid-template-columns: 1fr;
+	}
 	.candidate-preview-block {
 		grid-template-columns: 1fr;
 	}
@@ -2101,4 +2200,115 @@ textarea {
 	.detail-slideout {
 		width: 100vw;
 	}
+}
+
+/* ═══════════════════════════════════════════════════════════
+   链路健康总览页 (Health Overview)
+   ═══════════════════════════════════════════════════════════ */
+
+/* 总览条 */
+.health-overview-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: var(--space-xl);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    margin-bottom: var(--space-xl);
+    box-shadow: var(--shadow-sm);
+}
+.health-overview-content {
+    display: flex;
+    align-items: center;
+    gap: var(--space-md);
+    font-size: 1.125rem;
+    line-height: 1.5;
+}
+.health-overview-icon {
+    font-size: 1.5rem;
+    color: var(--text-muted);
+}
+.health-overview-icon.is-ok {
+    color: var(--success);
+}
+.health-overview-icon.is-warning {
+    color: var(--warning);
+}
+.health-overview-icon.is-error {
+    color: var(--error);
+}
+.health-overview-meta {
+    font-size: 0.875rem;
+    color: var(--text-muted);
+}
+
+/* 4 张状态卡 */
+.health-card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: var(--space-lg);
+    margin-bottom: var(--space-xl);
+}
+@media (max-width: 1024px) {
+    .health-card-grid {
+        grid-template-columns: 1fr;
+    }
+}
+.health-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: var(--space-xl);
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+}
+.health-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.health-card-header h4 {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+.health-card-desc {
+    font-size: 0.875rem;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    min-height: 42px;
+}
+
+/* 详情折叠区 */
+.health-tech-details {
+    margin-top: var(--space-xl);
+    background: var(--bg-surface-low);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+}
+.health-tech-details summary {
+    padding: var(--space-lg);
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+    outline: none;
+}
+.health-tech-details summary:hover {
+    background: var(--slate-200);
+}
+.tech-details-content {
+    padding: var(--space-lg);
+    border-top: 1px solid var(--border-default);
+    background: var(--bg-surface);
+}
+.error-text {
+    color: var(--error);
+    word-break: break-all;
+    font-size: 12px;
 }

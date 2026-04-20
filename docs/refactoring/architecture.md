@@ -2,7 +2,7 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-04-18
+> 最后更新：2026-04-20
 
 ## 1. 系统定位
 
@@ -762,7 +762,7 @@ PaperTradingScheduler 守护线程 → 每个交易日 15:00 后触发
 #### 9.2.2 盘中实时执行（Intraday Execution）
 
 ```
-PaperTradingScheduler → 交易时段内每 60s 触发
+PaperTradingScheduler → 仅在 GMT+8 交易时段按 60s 触发；非交易时段进入待机并降频唤醒
     ↓
   候选池筛选（主板 A 股 ≤300 只）
     ↓
@@ -774,7 +774,7 @@ PaperTradingScheduler → 交易时段内每 60s 触发
     ├─ PyTDX 分钟线 → 分钟级因子（DevVWAP 等）
     └─ Strategy 逐个评估 → Signal Aggregator 聚合
     ↓
-  _is_now_in_market_session() 二次校验
+  _is_now_in_market_session() 二次校验（GMT+8）
     ↓
   ┌─ entry/exit 信号? ─┐
   │ Yes                │ No
