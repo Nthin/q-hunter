@@ -207,8 +207,12 @@ class RealtimeMarketDataProvider:
                 len(codes),
                 len(self._pytdx_cache),
             )
-            # 预取流通股本，用于计算盘中换手率
-            self._pytdx.batch_prefetch_float_shares(codes)
+            # 仅对成功拿到 PyTDX 行情的代码预取流通股本；空缓存直接跳过。
+            successful_codes = [
+                code for code, data in self._pytdx_cache.items() if data
+            ]
+            if successful_codes:
+                self._pytdx.batch_prefetch_float_shares(successful_codes)
             # 为已有行情的股票计算 turnover_rate
             for code, data in self._pytdx_cache.items():
                 if data.get("turnover_rate") is None and data.get("volume"):

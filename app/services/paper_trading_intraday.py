@@ -227,6 +227,17 @@ def execute_intraday(
         field_contracts=field_contracts,
     )
 
+    tick_started_at = service._utc_now()
+    started_manifest = _refresh_manifest_candidate_counts_from_group_snapshot(
+        session=session,
+        group=group,
+        trade_date=trade_date,
+        tick_at=tick_started_at,
+    )
+    started_manifest["last_intraday_tick_started_at"] = tick_started_at.isoformat()
+    session.input_manifest = started_manifest
+    service.db.commit()
+
     gateway.prefetch_snapshots(candidates)
     td = now_cst.date()
     lookback_start = (td - timedelta(days=60)).isoformat()
@@ -962,6 +973,7 @@ def execute_intraday(
         tick_at=tick_at,
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
+    manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
     session.input_manifest = manifest
     service.db.commit()
 

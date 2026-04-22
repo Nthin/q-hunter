@@ -1903,22 +1903,28 @@ class PaperTradingService:
 
                 submitted_at = trade.submitted_at or trade.created_at or now
                 order_age = now - submitted_at
-                can_auto_cancel = (
-                    int(trade.filled_quantity or 0) <= 0
-                    and miss_count >= _RECONCILE_MISSING_ORDER_THRESHOLD
+                filled_qty = int(trade.filled_quantity or 0)
+                can_auto_close = (
+                    miss_count >= _RECONCILE_MISSING_ORDER_THRESHOLD
                     and order_age >= _RECONCILE_MISSING_ORDER_MIN_AGE
                 )
-                if can_auto_cancel:
+                if can_auto_close:
                     old_status = trade.order_status
-                    trade.order_status = "cancelled"
+                    if filled_qty > 0:
+                        trade.order_status = "partially_cancelled"
+                    else:
+                        trade.order_status = "cancelled"
+                    if filled_qty > 0 and trade.filled_at is None:
+                        trade.filled_at = now
                     extra[_RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY] = now.isoformat()
                     extra[_RECONCILE_MISSING_ORDER_REASON_KEY] = (
                         f"bridge order missing after {miss_count} reconciles"
                     )
                     logger.warning(
-                        "auto-cancelling stale missing bridge order: trade_id=%s bridge_order_id=%s miss_count=%s age_seconds=%s",
+                        "auto-closing stale missing bridge order: trade_id=%s bridge_order_id=%s status=%s miss_count=%s age_seconds=%s",
                         trade.id,
                         trade.bridge_order_id,
+                        trade.order_status,
                         miss_count,
                         round(order_age.total_seconds(), 1),
                     )
@@ -1927,8 +1933,8 @@ class PaperTradingService:
                             "trade_id": trade.id,
                             "bridge_order_id": trade.bridge_order_id,
                             "old_status": old_status,
-                            "new_status": "cancelled",
-                            "filled_quantity": int(trade.filled_quantity or 0),
+                            "new_status": trade.order_status,
+                            "filled_quantity": filled_qty,
                         }
                     )
                 trade.extra = extra

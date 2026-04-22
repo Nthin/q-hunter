@@ -4,6 +4,7 @@
 - L1 快照
 - 最近 1/5 分钟 K 线
 """
+
 from __future__ import annotations
 
 import logging
@@ -178,7 +179,7 @@ class PytdxProvider:
         for host, port in self._get_hosts():
             api = TdxHq_API(heartbeat=True, auto_retry=True, raise_exception=False)
             try:
-                if api.connect(host, port):
+                if api.connect(host, port, time_out=3):
                     self._api = api
                     self._connected_host = (host, port)
                     self._failed_hosts.clear()
@@ -201,8 +202,12 @@ class PytdxProvider:
             ),
             "best_bid_price": _coerce_float(row.get("bid1") or row.get("bid_price1")),
             "best_ask_price": _coerce_float(row.get("ask1") or row.get("ask_price1")),
-            "best_bid_volume": _coerce_float(row.get("bid_vol1") or row.get("bid1_vol")),
-            "best_ask_volume": _coerce_float(row.get("ask_vol1") or row.get("ask1_vol")),
+            "best_bid_volume": _coerce_float(
+                row.get("bid_vol1") or row.get("bid1_vol")
+            ),
+            "best_ask_volume": _coerce_float(
+                row.get("ask_vol1") or row.get("ask1_vol")
+            ),
             "volume": _coerce_float(row.get("vol") or row.get("volume")),
             "amount": _coerce_float(row.get("amount") or row.get("turnover")),
             "quote_ts": datetime.now(timezone.utc).isoformat(),
@@ -263,10 +268,15 @@ class PytdxProvider:
                 self._reconnect_next(f"批量预取流通股本失败: {exc}")
                 break  # 连接断开则停止
         if fetched:
-            logger.info("batch_prefetch_float_shares: %d/%d 已缓存", fetched, len(uncached))
+            logger.info(
+                "batch_prefetch_float_shares: %d/%d 已缓存", fetched, len(uncached)
+            )
 
     def get_quote_snapshot(self, symbol: str) -> ProviderResult:
-        query_info = {"provider": self.provider_name, "symbol": str(symbol).strip().zfill(6)}
+        query_info = {
+            "provider": self.provider_name,
+            "symbol": str(symbol).strip().zfill(6),
+        }
         if self._in_cooldown():
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
@@ -278,7 +288,11 @@ class PytdxProvider:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query_info,
-                degrade_reason=(self._cooldown_message() if self.is_enabled() else "PyTDX 未启用或不可连接"),
+                degrade_reason=(
+                    self._cooldown_message()
+                    if self.is_enabled()
+                    else "PyTDX 未启用或不可连接"
+                ),
             )
 
         market = _market_for_symbol(symbol)
@@ -297,7 +311,9 @@ class PytdxProvider:
                 data=self._normalize_quote_row(row, code),
                 query_info={
                     **query_info,
-                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}" if self._connected_host else None,
+                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}"
+                    if self._connected_host
+                    else None,
                 },
             )
         except Exception as exc:
@@ -308,7 +324,9 @@ class PytdxProvider:
                 error_message=f"PyTDX 获取 quote 失败: {exc}",
             )
 
-    def batch_get_quote_snapshots(self, symbols: list[str]) -> dict[str, dict[str, Any]]:
+    def batch_get_quote_snapshots(
+        self, symbols: list[str]
+    ) -> dict[str, dict[str, Any]]:
         """批量获取多只股票 L1 快照，一次 RPC 传多只，大幅减少网络往返。"""
         if not symbols:
             return {}
@@ -367,7 +385,11 @@ class PytdxProvider:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query_info,
-                degrade_reason=(self._cooldown_message() if self.is_enabled() else "PyTDX 未启用或不可连接"),
+                degrade_reason=(
+                    self._cooldown_message()
+                    if self.is_enabled()
+                    else "PyTDX 未启用或不可连接"
+                ),
             )
 
         category = _FREQ_TO_CATEGORY.get(str(freq).lower())
@@ -403,7 +425,9 @@ class PytdxProvider:
             elif "time" in normalized.columns:
                 normalized["time"] = pd.to_datetime(normalized["time"])
             if "time" in normalized.columns:
-                normalized = normalized[normalized["time"].dt.strftime("%Y-%m-%d") == trade_date]
+                normalized = normalized[
+                    normalized["time"].dt.strftime("%Y-%m-%d") == trade_date
+                ]
                 normalized = normalized.sort_values("time").reset_index(drop=True)
             if normalized.empty:
                 return ProviderResult(
@@ -418,7 +442,9 @@ class PytdxProvider:
                 query_info={
                     **query_info,
                     "rows": len(normalized),
-                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}" if self._connected_host else None,
+                    "host": f"{self._connected_host[0]}:{self._connected_host[1]}"
+                    if self._connected_host
+                    else None,
                 },
             )
         except Exception as exc:

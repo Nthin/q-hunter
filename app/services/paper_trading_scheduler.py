@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 import logging
 from datetime import date, datetime, timedelta
 from datetime import time as time_type
@@ -42,6 +43,14 @@ class PaperTradingScheduler:
         self._intraday_executed: set[tuple[int, str]] = set()
         self._intraday_runtime_enabled = True
         self._last_recovery_date: str = ""
+        self._tick_in_progress = False
+        self._tick_started_at: datetime | None = None
+        self._tick_completed_at: datetime | None = None
+        self._intraday_lock = Lock()
+        self._intraday_future: Future[None] | None = None
+        self._intraday_worker_started_at: datetime | None = None
+        self._intraday_worker_completed_at: datetime | None = None
+        self._intraday_worker_last_error: str | None = None
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -98,35 +107,41 @@ class PaperTradingScheduler:
     def _tick(self) -> None:
         """单次检查：是否在执行窗口内，且有 active 会话待执行。"""
         now_cst = datetime.now(_CST)
-        today_str = now_cst.date().isoformat()
+        self._tick_in_progress = True
+        self._tick_started_at = now_cst
+        try:
+            today_str = now_cst.date().isoformat()
 
-        # 日期变化时清空当日已执行记录
-        if self._calendar_cache_date != today_str:
-            self._today_executed.clear()
-            self._intraday_executed.clear()
+            # 日期变化时清空当日已执行记录
+            if self._calendar_cache_date != today_str:
+                self._today_executed.clear()
+                self._intraday_executed.clear()
 
-        # 判断当前是否交易日
-        trade_date = self._get_trade_date(today_str)
-        if trade_date is None:
-            return
+            # 判断当前是否交易日
+            trade_date = self._get_trade_date(today_str)
+            if trade_date is None:
+                return
 
-        # 每日运行一次恢复检查（补执行历史缺失交易日）
-        if self._last_recovery_date != today_str:
-            self._last_recovery_date = today_str
-            try:
-                self._recover_missed()
-            except Exception:
-                logger.exception("运行中恢复检查失败")
+            # 每日运行一次恢复检查（补执行历史缺失交易日）
+            if self._last_recovery_date != today_str:
+                self._last_recovery_date = today_str
+                try:
+                    self._recover_missed()
+                except Exception:
+                    logger.exception("运行中恢复检查失败")
 
-        # 判断是否在执行窗口
-        if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
-            self._execute_active_sessions_intraday(now_cst)
+            # 判断是否在执行窗口
+            if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
+                self._execute_active_sessions_intraday(now_cst)
 
-        if not self._is_in_execute_window(now_cst):
-            return
+            if not self._is_in_execute_window(now_cst):
+                return
 
-        # 执行所有 active 会话
-        self._execute_active_sessions(trade_date)
+            # 执行所有 active 会话
+            self._execute_active_sessions(trade_date)
+        finally:
+            self._tick_completed_at = datetime.now(_CST)
+            self._tick_in_progress = False
 
     # ------------------------------------------------------------------
     # 重启恢复
@@ -301,7 +316,34 @@ class PaperTradingScheduler:
             db.close()
 
     def _execute_active_sessions_intraday(self, now_cst: datetime) -> None:
-        """执行所有 active 会话的盘中评估。"""
+        """提交盘中评估到独立执行通道。"""
+        self._refresh_intraday_worker_state(now_cst)
+        worker: Thread | None = None
+        with self._intraday_lock:
+            future = self._intraday_future
+            if future is not None and not future.done():
+                return
+
+            future = Future()
+            self._intraday_future = future
+            self._intraday_worker_started_at = now_cst
+            self._intraday_worker_completed_at = None
+            self._intraday_worker_last_error = None
+
+            worker = Thread(
+                target=self._run_active_sessions_intraday,
+                args=(now_cst, future),
+                name="paper-trading-intraday-worker",
+                daemon=True,
+            )
+
+        if worker is not None:
+            worker.start()
+
+    def _run_active_sessions_intraday(
+        self, now_cst: datetime, future: Future[None]
+    ) -> None:
+        """盘中评估的实际执行体，在独立线程中运行。"""
         db = SessionLocal()
         try:
             active_sessions = (
@@ -323,19 +365,45 @@ class PaperTradingScheduler:
                 try:
                     svc.execute_intraday(session.id, now_cst=now_cst)
                     self._intraday_executed.add(key)
-                except ValueError:
+                except ValueError as exc:
                     db.rollback()
+                    self._intraday_worker_last_error = str(exc)
                     logger.warning(
                         "会话 %d 盘中执行 ValueError: %s",
                         session.id,
                         slot,
                         exc_info=True,
                     )
-                except Exception:
+                except Exception as exc:
                     db.rollback()
+                    self._intraday_worker_last_error = str(exc)
                     logger.exception("会话 %d 盘中执行 %s 失败", session.id, slot)
         finally:
             db.close()
+            with self._intraday_lock:
+                if self._intraday_future is future:
+                    self._intraday_worker_completed_at = datetime.now(_CST)
+                    self._intraday_future = None
+            if not future.done():
+                future.set_result(None)
+
+    def _refresh_intraday_worker_state(self, now_cst: datetime) -> None:
+        with self._intraday_lock:
+            future = self._intraday_future
+            if future is None:
+                return
+            if not future.done():
+                return
+
+            try:
+                future.result()
+            except Exception as exc:
+                self._intraday_worker_last_error = str(exc)
+                logger.exception("盘中执行线程完成时出现异常")
+            finally:
+                if self._intraday_worker_completed_at is None:
+                    self._intraday_worker_completed_at = now_cst
+                self._intraday_future = None
 
     def _select_runnable_sessions(
         self,
@@ -474,13 +542,55 @@ class PaperTradingScheduler:
 
     def get_runtime_status(self) -> dict[str, Any]:
         now_cst = datetime.now(_CST)
+        self._refresh_intraday_worker_state(now_cst)
         phase = self._current_runtime_phase(now_cst)
+        last_tick_started_at = (
+            self._tick_started_at.isoformat() if self._tick_started_at else None
+        )
+        last_tick_completed_at = (
+            self._tick_completed_at.isoformat() if self._tick_completed_at else None
+        )
+        intraday_worker_running = False
+        intraday_worker_stuck = False
+        future = self._intraday_future
+        if future is not None and not future.done():
+            intraday_worker_running = True
+            if self._intraday_worker_started_at is not None:
+                elapsed_seconds = (
+                    now_cst - self._intraday_worker_started_at
+                ).total_seconds()
+                intraday_worker_stuck = (
+                    elapsed_seconds > self._intraday_worker_timeout_seconds()
+                )
+        tick_stuck = False
+        if self._tick_in_progress and self._tick_started_at is not None:
+            elapsed_seconds = (now_cst - self._tick_started_at).total_seconds()
+            tick_stuck = elapsed_seconds > max(
+                120, self._sleep_interval_seconds(now_cst) * 2
+            )
         return {
             "timezone": "GMT+8",
             "current_phase": phase,
             "intraday_polling_active": phase == "intraday_active",
             "next_wake_in_seconds": self._sleep_interval_seconds(now_cst),
             "now": now_cst.isoformat(),
+            "last_tick_started_at": last_tick_started_at,
+            "last_tick_completed_at": last_tick_completed_at,
+            "tick_in_progress": self._tick_in_progress,
+            "tick_stuck": tick_stuck,
+            "last_intraday_worker_started_at": (
+                self._intraday_worker_started_at.isoformat()
+                if self._intraday_worker_started_at
+                else None
+            ),
+            "last_intraday_worker_completed_at": (
+                self._intraday_worker_completed_at.isoformat()
+                if self._intraday_worker_completed_at
+                else None
+            ),
+            "intraday_worker_running": intraday_worker_running,
+            "intraday_worker_stuck": intraday_worker_stuck,
+            "last_intraday_worker_error": self._intraday_worker_last_error,
         }
 
     def _sleep_interval_seconds(self, now_cst: datetime | None = None) -> int:
@@ -493,6 +603,9 @@ class PaperTradingScheduler:
         if phase == "standby_non_trading_day":
             return self._non_trading_day_sleep_seconds(now_cst)
         return self._standby_sleep_seconds(now_cst)
+
+    def _intraday_worker_timeout_seconds(self) -> int:
+        return max(120, settings.paper_trading_intraday_interval_seconds * 2)
 
 
 # ---------------------------------------------------------------------------

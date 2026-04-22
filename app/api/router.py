@@ -42,6 +42,15 @@ def get_system_config() -> dict:
             "intraday_polling_active": False,
             "next_wake_in_seconds": None,
             "now": None,
+            "last_tick_started_at": None,
+            "last_tick_completed_at": None,
+            "tick_in_progress": False,
+            "tick_stuck": False,
+            "last_intraday_worker_started_at": None,
+            "last_intraday_worker_completed_at": None,
+            "intraday_worker_running": False,
+            "intraday_worker_stuck": False,
+            "last_intraday_worker_error": None,
         }
     )
     return {
@@ -74,6 +83,25 @@ def get_system_config() -> dict:
         ],
         "paper_trading_next_wake_in_seconds": runtime_status["next_wake_in_seconds"],
         "paper_trading_runtime_now": runtime_status["now"],
+        "paper_trading_last_tick_started_at": runtime_status["last_tick_started_at"],
+        "paper_trading_last_tick_completed_at": runtime_status[
+            "last_tick_completed_at"
+        ],
+        "paper_trading_tick_in_progress": runtime_status["tick_in_progress"],
+        "paper_trading_tick_stuck": runtime_status["tick_stuck"],
+        "paper_trading_last_intraday_worker_started_at": runtime_status[
+            "last_intraday_worker_started_at"
+        ],
+        "paper_trading_last_intraday_worker_completed_at": runtime_status[
+            "last_intraday_worker_completed_at"
+        ],
+        "paper_trading_intraday_worker_running": runtime_status[
+            "intraday_worker_running"
+        ],
+        "paper_trading_intraday_worker_stuck": runtime_status["intraday_worker_stuck"],
+        "paper_trading_last_intraday_worker_error": runtime_status[
+            "last_intraday_worker_error"
+        ],
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
             f"{settings.paper_trading_intraday_entry_start}-{settings.paper_trading_intraday_entry_end}"
