@@ -974,6 +974,40 @@ def execute_intraday(
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+    # 若日终未重新执行导致候选数为 0 且尚未尝试过刷新，一次性补刷策略组摘要。
+    _already_attempted = manifest.get("_candidate_refresh_attempted_at")
+    if manifest.get("execution_candidate_count", 0) == 0 and not _already_attempted:
+        manifest["_candidate_refresh_attempted_at"] = tick_at.isoformat()
+        try:
+            from app.services.data.akshare_provider import AkshareProvider
+            from app.services.strategy_group_service import (
+                _build_group_candidate_snapshot,
+            )
+
+            _provider = AkshareProvider()
+            _stock_result = _provider.get_stock_list()
+            _stock_df = _stock_result.data if _stock_result.available else None
+            snap = _build_group_candidate_snapshot(
+                service.db,
+                _stock_df,
+                getattr(group, "selection_filters", None),
+                group_id=group.id,
+                group_name=getattr(group, "name", ""),
+                trade_date=trade_date,
+                active_session_id=session.id,
+            )
+            if snap and snap.get("execution_candidate_count", 0) > 0:
+                manifest["base_coarse_count"] = snap.get("base_coarse_count", 0)
+                manifest["execution_candidate_count"] = snap[
+                    "execution_candidate_count"
+                ]
+                logger.info(
+                    "paper intraday manifest refreshed: session=%s execution_candidate_count=%d",
+                    session_id,
+                    snap["execution_candidate_count"],
+                )
+        except Exception:
+            logger.debug("paper intraday manifest refresh failed", exc_info=True)
     session.input_manifest = manifest
     service.db.commit()
 

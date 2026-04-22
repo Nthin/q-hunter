@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from datetime import datetime
 from typing import Any
@@ -60,6 +61,8 @@ from app.services.strategy_runtime import (
 )
 
 
+logger = logging.getLogger("strategy_group_service")
+
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
 _PHASE_A_CACHE_TTL_SECONDS = 300
 _MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
@@ -89,6 +92,60 @@ def _set_phase_a_cache(
         "expires_at": time.time() + ttl_seconds,
     }
     return value
+
+
+def _load_hs300_candidates(provider: AkshareProvider) -> list[str]:
+    """从沪深300成分股获取候选池。"""
+    result = provider.get_index_constituents_change("000300")
+    if not result.available or result.data is None or result.data.empty:
+        logger.warning("沪深300成分股获取失败，返回空候选池")
+        return []
+    df = result.data
+    # akshare index_stock_cons_csindex 返回列名可能是 '品种代码' 或 'symbol'
+    # gm_provider 返回列名可能是 'symbol' 或 'sec_id'
+    code_col = None
+    for col_name in (
+        "成分券代码",
+        "品种代码",
+        "symbol",
+        "sec_id",
+        "code",
+        "constituent_code",
+    ):
+        if col_name in df.columns:
+            code_col = col_name
+            break
+    if code_col is None:
+        logger.warning("沪深300成分股 DataFrame 无法识别代码列: %s", list(df.columns))
+        return []
+    codes = []
+    for raw in df[code_col].dropna().unique():
+        code = str(raw).strip()
+        # 掘金格式 SHSE.600000 → 600000
+        if "." in code:
+            code = code.split(".")[-1]
+        # 只保留6位数字代码
+        if len(code) == 6 and code.isdigit():
+            codes.append(code)
+    logger.info("沪深300候选池加载完成，共 %d 只", len(codes))
+    return codes
+
+
+class _Hs300SelectionResolution:
+    """沪深300模式下的 selection_resolution 替代对象。"""
+
+    def __init__(self, filters: dict[str, Any] | None) -> None:
+        self.effective_filters = dict(filters or {})
+        self.status = "hs300_index_pool"
+        self.notes = ["候选源：沪深300成分股，跳过主板基础池筛选。"]
+        self.field_contracts: list[dict[str, Any]] = []
+        self.market_cap_coverage_summary: dict[str, Any] = {}
+
+
+def _build_hs300_selection_resolution(
+    selection_filters: dict[str, Any] | None,
+) -> _Hs300SelectionResolution:
+    return _Hs300SelectionResolution(selection_filters)
 
 
 def _build_market_universe_base_snapshot(
@@ -127,17 +184,35 @@ def _build_group_candidate_snapshot(
     active_session_id: int | None = None,
     active_session_manifest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    base_candidate_symbols = filter_coarse_candidates(
-        stock_df, selection_filters=selection_filters
+    candidate_source = (
+        (selection_filters or {}).get("candidate_source", "").strip().lower()
     )
-    execution_candidates, execution_prefilter_status, execution_prefilter_notes = (
-        build_phase_a_execution_candidates(
-            db,
-            base_candidate_symbols,
-            group_id=group_id,
-            trade_date=trade_date,
+    if not candidate_source:
+        from app.core.config import settings
+
+        candidate_source = (settings.default_candidate_source or "").strip().lower()
+
+    if candidate_source == "hs300":
+        provider = AkshareProvider()
+        base_candidate_symbols = _load_hs300_candidates(provider)
+        execution_candidates = list(base_candidate_symbols)
+        execution_prefilter_status = "hs300_index_pool"
+        execution_prefilter_notes = [
+            "当前候选源为沪深300成分股，已跳过流动性预筛（指数成分股自带流动性保障）。",
+            "如需恢复全市场筛选，移除 selection_filters.candidate_source 或设为空即可。",
+        ]
+    else:
+        base_candidate_symbols = filter_coarse_candidates(
+            stock_df, selection_filters=selection_filters
         )
-    )
+        execution_candidates, execution_prefilter_status, execution_prefilter_notes = (
+            build_phase_a_execution_candidates(
+                db,
+                base_candidate_symbols,
+                group_id=group_id,
+                trade_date=trade_date,
+            )
+        )
     contracts = list(field_contracts or [])
     contracts.extend(_build_execution_contracts(execution_prefilter_status))
     field_contract_summary = summarize_field_contracts(contracts)

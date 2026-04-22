@@ -91,10 +91,16 @@
 
 - 市值口径
 
-当前状态：`selection_filters.min_market_cap` 已可在字段契约 ready 时生效。系统按 `trade_date` 使用
+当前状态：`selection_filters.min_market_cap` 的代码链路已经最小落地，系统可按 `trade_date` 使用
 `daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）后执行硬过滤；若 `daily_bars` /
 `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过该过滤并透出契约 degraded 状态；若只是单个标的缺少
-`close` 或 `total_shares`，当前会跳过该标的的市值比较，因此覆盖率不足时实际筛选口径会被放宽。当前仍未前移到独立日级摘要层，也未形成覆盖率日报与批量审计能力。
+`close` 或 `total_shares`，当前会跳过该标的的市值比较，因此覆盖率不足时实际筛选口径会被放宽。
+
+但需要明确：**“代码已落地”不等于“ali 线上已具备稳定覆盖率”。** 截至 2026-04-20 对 ali 线上库核查，`security_instruments`
+共约 5500 条记录中，`total_shares` 与 `float_shares` 均几乎为空，`min_market_cap` 在线上运行态通常仍会因为静态股本字段覆盖不足而降级跳过。
+因此当前不应把该能力理解为“已稳定支撑 `base_coarse_count` 的真实硬过滤”，而应理解为“链路已接通，但线上数据覆盖尚未达标”。
+
+当前仍未前移到独立日级摘要层，也未形成覆盖率日报与批量审计能力。
 
 ### 当前已完成最小落地、但仍需继续增强治理的维度
 
@@ -103,9 +109,10 @@
 
 当前状态：
 
-- 股票列表链路已开始保留 `listed_date`，并通过 `security_instruments` 持久化静态证券元数据。
-- `selection_filters.exclude_new_listing_days_lt` 已可基于 `listed_date` 进入主板基础池过滤，但仍依赖 `listed_date`
-  覆盖率与交易日历；任一前提不可用时，会降级跳过该过滤。
+- 股票列表链路与 `security_instruments` 表结构已经支持 `listed_date`，运行时也已接入 `exclude_new_listing_days_lt` 的降级判断。
+- 但 ali 线上当前 `listed_date` 实际覆盖率仍偏低。截至 2026-04-20 核查，`security_instruments` 约 5500 条记录中，仅约 100 条有
+  `listed_date`，因此 `selection_filters.exclude_new_listing_days_lt` 在线上大多数情况下仍会因字段覆盖不足而降级跳过。
+- 换言之，该能力当前也不应被理解为“已稳定进入主板基础池过滤”，而应理解为“代码路径已具备，线上数据覆盖仍明显不足”。
 - 字段级数据契约已落最小实现：为 `security_instruments.listed_date`、`daily_bars.turnover_rate`、`daily_bars.amount`
   注册来源、更新频率、新鲜度、缺失行为等约束，并在 selection filters / execution prefilter 的运行时解析结果与模拟盘 / 回测运行态中透出
   ready / degraded 运行态；当前 `field_contract_summary` 与 `contract_violation_count` 已在运行态摘要层落最小实现。
@@ -167,9 +174,11 @@
 - listing_days（后续阶段）
 
 当前状态补充：Phase A 已先基于 `daily_bars` 直接聚合最近 10 日平均换手率、最近 10 日平均成交额和保守组达标天数，用于执行前筛与候选统计；
-`listing_days` 也已可由 `security_instruments.listed_date` 在运行时计算并参与主板基础池过滤；`market_cap_value` 则已能按
-`trade_date` 使用 `daily_bars.close × security_instruments.total_shares / 1e8` 在运行时动态派生，并在字段契约 ready 时参与
-`min_market_cap` 硬过滤。后续若继续演进为独立的“日级摘要表 / 快照表”，应在此基础上前移计算，而不是退回到仅依赖缓存或盘中现算。
+`listing_days` 与 `market_cap_value` 的运行时代码路径也已经接通，分别依赖 `security_instruments.listed_date` 与
+`daily_bars.close × security_instruments.total_shares / 1e8`。
+
+但截至 2026-04-20 的 ali 线上核查，这两项依赖字段的实际覆盖率仍明显不足，尚不能把 `listing_days` / `market_cap_value`
+视为稳定的日级摘要输入。后续若继续演进为独立的“日级摘要表 / 快照表”，应先补齐静态证券元数据覆盖，再前移计算，而不是仅依赖当前运行态降级兜底。
 
 该摘要层的职责是：
 

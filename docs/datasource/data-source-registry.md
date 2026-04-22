@@ -146,7 +146,17 @@
 | 缓存层级     | 内存 → Redis（24 小时 TTL）                                  |
 | 代码入口     | `akshare_provider.py:get_stock_list`                   |
 | 消费方      | 回测 / 模拟交易候选池粗筛                                         |
-| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入，防止 ali 环境重复命中无效源      |
+| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入，防止 ali 环境重复命中无效源；股票列表结果会继续回填 `security_instruments`，但 ali 线上当前主要来源仍是历史 `stock_list_disk_cache`，静态字段覆盖不足，不能据此假定 `listed_date` / `total_shares` / `float_shares` 已稳定可用 |
+
+#### 11.1 `security_instruments` 静态证券元数据现状（ali）
+
+- 设计目标：承接股票列表链路回填的 `listed_date`、`total_shares`、`float_shares` 等静态字段，供
+  `exclude_new_listing_days_lt` 与 `min_market_cap` 等 selection filters 使用。
+- 线上现状：截至 2026-04-20 核查，ali 线上 `security_instruments` 约 5500 条记录中，绝大多数记录来源于
+  `stock_list_disk_cache`，该来源基本不携带 `listed_date`、`total_shares`、`float_shares`；实际覆盖约为：
+  `listed_date` 约 100 条非空，`total_shares` 约 1 条非空，`float_shares` 约 1 条非空。
+- 影响：`selection_filters.exclude_new_listing_days_lt` 与 `selection_filters.min_market_cap` 的代码链路虽已接通，但在 ali 线上仍会经常因为静态字段覆盖不足而降级，不应被误判为“已稳定生效的硬过滤”。
+- 结论：当前应将 `security_instruments` 视为“表结构与回填链路已存在，但线上关键字段覆盖明显不足”，而不是“静态元数据问题已解决”。
 
 ### 12. 交易日历
 

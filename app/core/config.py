@@ -104,6 +104,11 @@ class Settings(BaseSettings):
     pytdx_enabled: bool = False
     pytdx_hosts: str = ""
 
+    # ---------- 候选池数据源 ----------
+    # hs300: 使用沪深300成分股作为候选池（绕过 turnover_rate/security_instruments 筛选）
+    # 空字符串或不设置: 使用原有全市场主板筛选逻辑
+    default_candidate_source: str = "hs300"
+
     # ---------- 缓存增量调度器 ----------
     cache_scheduler_enabled: bool = True
     cache_scheduler_hour: int = 15
