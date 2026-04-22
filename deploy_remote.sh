@@ -255,6 +255,10 @@ fi
 cleanup_images "$IMAGE_REF" "$previous_image"
 rm -f "$REMOTE_ENV_BACKUP"
 
+if ! docker builder prune -af >/dev/null 2>&1; then
+    echo "[remote] builder prune 失败，已忽略" >&2
+fi
+
 echo "发布成功: $IMAGE_REF"
 EOF
 

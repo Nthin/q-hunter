@@ -124,6 +124,11 @@ _RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY = "reconcile_missing_order_auto_clos
 _RECONCILE_MISSING_ORDER_REASON_KEY = "reconcile_missing_order_reason"
 _RECONCILE_MISSING_ORDER_THRESHOLD = 3
 _RECONCILE_MISSING_ORDER_MIN_AGE = timedelta(hours=4)
+_RECONCILE_PENDING_CANCEL_LAST_AT_KEY = "reconcile_pending_cancel_last_at"
+_RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY = "reconcile_pending_cancel_first_seen_at"
+_RECONCILE_PENDING_CANCEL_AUTO_CLOSED_AT_KEY = "reconcile_pending_cancel_auto_closed_at"
+_RECONCILE_PENDING_CANCEL_REASON_KEY = "reconcile_pending_cancel_reason"
+_RECONCILE_PENDING_CANCEL_MIN_AGE = timedelta(hours=4)
 _OPEN_BUY_CANCEL_MIN_AGE = timedelta(minutes=20)
 _OPEN_BUY_CANCEL_RETRY_COOLDOWN = timedelta(minutes=10)
 _OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY = "open_buy_cancel_last_attempt_at"
@@ -1955,9 +1960,47 @@ class PaperTradingService:
             new_status = str(order_info.get("order_status", trade.order_status))
             filled_qty = int(order_info.get("filled_quantity", trade.filled_quantity))
             avg_price = order_info.get("avg_fill_price")
+            now = _utc_now()
+            submitted_at = trade.submitted_at or trade.created_at or now
+            order_age = now - submitted_at
 
             old_status = trade.order_status
             changed = False
+            if new_status == "pending_cancel":
+                pending_cancel_first_seen_at = _parse_optional_datetime(
+                    extra.get(_RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY)
+                )
+                if (
+                    pending_cancel_first_seen_at is not None
+                    and now.tzinfo is None
+                    and pending_cancel_first_seen_at.tzinfo is not None
+                ):
+                    pending_cancel_first_seen_at = pending_cancel_first_seen_at.replace(
+                        tzinfo=None
+                    )
+                if (
+                    old_status != "pending_cancel"
+                    or pending_cancel_first_seen_at is None
+                ):
+                    pending_cancel_first_seen_at = now
+                extra[_RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY] = (
+                    pending_cancel_first_seen_at.isoformat()
+                )
+                extra[_RECONCILE_PENDING_CANCEL_LAST_AT_KEY] = now.isoformat()
+                pending_cancel_age = now - pending_cancel_first_seen_at
+                if pending_cancel_age >= _RECONCILE_PENDING_CANCEL_MIN_AGE:
+                    if filled_qty > 0:
+                        trade.order_status = "partially_cancelled"
+                    else:
+                        trade.order_status = "cancelled"
+                    extra[_RECONCILE_PENDING_CANCEL_AUTO_CLOSED_AT_KEY] = (
+                        now.isoformat()
+                    )
+                    extra[_RECONCILE_PENDING_CANCEL_REASON_KEY] = (
+                        f"bridge pending_cancel stale for {round(pending_cancel_age.total_seconds(), 1)}s"
+                    )
+                    new_status = trade.order_status
+                    changed = True
             if new_status != trade.order_status:
                 trade.order_status = new_status
                 changed = True
@@ -1995,10 +2038,9 @@ class PaperTradingService:
             if self._maybe_cancel_stale_open_buy(trade):
                 new_status = trade.order_status
                 changed = True
-            if new_status in _TERMINAL_STATUSES:
-                if trade.filled_at is None:
-                    trade.filled_at = _utc_now()
-                    changed = True
+            if new_status in _TERMINAL_STATUSES and trade.filled_at is None:
+                trade.filled_at = _utc_now()
+                changed = True
 
             prev_gross_pnl = trade.gross_pnl
             prev_net_pnl = trade.net_pnl
