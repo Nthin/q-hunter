@@ -20,6 +20,7 @@ from sqlalchemy import bindparam, text
 from app.db.engine import SessionLocal
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.rate_limiter import rate_limited
+from app.services.data.xueqiu_provider import XueqiuProvider
 
 logger = logging.getLogger("data.akshare")
 _gm_provider_instance = None
@@ -89,6 +90,7 @@ class AkshareProvider:
         self._cache: dict[tuple[Any, ...], tuple[float, ProviderResult]] = {}
         # 磁盘缓存（延迟初始化，避免子进程 import 时创建目录）
         self._disk_cache: Any = None
+        self._xueqiu_provider: XueqiuProvider | None = None
 
     def _get_cache(self, cache_key: tuple[Any, ...]) -> ProviderResult | None:
         cached = self._cache.get(cache_key)
@@ -738,6 +740,99 @@ class AkshareProvider:
         if not isinstance(payload, dict):
             raise RuntimeError("Eastmoney 响应不是 JSON object")
         return payload
+
+    def _get_individual_share_info_eastmoney(self, symbol_6: str) -> ProviderResult:
+        query = {
+            "provider": "eastmoney",
+            "operation": "get_individual_share_info_eastmoney",
+            "symbol_6": symbol_6,
+        }
+        try:
+            payload = self._eastmoney_get_json(
+                "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+                params={
+                    "reportName": "RPT_HSF9_BASIC_ORGINFO",
+                    "columns": "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,LISTING_DATE",
+                    "quoteColumns": "",
+                    "filter": f'(SECURITY_CODE="{symbol_6}")',
+                    "pageNumber": 1,
+                    "pageSize": 1,
+                    "sortTypes": "-1",
+                    "sortColumns": "",
+                    "source": "WEB",
+                    "client": "WEB",
+                    "v": "1",
+                },
+                referer="https://data.eastmoney.com/",
+            )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_individual_share_info(eastmoney)", query, exc
+                ),
+            )
+
+        data = payload.get("result") if isinstance(payload, dict) else None
+        rows = data.get("data") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="Eastmoney 公司信息未返回上市日期",
+            )
+
+        row = rows[0] if isinstance(rows[0], dict) else {}
+        listed_date = self._normalize_stock_list_date(
+            self._pick_first_value(
+                row,
+                (
+                    "LISTING_DATE",
+                    "listing_date",
+                    "上市日期",
+                ),
+            )
+        )
+        if listed_date is None:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="Eastmoney 公司信息缺少上市日期",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "code": symbol_6,
+                "listed_date": listed_date,
+                "source": "eastmoney",
+            },
+            query_info=query,
+        )
+
+    def _get_individual_share_info_xueqiu(self, symbol_6: str) -> ProviderResult:
+        if self._xueqiu_provider is None:
+            self._xueqiu_provider = XueqiuProvider()
+        result = self._xueqiu_provider.get_company_profile(symbol=symbol_6)
+        if result.status != ProviderStatus.OK or not isinstance(result.data, dict):
+            return result
+        listed_date = self._normalize_stock_list_date(result.data.get("listed_date"))
+        if listed_date is None:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=result.query_info,
+                degrade_reason="雪球 company_profile 缺少上市日期",
+            )
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "code": symbol_6,
+                "listed_date": listed_date,
+                "source": "xueqiu",
+            },
+            query_info=result.query_info,
+        )
 
     # ------------------------------------------------------------------
     # 日线数据
@@ -2800,6 +2895,35 @@ class AkshareProvider:
         total_shares: float | None = None
         float_shares: float | None = None
         listed_date: str | None = None
+        listed_date_source: str | None = None
+        eastmoney_result: ProviderResult | None = None
+        xueqiu_result: ProviderResult | None = None
+
+        eastmoney_result = self._get_individual_share_info_eastmoney(symbol_6)
+        if eastmoney_result.status == ProviderStatus.OK and isinstance(
+            eastmoney_result.data, dict
+        ):
+            listed_date = self._normalize_stock_list_date(
+                eastmoney_result.data.get("listed_date")
+            )
+            if listed_date is not None:
+                listed_date_source = str(
+                    eastmoney_result.data.get("source") or "eastmoney"
+                )
+
+        if listed_date is None:
+            xueqiu_result = self._get_individual_share_info_xueqiu(symbol_6)
+            if xueqiu_result.status == ProviderStatus.OK and isinstance(
+                xueqiu_result.data, dict
+            ):
+                listed_date = self._normalize_stock_list_date(
+                    xueqiu_result.data.get("listed_date")
+                )
+                if listed_date is not None:
+                    listed_date_source = str(
+                        xueqiu_result.data.get("source") or "xueqiu"
+                    )
+
         try:
             df = self._call_with_retry(ak.stock_individual_info_em, symbol=symbol_6)
             item_map = self._extract_share_info_rows(df)
@@ -2833,7 +2957,10 @@ class AkshareProvider:
 
                 total_shares = self._parse_share_value(total_raw)
                 float_shares = self._parse_share_value(float_raw)
-                listed_date = self._normalize_stock_list_date(listed_date_raw)
+                if listed_date is None:
+                    listed_date = self._normalize_stock_list_date(listed_date_raw)
+                    if listed_date is not None:
+                        listed_date_source = self.provider_name
         except Exception as e:
             ak_error_message = self._build_error_message(
                 "get_individual_share_info(stock_individual_info_em)", query, e
@@ -2848,6 +2975,10 @@ class AkshareProvider:
                 listed_date = self._normalize_stock_list_date(
                     baostock_result.data.get("listed_date")
                 )
+                if listed_date is not None:
+                    listed_date_source = str(
+                        baostock_result.data.get("source") or "baostock"
+                    )
 
         if total_shares is None and float_shares is None and listed_date is None:
             if (
@@ -2876,16 +3007,7 @@ class AkshareProvider:
                 "total_shares": total_shares,
                 "float_shares": float_shares,
                 "listed_date": listed_date,
-                "source": (
-                    baostock_result.data.get("source")
-                    if baostock_result is not None
-                    and baostock_result.status == ProviderStatus.OK
-                    and isinstance(baostock_result.data, dict)
-                    and listed_date is not None
-                    and total_shares is None
-                    and float_shares is None
-                    else self.provider_name
-                ),
+                "source": listed_date_source or self.provider_name,
             },
             query_info=query,
         )

@@ -260,3 +260,69 @@ class XueqiuProvider:
             data={"items": items, "score_by_symbol": self._build_rank_score_map(items)},
             query_info=query,
         )
+
+    def get_company_profile(self, *, symbol: str) -> ProviderResult:
+        symbol_6 = self._normalize_symbol(symbol)
+        if symbol_6.startswith(("6", "9")):
+            prefixed_symbol = f"SH{symbol_6}"
+        elif symbol_6.startswith(("0", "2", "3")):
+            prefixed_symbol = f"SZ{symbol_6}"
+        else:
+            prefixed_symbol = symbol_6
+        query = {
+            "provider": self.provider_name,
+            "endpoint": "company_profile",
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+        }
+        if not symbol_6:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="雪球 company_profile 未提供有效代码",
+            )
+
+        try:
+            payload = self._get_json(
+                "https://stock.xueqiu.com/v5/stock/f10/cn/company.json",
+                params={"symbol": prefixed_symbol},
+            )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                query_info=query,
+                error_message=str(exc),
+                degrade_reason="雪球 company_profile 不可用",
+            )
+
+        data = payload.get("data") if isinstance(payload, dict) else None
+        company = data.get("company") if isinstance(data, dict) else None
+        if not isinstance(company, dict):
+            company = data if isinstance(data, dict) else None
+
+        if not isinstance(company, dict):
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="雪球 company_profile 未返回公司信息",
+            )
+
+        listed_date = company.get("listed_date") or company.get("list_date")
+        established_date = company.get("established_date") or company.get("found_date")
+        if listed_date is None:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="雪球 company_profile 缺少上市日期",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "code": symbol_6,
+                "listed_date": listed_date,
+                "established_date": established_date,
+                "source": self.provider_name,
+            },
+            query_info=query,
+        )
