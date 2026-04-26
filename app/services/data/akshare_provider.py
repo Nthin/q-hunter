@@ -876,7 +876,7 @@ class AkshareProvider:
             return ProviderResult(
                 status=ProviderStatus.OK,
                 data=df_sina,
-                query_info=query,
+                query_info={**query, "source": "sina"},
             )
         except Exception as exc:
             return ProviderResult(
@@ -884,105 +884,6 @@ class AkshareProvider:
                 query_info=query,
                 error_message=self._build_error_message(
                     "get_daily_bars(stock_zh_a_daily)", query, exc
-                ),
-            )
-
-    def _fetch_daily_bars_baostock(
-        self,
-        symbol_6: str,
-        start_date: str,
-        end_date: str,
-        adjust: str,
-        query: dict[str, Any],
-    ) -> ProviderResult:
-        try:
-            import baostock as bs
-
-            with self._baostock_lock:
-                login_result = bs.login()
-                if login_result.error_code != "0":
-                    return ProviderResult(
-                        status=ProviderStatus.ERROR,
-                        query_info=query,
-                        error_message=(
-                            "get_daily_bars(baostock) 登录失败 | "
-                            f"error: {login_result.error_code}: {login_result.error_msg}"
-                        ),
-                    )
-                try:
-                    adjustflag = {"hfq": "1", "qfq": "2", "": "3", None: "3"}.get(
-                        adjust,
-                        "1",
-                    )
-                    rs = bs.query_history_k_data_plus(
-                        self._to_baostock_code(symbol_6),
-                        "date,open,high,low,close,volume,amount,turn",
-                        start_date=start_date[:10],
-                        end_date=end_date[:10],
-                        frequency="d",
-                        adjustflag=adjustflag,
-                    )
-                    if rs.error_code != "0":
-                        return ProviderResult(
-                            status=ProviderStatus.ERROR,
-                            query_info=query,
-                            error_message=(
-                                "get_daily_bars(baostock) 查询失败 | "
-                                f"error: {rs.error_code}: {rs.error_msg}"
-                            ),
-                        )
-
-                    rows: list[list[Any]] = []
-                    while rs.next():
-                        rows.append(rs.get_row_data())
-                    if not rows:
-                        return ProviderResult(
-                            status=ProviderStatus.MISSING_DATA,
-                            query_info=query,
-                            degrade_reason="BaoStock 未返回日线数据",
-                        )
-
-                    df = pd.DataFrame(rows, columns=rs.fields)
-                    for column in (
-                        "open",
-                        "high",
-                        "low",
-                        "close",
-                        "volume",
-                        "amount",
-                        "turn",
-                    ):
-                        if column in df.columns:
-                            df[column] = pd.to_numeric(df[column], errors="coerce")
-                    df["turnover_rate"] = (
-                        pd.to_numeric(df.get("turn"), errors="coerce") / 100.0
-                    )
-                    df["amplitude"] = None
-                    df["pct_change"] = None
-                    df["change"] = None
-                    if "date" in df.columns:
-                        df["date"] = df["date"].astype(str).str.slice(0, 10)
-                    df["__bt_date_key"] = df.get("date")
-                    if "turn" in df.columns:
-                        df = df.drop(columns=["turn"])
-                    return ProviderResult(
-                        status=ProviderStatus.OK,
-                        data=df,
-                        query_info={**query, "source": "baostock"},
-                    )
-                finally:
-                    try:
-                        bs.logout()
-                    except Exception:
-                        logger.debug(
-                            "BaoStock 登出失败 | symbol=%s", symbol_6, exc_info=True
-                        )
-        except Exception as exc:
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                query_info=query,
-                error_message=self._build_error_message(
-                    "get_daily_bars(baostock)", query, exc
                 ),
             )
 
@@ -994,17 +895,7 @@ class AkshareProvider:
         adjust: str,
         query: dict[str, Any],
     ) -> ProviderResult:
-        """历史日线优先走 BaoStock，保证 amount/turnover_rate 在 ali 可稳定落库。"""
-        baostock_result = self._fetch_daily_bars_baostock(
-            symbol_6,
-            start_date,
-            end_date,
-            adjust,
-            query,
-        )
-        if baostock_result.available:
-            return baostock_result
-
+        """历史日线优先走新浪源，GM 作为 fallback。"""
         sina_result = self._fetch_daily_bars_sina(
             symbol_6,
             start_date.replace("-", ""),
@@ -1012,17 +903,53 @@ class AkshareProvider:
             adjust,
             query,
         )
-        if sina_result.available or sina_result.status == ProviderStatus.MISSING_DATA:
+        if sina_result.available:
             return sina_result
-        if baostock_result.status == ProviderStatus.MISSING_DATA:
-            return baostock_result
+
+        gm_result = _get_gm_provider().get_daily_bars(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+        )
+        if gm_result.available:
+            gm_data = gm_result.data
+            turnover_rate_missing = True
+            if isinstance(gm_data, pd.DataFrame) and not gm_data.empty:
+                turnover_col = gm_data.get("turnover_rate")
+                if turnover_col is not None:
+                    turnover_rate_missing = (
+                        not pd.to_numeric(turnover_col, errors="coerce").notna().any()
+                    )
+            if turnover_rate_missing:
+                degrade_reason = (
+                    "GM fallback 命中，但 turnover_rate 缺失或全空，已按降级返回"
+                )
+                logger.warning(
+                    "%s | query=%s | source=%s",
+                    degrade_reason,
+                    self._format_query(query),
+                    self._safe_repr(gm_result.query_info.get("source")),
+                )
+                return ProviderResult(
+                    status=ProviderStatus.DEGRADED,
+                    data=gm_data,
+                    query_info=gm_result.query_info,
+                    degrade_reason=degrade_reason,
+                )
+            return gm_result
+
+        if sina_result.status == ProviderStatus.MISSING_DATA:
+            return sina_result
+        if gm_result.status == ProviderStatus.MISSING_DATA:
+            return gm_result
         return ProviderResult(
             status=ProviderStatus.ERROR,
             query_info=query,
             error_message=(
-                f"{baostock_result.error_message or baostock_result.degrade_reason or 'baostock_failed'}"
-                " | fallback_sina="
                 f"{sina_result.error_message or sina_result.degrade_reason or 'sina_failed'}"
+                " | fallback_gm="
+                f"{gm_result.error_message or gm_result.degrade_reason or 'gm_failed'}"
             ),
         )
 
@@ -1121,7 +1048,7 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
-        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+        查询顺序：内存缓存 → 磁盘缓存 → 新浪源 → GM fallback。
         API 返回后同时写入磁盘缓存和内存缓存。
         """
         symbol_6 = self._to_symbol_6(symbol)
@@ -1139,92 +1066,6 @@ class AkshareProvider:
             if cached.available and cached.data is not None and not cached.data.empty:
                 self._persist_daily_bars_to_db(symbol_6, cached.data)
             return cached
-
-        # GM 前置：优先通过掘金 bridge 获取日线数据
-        try:
-            gm = _get_gm_provider()
-            gm_result = gm.get_daily_bars(symbol_6, start_date, end_date, adjust)
-            if (
-                gm_result.available
-                and gm_result.data is not None
-                and not gm_result.data.empty
-            ):
-                prepared = self._prepare_daily_bars_df(gm_result.data)
-                if not prepared.empty:
-                    # GM 返回的 turnover_rate 全空时，用 BaoStock 补充
-                    turnover_all_null = (
-                        "turnover_rate" not in prepared.columns
-                        or prepared["turnover_rate"].isna().all()
-                    )
-                    bs_patched = False
-                    if turnover_all_null:
-                        try:
-                            bs_result = self._fetch_daily_bars_baostock(
-                                symbol_6,
-                                start_date,
-                                end_date,
-                                adjust,
-                                query,
-                            )
-                            if (
-                                bs_result.available
-                                and bs_result.data is not None
-                                and not bs_result.data.empty
-                            ):
-                                bs_df = self._prepare_daily_bars_df(bs_result.data)
-                                if not bs_df.empty and "turnover_rate" in bs_df.columns:
-                                    # 用 BaoStock 的 turnover_rate 回填 GM 数据
-                                    key_col = (
-                                        "__bt_date_key"
-                                        if "__bt_date_key" in bs_df.columns
-                                        else "trade_date"
-                                        if "trade_date" in bs_df.columns
-                                        else None
-                                    )
-                                    if key_col and key_col in prepared.columns:
-                                        bs_map = dict(
-                                            zip(
-                                                bs_df[key_col].astype(str),
-                                                bs_df["turnover_rate"],
-                                            )
-                                        )
-                                        prepared["turnover_rate"] = (
-                                            prepared[key_col].astype(str).map(bs_map)
-                                        )
-                                        bs_patched = True
-                                    logger.info(
-                                        "get_daily_bars GM turnover_rate 全空，BaoStock 补充 | symbol=%s patched=%s",
-                                        symbol_6,
-                                        bs_patched,
-                                    )
-                        except Exception as bs_exc:
-                            logger.debug(
-                                "get_daily_bars BaoStock 补充 turnover_rate 失败 | symbol=%s err=%s",
-                                symbol_6,
-                                bs_exc,
-                            )
-                    self._persist_daily_bars_to_db(symbol_6, prepared)
-                    _source = "gm_provider" + (
-                        "+baostock_turnover" if bs_patched else ""
-                    )
-                    result = ProviderResult(
-                        status=ProviderStatus.OK,
-                        data=prepared,
-                        query_info={**query, "source": _source},
-                    )
-                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
-                    logger.info(
-                        "get_daily_bars GM 命中 | symbol=%s rows=%d",
-                        symbol_6,
-                        len(prepared),
-                    )
-                    return result
-        except Exception as exc:
-            logger.debug(
-                "get_daily_bars GM 前置失败，降级 AkShare | symbol=%s err=%s",
-                symbol_6,
-                exc,
-            )
 
         disk_cache = self._get_disk_cache()
         req_sd = start_date[:10]
@@ -1368,17 +1209,26 @@ class AkshareProvider:
             adjust,
             query,
         )
-        if result.status != ProviderStatus.ERROR:
-            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
         # 写入磁盘缓存（仅成功或降级时）
         if result.available and result.data is not None and not result.data.empty:
-            self._persist_daily_bars_to_db(symbol_6, result.data)
-            try:
-                disk_cache.put_daily_bars(symbol_6, adjust, result.data)
-            except Exception:
-                logger.debug(
-                    "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+            prepared = self._prepare_daily_bars_df(result.data)
+            if not prepared.empty:
+                self._persist_daily_bars_to_db(symbol_6, prepared)
+                final_result = ProviderResult(
+                    status=result.status,
+                    data=prepared,
+                    query_info=result.query_info,
+                    degrade_reason=result.degrade_reason,
+                    error_message=result.error_message,
                 )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=final_result)
+                try:
+                    disk_cache.put_daily_bars(symbol_6, adjust, prepared)
+                except Exception:
+                    logger.debug(
+                        "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+                    )
+                return final_result
         return result
 
     # ------------------------------------------------------------------

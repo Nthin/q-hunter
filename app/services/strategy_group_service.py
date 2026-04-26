@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -42,6 +42,7 @@ from app.schemas.strategy import (
     MemberUpdatePayload,
 )
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.paper_trading_service import build_selection_filter_hash
 from app.services.execution_prefilter import (
     build_phase_a_execution_candidates,
 )
@@ -230,6 +231,9 @@ def _build_group_candidate_snapshot(
         "group_id": group_id,
         "group_name": group_name,
         "trade_date": trade_date,
+        "candidate_trade_date": None,
+        "used_snapshot_trade_date": None,
+        "stale_snapshot": False,
         "base_coarse_count": len(base_candidate_symbols),
         "execution_candidate_count": len(execution_candidates),
         "runtime_candidate_count": len(runtime_symbols),
@@ -267,6 +271,7 @@ def _build_group_candidate_snapshot(
         ):
             if key in manifest:
                 snapshot[key] = manifest[key]
+    snapshot["candidate_trade_date"] = snapshot.get("used_snapshot_trade_date")
     return snapshot
 
 
@@ -320,6 +325,63 @@ def _manifest_has_candidate_counts(manifest: dict[str, Any]) -> bool:
     )
 
 
+def _manifest_matches_trade_date(
+    manifest: dict[str, Any], target_trade_date: str
+) -> bool:
+    candidate_trade_date = (
+        manifest.get("candidate_trade_date")
+        or manifest.get("used_snapshot_trade_date")
+        or manifest.get("trade_date")
+    )
+    if not candidate_trade_date:
+        return False
+    return str(candidate_trade_date)[:10] == target_trade_date
+
+
+def _normalize_trade_date(trade_date: str | None) -> str:
+    return (trade_date or "")[:10] or datetime.now(
+        ZoneInfo("Asia/Shanghai")
+    ).date().isoformat()
+
+
+def _build_empty_group_candidate_snapshot(
+    *,
+    group_id: int,
+    group_name: str,
+    trade_date: str | None,
+    active_session_id: int | None,
+    held_symbols: list[str],
+) -> dict[str, Any]:
+    target_trade_date = _normalize_trade_date(trade_date)
+    held = sorted(
+        {str(symbol).strip() for symbol in held_symbols if str(symbol).strip()}
+    )
+    return {
+        "group_id": group_id,
+        "group_name": group_name,
+        "trade_date": target_trade_date,
+        "candidate_trade_date": None,
+        "used_snapshot_trade_date": None,
+        "stale_snapshot": False,
+        "base_coarse_count": 0,
+        "execution_candidate_count": 0,
+        "runtime_candidate_count": len(held),
+        "active_session_id": active_session_id,
+        "held_symbol_count": len(held),
+        "execution_prefilter_status": "snapshot_missing",
+        "selection_filter_status": "snapshot_missing",
+        "market_cap_coverage_summary": {},
+        "contract_violation_count": 0,
+        "field_contract_summary": {},
+        "contract_violation_audit_summary": {},
+        "contract_violation_audit_matrix": {},
+        "notes": ["暂无近 3 个交易日候选快照；请等待盘前/盘后预热或手动刷新。"],
+        "field_contracts": [],
+        "candidate_symbols": [],
+        "held_symbols": held,
+    }
+
+
 def _build_group_snapshot_from_manifest(
     *,
     group_id: int,
@@ -335,6 +397,10 @@ def _build_group_snapshot_from_manifest(
         "group_id": group_id,
         "group_name": group_name,
         "trade_date": trade_date,
+        "candidate_trade_date": manifest.get("candidate_trade_date") or trade_date,
+        "used_snapshot_trade_date": manifest.get("used_snapshot_trade_date")
+        or trade_date,
+        "stale_snapshot": bool(manifest.get("stale_snapshot", False)),
         "base_coarse_count": int(manifest.get("base_coarse_count") or 0),
         "execution_candidate_count": int(
             manifest.get("execution_candidate_count") or 0
@@ -371,13 +437,25 @@ def _build_group_snapshot_from_persisted_snapshot(
     *,
     group_name: str,
     active_session_id: int | None = None,
+    requested_trade_date: str | None = None,
 ) -> dict[str, Any]:
     candidate_symbols = _normalize_snapshot_json(snapshot.candidate_symbols, list)
     held_symbols = _normalize_snapshot_json(snapshot.held_symbols, list)
+    stale_snapshot = bool(
+        requested_trade_date and snapshot.trade_date != requested_trade_date
+    )
+    notes = _normalize_snapshot_json(snapshot.selection_filter_notes, list)
+    if stale_snapshot:
+        notes.append(
+            f"只读回退：使用 {snapshot.trade_date} 候选快照，目标交易日 {requested_trade_date} 暂无当日快照。"
+        )
     return {
         "group_id": snapshot.group_id,
         "group_name": group_name,
-        "trade_date": snapshot.trade_date,
+        "trade_date": requested_trade_date or snapshot.trade_date,
+        "candidate_trade_date": snapshot.trade_date,
+        "used_snapshot_trade_date": snapshot.trade_date,
+        "stale_snapshot": stale_snapshot,
         "base_coarse_count": int(snapshot.base_coarse_count or 0),
         "execution_candidate_count": int(snapshot.execution_candidate_count or 0),
         "runtime_candidate_count": int(snapshot.runtime_candidate_count or 0),
@@ -400,7 +478,7 @@ def _build_group_snapshot_from_persisted_snapshot(
         "contract_violation_audit_matrix": _normalize_snapshot_json(
             snapshot.contract_violation_audit_matrix, dict
         ),
-        "notes": _normalize_snapshot_json(snapshot.selection_filter_notes, list),
+        "notes": notes,
         "field_contracts": _normalize_snapshot_json(snapshot.field_contracts, list),
         "candidate_symbols": candidate_symbols,
         "held_symbols": held_symbols,
@@ -676,16 +754,48 @@ class StrategyGroupService:
         return [str(item)[:10] for item in result.data if str(item).strip()]
 
     def _get_latest_group_candidate_snapshot(
-        self, group_id: int, *, trade_date: str | None = None
+        self,
+        group_id: int,
+        *,
+        trade_date: str | None = None,
+        selection_filter_hash: str | None = None,
     ) -> StrategyGroupCandidateSnapshot | None:
+        requested_trade_date = _normalize_trade_date(trade_date)
         query = self.db.query(StrategyGroupCandidateSnapshot).filter(
-            StrategyGroupCandidateSnapshot.group_id == group_id
+            StrategyGroupCandidateSnapshot.group_id == group_id,
+            StrategyGroupCandidateSnapshot.trade_date <= requested_trade_date,
         )
-        if trade_date:
+        if selection_filter_hash:
             query = query.filter(
-                StrategyGroupCandidateSnapshot.trade_date <= trade_date
+                StrategyGroupCandidateSnapshot.selection_filter_hash
+                == selection_filter_hash
+            )
+        window_start = self._resolve_snapshot_window_start(requested_trade_date)
+        if window_start:
+            query = query.filter(
+                StrategyGroupCandidateSnapshot.trade_date >= window_start
             )
         return query.order_by(StrategyGroupCandidateSnapshot.trade_date.desc()).first()
+
+    def _resolve_snapshot_window_start(self, trade_date: str) -> str | None:
+        try:
+            end_dt = datetime.fromisoformat(trade_date[:10]).date()
+        except ValueError:
+            return None
+        calendar_start = (end_dt - timedelta(days=12)).isoformat()
+        try:
+            result = self.provider.get_trade_calendar(calendar_start, trade_date[:10])
+        except Exception:
+            result = None
+        if result is not None and result.available and result.data:
+            dates = [
+                str(item)[:10]
+                for item in result.data
+                if str(item)[:10] <= trade_date[:10]
+            ]
+            if dates:
+                return dates[-min(3, len(dates))]
+        return (end_dt - timedelta(days=6)).isoformat()
 
     def get_market_universe_base_snapshot(
         self, trade_date: str | None = None
@@ -699,24 +809,28 @@ class StrategyGroupService:
         group_ids: list[int] | None = None,
         trade_date: str | None = None,
     ) -> list[dict[str, Any]]:
+        target_trade_date = _normalize_trade_date(trade_date)
         query = self.db.query(StrategyGroup).order_by(StrategyGroup.id.asc())
         if group_ids:
             query = query.filter(StrategyGroup.id.in_(group_ids))
         groups = query.all()
         items: list[dict[str, Any]] = []
-        stock_df = None
         for group in groups:
             active_session_id, held_symbols, active_session_manifest = (
                 self._get_active_group_session_context(group.id)
             )
-            if active_session_id and _manifest_has_candidate_counts(
-                active_session_manifest
+            if (
+                active_session_id
+                and _manifest_has_candidate_counts(active_session_manifest)
+                and _manifest_matches_trade_date(
+                    active_session_manifest, target_trade_date
+                )
             ):
                 items.append(
                     _build_group_snapshot_from_manifest(
                         group_id=group.id,
                         group_name=group.name,
-                        trade_date=trade_date,
+                        trade_date=target_trade_date,
                         active_session_id=active_session_id,
                         held_symbols=held_symbols,
                         manifest=active_session_manifest,
@@ -724,7 +838,11 @@ class StrategyGroupService:
                 )
                 continue
             persisted_snapshot = self._get_latest_group_candidate_snapshot(
-                group.id, trade_date=trade_date
+                group.id,
+                trade_date=target_trade_date,
+                selection_filter_hash=build_selection_filter_hash(
+                    group.selection_filters, universe_scope=group.universe_scope
+                ),
             )
             if persisted_snapshot is not None:
                 items.append(
@@ -732,39 +850,17 @@ class StrategyGroupService:
                         persisted_snapshot,
                         group_name=group.name,
                         active_session_id=active_session_id,
+                        requested_trade_date=target_trade_date,
                     )
                 )
                 continue
-            if stock_df is None:
-                stock_df = self._load_stock_df()
-            selection_trade_dates = self._load_selection_trade_dates(
-                group.selection_filters,
-                trade_date=trade_date,
-            )
-            selection_resolution = resolve_selection_filters_with_contracts(
-                stock_df,
-                group.selection_filters,
-                db=self.db,
-                trade_dates=selection_trade_dates,
-                trade_date=trade_date,
-            )
             items.append(
-                _build_group_candidate_snapshot(
-                    self.db,
-                    stock_df,
-                    selection_resolution.effective_filters,
-                    selection_filter_status=selection_resolution.status,
-                    market_cap_coverage_summary=dict(
-                        selection_resolution.market_cap_coverage_summary
-                    ),
-                    selection_filter_notes=list(selection_resolution.notes),
-                    field_contracts=list(selection_resolution.field_contracts),
-                    held_symbols=held_symbols,
+                _build_empty_group_candidate_snapshot(
                     group_id=group.id,
                     group_name=group.name,
-                    trade_date=trade_date,
+                    trade_date=target_trade_date,
                     active_session_id=active_session_id,
-                    active_session_manifest=active_session_manifest,
+                    held_symbols=held_symbols,
                 )
             )
         return items
@@ -782,47 +878,32 @@ class StrategyGroupService:
         active_session_id, held_symbols, _ = self._get_active_group_session_context(
             group_id
         )
+        target_trade_date = _normalize_trade_date(trade_date)
         persisted_snapshot = self._get_latest_group_candidate_snapshot(
-            group_id, trade_date=trade_date
+            group_id,
+            trade_date=target_trade_date,
+            selection_filter_hash=build_selection_filter_hash(
+                group.selection_filters, universe_scope=group.universe_scope
+            ),
         )
         if persisted_snapshot is not None:
             snapshot = _build_group_snapshot_from_persisted_snapshot(
                 persisted_snapshot,
                 group_name=group.name,
                 active_session_id=active_session_id,
+                requested_trade_date=target_trade_date,
             )
             preview_limit = max(1, min(int(limit), 200))
             snapshot["candidate_symbols"] = snapshot["candidate_symbols"][
                 :preview_limit
             ]
             return snapshot
-        stock_df = self._load_stock_df()
-        selection_trade_dates = self._load_selection_trade_dates(
-            group.selection_filters,
-            trade_date=trade_date,
-        )
-        selection_resolution = resolve_selection_filters_with_contracts(
-            stock_df,
-            group.selection_filters,
-            db=self.db,
-            trade_dates=selection_trade_dates,
-            trade_date=trade_date,
-        )
-        snapshot = _build_group_candidate_snapshot(
-            self.db,
-            stock_df,
-            selection_resolution.effective_filters,
-            selection_filter_status=selection_resolution.status,
-            market_cap_coverage_summary=dict(
-                selection_resolution.market_cap_coverage_summary
-            ),
-            selection_filter_notes=list(selection_resolution.notes),
-            field_contracts=list(selection_resolution.field_contracts),
-            held_symbols=held_symbols,
+        snapshot = _build_empty_group_candidate_snapshot(
             group_id=group.id,
             group_name=group.name,
-            trade_date=trade_date,
+            trade_date=target_trade_date,
             active_session_id=active_session_id,
+            held_symbols=held_symbols,
         )
         preview_limit = max(1, min(int(limit), 200))
         snapshot["candidate_symbols"] = snapshot["candidate_symbols"][:preview_limit]

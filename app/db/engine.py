@@ -146,3 +146,13 @@ def init_db() -> None:
                 "CREATE INDEX IF NOT EXISTS ix_security_instruments_listed_date ON security_instruments (listed_date)"
             )
         )
+        conn.execute(
+            text(
+                "ALTER TABLE strategy_group_candidate_snapshot ADD COLUMN IF NOT EXISTS selection_filter_hash VARCHAR(64) NULL"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_sgcs_group_date_filter_hash ON strategy_group_candidate_snapshot (group_id, trade_date, selection_filter_hash)"
+            )
+        )

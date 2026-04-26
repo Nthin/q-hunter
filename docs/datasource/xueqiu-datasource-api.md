@@ -1,6 +1,6 @@
 # 雪球非官方 API 实测文档（ali 环境）
 
-> 更新时间：2026-04-15  
+> 更新时间：2026-04-26
 > 测试位置：ali 现网 `q_hunter_app` 容器内  
 > 测试方式：服务端直连；每个接口先做 1 轮未预热探测，再做 5 轮 `/hq` 预热后重复探测  
 > 推荐请求头：`User-Agent: Mozilla/5.0`，`Referer: https://xueqiu.com/hq`，`Accept: application/json,text/plain,*/*`
@@ -15,7 +15,7 @@
 | `https://stock.xueqiu.com/v5/stock/quote.json`               | 个股详情 / 快照  | 5/5 成功 | 必须先预热 `/hq`；未预热稳定 `400016`         |
 | `https://stock.xueqiu.com/v5/stock/chart/kline.json`         | K 线数据      | 5/5 成功 | 必须先预热 `/hq`；本轮样例参数下 unsigned 可直接访问 |
 | `https://stock.xueqiu.com/v5/stock/hot_stock/list.json`      | 热门股票榜单     | 5/5 成功 | 必须先预热 `/hq`；适合低频热度因子               |
-| `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | 条件选股列表     | 5/5 成功 | 必须先预热 `/hq`；适合候选池粗筛                |
+| `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | 条件选股列表     | 5/5 成功；56 页批量实测成功 | 必须先预热 `/hq`；适合低频批量补充 `total_shares` / `float_shares`，不作盘中实时依赖 |
 
 ### 1.2 不可用 / 不建议接入接口
 
@@ -33,6 +33,13 @@
    `fundx`、`quote`、`kline`、`hot_stock`、`screener` 仍然稳定成功。
 4. **搜索类接口和行情类接口防护强度明显不同。** 同样完成 `/hq` 预热，`search/status` 仍 0/5 命中阿里云 WAF challenge
    页，不适合接入当前主工程。
+5. **screener 可作为股本字段低频辅源，但不是主源。** qh 服务器已实测：`/hq` 预热后按
+   `page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz` 拉取 56 页，共返回 5000 行，完整覆盖激进型主策略组
+   2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares` 校验为 1584/1584 有效。已执行一次低频补空预热，
+   结果为 `pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、
+   `updated_float_shares=4919`、`errors=0`。
+6. **字段边界要写清楚。** 雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；`float_market_capital`
+   只用于校验，不作为 `security_instruments` 静态元数据落库。
 
 ---
 
@@ -335,6 +342,12 @@ GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json
 GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json?page=1&size=3&order=desc&order_by=percent&market=CN&type=sh_sz
 ```
 
+低频批量补空实测请求形态：
+
+```http
+GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz
+```
+
 ### 返回示例
 
 ```json
@@ -363,6 +376,10 @@ GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json?page=1&size=3&ord
 - `/hq` 预热后：**5/5 成功**
 - `/` 预热后：仍然 `400016`
 - 返回列表字段丰富，包含价格、涨跌幅、资金流、估值、换手等因子字段
+- qh 服务器批量实测：56 页返回 5000 行，完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate；
+  `total_shares` / `float_shares` 校验 1584/1584 有效
+- 已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、
+  `updated_float_shares=4919`、`errors=0`
 
 ### 接入建议
 
@@ -371,7 +388,9 @@ GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json?page=1&size=3&ord
     - 候选股粗筛
     - 盘后排行榜补充
     - 低频增强因子
-- 建议：**缓存 + 分页限流 + 短熔断**，仅作为增强层，不替代现有行情与选股主链路。
+    - `security_instruments.total_shares` / `float_shares` 的低频批量补空
+- 建议：**缓存 + 分页限流 + 短熔断**，仅作为增强层和低频批量辅源，不替代现有行情与选股主链路。
+- 不要把它描述为 `free_share` / `free_shares` 来源；雪球返回的 `float_market_capital` 只用于交叉校验，不作为静态元数据落库。
 
 ---
 
@@ -426,16 +445,16 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 按优先级：
 
 1. **`v5/stock/screener/quote/list.json`**
-    - 可作为候选股粗筛与增强因子来源
-    - 字段丰富，含涨跌幅、换手、主力净流入等信息
-    - 建议：分页限流 + 缓存，不进主链路
+    - 可作为候选股粗筛、增强因子来源，以及 `total_shares` / `float_shares` 的低频批量辅源
+    - 字段丰富，含涨跌幅、换手、主力净流入等信息；股本字段已在 qh 服务器批量实测覆盖当前激进组 execution candidates
+    - 建议：分页限流 + 缓存，不进盘中实时主链路
 
 2. **`v5/stock/hot_stock/list.json`**
     - 可作为市场热度 / 关注度辅助信号
     - 适合低频热榜、主题热度观测
 
 3. **`v5/stock/quote.json`**
-    - 可作为低频详情补充或旁路核对源
+    - 可作为低频详情补充、单标的股本字段兜底或旁路核对源
     - 不适合直接承担实时行情主链路
 
 4. **`v5/stock/chart/kline.json`**
@@ -444,13 +463,15 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 
 ### 4.3 当前推荐方案
 
-**推荐只把 `screener` / `hot_stock` 继续纳入低频辅助因子评估，其他接口暂不进入主链路替换范围。**
+**推荐把 `screener` 作为股本字段低频批量辅源和辅助因子来源，把 `quote detail` 作为单标的兜底 / 校验源；其他接口暂不进入主链路替换范围。**
 
 理由：
 
 - ali 端实测稳定，但都依赖 `/hq` 预热与匿名 cookie
 - 非官方接口无 SLA，不适合作为高频、关键、必经路径
 - `screener` / `hot_stock` 的增量价值高于 `quote` / `kline` / `fundx`
+- qh 当前 `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 和 `float_shares` 覆盖各 4920 条；这是低频补空增强后的状态，
+  仍需覆盖率、新鲜度、异常率与缺失处理策略达标后，才能把相关市值过滤称为严格 hard ready
 
 ---
 
@@ -467,3 +488,4 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 4. 对 q_hunter：
     - **可用接口仅做辅助因子或旁路数据**
     - **不要把雪球非官方接口放入首选 / 回退 / 熔断兜底主链路**
+    - **不要把雪球描述为盘中实时依赖或静态元数据主源**；screener 是 `total_shares` / `float_shares` 低频批量辅源，quote detail 是单标的兜底 / 校验源

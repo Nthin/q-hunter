@@ -1,6 +1,6 @@
 # 数据源全景登记表
 
-更新时间：2026-04-16
+更新时间：2026-04-26
 
 > 本文档记录系统各维度数据的实际使用数据源链路（含降级路径）、缓存策略，以及因部署环境网络限制而执行的数据源替换。
 >
@@ -15,8 +15,8 @@
 
 | 项目       | 说明                                                                    |
 |----------|-----------------------------------------------------------------------|
-| 主数据源     | GM Provider（经 gmtrade bridge 获取日线）                                    |
-| Fallback | AkShare `stock_zh_a_hist`（东财历史行情接口） → AkShare `stock_zh_a_daily`（新浪源） |
+| 主数据源     | AkShare `stock_zh_a_daily`（新浪源）                                         |
+| Fallback | GM Provider（经 gmtrade bridge 获取日线） |
 | 缓存层级     | 内存 TTL → Redis 增量缓存 → API                                             |
 | 代码入口     | `akshare_provider.py:get_daily_bars`                                  |
 | 消费方      | 全部策略因子计算（技术指标、价量、动量等）                                                 |
@@ -146,17 +146,25 @@
 | 缓存层级     | 内存 → Redis（24 小时 TTL）                                  |
 | 代码入口     | `akshare_provider.py:get_stock_list`                   |
 | 消费方      | 回测 / 模拟交易候选池粗筛                                         |
-| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入，防止 ali 环境重复命中无效源；股票列表结果会继续回填 `security_instruments`，但 ali 线上当前主要来源仍是历史 `stock_list_disk_cache`，静态字段覆盖不足，不能据此假定 `listed_date` / `total_shares` / `float_shares` 已稳定可用 |
+| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入，防止 ali 环境重复命中无效源；股票列表结果会继续回填 `security_instruments`，但主列表源并不稳定携带完整股本字段；`total_shares` / `float_shares` 当前已通过雪球 screener 低频补空显著改善，仍需按覆盖率、新鲜度和异常率判断是否可作为硬过滤输入 |
 
 #### 11.1 `security_instruments` 静态证券元数据现状（ali）
 
 - 设计目标：承接股票列表链路回填的 `listed_date`、`total_shares`、`float_shares` 等静态字段，供
   `exclude_new_listing_days_lt` 与 `min_market_cap` 等 selection filters 使用。
-- 线上现状：截至 2026-04-20 核查，ali 线上 `security_instruments` 约 5500 条记录中，绝大多数记录来源于
-  `stock_list_disk_cache`，该来源基本不携带 `listed_date`、`total_shares`、`float_shares`；实际覆盖约为：
-  `listed_date` 约 100 条非空，`total_shares` 约 1 条非空，`float_shares` 约 1 条非空。
-- 影响：`selection_filters.exclude_new_listing_days_lt` 与 `selection_filters.min_market_cap` 的代码链路虽已接通，但在 ali 线上仍会经常因为静态字段覆盖不足而降级，不应被误判为“已稳定生效的硬过滤”。
-- 结论：当前应将 `security_instruments` 视为“表结构与回填链路已存在，但线上关键字段覆盖明显不足”，而不是“静态元数据问题已解决”。
+- 线上现状：截至 2026-04-26 核查，qh 当前 `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 与
+  `float_shares` 覆盖各 4920 条。此前“股本字段几乎为空”的状态已通过低频补空显著改善，但仍不是无需治理的完成态。
+- 雪球 screener 实测：在 qh 服务器先访问 `/hq` 预热后，调用
+  `v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz`，56 页返回
+  5000 行，完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares`
+  校验为 1584/1584 有效。已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、`valid_records=5000`、
+  `updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
+- 数据源角色：雪球 screener 可作为 `total_shares` / `float_shares` 的低频批量辅源；quote detail 可作为单标的兜底或校验源。
+  不应把雪球描述为静态元数据主源，也不应让它成为盘中实时依赖。雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；
+  `float_market_capital` 只适合用于校验，不作为静态元数据落库。
+- 影响：`selection_filters.min_market_cap` 已具备更好的总股本覆盖，可支持按 `daily_bars.close × total_shares` 派生总市值；但严格
+  hard ready 仍取决于覆盖率、新鲜度、异常率和缺失处理策略是否达标。当前更准确的状态是 soft ready / 低频补空增强，不应声称已形成完全硬过滤闭环。
+- 结论：当前应将 `security_instruments` 视为“表结构、回填链路与股本低频补空已可用，但仍需数据质量治理后才能承诺硬过滤闭环”。
 
 ### 12. 交易日历
 
@@ -243,6 +251,7 @@
 | AkShare `stock_lhb_detail_em`                                           | ali 实测不可稳定使用  | 代码保留但加 30 分钟短熔断，不放入高频主链路                                            |
 | Eastmoney `FundMNewApi/FundMNFInfo`                                     | ali 实测 0/5 成功 | 当前未接入系统，后续也不应作为生产链路候选                                               |
 | mihomo 代理 → 东财 `clist/get`                                              | 代理出口 IP 也被封   | 代理方案无法绕过此封禁                                                         |
+| Tushare `daily_basic` / `stk_premarket`                                  | 权限 / 积分受限     | 当前不可用作现网主源；涉及股本、市值或盘前字段时不能假定该路径稳定可用                              |
 
 ### 已验证在服务器不可用或不建议接入的数据源（保留告警清单）
 
@@ -254,6 +263,7 @@
 - `stock_hsgt_stock_statistics_em`：标的级北向资金，ali 当前不可稳定使用，仅保留短熔断兜底
 - `stock_lhb_detail_em`：龙虎榜，ali 当前不可稳定使用，仅保留短熔断兜底
 - `FundMNewApi/FundMNFInfo`：基金详情接口，ali 多轮实测失败，不建议接入生产链路
+- Tushare `daily_basic` / `stk_premarket`：当前受权限 / 积分限制，不可作为现网主源
 
 ---
 
@@ -262,7 +272,7 @@
 ```
 策略评估
 ├── 全部策略
-│   └── 日线 OHLCV ← GM Provider → [fallback] AkShare stock_zh_a_hist → stock_zh_a_daily
+│   └── 日线 OHLCV ← AkShare stock_zh_a_daily → [fallback] GM Provider
 │
 ├── 盘中策略 (opening_auction_continuation, false_breakout_trap, ...)
 │   └── 实时行情 ← bridge /quotes/snapshot → [补齐/回退] pytdx

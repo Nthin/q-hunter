@@ -8,6 +8,8 @@ gmtrade_bridge 是执行与账户状态唯一事实源，本服务只做 trackin
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -61,6 +63,39 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_COARSE_CANDIDATE_LIMIT = 300
 _PAPER_TRADING_FULL_UNIVERSE_LIMIT = 10000
+
+
+_CANDIDATE_FINGERPRINT_VERSION = "phase_a_v1_main_board_non_st_10d_liquidity"
+
+
+def build_selection_filter_hash(
+    selection_filters: dict[str, Any] | None,
+    *,
+    universe_scope: str | None = None,
+) -> str:
+    filters = dict(selection_filters or {})
+    candidate_source = (
+        str(filters.get("candidate_source") or settings.default_candidate_source or "")
+        .strip()
+        .lower()
+    )
+    fingerprint_payload = {
+        "version": _CANDIDATE_FINGERPRINT_VERSION,
+        "selection_filters": filters,
+        "resolved_candidate_source": candidate_source,
+        "universe_scope": universe_scope or "main_board_a_share",
+        "execution_prefilter": {
+            "phase": "A",
+            "rules": ["main_board", "non_st", "recent_10d_turnover_amount"],
+        },
+    }
+    payload = json.dumps(
+        fingerprint_payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
@@ -887,10 +922,13 @@ class PaperTradingService:
             session.group_snapshot,
             session.action_policy_snapshot,
         )
-        _, execution_candidates, _, _, _, _, _ = self._get_execution_candidates(
+        _, execution_candidates, _, _, _, _, _, _, _ = self._get_execution_candidates(
             session.group_id,
             group.selection_filters,
             trade_date=trade_date,
+            prefer_snapshot=True,
+            snapshot_fallback_trade_days=0,
+            universe_scope=group.universe_scope,
         )
         if not execution_candidates:
             return
@@ -1231,10 +1269,15 @@ class PaperTradingService:
             market_cap_coverage_summary,
             selection_filter_notes,
             field_contracts,
+            used_snapshot_trade_date,
+            stale_snapshot,
         ) = self._get_execution_candidates(
             session.group_id,
             group.selection_filters,
             trade_date=trade_date,
+            prefer_snapshot=True,
+            snapshot_fallback_trade_days=0,
+            universe_scope=group.universe_scope,
         )
 
         # 2. 加载已同步的本地持仓投影
@@ -1249,19 +1292,35 @@ class PaperTradingService:
             market_cap_coverage_summary=market_cap_coverage_summary,
             selection_filter_notes=selection_filter_notes,
             field_contracts=field_contracts,
+            candidate_trade_date=trade_date,
+            used_snapshot_trade_date=used_snapshot_trade_date,
+            stale_snapshot=stale_snapshot,
         )
-        self._upsert_group_candidate_snapshot(
-            group_id=session.group_id,
-            trade_date=trade_date,
-            base_candidate_symbols=base_candidates,
-            execution_candidate_symbols=execution_candidates,
-            position_symbols=list(local_positions.keys()),
-            execution_prefilter_status=execution_prefilter_status,
-            selection_filter_status=selection_filter_status,
-            market_cap_coverage_summary=market_cap_coverage_summary,
-            selection_filter_notes=selection_filter_notes,
-            field_contracts=field_contracts,
-        )
+        if not used_snapshot_trade_date:
+            snapshot_written = self._upsert_group_candidate_snapshot(
+                group_id=session.group_id,
+                trade_date=trade_date,
+                selection_filter_hash=build_selection_filter_hash(
+                    group.selection_filters, universe_scope=group.universe_scope
+                ),
+                base_candidate_symbols=base_candidates,
+                execution_candidate_symbols=execution_candidates,
+                position_symbols=list(local_positions.keys()),
+                execution_prefilter_status=execution_prefilter_status,
+                selection_filter_status=selection_filter_status,
+                market_cap_coverage_summary=market_cap_coverage_summary,
+                selection_filter_notes=selection_filter_notes,
+                field_contracts=field_contracts,
+            )
+            if not snapshot_written:
+                manifest = dict(session.input_manifest or {})
+                notes = list(manifest.get("selection_filter_notes") or [])
+                notes.append(
+                    "snapshot_fingerprint_conflict：同日已存在不同候选配置指纹快照，本次实时候选未覆盖快照。"
+                )
+                manifest["selection_filter_notes"] = notes
+                manifest["snapshot_fingerprint_conflict"] = True
+                session.input_manifest = manifest
 
         # 准备数据
         from datetime import date as date_type
@@ -2277,6 +2336,10 @@ class PaperTradingService:
         selection_filters: dict[str, Any] | None = None,
         *,
         trade_date: str | None = None,
+        prefer_snapshot: bool = False,
+        snapshot_fallback_trade_days: int = 3,
+        snapshot_only: bool = False,
+        universe_scope: str | None = None,
     ) -> tuple[
         list[str],
         list[str],
@@ -2285,7 +2348,41 @@ class PaperTradingService:
         dict[str, Any],
         list[str],
         list[dict[str, Any]],
+        str | None,
+        bool,
     ]:
+        selection_filter_hash = build_selection_filter_hash(
+            selection_filters, universe_scope=universe_scope
+        )
+        if prefer_snapshot:
+            snapshot = self._get_recent_group_candidate_snapshot(
+                group_id,
+                trade_date=trade_date,
+                fallback_trade_days=snapshot_fallback_trade_days,
+                selection_filter_hash=selection_filter_hash,
+            )
+            if snapshot is not None:
+                return self._build_execution_candidates_from_snapshot(
+                    snapshot, requested_trade_date=trade_date
+                )
+            if snapshot_only:
+                requested_trade_date = (trade_date or "")[:10] or datetime.now(
+                    ZoneInfo("Asia/Shanghai")
+                ).date().isoformat()
+                return (
+                    [],
+                    [],
+                    "snapshot_missing",
+                    "snapshot_missing_readonly",
+                    {},
+                    [
+                        f"盘中只读：{requested_trade_date} 及近 3 个交易日无匹配候选快照，仅保留持仓用于退出/风控。"
+                    ],
+                    [],
+                    None,
+                    False,
+                )
+
         (
             base_candidates,
             selection_filter_status,
@@ -2309,7 +2406,173 @@ class PaperTradingService:
             market_cap_coverage_summary,
             selection_filter_notes,
             [*field_contracts, *_build_execution_contracts(execution_prefilter_status)],
+            None,
+            False,
         )
+
+    def _get_recent_group_candidate_snapshot(
+        self,
+        group_id: int,
+        *,
+        trade_date: str | None,
+        fallback_trade_days: int = 3,
+        selection_filter_hash: str | None = None,
+    ) -> StrategyGroupCandidateSnapshot | None:
+        requested_trade_date = (trade_date or "")[:10] or datetime.now(
+            ZoneInfo("Asia/Shanghai")
+        ).date().isoformat()
+        query = self.db.query(StrategyGroupCandidateSnapshot).filter(
+            StrategyGroupCandidateSnapshot.group_id == group_id,
+            StrategyGroupCandidateSnapshot.trade_date <= requested_trade_date,
+        )
+        if selection_filter_hash:
+            query = query.filter(
+                StrategyGroupCandidateSnapshot.selection_filter_hash
+                == selection_filter_hash
+            )
+        window_start = self._resolve_snapshot_window_start(
+            requested_trade_date, fallback_trade_days=fallback_trade_days
+        )
+        if window_start:
+            query = query.filter(
+                StrategyGroupCandidateSnapshot.trade_date >= window_start
+            )
+        return query.order_by(StrategyGroupCandidateSnapshot.trade_date.desc()).first()
+
+    def _resolve_snapshot_window_start(
+        self, trade_date: str, *, fallback_trade_days: int
+    ) -> str | None:
+        if fallback_trade_days <= 0:
+            return trade_date
+        try:
+            end_dt = datetime.fromisoformat(trade_date[:10]).date()
+        except ValueError:
+            return None
+        calendar_start = (
+            end_dt - timedelta(days=max(7, fallback_trade_days * 4))
+        ).isoformat()
+        try:
+            result = self.provider.get_trade_calendar(calendar_start, trade_date[:10])
+        except Exception:
+            result = None
+        if result is not None and result.available and result.data:
+            dates = [
+                str(item)[:10]
+                for item in result.data
+                if str(item)[:10] <= trade_date[:10]
+            ]
+            if dates:
+                return dates[-min(fallback_trade_days, len(dates))]
+        return (end_dt - timedelta(days=max(1, fallback_trade_days * 2))).isoformat()
+
+    def _build_execution_candidates_from_snapshot(
+        self,
+        snapshot: StrategyGroupCandidateSnapshot,
+        *,
+        requested_trade_date: str | None,
+    ) -> tuple[
+        list[str],
+        list[str],
+        str,
+        str,
+        dict[str, Any],
+        list[str],
+        list[dict[str, Any]],
+        str | None,
+        bool,
+    ]:
+        candidate_symbols = [
+            str(symbol).strip()
+            for symbol in (snapshot.candidate_symbols or [])
+            if str(symbol).strip()
+        ]
+        base_count = int(snapshot.base_coarse_count or 0)
+        base_candidates = [
+            f"__snapshot_base_count_only__{idx}" for idx in range(base_count)
+        ]
+        requested = (requested_trade_date or "")[:10]
+        stale_snapshot = bool(requested and snapshot.trade_date != requested)
+        notes = list(snapshot.selection_filter_notes or [])
+        if stale_snapshot:
+            notes.append(
+                f"盘中只读回退：使用 {snapshot.trade_date} 候选快照，目标交易日 {requested} 暂无当日快照。"
+            )
+        return (
+            base_candidates,
+            candidate_symbols,
+            snapshot.execution_prefilter_status or "selection_filters_only",
+            "snapshot_readonly_stale" if stale_snapshot else "snapshot_readonly",
+            dict(snapshot.market_cap_coverage_summary or {}),
+            notes,
+            list(snapshot.field_contracts or []),
+            snapshot.trade_date,
+            stale_snapshot,
+        )
+
+    def warmup_enabled_group_candidate_snapshots(
+        self, trade_date: str | None = None
+    ) -> dict[str, Any]:
+        """为所有启用策略组刷新日级 execution candidates 快照。"""
+        target_trade_date = (trade_date or "")[:10] or datetime.now(
+            ZoneInfo("Asia/Shanghai")
+        ).date().isoformat()
+        groups = (
+            self.db.query(StrategyGroup)
+            .filter(StrategyGroup.enabled.is_(True))
+            .order_by(StrategyGroup.id.asc())
+            .all()
+        )
+        summary: dict[str, Any] = {
+            "trade_date": target_trade_date,
+            "group_count": len(groups),
+            "refreshed": 0,
+            "errors": [],
+        }
+        for group in groups:
+            try:
+                selection_filter_hash = build_selection_filter_hash(
+                    group.selection_filters, universe_scope=group.universe_scope
+                )
+                (
+                    base_candidates,
+                    execution_candidates,
+                    execution_prefilter_status,
+                    selection_filter_status,
+                    market_cap_coverage_summary,
+                    selection_filter_notes,
+                    field_contracts,
+                    _,
+                    _,
+                ) = self._get_execution_candidates(
+                    group.id,
+                    group.selection_filters,
+                    trade_date=target_trade_date,
+                    prefer_snapshot=False,
+                    universe_scope=group.universe_scope,
+                )
+                self._upsert_group_candidate_snapshot(
+                    group_id=group.id,
+                    trade_date=target_trade_date,
+                    selection_filter_hash=selection_filter_hash,
+                    base_candidate_symbols=base_candidates,
+                    execution_candidate_symbols=execution_candidates,
+                    position_symbols=[],
+                    execution_prefilter_status=execution_prefilter_status,
+                    selection_filter_status=selection_filter_status,
+                    market_cap_coverage_summary=market_cap_coverage_summary,
+                    selection_filter_notes=selection_filter_notes,
+                    field_contracts=field_contracts,
+                    allow_fingerprint_overwrite=True,
+                )
+                self.db.commit()
+                summary["refreshed"] = int(summary["refreshed"]) + 1
+            except Exception as exc:
+                self.db.rollback()
+                summary["errors"].append(
+                    f"group {group.id}: {type(exc).__name__}: {exc}"
+                )
+                logger.exception("策略组 %d 候选快照预热失败", group.id)
+        return summary
 
     def _update_runtime_candidate_manifest(
         self,
@@ -2323,6 +2586,9 @@ class PaperTradingService:
         market_cap_coverage_summary: dict[str, Any],
         selection_filter_notes: list[str],
         field_contracts: list[dict[str, Any]],
+        candidate_trade_date: str | None = None,
+        used_snapshot_trade_date: str | None = None,
+        stale_snapshot: bool = False,
     ) -> None:
         manifest = dict(session.input_manifest or {})
         runtime_symbols = list(
@@ -2355,6 +2621,10 @@ class PaperTradingService:
                 "contract_violation_audit_summary": contract_violation_audit_summary,
                 "contract_violation_audit_matrix": contract_violation_audit_matrix,
                 "field_contracts": list(field_contracts),
+                "candidate_trade_date": candidate_trade_date
+                or used_snapshot_trade_date,
+                "used_snapshot_trade_date": used_snapshot_trade_date,
+                "stale_snapshot": stale_snapshot,
             }
         )
         session.input_manifest = manifest
@@ -2364,6 +2634,7 @@ class PaperTradingService:
         *,
         group_id: int,
         trade_date: str,
+        selection_filter_hash: str | None,
         base_candidate_symbols: list[str],
         execution_candidate_symbols: list[str],
         position_symbols: list[str],
@@ -2372,7 +2643,10 @@ class PaperTradingService:
         market_cap_coverage_summary: dict[str, Any],
         selection_filter_notes: list[str],
         field_contracts: list[dict[str, Any]],
-    ) -> None:
+        allow_fingerprint_overwrite: bool = False,
+    ) -> bool:
+        if selection_filter_status.startswith("snapshot_readonly"):
+            return False
         runtime_symbols = list(
             dict.fromkeys([*position_symbols, *execution_candidate_symbols])
         )
@@ -2401,6 +2675,25 @@ class PaperTradingService:
                 trade_date=trade_date,
             )
             self.db.add(snapshot)
+        elif (
+            snapshot.selection_filter_hash
+            and selection_filter_hash
+            and snapshot.selection_filter_hash != selection_filter_hash
+            and not allow_fingerprint_overwrite
+        ):
+            selection_filter_notes = [
+                *selection_filter_notes,
+                "snapshot_fingerprint_conflict：同日已存在不同候选配置指纹快照，未覆盖旧 session 快照。",
+            ]
+            logger.warning(
+                "策略组候选快照指纹冲突，跳过覆盖 | group_id=%s trade_date=%s existing=%s new=%s",
+                group_id,
+                trade_date,
+                snapshot.selection_filter_hash,
+                selection_filter_hash,
+            )
+            return False
+        snapshot.selection_filter_hash = selection_filter_hash
         snapshot.base_coarse_count = len(base_candidate_symbols)
         snapshot.execution_candidate_count = len(candidate_symbols)
         snapshot.runtime_candidate_count = len(runtime_symbols)
@@ -2419,6 +2712,7 @@ class PaperTradingService:
         snapshot.candidate_symbols = candidate_symbols
         snapshot.held_symbols = held_symbols
         self.db.flush()
+        return True
 
     def _is_symbol_in_entry_cooldown(
         self,

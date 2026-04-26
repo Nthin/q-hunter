@@ -4,6 +4,8 @@
 
 更新：2026-04-16
 
+更新：2026-04-26
+
 ## 背景
 
 当前系统已经为三个主策略组配置了 `selection_filters`，但“配置存在”不等于“系统已具备稳定执行这些过滤条件的能力”。
@@ -83,8 +85,8 @@
 
 - 沪深主板识别、ST 排除已进入 `selection_filters` 稳定执行路径。
 - 日线换手率、日线成交额已进入 Phase A `execution_prefilter` 稳定执行路径。
-- `daily_bars` 已具备 Postgres 持久化能力，`AkshareProvider.get_daily_bars()` 会在命中内存缓存、Redis 缓存、GM provider 或
-  AkShare 成功返回后统一 upsert 到库表；Redis 继续作为缓存层，不作为唯一真源。
+- `daily_bars` 已具备 Postgres 持久化能力，`AkshareProvider.get_daily_bars()` 会在命中内存缓存、Redis 缓存、Sina 源或 GM fallback
+  成功返回后统一 upsert 到库表；Redis 继续作为缓存层，不作为唯一真源。
 - 当 `daily_bars` 缺表、空表或查询异常时，系统会自动降级为 `selection_filters_only`，保证盘中执行与候选摘要不中断。
 
 ### 当前已完成最小落地、但仍需继续增强治理的维度
@@ -92,15 +94,25 @@
 - 市值口径
 
 当前状态：`selection_filters.min_market_cap` 的代码链路已经最小落地，系统可按 `trade_date` 使用
-`daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）后执行硬过滤；若 `daily_bars` /
+`daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）后执行过滤；若 `daily_bars` /
 `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过该过滤并透出契约 degraded 状态；若只是单个标的缺少
 `close` 或 `total_shares`，当前会跳过该标的的市值比较，因此覆盖率不足时实际筛选口径会被放宽。
 
-但需要明确：**“代码已落地”不等于“ali 线上已具备稳定覆盖率”。** 截至 2026-04-20 对 ali 线上库核查，`security_instruments`
-共约 5500 条记录中，`total_shares` 与 `float_shares` 均几乎为空，`min_market_cap` 在线上运行态通常仍会因为静态股本字段覆盖不足而降级跳过。
-因此当前不应把该能力理解为“已稳定支撑 `base_coarse_count` 的真实硬过滤”，而应理解为“链路已接通，但线上数据覆盖尚未达标”。
+但需要明确：**“股本覆盖显著改善”不等于“ali 线上已具备严格硬过滤闭环”。** 截至 2026-04-26 核查，qh 当前
+`security_instruments` 中 6 位股票代码 5511 条，`total_shares` 与 `float_shares` 覆盖各 4920 条。此前“几乎为空”的状态已改变，
+`min_market_cap` 已有足够基础支持低频派生总市值的增强使用。
 
-当前仍未前移到独立日级摘要层，也未形成覆盖率日报与批量审计能力。
+本轮改善来自雪球 screener 低频补空：qh 服务器已实测 `/hq` 预热后调用
+`v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz`，56 页返回 5000 行，完整覆盖
+激进型主策略组 2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares` 校验 1584/1584 有效。已部署并执行一次低频补空预热：
+`pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
+
+因此当前更准确的判断是：`min_market_cap` 处于 **soft ready / 低频补空增强** 状态。它可用于派生总市值并改善 selection filters，
+但严格 hard ready 仍需覆盖率、新鲜度、异常率、缺失单标的处理策略和审计日报达标后再确认，不应声称已稳定支撑完整硬过滤闭环。
+
+当前仍未前移到独立日级摘要层，也未形成覆盖率日报与批量审计能力。雪球 screener 只能定位为 `total_shares` / `float_shares` 的低频批量辅源，
+quote detail 可作为单标的兜底 / 校验源；雪球没有 `free_share` / `free_shares`，`float_market_capital` 只用于校验，不作为静态元数据落库。
+Tushare `daily_basic` / `stk_premarket` 因权限 / 积分限制，当前不可用作现网主源。
 
 ### 当前已完成最小落地、但仍需继续增强治理的维度
 
@@ -177,8 +189,8 @@
 `listing_days` 与 `market_cap_value` 的运行时代码路径也已经接通，分别依赖 `security_instruments.listed_date` 与
 `daily_bars.close × security_instruments.total_shares / 1e8`。
 
-但截至 2026-04-20 的 ali 线上核查，这两项依赖字段的实际覆盖率仍明显不足，尚不能把 `listing_days` / `market_cap_value`
-视为稳定的日级摘要输入。后续若继续演进为独立的“日级摘要表 / 快照表”，应先补齐静态证券元数据覆盖，再前移计算，而不是仅依赖当前运行态降级兜底。
+截至 2026-04-26，股本字段覆盖已通过雪球 screener 低频补空明显改善，`market_cap_value` 具备更好的派生基础；但它仍需要新鲜度、异常率和缺失处理策略治理后，
+才能作为稳定日级摘要输入。后续若继续演进为独立的“日级摘要表 / 快照表”，应先固化静态证券元数据覆盖与审计，再前移计算，而不是仅依赖当前运行态降级兜底。
 
 该摘要层的职责是：
 
@@ -319,10 +331,11 @@
       `selection_filters.exclude_new_listing_days_lt` 已可进入主板基础池过滤；字段缺失时按契约降级跳过该过滤。
     - 主要阻塞：当前 `listing_days` 已按交易日口径生效，但仍未前移到独立日级摘要层；覆盖率统计、批量审计与契约违约告警仍待补齐。
 - 市值口径统一
-    - 当前状态：最小实现已落地
-    - 已实现：`selection_filters.min_market_cap` 已可按 `trade_date` 动态派生总市值（亿元）并执行硬过滤；`float_market_cap`
-      已作为运行时可读派生字段透出字段契约。
-    - 主要阻塞：当前仍是运行时动态派生，尚未前移到独立日级摘要层，也缺覆盖率统计、批量审计与统一市值快照口径。
+    - 当前状态：soft ready / 低频补空增强
+    - 已实现：`selection_filters.min_market_cap` 已可按 `trade_date` 动态派生总市值（亿元）；`total_shares` / `float_shares`
+      经雪球 screener 低频补空后覆盖显著改善，qh 当前 5511 条 6 位股票代码中各覆盖 4920 条。
+    - 主要阻塞：当前仍是运行时动态派生，尚未前移到独立日级摘要层，也缺覆盖率统计、批量审计、异常率监控与统一市值快照口径；严格 hard ready
+      仍需这些治理指标达标。
 - 字段级数据契约
     - 当前状态：最小实现已落地
     - 已实现：代码内契约注册表与运行时降级逻辑已接入；`resolve_selection_filters_with_contracts()` 返回结果以及模拟盘 / 回测运行态已接入字段契约信息。

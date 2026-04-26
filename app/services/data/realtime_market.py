@@ -20,6 +20,7 @@ from app.services.data.sina_realtime_provider import SinaRealtimeProvider
 
 logger = logging.getLogger("data.realtime_market")
 _gm_provider_instance = None
+_PREFETCH_TIME_BUDGET_SECONDS = 8.0
 
 
 def _get_gm_provider():
@@ -164,6 +165,7 @@ class RealtimeMarketDataProvider:
         self._sina = sina_provider or SinaRealtimeProvider()
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
         self._sina_cache: dict[str, dict[str, Any]] = {}
+        self._prefetched_codes: set[str] = set()
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
         self._pytdx_last_health_check_at = 0.0
@@ -191,16 +193,27 @@ class RealtimeMarketDataProvider:
         return self._can_attempt_pytdx()
 
     def prefetch_snapshots(self, symbols: list[str]) -> None:
-        """批量预加载 PyTDX 行情到缓存，避免逐只 RPC 调用。"""
+        """批量预加载行情到缓存；PyTDX 异常时降级到 Sina，不阻断盘中执行。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
+        self._prefetched_codes = set(codes)
+        deadline = time.monotonic() + _PREFETCH_TIME_BUDGET_SECONDS
 
         if self._can_attempt_pytdx():
-            self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(codes)
+            pytdx_failed = False
+            try:
+                self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(
+                    codes, deadline_monotonic=deadline
+                )
+            except Exception as exc:
+                self._pytdx_cache = {}
+                self._record_pytdx_failure()
+                pytdx_failed = True
+                logger.warning("prefetch_snapshots: PyTDX 批量 quote 失败: %s", exc)
             if self._pytdx_cache:
                 self._record_pytdx_success()
-            else:
+            elif not pytdx_failed and self._can_attempt_pytdx():
                 self._record_pytdx_failure()
             logger.info(
                 "prefetch_snapshots: %d symbols requested, %d pytdx cached",
@@ -211,22 +224,36 @@ class RealtimeMarketDataProvider:
             successful_codes = [
                 code for code, data in self._pytdx_cache.items() if data
             ]
-            if successful_codes:
-                self._pytdx.batch_prefetch_float_shares(successful_codes)
+            if successful_codes and time.monotonic() < deadline:
+                try:
+                    self._pytdx.batch_prefetch_float_shares(
+                        successful_codes, deadline_monotonic=deadline
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "prefetch_snapshots: PyTDX 流通股本预取失败: %s", exc
+                    )
             # 为已有行情的股票计算 turnover_rate
+            cached_float_shares = getattr(self._pytdx, "get_cached_float_shares", None)
             for code, data in self._pytdx_cache.items():
                 if data.get("turnover_rate") is None and data.get("volume"):
-                    float_shares = self._pytdx.get_float_shares(code)
+                    float_shares = (
+                        cached_float_shares(code)
+                        if callable(cached_float_shares)
+                        else None
+                    )
                     if float_shares and float_shares > 0:
                         tr = data["volume"] / float_shares * 100.0
                         data["turnover_rate"] = round(tr, 4)
-        if not self._pytdx_cache:
-            self._sina_cache = self._sina.batch_get_quote_snapshots(codes)
+        missing_codes = [code for code in codes if code not in self._pytdx_cache]
+        if missing_codes:
+            self._sina_cache = self._sina.batch_get_quote_snapshots(missing_codes)
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
+        self._prefetched_codes.clear()
         self._sina.clear_prefetch_cache()
 
     def get_snapshot(
@@ -248,7 +275,7 @@ class RealtimeMarketDataProvider:
             if code in self._pytdx_cache:
                 snapshot.merge(self._pytdx_cache[code], "pytdx")
                 self._record_pytdx_success()
-            else:
+            elif code not in self._prefetched_codes:
                 pytdx_result = self._pytdx.get_quote_snapshot(code)
                 if pytdx_result.available and isinstance(pytdx_result.data, dict):
                     snapshot.merge(pytdx_result.data, "pytdx")
@@ -256,16 +283,21 @@ class RealtimeMarketDataProvider:
                 else:
                     self._record_pytdx_failure()
 
-            # 从 pytdx 流通股本计算盘中换手率
+            # 盘中快照读取不能触发逐只流通股本网络请求；只使用预取缓存。
             if snapshot.turnover_rate is None and snapshot.volume is not None:
-                float_shares = self._pytdx.get_float_shares(code)
+                cached_float_shares = getattr(
+                    self._pytdx, "get_cached_float_shares", None
+                )
+                float_shares = (
+                    cached_float_shares(code) if callable(cached_float_shares) else None
+                )
                 if float_shares and float_shares > 0:
                     tr = snapshot.volume / float_shares * 100.0
                     snapshot.turnover_rate = round(tr, 4)
 
         if snapshot.last_price is None:
             sina_payload = self._sina_cache.get(code)
-            if sina_payload is None:
+            if sina_payload is None and code not in self._prefetched_codes:
                 sina_result = self._sina.get_quote_snapshot(code)
                 if sina_result.available and isinstance(sina_result.data, dict):
                     sina_payload = sina_result.data

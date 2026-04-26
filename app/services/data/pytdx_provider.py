@@ -236,7 +236,17 @@ class PytdxProvider:
             logger.debug("PyTDX get_finance_info 失败 %s: %s", code, exc)
         return cached[0] if cached else None
 
-    def batch_prefetch_float_shares(self, symbols: list[str]) -> None:
+    def get_cached_float_shares(self, symbol: str) -> float | None:
+        """只读取已缓存的流通股本，不触发网络请求。"""
+        code = str(symbol).strip().zfill(6)
+        cached = self._float_shares_cache.get(code)
+        if cached and time.monotonic() < cached[1]:
+            return cached[0]
+        return None
+
+    def batch_prefetch_float_shares(
+        self, symbols: list[str], *, deadline_monotonic: float | None = None
+    ) -> None:
         """批量预取流通股本到缓存（逐只查询，但有 24h 缓存命中）。"""
         if not symbols:
             return
@@ -254,6 +264,16 @@ class PytdxProvider:
             return
         fetched = 0
         for code in uncached:
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() >= deadline_monotonic
+            ):
+                logger.warning(
+                    "PyTDX 批量预取流通股本超时，已缓存 %d/%d",
+                    fetched,
+                    len(uncached),
+                )
+                break
             market = _market_for_symbol(code)
             try:
                 info = api.get_finance_info(market, code)
@@ -325,7 +345,7 @@ class PytdxProvider:
             )
 
     def batch_get_quote_snapshots(
-        self, symbols: list[str]
+        self, symbols: list[str], *, deadline_monotonic: float | None = None
     ) -> dict[str, dict[str, Any]]:
         """批量获取多只股票 L1 快照，一次 RPC 传多只，大幅减少网络往返。"""
         if not symbols:
@@ -344,6 +364,16 @@ class PytdxProvider:
         result: dict[str, dict[str, Any]] = {}
         chunk_size = 50
         for i in range(0, len(requests), chunk_size):
+            if (
+                deadline_monotonic is not None
+                and time.monotonic() >= deadline_monotonic
+            ):
+                logger.warning(
+                    "PyTDX 批量获取 quote 超时，已缓存 %d/%d",
+                    len(result),
+                    len(requests),
+                )
+                break
             chunk = requests[i : i + chunk_size]
             try:
                 rows = api.get_security_quotes(chunk)

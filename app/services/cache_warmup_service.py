@@ -74,9 +74,13 @@ class CacheWarmupService:
     def __init__(self) -> None:
         from app.services.data.akshare_provider import AkshareProvider
         from app.services.data.baostock_provider import BaostockProvider
+        from app.services.security_share_backfill_service import (
+            SecurityShareBackfillService,
+        )
 
         self._akshare = AkshareProvider()
         self._baostock = BaostockProvider()
+        self._share_backfill = SecurityShareBackfillService()
 
     # ------------------------------------------------------------------
     # 全量预缓存（手动触发 API 用）
@@ -111,6 +115,15 @@ class CacheWarmupService:
                 )
                 return
             _update_state(symbol_count=len(symbols), trade_day_count=len(trade_dates))
+
+            # 低频静态字段补空：后台预热链路执行，避免盘中交易路径实时依赖雪球。
+            try:
+                share_summary = (
+                    self._share_backfill.backfill_missing_from_xueqiu_screener()
+                )
+                _update_state(xueqiu_shares_backfill=share_summary)
+            except Exception:
+                logger.debug("雪球 screener 股本补空失败", exc_info=True)
 
             # 3. 日线数据（权重 30%：2% ~ 32%）
             self._warmup_daily_bars(symbols, start_date, end_date)
@@ -215,6 +228,19 @@ class CacheWarmupService:
                 f.result()
         summary["minute_bars"] = done_min
 
+        # 低频缺失回填：先用雪球 screener 批量补股本空值，再用 AkShare 小批量补剩余字段/上市日期
+        try:
+            summary["xueqiu_shares_backfill"] = (
+                self._share_backfill.backfill_missing_from_xueqiu_screener()
+            )
+        except Exception as e:
+            summary["xueqiu_shares_backfill"] = {
+                "failed": 1,
+                "errors": 1,
+                "error_samples": [str(e)],
+            }
+            summary["errors"].append(f"xueqiu_shares_backfill: {e}")
+
         # 低频缺失回填：补 security_instruments 中缺失股本字段/上市日期的前 N 只
         try:
             summary["shares_backfill"] = self._akshare.backfill_missing_share_fields(
@@ -228,6 +254,29 @@ class CacheWarmupService:
                 "errors": [str(e)],
             }
             summary["errors"].append(f"shares_backfill: {e}")
+
+        # 策略组 execution candidates 快照：收盘后预热，供盘前/盘中只读使用。
+        try:
+            from app.db.engine import SessionLocal
+            from app.services.paper_trading_service import PaperTradingService
+
+            db = SessionLocal()
+            try:
+                summary["strategy_group_candidate_snapshots"] = PaperTradingService(
+                    db
+                ).warmup_enabled_group_candidate_snapshots(trade_date)
+                snapshot_errors = summary["strategy_group_candidate_snapshots"].get(
+                    "errors", []
+                )
+                summary["errors"].extend(
+                    f"strategy_group_candidate_snapshots: {error}"
+                    for error in snapshot_errors
+                )
+            finally:
+                db.close()
+        except Exception as e:
+            summary["strategy_group_candidate_snapshots"] = "failed"
+            summary["errors"].append(f"strategy_group_candidate_snapshots: {e}")
 
         return summary
 

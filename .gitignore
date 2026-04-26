@@ -35,5 +35,7 @@ dist/
 .jbeval/
 .idea/
 .blackboxcli/
+.trellis/
+.codex/
 
 ### Data cache ###

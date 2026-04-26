@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-REMOTE_HOST="${REMOTE_HOST:-ali}"
+REMOTE_HOST="${REMOTE_HOST:-qh}"
 REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/root/services/q-hunter}"
 REMOTE_BUILD_ROOT="${REMOTE_BUILD_ROOT:-${REMOTE_BASE_DIR}/builds}"
 IMAGE_REPO="${IMAGE_REPO:-q-hunter}"

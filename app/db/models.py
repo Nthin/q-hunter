@@ -377,6 +377,9 @@ class StrategyGroupCandidateSnapshot(Base):
         Integer, ForeignKey("strategy_groups.id"), nullable=False, index=True
     )
     trade_date: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    selection_filter_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
     base_coarse_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     execution_candidate_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0

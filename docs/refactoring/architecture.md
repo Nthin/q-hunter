@@ -118,17 +118,29 @@
   会把主营业务上下文拼入评分文本，并把股东/高管/盈利预测转成 symbol 级事件进入 `build_symbol_event_view()`；`resolve_symbol_sector_data()`
   以 THS 概念板块优先、BaoStock 行业分类兜底生成 `sector_data`。本轮未接入全球资讯。
 - **日线持久化链路已补齐**：`app/db/engine.py:init_db()` 会自动创建 `daily_bars`；`AkshareProvider.get_daily_bars()`
-  在命中内存缓存、Redis 缓存、GM provider 或 AkShare 成功返回日线后，都会将同一份 DataFrame upsert 到 Postgres。Redis
+  在命中内存缓存、Redis 缓存、Sina 源或 GM fallback 成功返回日线后，都会将同一份 DataFrame upsert 到 Postgres。Redis
   继续承担缓存职责，`execution_prefilter` 与候选摘要统一读取 `daily_bars` 作为持久化数据源。
+- **策略组候选快照已成为执行边界**：`strategy_group_candidate_snapshot` 按 `group_id + trade_date` 保存每组日级候选摘要与
+  `candidate_symbols`，`selection_filter_hash` 当前字段名保留，但实际语义是候选集 fingerprint：覆盖 `selection_filters`、解析后的
+  `candidate_source/default_candidate_source`、`universe_scope` 以及 Phase A `execution_prefilter` 规则版本/参数。当前同一
+  group/date 仍只有一条快照，不支持多 fingerprint 并存；实时执行遇到不同 fingerprint 的既有快照时不得误用或覆盖，避免把旧候选用于新配置开仓。
+- **daily 与 intraday 对快照的语义不同**：daily execute 只接受同日匹配快照，缺失时允许实时计算候选并继续执行；intraday execute
+  必须 snapshot-only 且 `snapshot_fallback_trade_days=0`，无当日匹配快照时只保留已有持仓做退出/风控，不回退旧候选开新仓，也不在盘中慢算或写入候选快照。
+  策略组 candidate summary/preview 属于展示接口，可以回退展示 stale snapshot，但必须透出 `used_snapshot_trade_date`、
+  `stale_snapshot`、`snapshot_missing` 语义，不能把展示回退等同于盘中可执行候选。
 - **上市天数、字段契约与动态市值已接入最小实现**：`gm_provider.get_stock_list()` 会保留并持久化 `listed_date` 到
   `security_instruments`，`selection_filters.exclude_new_listing_days_lt` 已接入主板基础池过滤，但仍依赖 `listed_date`
   覆盖率与交易日历；当 `listed_date` 缺失或交易日历不可用时，会降级跳过该过滤并透出说明。系统同时新增代码内字段契约注册表，为
   `security_instruments.listed_date`、`security_instruments.market_cap`、`security_instruments.float_market_cap`、
   `daily_bars.turnover_rate`、`daily_bars.amount` 统一定义来源、更新频率、新鲜度与缺失降级语义，并以 ready / degraded
-  运行态透出到候选摘要、preview 接口与模拟盘运行态 manifest。`min_market_cap` 已在字段契约 ready 时恢复为真实硬过滤：按
-  `trade_date` 使用 `daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）后执行；若
-  `daily_bars` / `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过过滤并透出契约说明；若仅单个标的缺少
-  `close` 或 `total_shares`，则会跳过该标的的市值比较，意味着在覆盖率不足时实际筛选口径会放宽。
+  运行态透出到候选摘要、preview 接口与模拟盘运行态 manifest。`min_market_cap` 当前处于 soft ready / 低频补空增强：qh 当前
+  `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 和 `float_shares` 覆盖各 4920 条；雪球 screener 在 `/hq`
+  预热后 56 页返回 5000 行，已完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate，且 `total_shares` /
+  `float_shares` 校验 1584/1584 有效。系统可按 `trade_date` 使用
+  `daily_bars.close × security_instruments.total_shares / 1e8` 动态派生总市值（亿元）；若 `daily_bars` /
+  `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过过滤并透出契约说明；若仅单个标的缺少
+  `close` 或 `total_shares`，则会跳过该标的的市值比较，意味着在覆盖率不足时实际筛选口径会放宽。严格 hard ready 仍需覆盖率、新鲜度、异常率和缺失处理策略达标，
+  不应把当前状态表述为完全硬过滤闭环；雪球 screener 只是 `total_shares` / `float_shares` 的低频批量辅源，quote detail 只是单标的兜底 / 校验源，不能作为盘中实时依赖或静态元数据主源。
   `selection_filters.min_turnover_rate` 当前仍未实现硬过滤，属于配置保留项；当前换手率筛选仅由 Phase A
   `execution_prefilter` 按组内置阈值独立执行，与该配置值无关。当前还会同步返回 `field_contract_summary`、
   `contract_violation_count` 与审计矩阵，作为最小覆盖率/违约摘要。

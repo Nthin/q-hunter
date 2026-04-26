@@ -138,6 +138,9 @@ class StrategyGroupCandidateSummaryDTO(BaseModel):
     group_id: int
     group_name: str
     trade_date: str | None = None
+    candidate_trade_date: str | None = None
+    used_snapshot_trade_date: str | None = None
+    stale_snapshot: bool = False
     base_coarse_count: int
     execution_candidate_count: int
     runtime_candidate_count: int

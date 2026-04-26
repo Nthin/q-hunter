@@ -14,6 +14,12 @@ _XUEQIU_REFERER = "https://xueqiu.com/hq"
 _XUEQIU_WARMUP_URL = "https://xueqiu.com/hq"
 _XUEQIU_HOT_STOCK_URL = "https://stock.xueqiu.com/v5/stock/hot_stock/list.json"
 _XUEQIU_SCREENER_URL = "https://stock.xueqiu.com/v5/stock/screener/quote/list.json"
+_SCREENER_SHARE_FIELDS = (
+    "total_shares",
+    "float_shares",
+    "float_market_capital",
+    "current",
+)
 
 
 class XueqiuProvider:
@@ -78,6 +84,53 @@ class XueqiuProvider:
             symbol: round((total - idx) / total, 4)
             for idx, symbol in enumerate(ranked_symbols)
         }
+
+    @staticmethod
+    def _safe_float(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        if parsed != parsed:
+            return None
+        return parsed
+
+    @classmethod
+    def _normalize_screener_share_row(
+        cls,
+        item: Mapping[str, Any],
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        symbol = cls._normalize_symbol(item.get("symbol"))
+        if len(symbol) != 6 or not symbol.isdigit():
+            return None, "invalid_symbol"
+
+        total_shares = cls._safe_float(item.get("total_shares"))
+        float_shares = cls._safe_float(item.get("float_shares"))
+        if total_shares is None or total_shares <= 0:
+            return None, "invalid_total_shares"
+        if float_shares is None or float_shares <= 0:
+            return None, "invalid_float_shares"
+        if total_shares < float_shares:
+            return None, "total_less_than_float"
+
+        current = cls._safe_float(item.get("current"))
+        float_market_capital = cls._safe_float(item.get("float_market_capital"))
+        if current is not None and float_market_capital is not None:
+            if current <= 0 or float_market_capital <= 0:
+                return None, "invalid_float_market_capital"
+            expected = float_shares * current
+            relative_error = abs(expected - float_market_capital) / float_market_capital
+            if relative_error > 0.03:
+                return None, "float_market_capital_mismatch"
+
+        return {
+            "symbol": symbol,
+            "total_shares": total_shares,
+            "float_shares": float_shares,
+            "source": cls.provider_name,
+        }, None
 
     def _can_attempt_request(self) -> bool:
         if not self._unhealthy:
@@ -258,6 +311,110 @@ class XueqiuProvider:
         return ProviderResult(
             status=ProviderStatus.OK,
             data={"items": items, "score_by_symbol": self._build_rank_score_map(items)},
+            query_info=query,
+        )
+
+    def get_screener_share_records(
+        self,
+        *,
+        page_size: int = 90,
+        max_pages: int = 80,
+        order: str = "asc",
+        order_by: str = "symbol",
+        market: str = "CN",
+        market_type: str = "sh_sz",
+        sleep_seconds: float = 0.2,
+    ) -> ProviderResult:
+        """分页获取雪球 screener 股本字段，返回已通过基本校验的记录。"""
+        page_size = max(1, min(int(page_size), 300))
+        max_pages = max(1, int(max_pages))
+        query = {
+            "provider": self.provider_name,
+            "endpoint": "screener_share_records",
+            "page_size": page_size,
+            "max_pages": max_pages,
+            "order": order,
+            "order_by": order_by,
+            "market": market,
+            "type": market_type,
+            "fields": list(_SCREENER_SHARE_FIELDS),
+        }
+        summary: dict[str, Any] = {
+            "pages": 0,
+            "fetched_rows": 0,
+            "valid_records": 0,
+            "skipped": 0,
+            "errors": 0,
+            "error_samples": [],
+        }
+        records_by_symbol: dict[str, dict[str, Any]] = {}
+
+        try:
+            for page in range(1, max_pages + 1):
+                payload = self._get_json(
+                    _XUEQIU_SCREENER_URL,
+                    params={
+                        "page": page,
+                        "size": page_size,
+                        "order": order,
+                        "order_by": order_by,
+                        "market": market,
+                        "type": market_type,
+                        "page_size": page_size,
+                        "fields": ",".join(_SCREENER_SHARE_FIELDS),
+                    },
+                )
+                data = payload.get("data") if isinstance(payload, dict) else None
+                items = data.get("list") if isinstance(data, dict) else None
+                if not isinstance(items, list) or not items:
+                    break
+
+                summary["pages"] += 1
+                summary["fetched_rows"] += len(items)
+                for item in items:
+                    if not isinstance(item, Mapping):
+                        summary["skipped"] += 1
+                        continue
+                    record, reason = self._normalize_screener_share_row(item)
+                    if record is None:
+                        summary["skipped"] += 1
+                        if len(summary["error_samples"]) < 10:
+                            summary["error_samples"].append(
+                                {
+                                    "symbol": item.get("symbol"),
+                                    "reason": reason or "invalid_record",
+                                }
+                            )
+                        continue
+                    records_by_symbol[record["symbol"]] = record
+
+                if len(items) < page_size:
+                    break
+                if sleep_seconds > 0:
+                    time.sleep(sleep_seconds)
+        except Exception as exc:
+            summary["errors"] += 1
+            summary["error_samples"].append(str(exc))
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE,
+                data={"records": list(records_by_symbol.values()), "summary": summary},
+                query_info=query,
+                error_message=str(exc),
+                degrade_reason="雪球 screener 股本字段不可用",
+            )
+
+        summary["valid_records"] = len(records_by_symbol)
+        if not records_by_symbol:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data={"records": [], "summary": summary},
+                query_info=query,
+                degrade_reason="雪球 screener 未返回有效股本字段",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={"records": list(records_by_symbol.values()), "summary": summary},
             query_info=query,
         )
 

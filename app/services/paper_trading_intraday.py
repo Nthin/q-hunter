@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from sqlalchemy import bindparam, text
 
 from app.core.config import settings
 from app.db.models import PaperTrade
@@ -60,6 +61,7 @@ _DRAGON_TIGER_INTRADAY_STRATEGIES = {
 _SECTOR_INTRADAY_STRATEGIES = {
     "sector_leader_diffusion",
 }
+_INTRADAY_RUNTIME_CANDIDATE_LIMIT = 300
 
 # 模块级按 trade_date 缓存，依赖盘中执行 guard 的串行保证，避免每分钟重复 IO/评分
 _event_cache: dict[str, tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]] = {}
@@ -123,9 +125,14 @@ def execute_intraday(
     if session.status != "active":
         raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
 
-    group = service.db.get(service._strategy_group_model(), session.group_id)
-    if group is None:
+    live_group = service.db.get(service._strategy_group_model(), session.group_id)
+    if live_group is None:
         raise ValueError(f"策略组 {session.group_id} 不存在")
+    group = service._materialize_frozen_group(
+        session.group_id,
+        session.group_snapshot,
+        session.action_policy_snapshot,
+    )
 
     if not force and not _is_now_in_market_session(now_cst):
         return {
@@ -138,13 +145,9 @@ def execute_intraday(
             "reason": "当前不在盘中执行窗口",
         }
 
-    members = (
-        service.db.query(service._strategy_group_member_model())
-        .filter(
-            service._strategy_group_member_model().group_id == session.group_id,
-            service._strategy_group_member_model().enabled.is_(True),
-        )
-        .all()
+    members = service._materialize_frozen_members(
+        session.group_id,
+        (session.group_snapshot or {}).get("members", []),
     )
     strategies, weights, params_overrides = _load_intraday_strategies(service, members)
     if not strategies:
@@ -157,10 +160,6 @@ def execute_intraday(
             "skipped": True,
             "reason": "当前策略组无可盘中执行策略",
         }
-    requirements = resolve_strategy_data_requirements(
-        service.registry, strategies.keys()
-    )
-
     entry_start, entry_end = _resolve_window(
         group.execution_constraints.get("entry_time_window")
         if isinstance(group.execution_constraints, dict)
@@ -190,10 +189,16 @@ def execute_intraday(
         market_cap_coverage_summary,
         selection_filter_notes,
         field_contracts,
+        used_snapshot_trade_date,
+        stale_snapshot,
     ) = service._get_execution_candidates(
         session.group_id,
         group.selection_filters,
         trade_date=trade_date,
+        prefer_snapshot=True,
+        snapshot_only=True,
+        snapshot_fallback_trade_days=0,
+        universe_scope=group.universe_scope,
     )
     candidates = list(
         dict.fromkeys(
@@ -202,6 +207,28 @@ def execute_intraday(
                 *execution_candidates,
             ]
         )
+    )
+    original_runtime_candidate_count = len(candidates)
+    candidates, runtime_overload_pruned = _prune_runtime_candidates_for_overload(
+        candidates,
+        local_positions,
+    )
+    minute_strategies_disabled = False
+    if runtime_overload_pruned:
+        minute_strategies_disabled = _drop_extended_strategies_for_overload(
+            strategies,
+            weights,
+            params_overrides,
+        )
+        logger.warning(
+            "paper intraday runtime overload: session=%s candidates=%s pruned_to=%s minute_strategies_disabled=%s",
+            session.id,
+            original_runtime_candidate_count,
+            len(candidates),
+            minute_strategies_disabled,
+        )
+    requirements = resolve_strategy_data_requirements(
+        service.registry, strategies.keys()
     )
     service._update_runtime_candidate_manifest(
         session,
@@ -213,20 +240,10 @@ def execute_intraday(
         market_cap_coverage_summary=market_cap_coverage_summary,
         selection_filter_notes=selection_filter_notes,
         field_contracts=field_contracts,
+        candidate_trade_date=used_snapshot_trade_date,
+        used_snapshot_trade_date=used_snapshot_trade_date,
+        stale_snapshot=stale_snapshot,
     )
-    service._upsert_group_candidate_snapshot(
-        group_id=session.group_id,
-        trade_date=trade_date,
-        base_candidate_symbols=base_candidates,
-        execution_candidate_symbols=execution_candidates,
-        position_symbols=list(local_positions.keys()),
-        execution_prefilter_status=execution_prefilter_status,
-        selection_filter_status=selection_filter_status,
-        market_cap_coverage_summary=market_cap_coverage_summary,
-        selection_filter_notes=selection_filter_notes,
-        field_contracts=field_contracts,
-    )
-
     tick_started_at = service._utc_now()
     started_manifest = _refresh_manifest_candidate_counts_from_group_snapshot(
         session=session,
@@ -235,12 +252,28 @@ def execute_intraday(
         tick_at=tick_started_at,
     )
     started_manifest["last_intraday_tick_started_at"] = tick_started_at.isoformat()
+    started_manifest["candidate_trade_date"] = used_snapshot_trade_date
+    started_manifest["used_snapshot_trade_date"] = used_snapshot_trade_date
+    started_manifest["stale_snapshot"] = stale_snapshot
+    started_manifest["runtime_candidate_count"] = len(candidates)
+    started_manifest["runtime_candidate_count_before_overload"] = (
+        original_runtime_candidate_count
+    )
+    started_manifest["runtime_overload_pruned"] = runtime_overload_pruned
+    started_manifest["runtime_candidate_limit"] = _INTRADAY_RUNTIME_CANDIDATE_LIMIT
+    started_manifest["intraday_minute_strategies_disabled"] = minute_strategies_disabled
     session.input_manifest = started_manifest
     service.db.commit()
 
     gateway.prefetch_snapshots(candidates)
     td = now_cst.date()
     lookback_start = (td - timedelta(days=60)).isoformat()
+    intraday_daily_bars_cache = _load_intraday_daily_bars_cache(
+        service,
+        candidates,
+        start_date=lookback_start,
+        end_date=(td - timedelta(days=1)).isoformat(),
+    )
     decision_time = now_cst.replace(second=0, microsecond=0)
     need_minute = requirements.need_minute_bars
 
@@ -249,7 +282,14 @@ def execute_intraday(
     # ------------------------------------------------------------------
     events_by_symbol: dict[str, list[Any]] = {}
     scores_by_symbol: dict[str, dict[str, Any]] = {}
-    if _event_cache.get(trade_date) is not None:
+    need_events = bool(
+        set(strategies.keys())
+        & (_EVENT_INTRADAY_STRATEGIES | _NORTHBOUND_INTRADAY_STRATEGIES)
+    )
+    if not need_events:
+        day_events: list["RawEventItem"] = []
+        day_event_scores: dict[str, "EventScoreResult"] = {}
+    elif _event_cache.get(trade_date) is not None:
         day_events, day_event_scores = _event_cache[trade_date]
     else:
         day_events: list["RawEventItem"] = []
@@ -451,9 +491,10 @@ def execute_intraday(
     exit_signals: list[tuple[str, Any]] = []
     evaluated_count = 0
     day_xueqiu_hot_stock: dict[str, Any] | None = None
-    xueqiu_hot_result = service._load_xueqiu_hot_stock()
-    if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
-        day_xueqiu_hot_stock = xueqiu_hot_result.data
+    if not runtime_overload_pruned:
+        xueqiu_hot_result = service._load_xueqiu_hot_stock()
+        if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
+            day_xueqiu_hot_stock = xueqiu_hot_result.data
 
     for symbol in candidates:
         snapshot = gateway.get_snapshot(
@@ -462,7 +503,12 @@ def execute_intraday(
         if snapshot is None or snapshot.last_price is None:
             continue
         daily_bars = _build_intraday_daily_bars(
-            service, symbol, lookback_start, trade_date, snapshot
+            service,
+            symbol,
+            lookback_start,
+            trade_date,
+            snapshot,
+            intraday_daily_bars_cache,
         )
         if daily_bars is None or daily_bars.empty:
             continue
@@ -475,7 +521,10 @@ def execute_intraday(
 
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         symbol_event_cache_key = (trade_date, symbol)
-        if symbol_event_cache_key in _symbol_event_view_cache:
+        if not need_events:
+            symbol_events = []
+            symbol_event_scores = {}
+        elif symbol_event_cache_key in _symbol_event_view_cache:
             symbol_events, symbol_event_scores = _symbol_event_view_cache[
                 symbol_event_cache_key
             ]
@@ -974,40 +1023,6 @@ def execute_intraday(
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
-    # 若日终未重新执行导致候选数为 0 且尚未尝试过刷新，一次性补刷策略组摘要。
-    _already_attempted = manifest.get("_candidate_refresh_attempted_at")
-    if manifest.get("execution_candidate_count", 0) == 0 and not _already_attempted:
-        manifest["_candidate_refresh_attempted_at"] = tick_at.isoformat()
-        try:
-            from app.services.data.akshare_provider import AkshareProvider
-            from app.services.strategy_group_service import (
-                _build_group_candidate_snapshot,
-            )
-
-            _provider = AkshareProvider()
-            _stock_result = _provider.get_stock_list()
-            _stock_df = _stock_result.data if _stock_result.available else None
-            snap = _build_group_candidate_snapshot(
-                service.db,
-                _stock_df,
-                getattr(group, "selection_filters", None),
-                group_id=group.id,
-                group_name=getattr(group, "name", ""),
-                trade_date=trade_date,
-                active_session_id=session.id,
-            )
-            if snap and snap.get("execution_candidate_count", 0) > 0:
-                manifest["base_coarse_count"] = snap.get("base_coarse_count", 0)
-                manifest["execution_candidate_count"] = snap[
-                    "execution_candidate_count"
-                ]
-                logger.info(
-                    "paper intraday manifest refreshed: session=%s execution_candidate_count=%d",
-                    session_id,
-                    snap["execution_candidate_count"],
-                )
-        except Exception:
-            logger.debug("paper intraday manifest refresh failed", exc_info=True)
     session.input_manifest = manifest
     service.db.commit()
 
@@ -1023,6 +1038,10 @@ def execute_intraday(
             "exit_window_open": in_exit_window,
             "intraday_strategy_codes": sorted(strategies.keys()),
             "positions_synced": len(synced_positions),
+            "candidate_trade_date": used_snapshot_trade_date,
+            "used_snapshot_trade_date": used_snapshot_trade_date,
+            "stale_snapshot": stale_snapshot,
+            "selection_filter_status": selection_filter_status,
         }
     finally:
         gateway.clear_prefetch_cache()
@@ -1046,6 +1065,8 @@ def _load_intraday_strategies(
     weights: dict[str, float] = {}
     params_overrides: dict[str, dict[str, Any]] = {}
     for member in members:
+        if not getattr(member, "enabled", True):
+            continue
         if member.strategy_code not in allowed_codes:
             continue
         meta = service.registry.get_meta(member.strategy_code)
@@ -1058,21 +1079,65 @@ def _load_intraday_strategies(
     return strategies, weights, params_overrides
 
 
+def _prune_runtime_candidates_for_overload(
+    candidates: list[str], local_positions: dict[str, Any]
+) -> tuple[list[str], bool]:
+    """候选过大时保留持仓和前 N 个执行候选，避免盘中轮次无法完成。"""
+    if len(candidates) <= _INTRADAY_RUNTIME_CANDIDATE_LIMIT:
+        return candidates, False
+    held = [symbol for symbol in candidates if symbol in local_positions]
+    result = list(dict.fromkeys(held))
+    for symbol in candidates:
+        if symbol in result:
+            continue
+        result.append(symbol)
+        if len(result) >= _INTRADAY_RUNTIME_CANDIDATE_LIMIT:
+            break
+    return result, True
+
+
+def _drop_extended_strategies_for_overload(
+    strategies: dict[str, Any],
+    weights: dict[str, float],
+    params_overrides: dict[str, dict[str, Any]],
+) -> bool:
+    removed = False
+    external_or_heavy = (
+        _EXTENDED_INTRADAY_STRATEGIES
+        | _EVENT_INTRADAY_STRATEGIES
+        | _NORTHBOUND_INTRADAY_STRATEGIES
+        | _DRAGON_TIGER_INTRADAY_STRATEGIES
+        | _SECTOR_INTRADAY_STRATEGIES
+    )
+    for code in list(external_or_heavy):
+        if code in strategies:
+            removed = True
+        strategies.pop(code, None)
+        weights.pop(code, None)
+        params_overrides.pop(code, None)
+    return removed
+
+
 def _build_intraday_daily_bars(
     service: "PaperTradingService",
     symbol: str,
     start_date: str,
     trade_date: str,
     snapshot: Any,
+    bars_cache: dict[str, pd.DataFrame] | None = None,
 ) -> pd.DataFrame | None:
     # 盘中阶段当天日线尚未收盘，仅请求至前一天；今天的 bar 由快照数据构造并追加
     from datetime import date as _date
 
     yesterday = (_date.fromisoformat(trade_date) - timedelta(days=1)).isoformat()
-    daily_result = service.provider.get_daily_bars(symbol, start_date, yesterday)
-    if not daily_result.available or daily_result.data is None:
-        return None
-    df = daily_result.data.copy()
+    cached = bars_cache.get(symbol) if bars_cache is not None else None
+    if cached is not None:
+        df = cached.copy()
+    else:
+        daily_result = service.provider.get_daily_bars(symbol, start_date, yesterday)
+        if not daily_result.available or daily_result.data is None:
+            return None
+        df = daily_result.data.copy()
     if df.empty:
         return None
     if "date" not in df.columns:
@@ -1123,6 +1188,76 @@ def _build_intraday_daily_bars(
             )
         df = pd.concat([df, pd.DataFrame([quote_row])], ignore_index=True)
     return df
+
+
+def _load_intraday_daily_bars_cache(
+    service: "PaperTradingService",
+    symbols: list[str],
+    *,
+    start_date: str,
+    end_date: str,
+) -> dict[str, pd.DataFrame]:
+    normalized_symbols = [
+        str(symbol).strip().zfill(6) for symbol in symbols if str(symbol).strip()
+    ]
+    normalized_symbols = [
+        symbol
+        for symbol in dict.fromkeys(normalized_symbols)
+        if len(symbol) == 6 and symbol.isdigit()
+    ]
+    if not normalized_symbols:
+        return {}
+
+    stmt = text(
+        """
+        SELECT symbol, trade_date, open, high, low, close, volume, amount,
+               turnover_rate, amplitude, pct_change, change
+        FROM daily_bars
+        WHERE symbol IN :symbols
+          AND trade_date >= :start_date
+          AND trade_date <= :end_date
+        ORDER BY symbol, trade_date
+        """
+    ).bindparams(bindparam("symbols", expanding=True))
+    try:
+        rows = (
+            service.db.execute(
+                stmt,
+                {
+                    "symbols": normalized_symbols,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                },
+            )
+            .mappings()
+            .all()
+        )
+    except Exception:
+        logger.debug("盘中日线缓存批量查询失败，降级逐标的 provider", exc_info=True)
+        service.db.rollback()
+        return {}
+
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip().zfill(6)
+        if not symbol:
+            continue
+        grouped.setdefault(symbol, []).append(
+            {
+                "date": str(row.get("trade_date"))[:10],
+                "open": row.get("open"),
+                "high": row.get("high"),
+                "low": row.get("low"),
+                "close": row.get("close"),
+                "volume": row.get("volume"),
+                "amount": row.get("amount"),
+                "turnover_rate": row.get("turnover_rate"),
+                "amplitude": row.get("amplitude"),
+                "pct_change": row.get("pct_change"),
+                "change": row.get("change"),
+            }
+        )
+    return {symbol: pd.DataFrame(items) for symbol, items in grouped.items()}
 
 
 def _patch_minute_bars(minute_bars: Any, snapshot: Any) -> Any:

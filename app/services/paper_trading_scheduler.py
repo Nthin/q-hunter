@@ -43,6 +43,7 @@ class PaperTradingScheduler:
         self._intraday_executed: set[tuple[int, str]] = set()
         self._intraday_runtime_enabled = True
         self._last_recovery_date: str = ""
+        self._last_candidate_snapshot_warmup_date: str = ""
         self._tick_in_progress = False
         self._tick_started_at: datetime | None = None
         self._tick_completed_at: datetime | None = None
@@ -121,6 +122,12 @@ class PaperTradingScheduler:
             trade_date = self._get_trade_date(today_str)
             if trade_date is None:
                 return
+
+            if self._last_candidate_snapshot_warmup_date != trade_date:
+                current_minutes = now_cst.hour * 60 + now_cst.minute
+                if current_minutes < 9 * 60 + 20:
+                    if self._warmup_group_candidate_snapshots(trade_date):
+                        self._last_candidate_snapshot_warmup_date = trade_date
 
             # 每日运行一次恢复检查（补执行历史缺失交易日）
             if self._last_recovery_date != today_str:
@@ -386,6 +393,27 @@ class PaperTradingScheduler:
                     self._intraday_future = None
             if not future.done():
                 future.set_result(None)
+
+    def _warmup_group_candidate_snapshots(self, trade_date: str) -> bool:
+        db = SessionLocal()
+        try:
+            summary = PaperTradingService(db).warmup_enabled_group_candidate_snapshots(
+                trade_date
+            )
+            logger.info(
+                "策略组候选快照盘前预热完成 | trade_date=%s groups=%s refreshed=%s errors=%s",
+                trade_date,
+                summary.get("group_count", 0),
+                summary.get("refreshed", 0),
+                len(summary.get("errors", [])),
+            )
+            return not summary.get("errors")
+        except Exception:
+            db.rollback()
+            logger.exception("策略组候选快照盘前预热失败 | trade_date=%s", trade_date)
+            return False
+        finally:
+            db.close()
 
     def _refresh_intraday_worker_state(self, now_cst: datetime) -> None:
         with self._intraday_lock:
