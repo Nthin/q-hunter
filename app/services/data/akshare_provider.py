@@ -2393,7 +2393,7 @@ class AkshareProvider:
     ) -> ProviderResult:
         """获取沪/深股通标的级持股变动数据。
 
-        调用 ak.stock_hsgt_stock_statistics_em，返回标的级净买入 dict。
+        调用 ak.stock_hsgt_stock_statistics_em(symbol="北向持股")，返回标的级持股市值变化代理值 dict。
         查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
 
         当 skip_cache=True 时跳过内存缓存和磁盘缓存，直接请求 API，
@@ -2403,8 +2403,30 @@ class AkshareProvider:
             "provider": self.provider_name,
             "trade_date": trade_date,
             "indicator": indicator,
+            "akshare_symbol": "北向持股",
+            "value_semantics": "northbound_holdings_marketcap_change_proxy",
+            "source_unit": "未确认",
+            "normalized_unit": "未标准化",
+            "normalized_to": None,
         }
-        cache_key = ("northbound_stock_stats", trade_date, indicator)
+        date_compact = trade_date.replace("-", "")
+        cache_key = ("northbound_stock_stats_v3", trade_date, indicator)
+
+        def _short_ttl_missing_result(
+            *,
+            degrade_reason: str,
+            stage: str,
+            extra_query_info: dict[str, Any] | None = None,
+        ) -> ProviderResult:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={
+                    **query,
+                    "degrade_stage": stage,
+                    **(extra_query_info or {}),
+                },
+                degrade_reason=degrade_reason,
+            )
 
         if not skip_cache:
             cached = self._get_cache(cache_key)
@@ -2413,7 +2435,7 @@ class AkshareProvider:
 
             # 磁盘缓存（历史数据不变，TTL 7 天）
             disk_cache = self._get_disk_cache()
-            disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
+            disk_key = f"northbound_stock_stats_v3_{date_compact}"
             disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
             if disk_data is not None and isinstance(disk_data, dict):
                 result = ProviderResult(
@@ -2423,92 +2445,160 @@ class AkshareProvider:
                         **query,
                         "source": "disk_cache",
                         "stock_count": len(disk_data),
+                        "degrade_stage": "disk_cache_hit",
                     },
                 )
                 self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
                 return result
 
         if northbound_stock_stats_breaker.is_open:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
+            result = _short_ttl_missing_result(
                 degrade_reason="北向标的级接口短时熔断中，跳过 AkShare 请求",
+                stage="circuit_breaker_open",
             )
             if not skip_cache:
                 self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
             return result
 
         result_data: dict[str, float] = {}
-        for market in ["北向资金增持排行", "北向资金减持排行"]:
-            try:
-                df = self._call_with_retry(
-                    ak.stock_hsgt_stock_statistics_em, symbol=market
-                )
-                northbound_stock_stats_breaker.record_success()
-                if df is None or df.empty:
-                    continue
-                # 寻找代码列和持股变动列
-                code_col = None
-                change_col = None
-                for col in df.columns:
-                    col_str = str(col)
-                    if "代码" in col_str or col_str == "code":
-                        code_col = col
-                    if "持股变动" in col_str or "变动" in col_str:
-                        change_col = col
-                    if (
-                        "增持市值" in col_str
-                        or "减持市值" in col_str
-                        or "市值变动" in col_str
-                    ):
-                        if change_col is None:
-                            change_col = col
-                if code_col is None or change_col is None:
-                    continue
-                for _, row in df.iterrows():
-                    code = str(row[code_col]).strip().zfill(6)
-                    try:
-                        val = float(row[change_col])
-                    except (ValueError, TypeError):
-                        continue
-                    result_data[code] = result_data.get(code, 0.0) + val
-            except Exception:
-                northbound_stock_stats_breaker.record_failure()
-                logger.debug(
-                    "北向标的级数据获取失败 | market=%s", market, exc_info=True
-                )
-
-        if not result_data:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason=f"北向标的级持股变动在 {trade_date} 无数据",
+        df: pd.DataFrame | None = None
+        try:
+            df = self._call_with_retry(
+                ak.stock_hsgt_stock_statistics_em,
+                symbol="北向持股",
+                start_date=date_compact,
+                end_date=date_compact,
+            )
+        except Exception as exc:
+            northbound_stock_stats_breaker.record_failure()
+            result = _short_ttl_missing_result(
+                degrade_reason=(
+                    f"AkShare 北向标的级接口异常 | trade_date={trade_date} | "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+                stage="api_exception",
+                extra_query_info={
+                    "exception_type": type(exc).__name__,
+                    "exception_message": str(exc),
+                },
             )
             if not skip_cache:
-                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            logger.debug(
+                "北向标的级数据获取失败 | trade_date=%s", trade_date, exc_info=True
+            )
             return result
 
-        # 写入磁盘缓存（skip_cache 模式跳过，避免盘中半成品数据覆盖收盘后完整快照）
-        if not skip_cache:
-            try:
-                disk_cache = self._get_disk_cache()
-                disk_key = f"northbound_stock_stats_{trade_date.replace('-', '')}"
-                disk_cache.put_static(disk_key, result_data)
-            except Exception:
-                logger.debug(
-                    "北向标的级磁盘缓存写入失败 | trade_date=%s",
-                    trade_date,
-                    exc_info=True,
-                )
+        if df is None:
+            result = _short_ttl_missing_result(
+                degrade_reason=f"AkShare 北向标的级接口返回 None | trade_date={trade_date}",
+                stage="empty_response",
+            )
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
+        if df.empty:
+            result = _short_ttl_missing_result(
+                degrade_reason=f"AkShare 北向标的级接口返回空 DataFrame | trade_date={trade_date}",
+                stage="empty_dataframe",
+                extra_query_info={"rows": 0, "columns": [str(c) for c in df.columns]},
+            )
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
+        code_col = self._pick_df_column(
+            df,
+            ("股票代码", "SECURITY_CODE", "代码", "code"),
+        )
+        change_col = self._pick_df_column(
+            df,
+            (
+                "持股市值变化-1日",
+                "HOLD_MCAP_CHANGE",
+                "HOLD_MARKETCAP_CHG1",
+                "ADD_MARKET_CAP",
+            ),
+        )
+        if code_col is None or change_col is None:
+            result = _short_ttl_missing_result(
+                degrade_reason=(
+                    f"AkShare 北向标的级接口列缺失 | trade_date={trade_date} | "
+                    f"code_col={code_col} change_col={change_col}"
+                ),
+                stage="schema_drift",
+                extra_query_info={
+                    "rows": len(df),
+                    "columns": [str(c) for c in df.columns],
+                    "required_columns": {
+                        "code": ["股票代码", "SECURITY_CODE", "代码", "code"],
+                        "change": [
+                            "持股市值变化-1日",
+                            "HOLD_MCAP_CHANGE",
+                            "HOLD_MARKETCAP_CHG1",
+                            "ADD_MARKET_CAP",
+                        ],
+                    },
+                },
+            )
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
+        parsed_rows = 0
+        for _, row in df.iterrows():
+            raw_code = str(row[code_col]).strip()
+            digits = "".join(ch for ch in raw_code if ch.isdigit())
+            if len(digits) < 6:
+                continue
+            code = digits[:6].zfill(6)
+            val = self._parse_share_value(row[change_col])
+            if val is None:
+                continue
+            parsed_rows += 1
+            result_data[code] = val
+
+        northbound_stock_stats_breaker.record_success()
+
+        if not result_data:
+            result = _short_ttl_missing_result(
+                degrade_reason=(
+                    f"AkShare 北向标的级接口解析 0 行有效记录 | trade_date={trade_date}"
+                ),
+                stage="parsed_zero_rows",
+                extra_query_info={
+                    "rows": len(df),
+                    "columns": [str(c) for c in df.columns],
+                    "code_column": str(code_col),
+                    "change_column": str(change_col),
+                    "parsed_rows": parsed_rows,
+                },
+            )
+            if not skip_cache:
+                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
 
         result = ProviderResult(
-            status=ProviderStatus.OK,
+            status=ProviderStatus.MISSING_DATA,
             data=result_data,
-            query_info={**query, "stock_count": len(result_data)},
+            query_info={
+                **query,
+                "stock_count": len(result_data),
+                "rows": len(df),
+                "code_column": str(code_col),
+                "change_column": str(change_col),
+                "parsed_rows": parsed_rows,
+                "degrade_stage": "semantic_proxy_only",
+                "unit_note": "AkShare 北向持股返回的是持股市值变化代理值，未确认原始单位，当前不喂给策略",
+            },
+            degrade_reason=(
+                f"AkShare 北向标的级持股变动仅得到语义代理值，未确认单位/净买入语义 | trade_date={trade_date}"
+            ),
         )
         # skip_cache 模式不写 provider 内存缓存，由调用方自行管理短 TTL
         if not skip_cache:
-            self._set_cache(cache_key, ttl_seconds=8 * 60 * 60, result=result)
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
         return result
 
     # ------------------------------------------------------------------

@@ -26,7 +26,9 @@ def compute_abr(ctx: FactorContext) -> FactorResult:
 def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
     """
     北向资金净买入量（标的级别，单位万元）。
-    兼容 ctx.northbound 为数值 / dict / DataFrame-like 的最后值。
+
+    仅接受已经明确标准化为“净买入万元”的输入；
+    若上游只提供未确认单位或语义代理值，应保持 MISSING_DATA。
     """
     if ctx.northbound is None:
         return missing("northbound_flow", "northbound 数据未加载")

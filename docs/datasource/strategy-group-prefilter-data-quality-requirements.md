@@ -98,21 +98,23 @@
 `security_instruments` 缺表、查询异常或字段整体不可用，则自动降级跳过该过滤并透出契约 degraded 状态；若只是单个标的缺少
 `close` 或 `total_shares`，当前会跳过该标的的市值比较，因此覆盖率不足时实际筛选口径会被放宽。
 
-但需要明确：**“股本覆盖显著改善”不等于“ali 线上已具备严格硬过滤闭环”。** 截至 2026-04-26 核查，qh 当前
+但需要明确：**“股本覆盖显著改善”不等于“已具备严格硬过滤闭环”。** 截至 2026-04-26 核查，qh 当前
 `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 与 `float_shares` 覆盖各 4920 条。此前“几乎为空”的状态已改变，
 `min_market_cap` 已有足够基础支持低频派生总市值的增强使用。
 
 本轮改善来自雪球 screener 低频补空：qh 服务器已实测 `/hq` 预热后调用
 `v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz`，56 页返回 5000 行，完整覆盖
 激进型主策略组 2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares` 校验 1584/1584 有效。已部署并执行一次低频补空预热：
-`pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
+`pages=56`、`fetched_rows=5000`、有效记录 5000、`updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
 
 因此当前更准确的判断是：`min_market_cap` 处于 **soft ready / 低频补空增强** 状态。它可用于派生总市值并改善 selection filters，
 但严格 hard ready 仍需覆盖率、新鲜度、异常率、缺失单标的处理策略和审计日报达标后再确认，不应声称已稳定支撑完整硬过滤闭环。
 
 当前仍未前移到独立日级摘要层，也未形成覆盖率日报与批量审计能力。雪球 screener 只能定位为 `total_shares` / `float_shares` 的低频批量辅源，
 quote detail 可作为单标的兜底 / 校验源；雪球没有 `free_share` / `free_shares`，`float_market_capital` 只用于校验，不作为静态元数据落库。
-Tushare `daily_basic` / `stk_premarket` 因权限 / 积分限制，当前不可用作现网主源。
+Tushare qh 临时 Token 已验证有效，但 `daily_basic` 仍返回 `code=40203` 无权限，因此不能补齐市值 / 股本硬过滤所需的
+`total_share`、`float_share`、`total_mv`、`circ_mv` 或 `turnover_rate`。`stock_basic` 可考虑补充上市日期、市场分类等静态元数据，
+但进入生产前仍需持久化方案、覆盖率、新鲜度和异常率校验达标。
 
 ### 当前已完成最小落地、但仍需继续增强治理的维度
 
@@ -122,9 +124,9 @@ Tushare `daily_basic` / `stk_premarket` 因权限 / 积分限制，当前不可�
 当前状态：
 
 - 股票列表链路与 `security_instruments` 表结构已经支持 `listed_date`，运行时也已接入 `exclude_new_listing_days_lt` 的降级判断。
-- 但 ali 线上当前 `listed_date` 实际覆盖率仍偏低。截至 2026-04-20 核查，`security_instruments` 约 5500 条记录中，仅约 100 条有
-  `listed_date`，因此 `selection_filters.exclude_new_listing_days_lt` 在线上大多数情况下仍会因字段覆盖不足而降级跳过。
-- 换言之，该能力当前也不应被理解为“已稳定进入主板基础池过滤”，而应理解为“代码路径已具备，线上数据覆盖仍明显不足”。
+- qh 当前 `listed_date` 覆盖仍需核查与治理；在覆盖率、新鲜度、异常率和缺失处理策略达标前，`selection_filters.exclude_new_listing_days_lt`
+  仍可能因字段覆盖不足而降级跳过。
+- 换言之，该能力当前也不应被理解为“已稳定进入主板基础池过滤”，而应理解为“代码路径已具备，qh 数据覆盖仍需治理”。
 - 字段级数据契约已落最小实现：为 `security_instruments.listed_date`、`daily_bars.turnover_rate`、`daily_bars.amount`
   注册来源、更新频率、新鲜度、缺失行为等约束，并在 selection filters / execution prefilter 的运行时解析结果与模拟盘 / 回测运行态中透出
   ready / degraded 运行态；当前 `field_contract_summary` 与 `contract_violation_count` 已在运行态摘要层落最小实现。

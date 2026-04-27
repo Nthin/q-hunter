@@ -1,7 +1,7 @@
-# 雪球非官方 API 实测文档（ali 环境）
+# 雪球非官方 API 实测文档（qh 环境）
 
 > 更新时间：2026-04-26
-> 测试位置：ali 现网 `q_hunter_app` 容器内  
+> 测试位置：qh 目标验证环境（容器 `q_hunter_app`）
 > 测试方式：服务端直连；每个接口先做 1 轮未预热探测，再做 5 轮 `/hq` 预热后重复探测  
 > 推荐请求头：`User-Agent: Mozilla/5.0`，`Referer: https://xueqiu.com/hq`，`Accept: application/json,text/plain,*/*`
 
@@ -25,18 +25,18 @@
 
 ### 1.3 总体判断
 
-1. **ali 环境下 `/hq` 预热是硬条件。** 对本轮所有 JSON 类接口，未预热直连均失败；`/` 预热也不够，只会拿到 `acw_tc`，随后稳定返回
+1. **qh 环境下 `/hq` 预热是硬条件。** 对本轮所有 JSON 类接口，未预热直连均失败；`/` 预热也不够，只会拿到 `acw_tc`，随后稳定返回
    `400016`。
 2. **`/hq` 预热后会补齐匿名会话 cookie。** 本轮稳定拿到 `acw_tc`、`xq_a_token`、`xqat`、`xq_r_token`、`xq_id_token`、
    `cookiesu`、`u` 等 cookie，随后 5 条接口可直接返回业务 JSON。
 3. **当前这批可用接口更像“会话预热依赖”，不是“`md5__1038` 硬依赖”。** 本轮实测使用的都是不带 `md5__1038` 的 unsigned URL，
    `fundx`、`quote`、`kline`、`hot_stock`、`screener` 仍然稳定成功。
-4. **搜索类接口和行情类接口防护强度明显不同。** 同样完成 `/hq` 预热，`search/status` 仍 0/5 命中阿里云 WAF challenge
+4. **搜索类接口和行情类接口防护强度明显不同。** 同样完成 `/hq` 预热，`search/status` 仍 0/5 命中 WAF challenge
    页，不适合接入当前主工程。
 5. **screener 可作为股本字段低频辅源，但不是主源。** qh 服务器已实测：`/hq` 预热后按
    `page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz` 拉取 56 页，共返回 5000 行，完整覆盖激进型主策略组
    2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares` 校验为 1584/1584 有效。已执行一次低频补空预热，
-   结果为 `pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、
+   结果为 `pages=56`、`fetched_rows=5000`、有效记录 5000、`updated_total_shares=4919`、
    `updated_float_shares=4919`、`errors=0`。
 6. **字段边界要写清楚。** 雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；`float_market_capital`
    只用于校验，不作为 `security_instruments` 静态元数据落库。
@@ -378,7 +378,7 @@ GET https://stock.xueqiu.com/v5/stock/screener/quote/list.json?page=<n>&size=90&
 - 返回列表字段丰富，包含价格、涨跌幅、资金流、估值、换手等因子字段
 - qh 服务器批量实测：56 页返回 5000 行，完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate；
   `total_shares` / `float_shares` 校验 1584/1584 有效
-- 已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、`valid_records=5000`、`updated_total_shares=4919`、
+- 已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、有效记录 5000、`updated_total_shares=4919`、
   `updated_float_shares=4919`、`errors=0`
 
 ### 接入建议
@@ -423,12 +423,12 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 - 未预热直连：返回 `200 / text/html` challenge 页
 - `/hq` 预热后：**0/5 成功**
 - `/` 预热后：同样失败
-- 失败特征稳定：HTML 中包含 `renderData`、`aliyun_waf_aa` 等挑战页标记
+- 失败特征稳定：HTML 中包含 `renderData` 等挑战页标记
 
 ### 结论
 
 - **不可作为 q_hunter 的可用搜索 / 舆情接口接入。**
-- 它不是简单的 `400016` 会话问题，而是**更强的 WAF challenge**；至少当前 ali 环境下，不能按行情类接口的策略复用。
+- 它不是简单的 `400016` 会话问题，而是**更强的 WAF challenge**；至少当前 qh 环境下，不能按行情类接口的策略复用。
 
 ---
 
@@ -467,7 +467,7 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 
 理由：
 
-- ali 端实测稳定，但都依赖 `/hq` 预热与匿名 cookie
+- qh 实测可用接口都依赖 `/hq` 预热与匿名 cookie
 - 非官方接口无 SLA，不适合作为高频、关键、必经路径
 - `screener` / `hot_stock` 的增量价值高于 `quote` / `kline` / `fundx`
 - qh 当前 `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 和 `float_shares` 覆盖各 4920 条；这是低频补空增强后的状态，
@@ -478,13 +478,13 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 ## 5. 注意事项
 
 1. 这些接口均为 **非官方接口**，无 SLA 保证，随时可能改访问条件。
-2. ali 环境下的关键前置条件：
+2. qh 环境下的关键前置条件：
     - **先访问 `https://xueqiu.com/hq`**
     - 带浏览器风格请求头
     - 使用预热后拿到的匿名 cookie 访问 API
 3. 失败时要区分两类情况：
     - `application/json + error_code=400016`：匿名会话不完整
-    - `text/html` 且包含 `renderData` / `aliyun_waf_aa`：命中 challenge 页
+    - `text/html` 且包含 `renderData` 等挑战页标记：命中 challenge 页
 4. 对 q_hunter：
     - **可用接口仅做辅助因子或旁路数据**
     - **不要把雪球非官方接口放入首选 / 回退 / 熔断兜底主链路**

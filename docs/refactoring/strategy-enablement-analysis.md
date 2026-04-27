@@ -97,7 +97,7 @@
 - `akshare_provider.py:get_northbound_stock_statistics()` 提供标的级北向资金数据
 - 因子 `compute_northbound_flow` 已兼容数值 / dict / DataFrame 格式
 - 盘中路径使用 30 分钟短 TTL 缓存（由 `paper_trading_intraday.py` 自管）
-- provider 侧对 `stock_hsgt_stock_statistics_em` 增加了 **30 分钟短熔断**，避免 ali 环境持续打不稳定接口
+- provider 侧对 `stock_hsgt_stock_statistics_em` 增加了 **30 分钟短熔断**，避免 qh 近期异常或空结果持续打不稳定接口
 - `northbound_flow` 策略新增可选参数 `money_flow_confirm_min`：配置后会额外要求 `money_flow_main` 达标
 
 ### Wave 3：事件 + 北向联合 — `index_rebalance` ✅
@@ -123,7 +123,7 @@
 
 - `akshare_provider.py:get_dragon_tiger_standardized()` 输出标准化龙虎榜结构
 - 盘中路径消费 **T-1 龙虎榜缓存**
-- provider 侧已增加 **30 分钟短熔断**，避免 ali 环境反复命中不稳定接口
+- provider 侧已增加 **30 分钟短熔断**，避免 qh 近期异常或空结果反复命中不稳定接口
 
 ### Wave 6：行业板块成分 + 策略实现 — `sector_leader_diffusion` ✅
 
@@ -173,9 +173,9 @@
 
 ### 北向资金 / 龙虎榜
 
-- `stock_hsgt_stock_statistics_em` 与 `stock_lhb_detail_em` 在 ali 环境都不是高稳定源
+- `stock_hsgt_stock_statistics_em` 在 qh 近期不可作为稳定标的级源；`stock_lhb_detail_em(20260424)` 在 qh 可返回 85 行
 - 现状是：**功能保留 + 30 分钟短熔断**，而不是“稳定可高频依赖”
-- 结论：文档里应明确它们“可用但不稳定”的真实边界，避免误解为稳定主链路
+- 结论：文档里应明确北向“近期贡献不稳定”和龙虎榜“源可用但 T-1 / 低频静态、缺少稳定事实表与覆盖统计”的真实边界，避免误解为稳定主链路或误判为数据源不可用
 
 ### 个股资金流向辅助确认
 

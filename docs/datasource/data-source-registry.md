@@ -2,10 +2,9 @@
 
 更新时间：2026-04-26
 
-> 本文档记录系统各维度数据的实际使用数据源链路（含降级路径）、缓存策略，以及因部署环境网络限制而执行的数据源替换。
+> 本文档记录系统各维度数据的实际使用数据源链路（含降级路径）、缓存策略，以及当前受限或不可接入的数据路径。
 >
-> 注意：**不要删除“某数据源因服务器网络不可用而降级/移除”的历史说明。** 这些信息需要长期保留，防止后续重构、加新因子或补
-> fallback 时再次把已经在 ali 环境验证失败的数据源接回生产链路。
+> 数据源状态只以 **qh** 目标环境（`ssh qh`，容器 `q_hunter_app`）实测为准；历史其他环境或网络路径结论不作为接入依据。
 
 ---
 
@@ -13,142 +12,156 @@
 
 ### 1. 日线 OHLCV
 
-| 项目       | 说明                                                                    |
-|----------|-----------------------------------------------------------------------|
-| 主数据源     | AkShare `stock_zh_a_daily`（新浪源）                                         |
-| Fallback | GM Provider（经 gmtrade bridge 获取日线） |
-| 缓存层级     | 内存 TTL → Redis 增量缓存 → API                                             |
-| 代码入口     | `akshare_provider.py:get_daily_bars`                                  |
-| 消费方      | 全部策略因子计算（技术指标、价量、动量等）                                                 |
+
+| 项目     | 说明                                       |
+| -------- | ------------------------------------------ |
+| 主数据源 | AkShare`stock_zh_a_daily`（新浪源）        |
+| Fallback | GM Provider（经 gmtrade bridge 获取日线）  |
+| 缓存层级 | 内存 TTL → Redis 增量缓存 → API          |
+| 代码入口 | `akshare_provider.py:get_daily_bars`       |
+| 消费方   | 全部策略因子计算（技术指标、价量、动量等） |
 
 ### 2. 盘中实时行情
 
-| 项目       | 说明                                                                     |
-|----------|------------------------------------------------------------------------|
-| 主数据源     | gmtrade bridge `/quotes/snapshot` + pytdx（bridge 优先，pytdx 补齐/回退）       |
-| Fallback | 无东财实时行情回退；`prev_close` 走历史日线回退，`turnover_rate` 由 pytdx 流通股本自算          |
-| 缓存层级     | pytdx `prefetch_snapshots` 批量预取 → 按需单查；bridge 侧带短熔断                    |
-| 代码入口     | `realtime_market.py:get_snapshot`                                      |
-| 消费方      | 盘中策略评估、板块统计涨跌幅计算                                                       |
-| 备注       | `ulist.np/get` 与 `stock_zh_a_spot_em` 已从该链路移除，原因见第三部分“当前不可用 / 受限的数据路径” |
+
+| 项目     | 说明                                                                                                 |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| 主数据源 | gmtrade bridge`/quotes/snapshot` + pytdx（bridge 优先，pytdx 补齐/回退）                             |
+| Fallback | 无东财实时行情回退；`prev_close` 走历史日线回退，`turnover_rate` 由 pytdx 流通股本自算               |
+| 缓存层级 | pytdx`prefetch_snapshots` 批量预取 → 按需单查；bridge 侧带短熔断                                    |
+| 代码入口 | `realtime_market.py:get_snapshot`                                                                    |
+| 消费方   | 盘中策略评估、板块统计涨跌幅计算                                                                     |
+| 备注     | `ulist.np/get` 与 `stock_zh_a_spot_em` 已从该链路移除，原因见第三部分“当前不可用 / 受限的数据路径” |
 
 ### 3. 5 分钟线
 
-| 项目       | 说明                                                                            |
-|----------|-------------------------------------------------------------------------------|
-| 主数据源     | GM Provider（经 gmtrade bridge 获取分钟线）                                           |
-| Fallback | pytdx（通达信 TCP 协议） → BaoStock `query_history_k_data_plus`                      |
-| 持久化      | TimescaleDB `minute_bars` hypertable                                          |
-| 代码入口     | `realtime_market.py:get_minute_bars` / `baostock_provider.py:get_minute_bars` |
-| 消费方      | hidden_accumulation、high_distribution_divergence、machine_oscillation_harvest  |
+
+| 项目     | 说明                                                                           |
+| -------- | ------------------------------------------------------------------------------ |
+| 主数据源 | GM Provider（经 gmtrade bridge 获取分钟线）                                    |
+| Fallback | pytdx（通达信 TCP 协议） → BaoStock`query_history_k_data_plus`                |
+| 持久化   | TimescaleDB`minute_bars` hypertable                                            |
+| 代码入口 | `realtime_market.py:get_minute_bars` / `baostock_provider.py:get_minute_bars`  |
+| 消费方   | hidden_accumulation、high_distribution_divergence、machine_oscillation_harvest |
 
 ### 4. 北向资金（标的级）
 
-| 项目       | 说明                                                    |
-|----------|-------------------------------------------------------|
-| 主数据源     | AkShare `stock_hsgt_stock_statistics_em`              |
-| Fallback | 无                                                     |
-| 缓存层级     | 内存 → 磁盘缓存（7 天 TTL）/ 盘中短 TTL / 30 分钟短熔断                |
-| 代码入口     | `akshare_provider.py:get_northbound_stock_statistics` |
-| 消费方      | northbound_flow 策略、板块统计龙头评分                           |
-| 备注       | ali 实测当前不可稳定使用，代码保留但已加短熔断，不放入高频主链路                    |
+
+| 项目     | 说明                                                                                                                                                                                            |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | AkShare`stock_hsgt_stock_statistics_em`                                                                                                                                                         |
+| Fallback | 无                                                                                                                                                                                              |
+| 缓存层级 | 内存 → 磁盘缓存（7 天 TTL）/ 盘中短 TTL / 30 分钟短熔断                                                                                                                                        |
+| 代码入口 | `akshare_provider.py:get_northbound_stock_statistics`                                                                                                                                           |
+| 消费方   | northbound_flow 策略、板块统计龙头评分                                                                                                                                                          |
+| 备注     | qh 当前改用 AkShare 新签名`symbol="北向持股", start_date=YYYYMMDD, end_date=YYYYMMDD`，提取 `股票代码` 与 `持股市值变化-1日`；若近期返回空或异常，保持 `MISSING_DATA`，不得用旧排行参数伪造贡献 |
 
 ### 5. 北向资金（总量级）
 
-| 项目       | 说明                                          |
-|----------|---------------------------------------------|
-| 主数据源     | AkShare `stock_hsgt_hist_em(symbol="北向资金")` |
-| Fallback | 无                                           |
-| 缓存层级     | 内存 → Redis                                  |
-| 代码入口     | `akshare_provider.py:get_northbound_flow`   |
-| 消费方      | northbound_flow 策略                          |
+
+| 项目     | 说明                                           |
+| -------- | ---------------------------------------------- |
+| 主数据源 | AkShare`stock_hsgt_hist_em(symbol="北向资金")` |
+| Fallback | 无                                             |
+| 缓存层级 | 内存 → Redis                                  |
+| 代码入口 | `akshare_provider.py:get_northbound_flow`      |
+| 消费方   | northbound_flow 策略                           |
 
 ### 6. 龙虎榜
 
-| 项目       | 说明                                                        |
-|----------|-----------------------------------------------------------|
-| 主数据源     | AkShare `stock_lhb_detail_em` → 标准化处理                     |
-| Fallback | 无                                                         |
-| 缓存层级     | 内存 → 磁盘缓存（7 天 TTL）/ 盘中按 trade_date 缓存（T-1 静态数据）/ 30 分钟短熔断 |
-| 代码入口     | `akshare_provider.py:get_dragon_tiger_standardized`       |
-| 消费方      | dragon_tiger 策略、板块统计龙头评分                                  |
-| 备注       | ali 实测当前不可稳定使用，代码保留但已加短熔断，不放入高频主链路                        |
+
+| 项目     | 说明                                                                                |
+| -------- | ----------------------------------------------------------------------------------- |
+| 主数据源 | AkShare`stock_lhb_detail_em` → 标准化处理                                          |
+| Fallback | 无                                                                                  |
+| 缓存层级 | 内存 → 磁盘缓存（7 天 TTL）/ 盘中按 trade_date 缓存（T-1 静态数据）/ 30 分钟短熔断 |
+| 代码入口 | `akshare_provider.py:get_dragon_tiger_standardized`                                 |
+| 消费方   | dragon_tiger 策略、板块统计龙头评分                                                 |
+| 备注     | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计 |
 
 ### 7. 公告事件
 
-| 项目       | 说明                                                      |
-|----------|---------------------------------------------------------|
-| 主数据源     | 巨潮 CnInfo API（`cninfo_provider.py:query_announcements`） |
-| Fallback | AkShare `stock_notice_report`                           |
-| 缓存层级     | 内存 TTL 缓存 / 盘中按 trade_date 缓存                           |
-| 代码入口     | `event_provider.py:fetch_market_events`                 |
-| 消费方      | announcement_event、regulatory_risk_suppression          |
+
+| 项目     | 说明                                                                                                                                                                       |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | 巨潮 CnInfo API（`cninfo_provider.py:query_announcements`）                                                                                                                |
+| Fallback | AkShare`stock_notice_report`                                                                                                                                               |
+| 缓存层级 | 内存 TTL 缓存 / 盘中按 trade_date 缓存                                                                                                                                     |
+| 代码入口 | `event_provider.py:fetch_market_events`                                                                                                                                    |
+| 消费方   | announcement_event、regulatory_risk_suppression                                                                                                                            |
+| 备注     | qh 实测 GET 方式旧参数和新参数均不可靠 / 500，不作为可用结论；代码使用 POST。POST 全市场 `column=szse` / `sse` + `seDate` 可返回公告，示例 2026-04-20~2026-04-26 单页 5 条、总量 59847；POST 单标的仅 `stock=600519` 返回 0，`stock=600519,gssh0600519` 可返回 2 条，说明单标的需要 orgId 组合或先查全市场 / 证券映射；新参数 `column=szse_main;sse` + `securitiesCode/startDate/endDate` POST 返回 HTTP 500，不接入 |
 
 ### 8. 事件 LLM 评分
 
-| 项目       | 说明                                             |
-|----------|------------------------------------------------|
-| 主数据源     | OpenAI 兼容协议 LLM（`llm_scorer.py`，配置项 `LLM_*`）   |
-| Fallback | 关键词粗分（无 LLM 时降级）                               |
-| 持久化      | `event_score_snapshots` 表冻结（同一事件不重复评分）         |
-| 代码入口     | `event_provider.py:score_events`               |
-| 消费方      | announcement_event、regulatory_risk_suppression |
+
+| 项目     | 说明                                                   |
+| -------- | ------------------------------------------------------ |
+| 主数据源 | OpenAI 兼容协议 LLM（`llm_scorer.py`，配置项 `LLM_*`） |
+| Fallback | 关键词粗分（无 LLM 时降级）                            |
+| 持久化   | `event_score_snapshots` 表冻结（同一事件不重复评分）   |
+| 代码入口 | `event_provider.py:score_events`                       |
+| 消费方   | announcement_event、regulatory_risk_suppression        |
 
 ### 8.1 标的级 THS 低频事件增强
 
-| 项目       | 说明                                                                                              |
-|----------|-------------------------------------------------------------------------------------------------|
-| 主数据源     | AkShare THS / Eastmoney 低频接口：`stock_zyjs_ths`、`stock_ggcg_em`、`stock_gdfx_holding_change_em`、`stock_profit_forecast_em` |
-| Fallback | 无；不可用时跳过该低频增强，不影响公告主链                                                                      |
-| 缓存层级     | 内存 TTL；主营业务按日级缓存，高管/股东/盈利预测按 4 小时缓存                                                              |
-| 代码入口     | `akshare_provider.py:get_stock_business_info/get_management_change/get_shareholder_change/get_profit_forecast` → `event_provider.py:fetch_events/build_symbol_event_view/score_events` |
-| 消费方      | `announcement_event`、`regulatory_risk_suppression`，以及 backtest / paper / intraday 共享的 symbol 事件视图 |
-| 备注       | 属低频增强源；主营业务进入评分文本，股东/高管/盈利预测转成 symbol 级 `RawEventItem` 后参与增量评分；**全球资讯未接入本轮主链**               |
+
+| 项目     | 说明                                                                                                                                                                                    |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | AkShare THS / Eastmoney 低频接口：`stock_zyjs_ths`、`stock_ggcg_em`、`stock_gdfx_holding_change_em`、`stock_profit_forecast_em`                                                         |
+| Fallback | 无；不可用时跳过该低频增强，不影响公告主链                                                                                                                                              |
+| 缓存层级 | 内存 TTL；主营业务按日级缓存，高管/股东/盈利预测按 4 小时缓存                                                                                                                           |
+| 代码入口 | `akshare_provider.py:get_stock_business_info/get_management_change/get_shareholder_change/get_profit_forecast` → `event_provider.py:fetch_events/build_symbol_event_view/score_events` |
+| 消费方   | `announcement_event`、`regulatory_risk_suppression`，以及 backtest / paper / intraday 共享的 symbol 事件视图                                                                            |
+| 备注     | 属低频增强源；主营业务进入评分文本，股东/高管/盈利预测转成 symbol 级`RawEventItem` 后参与增量评分；**全球资讯未接入本轮主链**                                                           |
 
 ### 9. 行业板块映射
 
-| 项目       | 说明                                                                                    |
-|----------|---------------------------------------------------------------------------------------|
-| 主数据源     | BaoStock `query_stock_industry`（证监会行业分类）                                              |
-| Fallback | 无                                                                                     |
-| 缓存层级     | 内存 → Redis（24 小时 TTL）                                                                 |
-| 代码入口     | `akshare_provider.py:get_industry_board_map` → `_get_industry_board_map_baostock`     |
-| 消费方      | sector_leader_diffusion 策略                                                            |
-| 备注       | 东财 `stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除，历史原因见第二、三部分 |
+
+| 项目     | 说明                                                                                                     |
+| -------- | -------------------------------------------------------------------------------------------------------- |
+| 主数据源 | BaoStock`query_stock_industry`（证监会行业分类）                                                         |
+| Fallback | 无                                                                                                       |
+| 缓存层级 | 内存 → Redis（24 小时 TTL）                                                                             |
+| 代码入口 | `akshare_provider.py:get_industry_board_map` → `_get_industry_board_map_baostock`                       |
+| 消费方   | sector_leader_diffusion 策略                                                                             |
+| 备注     | 东财`stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除，历史原因见第二、三部分 |
 
 ### 9.1 THS 概念板块映射与语义增强
 
-| 项目       | 说明                                                                                      |
-|----------|-----------------------------------------------------------------------------------------|
-| 主数据源     | AkShare `stock_board_concept_name_ths` + `stock_board_concept_cons_ths`                 |
-| Fallback | BaoStock 行业映射继续作为 `sector_data` 兜底来源                                                      |
-| 缓存层级     | 进程内缓存 + 磁盘静态缓存（12 小时 TTL）；构建期带时间预算与连续失败阈值                                               |
-| 代码入口     | `akshare_provider.py:get_ths_sector_map/get_ths_sectors_by_symbol` → `strategy_runtime.py:resolve_symbol_sector_data` |
-| 消费方      | `paper_trading_service.py`、`paper_trading_intraday.py`、`backtest_service.py` 的 `sector_data` 构建；`sector_leader_diffusion`、`leader_strength`、`sector_breadth` |
-| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类                                         |
+
+| 项目     | 说明                                                                                                                                                                 |
+| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | AkShare`stock_board_concept_name_ths` + `stock_board_concept_cons_ths`                                                                                               |
+| Fallback | BaoStock 行业映射继续作为`sector_data` 兜底来源                                                                                                                      |
+| 缓存层级 | 进程内缓存 + 磁盘静态缓存（12 小时 TTL）；构建期带时间预算与连续失败阈值                                                                                             |
+| 代码入口 | `akshare_provider.py:get_ths_sector_map/get_ths_sectors_by_symbol` → `strategy_runtime.py:resolve_symbol_sector_data`                                               |
+| 消费方   | `paper_trading_service.py`、`paper_trading_intraday.py`、`backtest_service.py` 的 `sector_data` 构建；`sector_leader_diffusion`、`leader_strength`、`sector_breadth` |
+| 备注     | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类                                                                                |
 
 ### 10. 板块涨跌幅统计
 
-| 项目   | 说明                                                                       |
-|------|--------------------------------------------------------------------------|
-| 盘中路径 | bridge 快照 + pytdx 快照 → `_build_realtime_returns_from_gateway` 计算涨跌幅      |
-| 日线路径 | pytdx `batch_get_quote_snapshots` 批量获取 `last_price` / `prev_close` 计算涨跌幅 |
-| 缓存层级 | 盘中 15 分钟 TTL / 日线无持久化                                                    |
-| 代码入口 | `paper_trading_service.py:_compute_sector_stats_simple`                  |
-| 消费方  | sector_leader_diffusion 策略                                               |
+
+| 项目     | 说明                                                                             |
+| -------- | -------------------------------------------------------------------------------- |
+| 盘中路径 | bridge 快照 + pytdx 快照 →`_build_realtime_returns_from_gateway` 计算涨跌幅     |
+| 日线路径 | pytdx`batch_get_quote_snapshots` 批量获取 `last_price` / `prev_close` 计算涨跌幅 |
+| 缓存层级 | 盘中 15 分钟 TTL / 日线无持久化                                                  |
+| 代码入口 | `paper_trading_service.py:_compute_sector_stats_simple`                          |
+| 消费方   | sector_leader_diffusion 策略                                                     |
 
 ### 11. A 股列表（候选池粗筛）
 
-| 项目       | 说明                                                     |
-|----------|--------------------------------------------------------|
-| 主数据源     | AkShare `stock_info_a_code_name`（非东财 `clist/get`，正常可用） |
-| Fallback | 无                                                      |
-| 缓存层级     | 内存 → Redis（24 小时 TTL）                                  |
-| 代码入口     | `akshare_provider.py:get_stock_list`                   |
-| 消费方      | 回测 / 模拟交易候选池粗筛                                         |
-| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入，防止 ali 环境重复命中无效源；股票列表结果会继续回填 `security_instruments`，但主列表源并不稳定携带完整股本字段；`total_shares` / `float_shares` 当前已通过雪球 screener 低频补空显著改善，仍需按覆盖率、新鲜度和异常率判断是否可作为硬过滤输入 |
 
-#### 11.1 `security_instruments` 静态证券元数据现状（ali）
+| 项目     | 说明                                                                                                                                                                                                                                                                                        |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | AkShare`stock_info_a_code_name`（非东财 `clist/get`，正常可用）                                                                                                                                                                                                                             |
+| Fallback | 无                                                                                                                                                                                                                                                                                          |
+| 缓存层级 | 内存 → Redis（24 小时 TTL）                                                                                                                                                                                                                                                                |
+| 代码入口 | `akshare_provider.py:get_stock_list`                                                                                                                                                                                                                                                        |
+| 消费方   | 回测 / 模拟交易候选池粗筛                                                                                                                                                                                                                                                                   |
+| 备注     | `stock_zh_a_spot_em` 已不再作为降级路径接入；股票列表结果会继续回填 `security_instruments`，但主列表源并不稳定携带完整股本字段；`total_shares` / `float_shares` 当前已通过雪球 screener 低频补空显著改善，仍需按覆盖率、新鲜度和异常率判断是否可作为硬过滤输入 |
+
+#### 11.1 `security_instruments` 静态证券元数据现状
 
 - 设计目标：承接股票列表链路回填的 `listed_date`、`total_shares`、`float_shares` 等静态字段，供
   `exclude_new_listing_days_lt` 与 `min_market_cap` 等 selection filters 使用。
@@ -157,7 +170,7 @@
 - 雪球 screener 实测：在 qh 服务器先访问 `/hq` 预热后，调用
   `v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz`，56 页返回
   5000 行，完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares`
-  校验为 1584/1584 有效。已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、`valid_records=5000`、
+  校验为 1584/1584 有效。已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、有效记录 5000、
   `updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
 - 数据源角色：雪球 screener 可作为 `total_shares` / `float_shares` 的低频批量辅源；quote detail 可作为单标的兜底或校验源。
   不应把雪球描述为静态元数据主源，也不应让它成为盘中实时依赖。雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；
@@ -168,106 +181,153 @@
 
 ### 12. 交易日历
 
-| 项目       | 说明                                                         |
-|----------|------------------------------------------------------------|
-| 主数据源     | GM Provider（优先）                                            |
-| Fallback | AkShare `tool_trade_date_hist_sina` → 跳过周末的工作日估算（不处理法定节假日） |
-| 缓存层级     | 内存按年缓存（当日刷新）                                               |
-| 代码入口     | `akshare_provider.py:get_trade_calendar`                   |
-| 消费方      | 调度器交易日判断、回补缺失交易日、盘中 T-1 日期推算                               |
+
+| 项目     | 说明                                                                           |
+| -------- | ------------------------------------------------------------------------------ |
+| 主数据源 | GM Provider（优先）                                                            |
+| Fallback | AkShare`tool_trade_date_hist_sina` → 跳过周末的工作日估算（不处理法定节假日） |
+| 缓存层级 | 内存按年缓存（当日刷新）                                                       |
+| 代码入口 | `akshare_provider.py:get_trade_calendar`                                       |
+| 消费方   | 调度器交易日判断、回补缺失交易日、盘中 T-1 日期推算                            |
 
 ### 13. 指数成分变动
 
-| 项目       | 说明                                                  |
-|----------|-----------------------------------------------------|
-| 主数据源     | AkShare `index_stock_cons_csindex`                  |
-| Fallback | 无                                                   |
-| 缓存层级     | 内存 → Redis                                          |
-| 代码入口     | `akshare_provider.py:get_index_constituents_change` |
-| 消费方      | index_rebalance 策略                                  |
+
+| 项目     | 说明                                                                                                                                                                        |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 主数据源 | AkShare`index_stock_cons_csindex`                                                                                                                                           |
+| Fallback | 无                                                                                                                                                                          |
+| 缓存层级 | 内存 → Redis                                                                                                                                                               |
+| 代码入口 | `akshare_provider.py:get_index_constituents_change`                                                                                                                         |
+| 消费方   | index_rebalance 策略                                                                                                                                                        |
+| 备注     | qh 实测仅能得到当前成分快照（如`000300` 返回 2026-04-24 成分 300 行），不提供历史调入/调出事件；当前策略只消费 `event_type=index_rebalance` 事件，因此近期香港仍近乎 0 贡献 |
 
 ### 14. 掘金账户 / 持仓 / 订单执行
 
-| 项目       | 说明                                                                                      |
-|----------|-----------------------------------------------------------------------------------------|
-| 主数据源     | gmtrade bridge HTTP API（独立部署的 bridge 服务）                                                |
-| Fallback | 本地 `PaperPosition` / `PaperTrade` 投影（bridge 不可用时只用于保护性退化）                               |
-| 缓存层级     | 无缓存，实时查询                                                                                |
-| 代码入口     | `bridge_adapter.py:get_account_snapshot` / `place_order` / `cancel_order` / `get_order` |
-| 消费方      | 持仓同步、资金管理、下单执行、真实撤单、订单对账                                                                |
+
+| 项目     | 说明                                                                                    |
+| -------- | --------------------------------------------------------------------------------------- |
+| 主数据源 | gmtrade bridge HTTP API（独立部署的 bridge 服务）                                       |
+| Fallback | 本地`PaperPosition` / `PaperTrade` 投影（bridge 不可用时只用于保护性退化）              |
+| 缓存层级 | 无缓存，实时查询                                                                        |
+| 代码入口 | `bridge_adapter.py:get_account_snapshot` / `place_order` / `cancel_order` / `get_order` |
+| 消费方   | 持仓同步、资金管理、下单执行、真实撤单、订单对账                                        |
 
 ### 15. 个股资金流向（辅助因子）
 
-| 项目       | 说明                                                                                   |
-|----------|--------------------------------------------------------------------------------------|
-| 主数据源     | Eastmoney 非官方 `qt/stock/fflow/kline/get`                                             |
+
+| 项目     | 说明                                                                                  |
+| -------- | ------------------------------------------------------------------------------------- |
+| 主数据源 | 暂无当前可用主源；Eastmoney 非官方`qt/stock/fflow/kline/get` qh 当前不可用             |
 | Fallback | 无                                                                                    |
-| 缓存层级     | 内存 15 分钟 TTL + 15 分钟短熔断                                                              |
-| 代码入口     | `akshare_provider.py:get_stock_money_flow` → `order_flow.py:compute_money_flow_main` |
-| 消费方      | `money_flow_main` 因子；供 live/paper 运行模式按需加载                                           |
-| 备注       | 仅作为当前日低频辅助因子；**未接入 backtest**，也不进入主交易链路必经路径                                          |
+| 缓存层级 | 内存 15 分钟 TTL + 15 分钟短熔断                                                      |
+| 代码入口 | `akshare_provider.py:get_stock_money_flow` → `order_flow.py:compute_money_flow_main` |
+| 消费方   | `money_flow_main` 因子；供 live/paper 运行模式按需加载                                |
+| 备注     | qh 当前 `RemoteDisconnected`，不可作为当前可用资金流源；**未接入 backtest**，也不进入主交易链路必经路径 |
 
 ---
 
-## 二、因服务器网络限制执行的数据源替换
+## 二、运行期隐形缺失 / 近零贡献清单
 
-部署环境为阿里云 ECS。部分东方财富 / Eastmoney 非官方接口在服务器上长期不可用，因此代码中已经执行过主链路替换、回退移除或短熔断。
-**这些历史说明保留在文档中，目的是防止后续误把已验证无效的数据源重新接回主流程。**
+> 本节记录“名义启用但近期实际近乎无贡献”的数据链路。`missing_data` 不进入分母，`not_triggered` 又可能掩盖空源，在 `triggered_relative` 口径下容易高估策略组数据覆盖质量。
+>
+> 样本口径：qh 环境（`ssh qh`，容器 `q_hunter_app`）本次核查样本，session 1 / 2 共 144 条，重点统计 session 2 最近决策快照，窗口 2026-04-10 至 2026-04-24。
 
-### 替换记录
 
-| 被替换数据源                                                                  | 底层接口              | 替换为                                        | 替换时间                    | 影响范围                                                       |
-|-------------------------------------------------------------------------|-------------------|--------------------------------------------|-------------------------|------------------------------------------------------------|
-| AkShare `stock_board_industry_name_em` + `stock_board_industry_cons_em` | 东财 `clist/get`    | BaoStock `query_stock_industry`（证监会行业分类）   | 2026-04-10              | `get_industry_board_map` → sector_leader_diffusion 策略      |
-| AkShare `stock_zh_a_spot_em`（日线板块统计 / 实时行情补字段）                          | 东财 `clist/get`    | bridge `/quotes/snapshot` + pytdx 批量/单标的快照 | 2026-04-10 ~ 2026-04-14 | 实时快照链路、`_compute_sector_stats_simple`、`prefetch_snapshots` |
-| Eastmoney `ulist.np/get` 批量行情                                           | 东财 `ulist.np/get` | bridge `/quotes/snapshot` + pytdx          | 2026-04-14              | `prefetch_snapshots()` 预取链路                                |
+| 维度 / 因子                       | 近期表现                                                                     | 主要原因                                                   | 影响                                                      |
+| --------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------------------------------------------- |
+| 公告事件`announcement_event`      | 100/100`missing_data`                                                        | 无事件评分数据；事件 provider 返回空或仍是 T3 骨架占位     | 公告源本身 qh 可用，但事件抽取/评分链路未形成有效策略输入 |
+| 北向资金`northbound_flow`         | 100/100`missing_data`                                                        | 标的级 northbound 数据未加载；旧 AkShare 排行参数返回 0 行 | 北向因子缺席，策略组覆盖率被`missing_data` 分母规则美化   |
+| 指数调仓`index_rebalance_score`   | 100/100`not_triggered` 且 0 分                                               | 当前只有指数成分快照，没有稳定调仓事件输入                 | `not_triggered` 会把空源表现成“未触发”而不是“缺数据”  |
+| 板块扩散`sector_leader_diffusion` | 36 次`missing_data`“无板块归属数据”，64 次 `not_triggered`；非零贡献为 0   | 板块归属/题材语义覆盖不足或未命中                          | 板块相关策略近零贡献，需要按覆盖率治理                    |
+| 龙虎榜`dragon_tiger`              | 100/100`not_triggered`，样本强度 0                                           | 空源或未上榜都被 0 分表达                                  | 覆盖不足被`not_triggered` 掩盖                            |
+| 分钟线尾盘量比                    | 有贡献，但 5 次`missing_data`“minute_bars 为 None”                         | 分钟线局部缺口                                             | 影响尾盘量价类因子的稳定性                                |
+| 换手率 / 隐蔽吸筹                 | 局部缺失，隐蔽吸筹 4 次`missing_data`，但也有触发                            | 快照或股本字段局部缺失                                     | 需持续监控缺失比例和异常率                                |
+| 市值筛选                          | 候选评估曾出现`derived_count=0`、`missing_count≈3048`；当前股本低频补空改善 | 总股本 / 流通股本曾长期缺失，现仍需质量治理                | 不能仅因低频补空成功就承诺硬过滤闭环                      |
 
-### 替换说明
+---
+
+## 三、qh 数据源验证清单
+
+以下结论均来自 qh 目标验证环境。若旧文档或旧排查结论与本节冲突，以本节为准。
+
+### 当前主链路收口记录
+
+
+| 收口数据源                                                             | 底层接口           | 当前采用路径                                     | 收口时间                | 影响范围                                                           |
+| ---------------------------------------------------------------------- | ------------------ | ------------------------------------------------ | ----------------------- | ------------------------------------------------------------------ |
+| AkShare`stock_board_industry_name_em` + `stock_board_industry_cons_em` | 东财`clist/get`    | BaoStock`query_stock_industry`（证监会行业分类） | 2026-04-10              | `get_industry_board_map` → sector_leader_diffusion 策略           |
+| AkShare`stock_zh_a_spot_em`（日线板块统计 / 实时行情补字段）           | 东财`clist/get`    | bridge`/quotes/snapshot` + pytdx 批量/单标的快照 | 2026-04-10 ~ 2026-04-14 | 实时快照链路、`_compute_sector_stats_simple`、`prefetch_snapshots` |
+| Eastmoney`ulist.np/get` 批量行情                                       | 东财`ulist.np/get` | bridge`/quotes/snapshot` + pytdx                 | 2026-04-14              | `prefetch_snapshots()` 预取链路                                    |
+
+### qh 验证说明
 
 **行业板块映射 → BaoStock 证监会行业分类**
 
 - 东财版本按东方财富自定义行业分类（约 100+ 行业），BaoStock 版本按证监会行业分类标准（84 个行业）
 - 分类粒度略有差异，但 `symbol → industry` 双向映射的数据结构完全一致
 - BaoStock 数据每日更新，通过 `bs.query_stock_industry()` 获取
-- 早期曾作为降级路径存在；现因 ali 环境长期不可用，东财行业板块路径已从代码中移除并收口到 BaoStock
+- qh 当前 `stock_board_industry_name_em` 与 `stock_board_industry_cons_em` 返回 `RemoteDisconnected`，东财行业板块路径已从代码中移除并收口到 BaoStock
 
 **实时快照 / 板块涨跌幅统计 → bridge + pytdx**
 
-- 原方案曾调用 `ak.stock_zh_a_spot_em()` 或 `ulist.np/get` 获取全量 A 股实时行情，ali 环境长期失败
+- 原方案曾调用 `ak.stock_zh_a_spot_em()` 或 `ulist.np/get` 获取全量 A 股实时行情；qh 当前前者 `RemoteDisconnected`，后者 HTTP 200 但业务 `rc=102`、`data=null`
 - 现方案以 bridge `/quotes/snapshot` 为主，pytdx 为补齐/回退
-- `prev_close` 走历史日线回退，涨跌停价走 `_validate_price_limit()` 自算，`turnover_rate` 走 pytdx 流通股本自算
-- pytdx 走通达信 TCP 协议，不依赖东财 HTTP 接口，不受上述 IP 封禁影响
+- `prev_close` 走历史日线回退，涨跌停价自算，`turnover_rate` 走 pytdx 流通股本自算
+- pytdx 走通达信 TCP 协议，不依赖东财 HTTP 接口
+
+**Tushare 临时 Token 实测 → Token 已可用但关键接口权限不足**
+
+- qh 容器临时 Token 已验证有效，不再沿用“容器无 Token”的旧结论。
+- 已验证可用接口：`stock_basic` 返回 `code=0`、5510 行，可作为基础证券列表、上市日期、市场分类等静态元数据候选；`daily` 对样例 `600519.SH` 在 2026-04-20~2026-04-24 返回 `code=0`、5 行，可作为低频日线补源候选，但当前系统已有日线主链，接入前必须比较字段口径、复权处理、成交额单位和限频；`stock_company` 返回 `code=0`、SSE 2454 行，可作为公司静态信息候选，但不解决市值 / 流通股本；`index_basic` 返回 `code=0`、SSE 594 行，可作为指数静态目录候选。
+- 权限不足接口：`daily_basic`、`stk_premarket`、`trade_cal`、`index_weight`、`moneyflow` 均返回 `code=40203`。因此 Tushare 当前不能用于 `total_share` / `float_share` / `total_mv` / `circ_mv` / `turnover_rate`、盘前字段、交易日历、指数权重 / 调仓或主力资金，不能把这些接口接回生产主链。
 
 ---
 
-## 三、当前不可用 / 受限的数据路径
+## 四、当前不可用 / 受限的数据路径
 
-| 路径                                                                      | 状态            | 影响评估                                                                |
-|-------------------------------------------------------------------------|---------------|---------------------------------------------------------------------|
-| AkShare `stock_zh_a_spot_em`                                            | ali 实测不可用     | 已从实时快照与 A 股列表降级路径移除，防止重复命中无效源                                       |
-| Eastmoney `ulist.np/get` 批量行情                                           | ali 实测不可用     | 已从 `prefetch_snapshots()` 移除，由 bridge `/quotes/snapshot` + pytdx 覆盖 |
-| AkShare `stock_board_industry_name_em` / `stock_board_industry_cons_em` | ali 实测不可用     | 已从行业映射路径移除，统一收口到 BaoStock                                           |
-| AkShare `stock_hsgt_stock_statistics_em`                                | ali 实测不可稳定使用  | 代码保留但加 30 分钟短熔断，不放入高频主链路                                            |
-| AkShare `stock_lhb_detail_em`                                           | ali 实测不可稳定使用  | 代码保留但加 30 分钟短熔断，不放入高频主链路                                            |
-| Eastmoney `FundMNewApi/FundMNFInfo`                                     | ali 实测 0/5 成功 | 当前未接入系统，后续也不应作为生产链路候选                                               |
-| mihomo 代理 → 东财 `clist/get`                                              | 代理出口 IP 也被封   | 代理方案无法绕过此封禁                                                         |
-| Tushare `daily_basic` / `stk_premarket`                                  | 权限 / 积分受限     | 当前不可用作现网主源；涉及股本、市值或盘前字段时不能假定该路径稳定可用                              |
 
-### 已验证在服务器不可用或不建议接入的数据源（保留告警清单）
+| 路径                                                                                   | 状态                 | 影响评估                                                                                                                                   |
+| -------------------------------------------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| AkShare`stock_zh_a_spot_em`                                                            | qh `RemoteDisconnected` | 已从实时快照与 A 股列表降级路径移除                                                                                                        |
+| Eastmoney`ulist.np/get` 批量行情                                                       | qh HTTP 200 但业务 `rc=102`、`data=null` | 已从`prefetch_snapshots()` 移除，由 bridge `/quotes/snapshot` + pytdx 覆盖                                      |
+| AkShare`stock_board_industry_name_em` / `stock_board_industry_cons_em`                 | qh `RemoteDisconnected` | 已从行业映射路径移除，统一收口到 BaoStock                                                                                                  |
+| AkShare`stock_hsgt_stock_statistics_em`                                                | qh 近期不可作为稳定标的级源 | 返回空、TypeError 或仅历史日期可拉取时保持 `MISSING_DATA`，不放入高频主链路                                                       |
+| AkShare`stock_hsgt_stock_statistics_em` 旧参数 `北向资金增持排行` / `北向资金减持排行` | qh 实测 0 行         | 不再作为标的级北向主链路；当前主链改用`北向持股` + 日期参数                                                                                |
+| AkShare`stock_hsgt_stock_statistics_em(symbol="北向持股")` 近期                        | qh 近期 TypeError    | 2024-08-16 可返回 2767 行；2026-04-23~2026-04-24、2026-03-31 报`'NoneType' object is not subscriptable`，返回异常时必须保持 `MISSING_DATA` |
+| Eastmoney`datacenter-web` / `RPT_MUTUAL_STOCK_NORTHSTA`                                | qh 可请求但样本陈旧  | `columns=ALL` 成功，字段含 `SECURITY_CODE`、`TRADE_DATE`、`HOLD_MARKET_CAP` 等，但最新样本停在 2024-08-16，不得直接进入盘中决策            |
+| Eastmoney`datacenter-web` / `RPT_MUTUAL_HOLDSTOCKNORTH_STA`                            | qh 可请求但低频      | 样本日期 2026-03-31，字段含`HOLD_SHARES`、`HOLD_MARKET_CAP`、`HOLD_MARKETCAP_CHG1/5/10`；只能作为低频月度/季度持股辅源                     |
+| 巨潮新参数`column=szse_main;sse` + `securitiesCode/startDate/endDate`                  | qh HTTP 500          | 不接入；继续使用 qh 已验证可用的旧参数`column=szse` / `sse` + `stock` + `seDate`                                                           |
+| HKEX 猜测页面                                                                          | qh 返回 HTML 页面    | 不是可直接消费 CSV/API，不作为北向替代源                                                                                                   |
+| 中证`query-index-item`                                                                 | qh HTTP 200 但业务 `code=500`、`success=false` | 不作为指数调仓替代源                                                                                                      |
+| AkShare`index_stock_cons_csindex`                                                      | qh 可用但仅快照      | 能取当前成分，不能产生历史调入/调出事件；后续需单独设计快照 diff 或公告解析                                                                |
+| AkShare`stock_lhb_detail_em(20260424)`                                                 | qh 可用 85 行        | 源可用但属 T-1 / 低频静态源，且缺少稳定事实表 / 覆盖统计；不建议放入高频热路径                                                             |
+| Eastmoney`FundMNewApi/FundMNFInfo`                                                     | qh HTTP 200 但 `ErrCode=61136`、`Success=false` | 当前未接入系统，后续也不应作为生产链路候选                                                                                  |
+| Tushare`daily_basic` / `stk_premarket` / `trade_cal` / `index_weight` / `moneyflow`     | Token 已可用但关键接口权限不足，均返回 `code=40203` | 不能用于股本、市值、换手率、盘前字段、交易日历、指数权重 / 调仓或主力资金，不能接回生产主链                                  |
 
-> 本段用于记录“已经在 ali 环境多轮验证失败”的源，避免后续重构或加新因子时再次误接入。
+### 已验证在 qh 不可用或不建议接入的数据源（保留告警清单）
 
-- `stock_zh_a_spot_em`：东财实时行情，ali 环境不可用，已移除
-- `ulist.np/get`：东财批量行情，ali 环境不可用，已移除
-- `stock_board_industry_name_em` / `stock_board_industry_cons_em`：东财行业板块接口，ali 环境不可用，已移除
-- `stock_hsgt_stock_statistics_em`：标的级北向资金，ali 当前不可稳定使用，仅保留短熔断兜底
-- `stock_lhb_detail_em`：龙虎榜，ali 当前不可稳定使用，仅保留短熔断兜底
-- `FundMNewApi/FundMNFInfo`：基金详情接口，ali 多轮实测失败，不建议接入生产链路
-- Tushare `daily_basic` / `stk_premarket`：当前受权限 / 积分限制，不可作为现网主源
+> 本段用于记录“已经在 qh 目标环境验证失败 / 受限”的源，避免后续重构或加新因子时再次误接入。
+
+- `stock_zh_a_spot_em`：qh `RemoteDisconnected`，已移除
+- `ulist.np/get`：qh HTTP 200 但业务 `rc=102`、`data=null`，已移除
+- `stock_board_industry_name_em` / `stock_board_industry_cons_em`：qh `RemoteDisconnected`，已移除
+- `stock_hsgt_stock_statistics_em`：qh 近期不可作为稳定标的级源，仅保留短熔断兜底
+- `stock_hsgt_stock_statistics_em` 旧排行参数：qh 返回 0 行，不再作为主链路
+- `stock_hsgt_stock_statistics_em(symbol="北向持股")`：qh 历史日 2024-08-16 可用，近期抛 TypeError；只按精确日期返回使用，异常保持缺失
+- Eastmoney `RPT_MUTUAL_STOCK_NORTHSTA`：qh 可请求但最新停在 2024-08-16，只能历史验证，不能作为近期盘中源
+- Eastmoney `RPT_MUTUAL_HOLDSTOCKNORTH_STA`：qh 可请求但为低频持股辅源，不是日频净流入主源
+- 巨潮新参数 `column=szse_main;sse` + `securitiesCode/startDate/endDate`：qh 返回 HTTP 500，不接入；旧参数路径可用
+- HKEX 猜测页面：返回 HTML，不是可直接消费 CSV/API，不接入
+- 中证 `query-index-item`：HTTP 200 但业务 `code=500`、`success=false`，不接入
+- AkShare `index_stock_cons_csindex`：仅当前成分快照，不能直接供 `index_rebalance_score` 生成事件
+- `stock_lhb_detail_em`：龙虎榜，qh 2026-04-24 可返回 85 行；不建议进高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表 / 覆盖统计
+- `FundMNewApi/FundMNFInfo`：基金详情接口，qh HTTP 200 但业务失败，不建议接入生产链路
+- Tushare：qh 临时 Token 已验证有效；`stock_basic`（5510 行）、`daily`（`600519.SH` 样例 5 行）、`stock_company`（SSE 2454 行）、`index_basic`（SSE 594 行）可作为低频静态 / 日线补源候选，但 `daily_basic`、`stk_premarket`、`trade_cal`、`index_weight`、`moneyflow` 均返回 `code=40203`，不可作为当前生产主链来源
 
 ---
 
-## 四、数据源依赖拓扑
+## 五、数据源依赖拓扑
 
 ```
 策略评估
@@ -287,10 +347,11 @@
 │
 ├── northbound_flow
 │   ├── 北向总量 ← AkShare stock_hsgt_hist_em（正常）
+│   ├── 标的级持股变化 ← AkShare stock_hsgt_stock_statistics_em(symbol="北向持股")（近交易日可能缺失）
 │   └── [可选辅助确认] 个股资金流向 ← Eastmoney qt/stock/fflow/kline/get（仅 live/paper）
 │
 ├── dragon_tiger
-│   └── 龙虎榜 ← AkShare stock_lhb_detail_em（ali 不稳定，短熔断）
+│   └── 龙虎榜 ← AkShare stock_lhb_detail_em（qh 源可用；T-1 / 低频静态源，短熔断）
 │
 ├── sector_leader_diffusion
 │   ├── 题材语义 ← THS concept map
@@ -298,7 +359,7 @@
 │   └── 板块涨跌幅 ← bridge /quotes/snapshot + pytdx
 │
 ├── index_rebalance
-│   └── 指数成分 ← AkShare index_stock_cons_csindex（正常）
+│   └── 指数成分 ← AkShare index_stock_cons_csindex（仅当前快照，不能直接产生调仓事件）
 │
 └── 执行层
     └── 账户/持仓/下单/撤单/对账 ← gmtrade bridge HTTP API

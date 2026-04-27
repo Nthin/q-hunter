@@ -862,10 +862,10 @@ Phase 1 统一采用以下落位：
 当前线上访问链路固定为：
 
 ```
-q_hunter_app (Docker, ali)
+q_hunter_app (Docker, qh)
   → bridge_adapter / HTTP
   → host.docker.internal:47001
-  → ali 宿主机 FRP 映射
+  → qh 宿主机 FRP 映射
   → frps / frpc 转发
   → Windows:4400 gmtrade_bridge
   → gm.api / gmtrade SDK
@@ -893,7 +893,7 @@ q_hunter_app (Docker, ali)
   - `/account` 正常
   - 但 `/market/current`、`/instruments/trading-dates` 返回 500
 
-  则应优先怀疑 **Windows 侧 bridge 启动上下文/包导入路径**，而不是优先怀疑 ali→Windows 的网络链路、FRP、token 或掘金终端本身。
+  则应优先怀疑 **Windows 侧 bridge 启动上下文/包导入路径**，而不是优先怀疑 qh→Windows 的网络链路、FRP、token 或掘金终端本身。
 - 本次实际 traceback 已确认过一类高频故障特征：
 
   ```
@@ -923,7 +923,7 @@ q_hunter_app (Docker, ali)
 
 #### 9.5.1 运行探针与最小验活集合
 
-为了区分“bridge 在线”和“bridge 全链路可用”，Windows 本机与 ali 容器侧的最小验活集合应固定为：
+为了区分“bridge 在线”和“bridge 全链路可用”，Windows 本机与 qh 容器侧的最小验活集合应固定为：
 
 1. `GET /health`
 2. `GET /terminal/health`
