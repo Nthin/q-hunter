@@ -11,3 +11,13 @@ __pycache__
 node_modules
 dist
 docs
+.agent
+.agents
+.claude
+.codex
+.jbeval
+.junie
+.opencode
+.trellis
+AGENTS.md
+README.md
