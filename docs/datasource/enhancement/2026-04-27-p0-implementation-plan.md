@@ -2,13 +2,15 @@
 
 > 版本：2026-04-27（继承同目录 `2026-04-27-multi-source-enhancement-research.md` 调研结论）
 >
+> 修订记录：本次修订加入 **P0-3 新浪 WebSocket 实时行情推送增强备选方案验证**（同步研究文档新增的 P0 第 3 条），不改动 P0-1 / P0-2 任何已有结论。
+>
 > 定位：本文是 **P0 优先级唯一权威落地入口**。后续实施会话只需打开本文件即可拿到：
 > - 要新增 / 修改哪些文件；
 > - 每个新接口在 qh 容器内的验真命令与成功判定；
 > - 字段契约登记草案；
 > - 验收清单（acceptance checklist，逐项可勾）。
 >
-> 阅读顺序：硬约束 → 现状盘点 → P0-1 → P0-2 → 统一降级 / 缓存策略 → 推荐落地顺序 → 验收清单 → 附录。
+> 阅读顺序：硬约束 → 现状盘点 → P0-1 → P0-2 → P0-3 → 统一降级 / 缓存策略 → 推荐落地顺序 → 验收清单 → 附录。
 
 ---
 
@@ -45,6 +47,7 @@
 | 财报预约 | 无 | 新增 akshare_provider 方法（`RPT_PUBLIC_BS_APPOIN`，**禁止** `UPDATE_DATE` 过滤） |
 | 字段契约 | `app/services/field_data_contracts.py` `FIELD_DATA_CONTRACTS`（被 `strategy_runtime.py` / `paper_trading_service.py` 消费） | 新增上述五项 field_key，统一 `hard_filter_ready=False` |
 | 数据源登记 | `docs/datasource/data-source-registry.md` | 落地 PR 一并追加章节 |
+| 实时行情 WebSocket（增强备选） | 无 | 新增 `SinaWebsocketRealtimeProvider`（`wss://hq.sinajs.cn/wskt`），仅作探索/验证；qh 容器内分片订阅 + 长跑稳定性观测；不引入 Rust 采集器；第一阶段不串入 `RealtimeMarketDataProvider` 主链路 |
 
 ---
 
@@ -343,7 +346,139 @@
 
 ---
 
-## 6. 推荐落地顺序（PR 粒度）
+## 6. P0-3 新浪 WebSocket 实时行情推送增强备选方案验证
+
+> 上游依据：研究文档（`docs/datasource/enhancement/2026-04-27-multi-source-enhancement-research.md`）新增的 P0 第 3 条 ——「将新浪 WebSocket 作为实时行情推送增强备选方案验证，**不直接引入 Rust 采集器**」。本章把该结论落到可执行的实施计划层。
+
+### 6.1 定位与边界
+
+- **定位**：探索 / 验证阶段。新浪 WebSocket 仅作为**实时行情推送**的增强备选方案；目标是回答「能否在 qh 容器内长跑稳定」，**不**是直接替换或降级现有 HTTP 链路。
+- **边界（与研究文档一致）**：
+  - **不**直接引入 Rust 采集器、**不**落盘 CSV、**不**接入 ClickHouse；任何持久化均由后续独立任务再评估。
+  - 仅增强**实时 Level1**（最新价 / 买一卖一 / 量额等），**不**作硬过滤来源（字段契约 `hard_filter_ready=False`）。
+  - **第一阶段不**把 WebSocket provider 串入 `RealtimeMarketDataProvider` 主降级链（参见 `app/services/data/realtime_market.py`）。是否接入由 §6.7 接入门槛决定。
+  - 全市场订阅前必须先在 qh 容器内**小范围长跑**（单连接 / 少量分片）拿到稳定性结论，再扩量。
+
+### 6.2 WebSocket 端点、握手头与字段形态
+
+- **端点**：`wss://hq.sinajs.cn/wskt?list=sh600000,sz000001`（GET，多代码以逗号分隔）。
+- **代码格式**：与 `SinaRealtimeProvider` 一致，`sh######` / `sz######`；前缀映射规则复用 `SinaRealtimeProvider._to_sina_symbol`。
+- **必备 Header（qh 实测可握手成功）**：
+
+  | Header | 取值 | 说明 |
+  | --- | --- | --- |
+  | `Origin` | `https://finance.sina.com.cn` | **必须**；缺失易触发 403 |
+  | `User-Agent` | 浏览器型 UA（如 `Mozilla/5.0 ...`） | 与 HTTP 端点同款 |
+  | `Connection` | `Upgrade` | 标准 WS 握手 |
+  | `Upgrade` | `websocket` | 标准 WS 握手 |
+  | `Sec-WebSocket-Key` / `Sec-WebSocket-Version: 13` | 由客户端库填充 | 标准 WS 握手 |
+
+- **返回字段形态**（UTF-8 解码；以 `,` 分隔）：单帧含 **33 字段**，**末尾存在 trailing empty field**（多一个空串），解析时必须容忍 `len(parts) >= 32` 且对最后一段为空的情况下不抛错；语义与 `SinaRealtimeProvider._parse_response` 一致（前 32 段为 `name / open / prev_close / last / high / low / bid1_px / ask1_px / volume / amount / bid1_vol ... date / time`），第 33 段当前为空占位。
+- **状态字段**：`SinaRealtimeProvider` 解析后保留的 `quote_ts`（由 `date_part + time_part` 组合）必须沿用，便于与 HTTP Sina 时间戳对齐做延迟统计（见 §6.5 长跑指标）。
+
+### 6.3 `SinaWebsocketRealtimeProvider` 草案
+
+> 仅为计划草案，**本任务不写入代码**；落地由 §7 PR-5 完成。
+
+- 路径（拟新）：`app/services/data/sina_ws_realtime_provider.py`。
+- 方法签名：
+
+  ```python
+  class SinaWebsocketRealtimeProvider:
+      provider_name = "sina_ws"
+
+      def __init__(
+          self,
+          *,
+          symbols_per_shard: int = 100,
+          ping_interval_seconds: float = 30.0,
+          idle_reconnect_seconds: float = 60.0,
+          backoff_initial_seconds: float = 1.0,
+          backoff_max_seconds: float = 600.0,
+          startup_jitter_seconds: tuple[float, float] = (5.0, 30.0),
+      ) -> None: ...
+
+      def start(self, symbols: list[str]) -> None: ...
+      def stop(self) -> None: ...
+      def get_quote_snapshot(self, symbol: str) -> ProviderResult: ...
+      def latest_snapshots(self) -> dict[str, dict]: ...  # 供 prefetch 风格读取
+  ```
+
+- **字段映射**：解析后的 dict **复用** `SinaRealtimeProvider._parse_response` 同字段集 —— `symbol` / `name` / `last_price` / `open_price` / `prev_close` / `high_price` / `low_price` / `best_bid_price` / `best_ask_price` / `volume` / `amount` / `best_bid_volume` / `best_ask_volume` / `quote_ts`，仅 `quote_source="sina_ws"` 区分；可直接被 `RealtimeMarketSnapshot.merge` 消费（参见 `app/services/data/realtime_market.py` `RealtimeMarketSnapshot.merge` 的 `field_map`）。
+- **依赖**：`pyproject.toml` 当前**没有** `websockets` / `websocket-client`；PR-5 内追加二选一（异步库 `websockets` 或同步线程库 `websocket-client`），由实施 PR 在 qh 容器内对比后确定，不在本计划阶段强制选定。
+
+### 6.4 稳定性策略与退避
+
+- **分片连接**：每条连接订阅 ≤ `symbols_per_shard`（默认 100）个标的；分片数 = `ceil(len(symbols) / symbols_per_shard)`。
+- **Ping 保活**：客户端按 `ping_interval_seconds`（默认 30s）主动发 Ping；服务端 Pong 超时 → 视为断线进入重连。
+- **空闲重连**：当某分片在 `idle_reconnect_seconds`（默认 60s）内未收到任何 tick，主动 close + reconnect（盘中静默通常意味着连接已半死）。
+- **指数退避**：`backoff_initial_seconds=1.0` 起步，每次连续失败 ×2，上限 `backoff_max_seconds=600.0`。
+- **连接错峰**：每条分片首次启动添加 `startup_jitter_seconds=(5.0, 30.0)` 内的随机 jitter，避免雪崩。
+- **退避桶（与 §3 / `app/services/data/http_cooldown.py` `HttpFailureCooldown` 对齐）**：
+
+  | 失败类型 | 触发场景 | cooldown |
+  | --- | --- | --- |
+  | 限流（rate_limit） | 握手返回 `429` | 120s |
+  | 封禁（forbidden） | 握手返回 `401` / `403` | 300s |
+  | 默认（default） | 连接断开 / Ping 超时 / 5xx / 其它 IO 错误 | 首次 30s，连续失败按指数退避，上限 600s |
+
+- **健康度上报**：与 `HttpFailureCooldown` 同款语义 —— 连续失败超阈值进入 `unhealthy`；冷却期内拒绝重连；半开探测一次成功即恢复。
+
+### 6.5 qh 容器验真三步
+
+> ⚠️ 必须在 `ssh qh` 的 `q_hunter_app` 容器内执行；本地 / ali 结果一律不算数（与 §1 硬约束一致）。
+
+1. **握手验证**：
+
+   ```bash
+   curl -i -N \
+     -H "Connection: Upgrade" \
+     -H "Upgrade: websocket" \
+     -H "Sec-WebSocket-Version: 13" \
+     -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+     -H "Origin: https://finance.sina.com.cn" \
+     -H "User-Agent: Mozilla/5.0" \
+     "https://hq.sinajs.cn/wskt?list=sh600000,sz000001"
+   ```
+
+   成功判定：响应首行包含 `HTTP/1.1 101 Switching Protocols`，且响应头含 `Upgrade: websocket` / `Connection: Upgrade`。
+
+2. **单标的解析**：使用 Python 一次性脚本（`websockets` 或 `websocket-client`）订阅 `sh600000,sz000001`，打印一条解析后的 dict。
+   成功判定：dict 中 `last_price` / `quote_ts` / `best_bid_price` / `best_ask_price` 非空；解析过程**对 trailing empty field 容忍**（不因 `parts[-1]==""` 抛错）。
+
+3. **长跑稳定性**：在 qh 容器内连续运行 ≥ **3 个交易日**，覆盖五个高峰时刻：开盘 9:25 集合竞价 / 9:30 / 11:30 午休前 / 13:00 午后开盘 / 14:55-15:00 收盘集合。记录指标：
+   - 握手成功率（成功握手次数 / 握手尝试次数）。
+   - 累计断线次数 + 单次断线时长 P95。
+   - Tick 端到端延迟：以 `quote_ts` 与 HTTP Sina 同标的的 `quote_ts` 差值近似。
+   - 限流命中：HTTP 状态码（401/403/429）+ WS 关闭码统计。
+   成功判定：见 §6.7 接入门槛。
+
+### 6.6 字段契约策略
+
+- **不**新增 `FIELD_DATA_CONTRACTS` 条目（参见 `app/services/field_data_contracts.py`）—— 字段语义与 `sina_realtime` 完全一致，重复登记会让字段契约审计混乱；运行时通过 `quote_source="sina_ws"` 区分来源即可。
+- 由后续 PR-5 在 `docs/datasource/data-source-registry.md` 追加「sina_ws」来源章节，**显式登记**：
+  - 端点 / 必备 Header / 代码格式 / 返回 33 字段 + trailing empty field 容忍策略；
+  - 状态字段语义（`quote_source` / `quote_ts`）；
+  - 与 `sina_realtime` 的字段语义一致性、仅来源不同。
+- 字段契约 `hard_filter_ready=False` 默认值不变；P0-3 不引入新硬过滤来源（与 §1 硬约束 4 对齐）。
+
+### 6.7 接入门槛与决策门
+
+- **门槛指标**（必须在 qh 容器内连续 ≥ 3 个交易日观测全部满足）：
+
+  | 指标 | 阈值 |
+  | --- | --- |
+  | 握手成功率 | ≥ 99% |
+  | 单次断线时长 P95 | < 30s |
+  | 与 HTTP Sina 时间戳差 P95 | < 2s |
+  | 是否触发持续 403/429 | 全程未触发 |
+
+- **决策门**：满足上述四条后，再由后续 PR 决定是否把 `SinaWebsocketRealtimeProvider` 接入 `RealtimeMarketDataProvider`，且必须以「**先并联观测、不顶替现有链路**」的方式接入（即 WS 与现有 bridge → PyTDX → Sina(HTTP) → Tencent → Eastmoney 链路并行写入快照，由策略侧决定优先级，不能直接置换链路顺序）。
+- **不达标时**：保留 provider 与观测脚本但不接入主链路，结论回写 `data-source-registry.md` 与本计划下一次修订。
+
+---
+
+## 7. 推荐落地顺序（PR 粒度）
 
 与研究文档第「推荐实施顺序」一致，细化到 PR：
 
@@ -363,10 +498,18 @@
   - `FIELD_DATA_CONTRACTS` 登记三组 field_key；
   - 在 `docs/datasource/data-source-registry.md` 追加章节；
   - 在 `docs/datasource/eastmoney-datasource-api.md` 回写本计划落地结论（`ulist.np/get` 状态、`UPDATE_DATE` 警告）。
+- **PR-5：P0-3 新浪 WebSocket 备选验证 PR**（与 PR-1~PR-4 互不交叉，可并行；不阻塞 P0-1/P0-2 落地）
+  - 新增 `app/services/data/sina_ws_realtime_provider.py` `SinaWebsocketRealtimeProvider`；字段解析**复用** `SinaRealtimeProvider` 同 schema，仅 `quote_source="sina_ws"` 区分。
+  - 新增 qh 容器内长跑观测脚本（建议路径 `scripts/datasource/sina_ws_stability_probe.py`，本计划仅作占位，最终路径以 PR 决定）；输出 §6.5 / §6.7 所列指标（握手成功率 / 断线 P95 / 时间戳差 P95 / 限流命中）。
+  - `pyproject.toml` 追加 WebSocket 客户端依赖（`websockets` 异步库 或 `websocket-client` 同步线程库，**二选一**，由 PR 内在 qh 容器内对比后选定，不在本计划阶段强制）。
+  - **不修改** `app/services/data/realtime_market.py` `RealtimeMarketDataProvider` / `_SimpleCircuitBreaker` / `bridge_quote_breaker`；**不**串入主降级链（diff 可核查）。
+  - **不**新增 `FIELD_DATA_CONTRACTS` 条目；在 `docs/datasource/data-source-registry.md` 追加「sina_ws」来源章节并显式登记 trailing empty field 处理（参见 §6.6）。
+  - 单测覆盖：握手 fixture / 33 字段（含 trailing empty）解析 / 重连退避计时 三类。
+  - 是否最终接入 `RealtimeMarketDataProvider`：由 §6.7 接入门槛在 qh 容器内连续 ≥ 3 个交易日观测后决定，**不在本 PR 范围**。
 
 ---
 
-## 7. 验收清单（Acceptance Checklist）
+## 8. 验收清单（Acceptance Checklist）
 
 > 每项必须勾选且附 qh 容器内执行的日志摘要（命令 + 关键字段非空截断）。
 
@@ -390,9 +533,20 @@
 - [ ] `docs/datasource/data-source-registry.md` 追加五项数据维度章节。
 - [ ] `docs/datasource/eastmoney-datasource-api.md` 回写：`ulist.np/get` 状态、`UPDATE_DATE` 警告、与本计划的对照说明。
 
+### P0-3 新浪 WebSocket 备选验证
+
+- [ ] qh 容器内握手返回 `HTTP/1.1 101 Switching Protocols`（命令 / Header 与 §6.5 一致）。
+- [ ] qh 容器内 `sh600000,sz000001` 单帧解析得到 `last_price` / `quote_ts` / `best_bid_price` / `best_ask_price` 非空，且对 trailing empty field 容忍（`parts[-1]==""` 不抛错）。
+- [ ] qh 容器内连续 ≥ 3 个交易日长跑：握手成功率 ≥ 99%、单次断线 P95 < 30s、与 HTTP Sina 时间戳差 P95 < 2s、全程未触发持续 403/429（默认设为 P0-3 接入门槛）。
+- [ ] `SinaWebsocketRealtimeProvider` 单测覆盖握手 fixture / 33 字段解析（含 trailing empty）/ 重连退避计时 三类。
+- [ ] 第一阶段**未**修改 `app/services/data/realtime_market.py` `RealtimeMarketDataProvider` / `_SimpleCircuitBreaker` / `bridge_quote_breaker`（diff 可核查）。
+- [ ] `app/services/field_data_contracts.py` `FIELD_DATA_CONTRACTS` **未**新增 `sina_ws.*` field_key（与 §6.6 一致）。
+- [ ] `docs/datasource/data-source-registry.md` 追加「sina_ws」来源章节并登记 trailing empty field 处理与状态字段语义。
+- [ ] **不**引入 Rust 采集器、**不**落盘 CSV、**不**引入 ClickHouse（diff 与 `pyproject.toml` 依赖变更可核查）。
+
 ---
 
-## 8. 附录：相关文件索引
+## 9. 附录：相关文件索引
 
 | 路径 | 关键符号 / 段落 | 说明 |
 | --- | --- | --- |
@@ -405,3 +559,6 @@
 | `docs/datasource/enhancement/2026-04-27-multi-source-enhancement-research.md` | 全文 | 上游研究文档；本计划继承其结论与硬约束。 |
 | `docs/datasource/data-source-registry.md` | 各数据维度章节 | 落地 PR 一并追加。 |
 | `docs/datasource/eastmoney-datasource-api.md` | `ulist.np/get`、`UPDATE_DATE` 警告 | 旧实测；落地 PR 回写更新。 |
+| `app/services/data/sina_ws_realtime_provider.py`（拟新） | `SinaWebsocketRealtimeProvider` | P0-3 新组件；字段解析复用 `SinaRealtimeProvider` 同 schema，仅 `quote_source="sina_ws"` 区分；PR-5 落地。 |
+| `scripts/datasource/sina_ws_stability_probe.py`（拟新，路径可调） | qh 容器内长跑观测脚本 | 输出 §6.5 / §6.7 指标（握手成功率 / 断线 P95 / 时间戳差 P95 / 限流命中）；仅 qh 容器内运行。 |
+| `pyproject.toml` | `dependencies` | P0-3 追加 WebSocket 客户端依赖（`websockets` 或 `websocket-client`，二选一），由 PR-5 选定。 |
