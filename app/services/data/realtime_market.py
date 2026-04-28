@@ -1,6 +1,6 @@
 """盘中行情聚合。
 
-优先级：gmtrade quote → PyTDX → 新浪 HTTP。
+优先级：gmtrade quote → PyTDX → 新浪 HTTP → 腾讯 HTTP → 东财 HTTP。
 """
 
 from __future__ import annotations
@@ -11,12 +11,13 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.data.eastmoney_realtime_provider import EastmoneyRealtimeProvider
 from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
 from app.services.data.sina_realtime_provider import SinaRealtimeProvider
+from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
 
 logger = logging.getLogger("data.realtime_market")
 _gm_provider_instance = None
@@ -35,11 +36,19 @@ def _get_gm_provider():
 class _SimpleCircuitBreaker:
     """通用熔断器。连续失败超阈值后进入冷却期，避免重复失败。"""
 
-    def __init__(self, failure_threshold: int = 3, cooldown_seconds: float = 300):
+    def __init__(
+        self,
+        failure_threshold: int = 3,
+        cooldown_seconds: float = 300,
+        cooldown_map: dict[str, float] | None = None,
+    ):
         self._failures = 0
         self._threshold = failure_threshold
-        self._cooldown = cooldown_seconds
+        self._default_cooldown = cooldown_seconds
+        self._cooldown_map = dict(cooldown_map or {})
         self._last_failure_at = 0.0
+        self._last_failure_category = "default"
+        self._half_open_probe_in_progress = False
         self._lock = threading.Lock()
 
     @property
@@ -48,22 +57,39 @@ class _SimpleCircuitBreaker:
         with self._lock:
             if self._failures < self._threshold:
                 return False
-            if time.monotonic() - self._last_failure_at > self._cooldown:
-                # 冷却结束，半开状态允许一次探测
+            cooldown = self._cooldown_map.get(
+                self._last_failure_category, self._default_cooldown
+            )
+            if time.monotonic() - self._last_failure_at > cooldown:
+                # 冷却结束，半开状态只允许一次探测。
+                if self._half_open_probe_in_progress:
+                    return True
+                self._half_open_probe_in_progress = True
                 return False
             return True
 
-    def record_failure(self) -> None:
+    def record_failure(self, error_category: str | None = None) -> None:
         with self._lock:
             self._failures += 1
             self._last_failure_at = time.monotonic()
+            if error_category:
+                self._last_failure_category = error_category
+            else:
+                self._last_failure_category = "default"
+            self._half_open_probe_in_progress = False
 
     def record_success(self) -> None:
         with self._lock:
             self._failures = 0
+            self._last_failure_category = "default"
+            self._half_open_probe_in_progress = False
 
 
-bridge_quote_breaker = _SimpleCircuitBreaker(failure_threshold=3, cooldown_seconds=60)
+bridge_quote_breaker = _SimpleCircuitBreaker(
+    failure_threshold=3,
+    cooldown_seconds=60,
+    cooldown_map={"rate_limit": 120, "forbidden": 300, "default": 60},
+)
 
 
 def _coerce_float(value: Any) -> float | None:
@@ -157,18 +183,30 @@ class RealtimeMarketDataProvider:
         akshare_provider: AkshareProvider,
         baostock_factory: Callable[[], Any],
         sina_provider: SinaRealtimeProvider | None = None,
+        tencent_provider: TencentRealtimeProvider | None = None,
+        eastmoney_provider: EastmoneyRealtimeProvider | None = None,
     ) -> None:
         self._bridge = bridge
         self._akshare_provider = akshare_provider
         self._baostock_factory = baostock_factory
         self._pytdx = PytdxProvider()
         self._sina = sina_provider or SinaRealtimeProvider()
+        self._tencent = tencent_provider or TencentRealtimeProvider()
+        self._eastmoney = eastmoney_provider or EastmoneyRealtimeProvider()
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
         self._sina_cache: dict[str, dict[str, Any]] = {}
+        self._tencent_cache: dict[str, dict[str, Any]] = {}
+        self._eastmoney_cache: dict[str, dict[str, Any]] = {}
         self._prefetched_codes: set[str] = set()
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
         self._pytdx_last_health_check_at = 0.0
+
+    @staticmethod
+    def _payload_has_last_price(payload: dict[str, Any] | None) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        return _coerce_float(payload.get("last_price")) is not None
 
     def _can_attempt_pytdx(self) -> bool:
         if not self._pytdx.is_enabled():
@@ -196,6 +234,8 @@ class RealtimeMarketDataProvider:
         """批量预加载行情到缓存；PyTDX 异常时降级到 Sina，不阻断盘中执行。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
+        self._tencent_cache.clear()
+        self._eastmoney_cache.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
         deadline = time.monotonic() + _PREFETCH_TIME_BUDGET_SECONDS
@@ -245,16 +285,40 @@ class RealtimeMarketDataProvider:
                     if float_shares and float_shares > 0:
                         tr = data["volume"] / float_shares * 100.0
                         data["turnover_rate"] = round(tr, 4)
-        missing_codes = [code for code in codes if code not in self._pytdx_cache]
+        missing_codes = [
+            code
+            for code in codes
+            if not self._payload_has_last_price(self._pytdx_cache.get(code))
+        ]
         if missing_codes:
             self._sina_cache = self._sina.batch_get_quote_snapshots(missing_codes)
+        missing_codes = [
+            code
+            for code in missing_codes
+            if not self._payload_has_last_price(self._sina_cache.get(code))
+        ]
+        if missing_codes:
+            self._tencent_cache = self._tencent.batch_get_quote_snapshots(missing_codes)
+        missing_codes = [
+            code
+            for code in missing_codes
+            if not self._payload_has_last_price(self._tencent_cache.get(code))
+        ]
+        if missing_codes:
+            self._eastmoney_cache = self._eastmoney.batch_get_quote_snapshots(
+                missing_codes
+            )
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
+        self._tencent_cache.clear()
+        self._eastmoney_cache.clear()
         self._prefetched_codes.clear()
         self._sina.clear_prefetch_cache()
+        self._tencent.clear_prefetch_cache()
+        self._eastmoney.clear_prefetch_cache()
 
     def get_snapshot(
         self, symbol: str, *, include_bridge: bool = True
@@ -269,7 +333,13 @@ class RealtimeMarketDataProvider:
                     bridge_quote_breaker.record_success()
                     snapshot.merge(bridge_payload, "bridge")
                 else:
-                    bridge_quote_breaker.record_failure()
+                    status_code = getattr(self._bridge, "last_error_status_code", None)
+                    error_category = None
+                    if status_code == 429:
+                        error_category = "rate_limit"
+                    elif status_code == 403:
+                        error_category = "forbidden"
+                    bridge_quote_breaker.record_failure(error_category)
 
         if self._can_attempt_pytdx():
             if code in self._pytdx_cache:
@@ -297,12 +367,32 @@ class RealtimeMarketDataProvider:
 
         if snapshot.last_price is None:
             sina_payload = self._sina_cache.get(code)
-            if sina_payload is None and code not in self._prefetched_codes:
-                sina_result = self._sina.get_quote_snapshot(code)
-                if sina_result.available and isinstance(sina_result.data, dict):
-                    sina_payload = sina_result.data
             if sina_payload:
                 snapshot.merge(sina_payload, "sina")
+            if snapshot.last_price is None and code not in self._prefetched_codes:
+                sina_result = self._sina.get_quote_snapshot(code)
+                if sina_result.available and isinstance(sina_result.data, dict):
+                    snapshot.merge(sina_result.data, "sina")
+
+        if snapshot.last_price is None:
+            tencent_payload = self._tencent_cache.get(code)
+            if tencent_payload:
+                snapshot.merge(tencent_payload, "tencent")
+            if snapshot.last_price is None and code not in self._prefetched_codes:
+                tencent_result = self._tencent.get_quote_snapshot(code)
+                if tencent_result.available and isinstance(tencent_result.data, dict):
+                    snapshot.merge(tencent_result.data, "tencent")
+
+        if snapshot.last_price is None:
+            eastmoney_payload = self._eastmoney_cache.get(code)
+            if eastmoney_payload:
+                snapshot.merge(eastmoney_payload, "eastmoney")
+            if snapshot.last_price is None and code not in self._prefetched_codes:
+                eastmoney_result = self._eastmoney.get_quote_snapshot(code)
+                if eastmoney_result.available and isinstance(
+                    eastmoney_result.data, dict
+                ):
+                    snapshot.merge(eastmoney_result.data, "eastmoney")
 
         return snapshot if snapshot.available else None
 

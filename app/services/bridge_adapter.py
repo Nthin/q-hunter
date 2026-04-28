@@ -123,6 +123,7 @@ class BridgeAdapter:
         self.base_url = base_url.rstrip("/")
         self.account_id = account_id
         self._headers: dict[str, str] = {}
+        self.last_error_status_code: int | None = None
         if bearer_token:
             self._headers["Authorization"] = f"Bearer {bearer_token}"
 
@@ -362,6 +363,7 @@ class BridgeAdapter:
         log_name: str,
         allow_404: bool = False,
     ) -> Any | None:
+        self.last_error_status_code = None
         try:
             resp = requests.get(
                 f"{self.base_url}{path}",
@@ -371,9 +373,14 @@ class BridgeAdapter:
             )
             if allow_404 and resp.status_code == 404:
                 return None
+            if resp.status_code >= 400:
+                self.last_error_status_code = resp.status_code
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code is not None:
+                self.last_error_status_code = status_code
             logger.warning("bridge %s failed: %s", log_name, exc)
             return None
 

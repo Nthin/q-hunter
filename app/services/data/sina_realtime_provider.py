@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import re
-import time
 from datetime import datetime
 from typing import Any
 
 import requests
 
+from app.services.data.http_cooldown import HttpFailureCooldown
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 _SINA_QUOTE_URL = "http://hq.sinajs.cn/list="
@@ -40,11 +40,10 @@ class SinaRealtimeProvider:
         recovery_interval_seconds: int = 60,
     ) -> None:
         self._timeout = timeout
-        self._failure_threshold = max(1, int(failure_threshold))
-        self._recovery_interval_seconds = max(1, int(recovery_interval_seconds))
-        self._failure_count = 0
-        self._unhealthy = False
-        self._last_health_check_at = 0.0
+        self._cooldown = HttpFailureCooldown(
+            failure_threshold=failure_threshold,
+            recovery_interval_seconds=recovery_interval_seconds,
+        )
         self._cache: dict[str, dict[str, Any]] = {}
 
     @staticmethod
@@ -65,22 +64,13 @@ class SinaRealtimeProvider:
         return None
 
     def _can_attempt_request(self) -> bool:
-        if not self._unhealthy:
-            return True
-        return (
-            time.monotonic() - self._last_health_check_at
-        ) >= self._recovery_interval_seconds
+        return self._cooldown.can_attempt_request()
 
-    def _record_failure(self) -> None:
-        self._failure_count += 1
-        if self._failure_count >= self._failure_threshold:
-            self._unhealthy = True
-            self._last_health_check_at = time.monotonic()
+    def _record_failure(self, status_code: int | None = None) -> None:
+        self._cooldown.record_failure(status_code)
 
     def _record_success(self) -> None:
-        self._failure_count = 0
-        self._unhealthy = False
-        self._last_health_check_at = 0.0
+        self._cooldown.record_success()
 
     def clear_prefetch_cache(self) -> None:
         self._cache.clear()
@@ -90,9 +80,7 @@ class SinaRealtimeProvider:
 
     @property
     def is_healthy(self) -> bool:
-        if self._unhealthy and self._can_attempt_request():
-            return True
-        return not self._unhealthy
+        return self._cooldown.is_healthy
 
     def _parse_response(self, text: str) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
@@ -157,23 +145,25 @@ class SinaRealtimeProvider:
 
         try:
             response = requests.get(
-                _SINA_QUOTE_URL,
-                params={"list": ",".join(symbol_map.values())},
+                _SINA_QUOTE_URL + ",".join(symbol_map.values()),
                 headers={
                     "Referer": "https://finance.sina.com.cn",
                     "User-Agent": "Mozilla/5.0",
                 },
                 timeout=self._timeout,
             )
-            response.raise_for_status()
+            if response.status_code >= 400:
+                self._record_failure(response.status_code)
+                return {}
             parsed = self._parse_response(response.text)
             if parsed:
                 self._record_success()
                 return parsed
             self._record_failure()
             return {}
-        except Exception:
-            self._record_failure()
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            self._record_failure(status_code)
             return {}
 
     def get_quote_snapshot(self, symbol: str) -> ProviderResult:
@@ -186,6 +176,12 @@ class SinaRealtimeProvider:
                 status=ProviderStatus.UNAVAILABLE,
                 query_info={"provider": self.provider_name, "symbol": code},
                 degrade_reason="新浪实时行情不可用",
+            )
+        if _coerce_float(payload.get("last_price")) is None:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={"provider": self.provider_name, "symbol": code},
+                degrade_reason="新浪实时行情缺少最新价",
             )
         return ProviderResult(
             status=ProviderStatus.OK,
