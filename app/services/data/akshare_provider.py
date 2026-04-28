@@ -89,6 +89,10 @@ p0_datacenter_breaker = _ApiCircuitBreaker(
     failure_threshold=2,
     cooldown_seconds=15 * 60,
 )
+p1_daily_basic_breaker = _ApiCircuitBreaker(
+    failure_threshold=2,
+    cooldown_seconds=15 * 60,
+)
 
 
 class AkshareProvider:
@@ -3971,3 +3975,232 @@ class AkshareProvider:
             )
             self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
             return result
+
+    # ------------------------------------------------------------------
+    # P1-1: daily_basic 估值补源
+    # ------------------------------------------------------------------
+
+    def get_daily_basic_batch(
+        self,
+        symbols: list[str],
+        *,
+        trade_date: date | None = None,
+        use_cache: bool = True,
+    ) -> ProviderResult:
+        """批量获取 daily_basic 估值快照（PE/PB/PS/股本）。
+
+        路由顺序：
+        1. DB 缓存（daily_basic_snapshots，当日已有则命中返回）
+        2. 主链路：东财 ulist（f9=PE动态, f23=PB），写 DB 缓存
+        3. 补充链路（低频）：雪球 Screener（pe_ttm/pb/ps_ttm/股本），写 DB 缓存
+        任一来源成功即返回 OK；全失败返回 MISSING_DATA。
+
+        所有字段 hard_filter_ready=False，仅作辅助信号。
+        """
+        query: dict[str, Any] = {
+            "provider": self.provider_name,
+            "operation": "get_daily_basic_batch",
+            "symbols": symbols,
+            "trade_date": str(trade_date) if trade_date else "latest",
+        }
+        if not symbols:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data={},
+                query_info=query,
+                degrade_reason="symbols 为空",
+            )
+
+        today = trade_date or datetime.now(_CST).date()
+        result_map: dict[str, dict[str, Any]] = {}
+
+        # 1. 查 DB 缓存
+        if use_cache:
+            try:
+                with SessionLocal() as db:
+                    from app.db.models import DailyBasicSnapshot
+
+                    rows = (
+                        db.query(DailyBasicSnapshot)
+                        .filter(
+                            DailyBasicSnapshot.trade_date == today,
+                            DailyBasicSnapshot.symbol.in_(symbols),
+                        )
+                        .all()
+                    )
+                    for row in rows:
+                        result_map[row.symbol] = {
+                            "pe_ttm": row.pe_ttm,
+                            "pb": row.pb,
+                            "ps_ttm": row.ps_ttm,
+                            "total_shares": row.total_shares,
+                            "float_shares": row.float_shares,
+                            "source": row.source,
+                        }
+            except Exception:
+                logger.debug("get_daily_basic_batch DB 缓存查询失败", exc_info=True)
+
+        missing = [s for s in symbols if s not in result_map]
+        if not missing:
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=result_map,
+                query_info={**query, "source": "db_cache"},
+            )
+
+        # 2. 主链路：东财 ulist（f9/f23）
+        if not p1_daily_basic_breaker.is_open:
+            try:
+                from app.services.data.eastmoney_realtime_provider import (
+                    EastmoneyRealtimeProvider,
+                )
+
+                em_provider = EastmoneyRealtimeProvider()
+                snapshots = em_provider.batch_get_quote_snapshots(missing)
+                if snapshots:
+                    p1_daily_basic_breaker.record_success()
+                    rows_to_write: list[dict[str, Any]] = []
+                    for sym, snap in snapshots.items():
+                        pe_val = snap.get("pe")
+                        pb_val = snap.get("pb")
+                        entry: dict[str, Any] = {
+                            "pe_ttm": pe_val,
+                            "pb": pb_val,
+                            "ps_ttm": None,
+                            "total_shares": None,
+                            "float_shares": None,
+                            "source": "eastmoney_ulist",
+                        }
+                        if sym not in result_map:
+                            result_map[sym] = entry
+                        rows_to_write.append({**entry, "symbol": sym, "trade_date": today})
+                    # 写 DB 缓存
+                    try:
+                        with SessionLocal() as db:
+                            from app.db.models import DailyBasicSnapshot
+
+                            for row in rows_to_write:
+                                existing = (
+                                    db.query(DailyBasicSnapshot)
+                                    .filter(
+                                        DailyBasicSnapshot.symbol == row["symbol"],
+                                        DailyBasicSnapshot.trade_date == row["trade_date"],
+                                    )
+                                    .first()
+                                )
+                                if existing is None:
+                                    db.add(
+                                        DailyBasicSnapshot(
+                                            symbol=row["symbol"],
+                                            trade_date=row["trade_date"],
+                                            pe_ttm=row.get("pe_ttm"),
+                                            pb=row.get("pb"),
+                                            ps_ttm=row.get("ps_ttm"),
+                                            total_shares=row.get("total_shares"),
+                                            float_shares=row.get("float_shares"),
+                                            source=row.get("source", "eastmoney_ulist"),
+                                        )
+                                    )
+                                else:
+                                    if existing.pe_ttm is None and row.get("pe_ttm") is not None:
+                                        existing.pe_ttm = row["pe_ttm"]
+                                    if existing.pb is None and row.get("pb") is not None:
+                                        existing.pb = row["pb"]
+                            db.commit()
+                    except Exception:
+                        logger.debug("get_daily_basic_batch 东财写 DB 失败", exc_info=True)
+                else:
+                    p1_daily_basic_breaker.record_failure()
+            except Exception:
+                logger.debug("get_daily_basic_batch 东财 ulist 失败", exc_info=True)
+                p1_daily_basic_breaker.record_failure()
+
+        # 3. 补充链路（低频）：雪球 Screener
+        still_missing = [s for s in missing if s not in result_map]
+        xueqiu_provider = self._get_xueqiu_provider()
+        if still_missing and xueqiu_provider is not None:
+            try:
+                xq_result = xueqiu_provider.get_screener_share_records(
+                    page_size=50,
+                    max_pages=2,
+                    sleep_seconds=2.0,
+                )
+                if xq_result.status == ProviderStatus.OK and isinstance(
+                    xq_result.data, dict
+                ):
+                    xq_records: list[dict[str, Any]] = xq_result.data.get("records", [])
+                    xq_by_symbol = {r["symbol"]: r for r in xq_records if r.get("symbol")}
+                    rows_to_write_xq: list[dict[str, Any]] = []
+                    for sym in still_missing:
+                        xq_rec = xq_by_symbol.get(sym)
+                        if not xq_rec:
+                            continue
+                        entry = {
+                            "pe_ttm": xq_rec.get("pe_ttm"),
+                            "pb": xq_rec.get("pb"),
+                            "ps_ttm": xq_rec.get("ps_ttm"),
+                            "total_shares": xq_rec.get("total_shares"),
+                            "float_shares": xq_rec.get("float_shares"),
+                            "source": "xueqiu_screener",
+                        }
+                        result_map[sym] = entry
+                        rows_to_write_xq.append({**entry, "symbol": sym, "trade_date": today})
+                    # 写 DB 缓存
+                    try:
+                        with SessionLocal() as db:
+                            from app.db.models import DailyBasicSnapshot
+
+                            for row in rows_to_write_xq:
+                                existing = (
+                                    db.query(DailyBasicSnapshot)
+                                    .filter(
+                                        DailyBasicSnapshot.symbol == row["symbol"],
+                                        DailyBasicSnapshot.trade_date == row["trade_date"],
+                                    )
+                                    .first()
+                                )
+                                if existing is None:
+                                    db.add(
+                                        DailyBasicSnapshot(
+                                            symbol=row["symbol"],
+                                            trade_date=row["trade_date"],
+                                            pe_ttm=row.get("pe_ttm"),
+                                            pb=row.get("pb"),
+                                            ps_ttm=row.get("ps_ttm"),
+                                            total_shares=row.get("total_shares"),
+                                            float_shares=row.get("float_shares"),
+                                            source=row.get("source", "xueqiu_screener"),
+                                        )
+                                    )
+                                else:
+                                    for fld in ("pe_ttm", "pb", "ps_ttm", "total_shares", "float_shares"):
+                                        if getattr(existing, fld) is None and row.get(fld) is not None:
+                                            setattr(existing, fld, row[fld])
+                            db.commit()
+                    except Exception:
+                        logger.debug("get_daily_basic_batch 雪球写 DB 失败", exc_info=True)
+            except Exception:
+                logger.debug("get_daily_basic_batch 雪球 Screener 失败", exc_info=True)
+
+        if not result_map:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data={},
+                query_info=query,
+                degrade_reason="东财 ulist 和雪球 Screener 均未返回有效 daily_basic 数据",
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=result_map,
+            query_info=query,
+        )
+
+    def _get_xueqiu_provider(self) -> XueqiuProvider | None:
+        if self._xueqiu_provider is None:
+            try:
+                self._xueqiu_provider = XueqiuProvider()
+            except Exception:
+                logger.debug("XueqiuProvider 初始化失败", exc_info=True)
+                return None
+        return self._xueqiu_provider

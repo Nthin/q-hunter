@@ -90,6 +90,9 @@ class EastmoneyRealtimeProvider:
             if len(symbol) != 6 or not symbol.isdigit():
                 continue
             volume_hand = _coerce_float(row.get("f5"))
+            # f9 = PE 动态，f23 = PB；值为 "-" 时 _coerce_float 返回 None
+            pe_raw = row.get("f9")
+            pb_raw = row.get("f23")
             result[symbol] = {
                 "symbol": symbol,
                 "f12": row.get("f12"),
@@ -104,6 +107,8 @@ class EastmoneyRealtimeProvider:
                 "low_price": _coerce_float(row.get("f16")),
                 "volume": volume_hand * 100.0 if volume_hand is not None else None,
                 "amount": _coerce_float(row.get("f6")),
+                "pe": None if pe_raw in ("-", None, "") else _coerce_float(pe_raw),
+                "pb": None if pb_raw in ("-", None, "") else _coerce_float(pb_raw),
                 "quote_ts": now_ts,
                 "quote_source": self.provider_name,
             }
@@ -129,7 +134,7 @@ class EastmoneyRealtimeProvider:
             "np": 1,
             "ut": "bd1d9ddb04089700cf9c27f6f7426281",
             "fltt": 2,
-            "fields": "f1,f2,f3,f4,f5,f6,f12,f13,f14,f15,f16,f17,f18",
+            "fields": "f1,f2,f3,f4,f5,f6,f9,f12,f13,f14,f15,f16,f17,f18,f23",
             "secids": ",".join(secids),
         }
         try:

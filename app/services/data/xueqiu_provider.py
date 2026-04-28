@@ -19,6 +19,10 @@ _SCREENER_SHARE_FIELDS = (
     "float_shares",
     "float_market_capital",
     "current",
+    "pe_ttm",
+    "pb",
+    "ps_ttm",
+    "ps",  # 雪球 screener 实际字段名（API 返回 ps，不带 _ttm 后缀）
 )
 
 
@@ -125,10 +129,18 @@ class XueqiuProvider:
             if relative_error > 0.03:
                 return None, "float_market_capital_mismatch"
 
+        pe_ttm = cls._safe_float(item.get("pe_ttm"))
+        pb = cls._safe_float(item.get("pb"))
+        # 雪球 screener API 实际返回字段名为 "ps"（非 "ps_ttm"），兼容两者
+        ps_ttm = cls._safe_float(item.get("ps_ttm") or item.get("ps"))
+
         return {
             "symbol": symbol,
             "total_shares": total_shares,
             "float_shares": float_shares,
+            "pe_ttm": pe_ttm if pe_ttm and pe_ttm > 0 else None,
+            "pb": pb if pb and pb > 0 else None,
+            "ps_ttm": ps_ttm if ps_ttm and ps_ttm > 0 else None,
             "source": cls.provider_name,
         }, None
 

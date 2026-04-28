@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 FROM python:3.13-slim
 
 ARG PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple/
@@ -10,8 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY requirements.deploy.txt ./requirements.deploy.txt
-RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install -r requirements.deploy.txt
+RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} -r requirements.deploy.txt
 
 COPY app ./app
 

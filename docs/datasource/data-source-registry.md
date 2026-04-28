@@ -380,6 +380,93 @@
 
 ---
 
+## P1-1：daily_basic 估值补源（2026-04-28 登记）
+
+### 数据来源
+
+| 来源 | 接口 | 字段 | 优先级 | 缓存策略 |
+|------|------|------|--------|----------|
+| 东财实时 ulist | `https://82.push2.eastmoney.com/api/qt/ulist.np/get` | `f9`(PE 动态) / `f23`(PB) | 主链路 | 当日内存，写 `daily_basic_snapshots` |
+| 雪球 Screener | `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | `pe_ttm` / `pb` / `ps_ttm` / `total_shares` / `float_shares` | 低频补充 | 写 `daily_basic_snapshots` |
+
+### qh 验真结论（2026-04-28 18:42 实测）
+
+| 接口 | qh 实测状态 | 结论 |
+|------|------------|------|
+| 东财 ulist f9/f23（PE/PB） | ⚠️ 盘后时段 `RemoteDisconnected`（服务器主动关闭连接） | **盘中可用，盘后不可达**；P0 阶段已验证 ulist 盘中 20/20 成功；f9/f23 待下次盘中时段补测非空数值 |
+| 雪球 Screener pe_ttm/pb/ps_ttm | ✅ HTTP 200，5000 条（经 `XueqiuProvider` `/hq` 预热） | **完整可用**；`pe_ttm` 3588 条、`ps_ttm` 4996 条、`total_shares`/`float_shares` 全量；已修复 `ps` 字段名 bug（API 返回 `ps` 非 `ps_ttm`） |
+
+### 字段映射
+
+| field_key | source | hard_filter_ready | missing_behavior |
+|-----------|--------|-------------------|-----------------|
+| `daily_basic.pe_ttm` | `eastmoney_ulist(f9) / xueqiu_screener` | `False` | skip |
+| `daily_basic.pb` | `eastmoney_ulist(f23) / xueqiu_screener` | `False` | skip |
+| `daily_basic.ps_ttm` | `xueqiu_screener` | `False` | skip |
+| `daily_basic.total_shares` | `xueqiu_screener / baostock` | `False` | skip |
+| `daily_basic.float_shares` | `xueqiu_screener / baostock` | `False` | skip |
+
+### 降级行为
+
+- 东财 ulist f9/f23 为 `-` 或 null：跳过该字段，不写缓存。
+- 雪球 Screener WAF 拦截（403/HTML）：标记为「待配置 Token」，跳过补充链路。
+- 全失败：返回 `MISSING_DATA`，不伪造零值。
+
+### 接入模块
+
+- `app/db/models.py`：`DailyBasicSnapshot` 模型
+- `app/services/data/eastmoney_realtime_provider.py`：f9/f23 字段提取
+- `app/services/data/akshare_provider.py`：`get_daily_basic_batch` 方法
+- `app/services/data/xueqiu_provider.py`：screener 字段扩展（pe_ttm/pb/ps_ttm）
+
+---
+
+## P1-2：新闻事件覆盖采集（2026-04-28 登记）
+
+**第一阶段仅作软信号，不进硬过滤链路（hard_filter_ready=False）。**
+
+### 数据来源
+
+| 来源 | 接口 | 内容 | 用于方法 | 优先级 |
+|------|------|------|----------|--------|
+| AkShare `stock_news_em` | AkShare 内部 EM 封装 | 个股新闻 | `fetch_stock_news` | 主链路 |
+| 新浪财经滚动新闻 | `https://feed.mix.sina.com.cn/api/roll/get?pagetype=6&lid=2515` | 财经滚动新闻 | `fetch_stock_news` / `fetch_market_news` | fallback |
+| 东财快讯 | `https://np-cmsout.eastmoney.com/api/emarticle/getarticlelist` | 财经快讯 | `fetch_market_news` | 主链路 |
+
+### qh 验真结论（2026-04-28 18:42 实测）
+
+| 接口 | qh 实测状态 | 结论 |
+|------|------------|------|
+| AkShare `stock_news_em` | ❌ `ArrowInvalid: invalid escape sequence \u`（pyarrow 兼容问题） | **当前不可用**；`fetch_stock_news` 主链路自动 fallback 新浪财经 |
+| 新浪滚动新闻 | ✅ HTTP 200，非盘中 `data` 为空数组 | **接口可达，协议正常**；非交易时段无数据属预期；盘中有效 |
+| 东财快讯 `np-cmsout` | ❌ HTTP 200 返回 HTML（WAF 拦截） | **不可用**；`fetch_market_news` 直接走新浪 fallback |
+
+### 字段映射
+
+| field_key | source | hard_filter_ready | missing_behavior |
+|-----------|--------|-------------------|-----------------|
+| `news_coverage.stock_news_count` | `news_provider` | `False` | skip，不阻断事件评分 |
+| `news_coverage.market_news_count` | `news_provider` | `False` | skip，不阻断事件评分 |
+
+### 配置开关
+
+- `ENABLE_NEWS_COVERAGE=false`（默认关闭），在 `.env` 中设置 `ENABLE_NEWS_COVERAGE=true` 可开启。
+- 开启后，`EventDataProvider.fetch_events` 末尾会追加 `NewsProvider.fetch_stock_news` 结果。
+
+### 降级行为
+
+- AkShare 失败：自动 fallback 新浪财经。
+- 新浪也失败：返回 `MISSING_DATA`，不阻断公告事件流水线。
+- 缓存 TTL：盘中 ≤ 15 分钟；全量失败 60 秒后重试。
+
+### 接入模块
+
+- `app/services/data/news_provider.py`：`NewsProvider` 类
+- `app/services/data/event_provider.py`：`_get_news_provider` + `fetch_events` 末尾追加逻辑
+- `app/core/config.py`：`enable_news_coverage: bool = False`
+
+---
+
 ## 五、数据源依赖拓扑
 
 ```

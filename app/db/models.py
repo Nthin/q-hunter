@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -632,6 +633,34 @@ class EventScoreSnapshot(Base):
     )
     frozen: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class DailyBasicSnapshot(Base):
+    """daily_basic 估值快照（PE/PB/PS/股本）缓存表。
+
+    P1-1 补源：主源东财 ulist（f9/f23），补充源雪球 Screener。
+    所有字段 hard_filter_ready=False，仅作辅助信号。
+    """
+
+    __tablename__ = "daily_basic_snapshots"
+    __table_args__ = (
+        UniqueConstraint("symbol", "trade_date", name="uq_daily_basic_symbol_date"),
+        Index("ix_daily_basic_symbol", "symbol"),
+        Index("ix_daily_basic_trade_date", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    pe_ttm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ps_ttm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_shares: Mapped[float | None] = mapped_column(Float, nullable=True)
+    float_shares: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source: Mapped[str] = mapped_column(String(50), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
 

@@ -114,6 +114,10 @@ class Settings(BaseSettings):
     cache_scheduler_hour: int = 15
     cache_scheduler_minute: int = 35
 
+    # ---------- P1-2: 新闻覆盖采集 ----------
+    # 默认关闭，稳定后再开启；开启后 fetch_events 末尾会追加 NewsProvider 结果
+    enable_news_coverage: bool = False
+
     @property
     def resolved_database_url(self) -> str:
         if self.database_url:

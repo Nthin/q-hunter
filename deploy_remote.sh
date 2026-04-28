@@ -214,7 +214,7 @@ tar -xzf "$REMOTE_ARCHIVE_FILE" -C "$REMOTE_BUILD_DIR"
 rm -f "$REMOTE_ARCHIVE_FILE"
 
 echo "[remote] 构建镜像 $IMAGE_REF"
-DOCKER_BUILDKIT=1 docker build \
+DOCKER_BUILDKIT=0 docker build \
     --build-arg "PIP_INDEX_URL=$PIP_INDEX_URL" \
     -t "$IMAGE_REF" \
     "$REMOTE_BUILD_DIR"

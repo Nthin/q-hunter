@@ -278,6 +278,82 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         hard_filter_ready=False,
         description="财报预约是否已披露字段",
     ),
+    # -----------------------------------------------------------------------
+    # P1-1: daily_basic 估值补源字段（hard_filter_ready=False，仅作辅助信号）
+    # -----------------------------------------------------------------------
+    "daily_basic.pe_ttm": FieldDataContract(
+        field_key="daily_basic.pe_ttm",
+        source="eastmoney_ulist(f9) / xueqiu_screener -> daily_basic_snapshots",
+        update_frequency="daily",
+        freshness_requirement="当日盘后到次日开盘",
+        coverage_scope="daily_basic 估值辅助信号",
+        missing_behavior="缺失时保持空值，不进入硬过滤",
+        hard_filter_ready=False,
+        description="市盈率(TTM)；东财 ulist f9 为主，雪球 Screener 为补充",
+    ),
+    "daily_basic.pb": FieldDataContract(
+        field_key="daily_basic.pb",
+        source="eastmoney_ulist(f23) / xueqiu_screener -> daily_basic_snapshots",
+        update_frequency="daily",
+        freshness_requirement="当日盘后到次日开盘",
+        coverage_scope="daily_basic 估值辅助信号",
+        missing_behavior="缺失时保持空值，不进入硬过滤",
+        hard_filter_ready=False,
+        description="市净率；东财 ulist f23 为主，雪球 Screener 为补充",
+    ),
+    "daily_basic.ps_ttm": FieldDataContract(
+        field_key="daily_basic.ps_ttm",
+        source="xueqiu_screener -> daily_basic_snapshots",
+        update_frequency="daily",
+        freshness_requirement="当日盘后到次日开盘",
+        coverage_scope="daily_basic 估值辅助信号",
+        missing_behavior="缺失时保持空值，不进入硬过滤",
+        hard_filter_ready=False,
+        description="市销率(TTM)；仅雪球 Screener 提供",
+    ),
+    "daily_basic.total_shares": FieldDataContract(
+        field_key="daily_basic.total_shares",
+        source="xueqiu_screener / baostock -> daily_basic_snapshots",
+        update_frequency="daily",
+        freshness_requirement="当日盘后到次日开盘",
+        coverage_scope="daily_basic 股本辅助字段",
+        missing_behavior="缺失时保持空值，不进入硬过滤",
+        hard_filter_ready=False,
+        description="总股本（股）；雪球 Screener 为主，baostock 为补充",
+    ),
+    "daily_basic.float_shares": FieldDataContract(
+        field_key="daily_basic.float_shares",
+        source="xueqiu_screener / baostock -> daily_basic_snapshots",
+        update_frequency="daily",
+        freshness_requirement="当日盘后到次日开盘",
+        coverage_scope="daily_basic 股本辅助字段",
+        missing_behavior="缺失时保持空值，不进入硬过滤",
+        hard_filter_ready=False,
+        description="流通股本（股）；雪球 Screener 为主，baostock 为补充",
+    ),
+    # -----------------------------------------------------------------------
+    # P1-2: 新闻覆盖采集字段（hard_filter_ready=False，第一阶段仅作软信号）
+    # -----------------------------------------------------------------------
+    "news_coverage.stock_news_count": FieldDataContract(
+        field_key="news_coverage.stock_news_count",
+        source="news_provider (akshare stock_news_em / sina fallback)",
+        update_frequency="intraday",
+        freshness_requirement="盘中 ≤ 15 分钟，盘后当日有效",
+        coverage_scope="个股新闻覆盖软信号",
+        missing_behavior="缺失时跳过，不阻断事件评分",
+        hard_filter_ready=False,
+        description="个股新闻条数；第一阶段仅作软信号，不进硬过滤链路",
+    ),
+    "news_coverage.market_news_count": FieldDataContract(
+        field_key="news_coverage.market_news_count",
+        source="news_provider (eastmoney 快讯 / sina 滚动新闻 fallback)",
+        update_frequency="intraday",
+        freshness_requirement="盘中 ≤ 15 分钟，盘后当日有效",
+        coverage_scope="市场级财经快讯覆盖软信号",
+        missing_behavior="缺失时跳过，不阻断事件评分",
+        hard_filter_ready=False,
+        description="市场级财经快讯条数；第一阶段仅作软信号，不进硬过滤链路",
+    ),
 }
 
 
