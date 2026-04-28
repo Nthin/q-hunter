@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~106 | Active |
+| `journal-1.md` | ~101 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,7 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
-| 3 | 2026-04-28 | P0-3 新浪 WebSocket 实施计划文档更新 | uncommitted | `master` |
+| 3 | 2026-04-28 | P0 数据源增强计划收口 | uncommitted | `master` |
 | 2 | 2026-04-28 | Multi-source P0 Landing | `b14e7684421456c162289ee28bf80065e388eef3` | `master` |
 | 1 | 2026-04-27 | Bootstrap backend Trellis guidelines | none | `master` |
 <!-- @@@/auto:session-history -->

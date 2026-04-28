@@ -73,15 +73,15 @@ Filled backend Trellis spec guidelines, added bootstrap task context manifests, 
 - None - task complete
 
 
-## Session 3: P0-3 新浪 WebSocket 实施计划文档更新
+## Session 3: P0 数据源增强计划收口
 
 **Date**: 2026-04-28
-**Task**: P0-3 新浪 WebSocket 实施计划文档更新
+**Task**: P0 数据源增强计划收口
 **Branch**: `master`
 
 ### Summary
 
-在 2026-04-27-p0-implementation-plan.md 中新增 §6 P0-3 新浪 WebSocket 备选验证整章（6.1~6.7），同步现状盘点、§7 PR-5、§8 验收清单 8 条、§9 附录 3 行索引；文档从 408 行扩展至 565 行；严格遵守边界：不写代码、不改研究文档、不引入 Rust 采集器。
+已撤销实时行情推送增强备选项，仅保留 P0-1 / P0-2 数据源增强计划；相关实现、观测、依赖和待办描述不再作为后续上下文。
 
 ### Main Changes
 
