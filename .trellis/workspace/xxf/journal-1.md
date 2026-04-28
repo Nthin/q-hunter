@@ -104,3 +104,36 @@ Filled backend Trellis spec guidelines, added bootstrap task context manifests, 
 ### Next Steps
 
 - None - task complete
+
+
+## Session 4: 剔除新浪 WebSocket 数据源增强
+
+**Date**: 2026-04-28
+**Task**: 剔除新浪 WebSocket 数据源增强
+**Branch**: `master`
+
+### Summary
+
+删除新浪 WebSocket 作为 P0 数据源增强、fallback、观测源或备选项的相关计划与上下文，仅在数据源登记表保留已评估不接入说明。
+
+### Main Changes
+
+(Add details)
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `05c8b43` | (see git log) |
+
+### Testing
+
+- [OK] (Add test results)
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- None - task complete
