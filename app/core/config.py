@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     paper_trading_intraday_exit_start: str = "09:30"
     paper_trading_intraday_exit_end: str = "14:55"
     paper_trading_intraday_quote_cache_seconds: int = 15
+    paper_trading_intraday_runtime_candidate_limit: int = 600
 
     # ---------- PyTDX（盘中行情备选） ----------
     pytdx_enabled: bool = False
@@ -113,10 +114,6 @@ class Settings(BaseSettings):
     cache_scheduler_enabled: bool = True
     cache_scheduler_hour: int = 15
     cache_scheduler_minute: int = 35
-
-    # ---------- P1-2: 新闻覆盖采集 ----------
-    # 默认关闭，稳定后再开启；开启后 fetch_events 末尾会追加 NewsProvider 结果
-    enable_news_coverage: bool = False
 
     @property
     def resolved_database_url(self) -> str:

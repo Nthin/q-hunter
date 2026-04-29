@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 from app.services.data.provider_base import ProviderStatus
 
 from app.domain.factors.base import (
@@ -72,14 +74,14 @@ def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
 
 
 def compute_money_flow_main(ctx: FactorContext) -> FactorResult:
-    """个股主力净流入（Eastmoney fflow 最新一根，单位元）。"""
+    """个股主力净流入（当前无稳定生产数据源，通常返回 unavailable）。"""
     money_flow = ctx.extra.get("money_flow")
     if money_flow is None:
         loader = ctx.extra.get("money_flow_loader")
         if not callable(loader):
             return unavailable("money_flow_main", "money_flow 未接入当前运行模式")
         try:
-            result = loader()
+            result = cast(Any, loader())
         except Exception as e:
             return unavailable(
                 "money_flow_main", f"money_flow 加载失败：{type(e).__name__}: {e}"
@@ -107,7 +109,9 @@ def compute_money_flow_main(ctx: FactorContext) -> FactorResult:
                 "symbol": money_flow.get("symbol")
                 if isinstance(money_flow, dict)
                 else None,
-                "source": "eastmoney_fflow",
+                "source": money_flow.get("source")
+                if isinstance(money_flow, dict)
+                else None,
             },
         )
     except (TypeError, ValueError):

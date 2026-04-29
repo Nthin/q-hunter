@@ -69,27 +69,7 @@ class _ApiCircuitBreaker:
 
 northbound_stock_stats_breaker = _ApiCircuitBreaker()
 dragon_tiger_breaker = _ApiCircuitBreaker()
-stock_money_flow_breaker = _ApiCircuitBreaker(
-    failure_threshold=2,
-    cooldown_seconds=15 * 60,
-)
-p0_stock_money_flow_daily_breaker = _ApiCircuitBreaker(
-    failure_threshold=2,
-    cooldown_seconds=15 * 60,
-)
-p0_concept_money_flow_breaker = _ApiCircuitBreaker(
-    failure_threshold=2,
-    cooldown_seconds=15 * 60,
-)
-p0_market_breadth_breaker = _ApiCircuitBreaker(
-    failure_threshold=2,
-    cooldown_seconds=5 * 60,
-)
 p0_datacenter_breaker = _ApiCircuitBreaker(
-    failure_threshold=2,
-    cooldown_seconds=15 * 60,
-)
-p1_daily_basic_breaker = _ApiCircuitBreaker(
     failure_threshold=2,
     cooldown_seconds=15 * 60,
 )
@@ -767,68 +747,10 @@ class AkshareProvider:
             "operation": "get_individual_share_info_eastmoney",
             "symbol_6": symbol_6,
         }
-        try:
-            payload = self._eastmoney_get_json(
-                "https://datacenter.eastmoney.com/securities/api/data/v1/get",
-                params={
-                    "reportName": "RPT_HSF9_BASIC_ORGINFO",
-                    "columns": "SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,LISTING_DATE",
-                    "quoteColumns": "",
-                    "filter": f'(SECURITY_CODE="{symbol_6}")',
-                    "pageNumber": 1,
-                    "pageSize": 1,
-                    "sortTypes": "-1",
-                    "sortColumns": "",
-                    "source": "WEB",
-                    "client": "WEB",
-                    "v": "1",
-                },
-                referer="https://data.eastmoney.com/",
-            )
-        except Exception as exc:
-            return ProviderResult(
-                status=ProviderStatus.UNAVAILABLE,
-                query_info=query,
-                error_message=self._build_error_message(
-                    "get_individual_share_info(eastmoney)", query, exc
-                ),
-            )
-
-        data = payload.get("result") if isinstance(payload, dict) else None
-        rows = data.get("data") if isinstance(data, dict) else None
-        if not isinstance(rows, list) or not rows:
-            return ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="Eastmoney 公司信息未返回上市日期",
-            )
-
-        row = rows[0] if isinstance(rows[0], dict) else {}
-        listed_date = self._normalize_stock_list_date(
-            self._pick_first_value(
-                row,
-                (
-                    "LISTING_DATE",
-                    "listing_date",
-                    "上市日期",
-                ),
-            )
-        )
-        if listed_date is None:
-            return ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="Eastmoney 公司信息缺少上市日期",
-            )
-
         return ProviderResult(
-            status=ProviderStatus.OK,
-            data={
-                "code": symbol_6,
-                "listed_date": listed_date,
-                "source": "eastmoney",
-            },
+            status=ProviderStatus.MISSING_DATA,
             query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
         )
 
     def _get_individual_share_info_xueqiu(self, symbol_6: str) -> ProviderResult:
@@ -2287,7 +2209,7 @@ class AkshareProvider:
         klt: int = 15,
         lmt: int = 5,
     ) -> ProviderResult:
-        """获取个股资金流向 K 线，返回最新一根主力净流入等信息。"""
+        """个股资金流向 K 线已从生产链路下线，保留签名兼容调用方。"""
         symbol_6 = self._to_symbol_6(symbol)
         secid = self._to_eastmoney_secid(symbol_6)
         query = {
@@ -2297,112 +2219,11 @@ class AkshareProvider:
             "klt": klt,
             "lmt": lmt,
         }
-        cache_key = ("stock_money_flow", symbol_6, klt, lmt)
-        cached = self._get_cache(cache_key)
-        if cached is not None:
-            return cached
-
-        if stock_money_flow_breaker.is_open:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="个股资金流向接口短时熔断中，跳过 Eastmoney 请求",
-            )
-            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
-            return result
-
-        try:
-            payload = self._eastmoney_get_json(
-                "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get",
-                params={
-                    "secid": secid,
-                    "klt": str(klt),
-                    "lmt": str(lmt),
-                    "fields1": "f1,f2,f3,f7",
-                    "fields2": "f51,f52,f53,f54,f55,f56",
-                    "ut": "b2884a393a59ad64002292a3e90d46a5",
-                },
-                referer="https://quote.eastmoney.com/",
-            )
-            stock_money_flow_breaker.record_success()
-            if int(payload.get("rc", 0)) != 0:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info={**query, "rc": payload.get("rc")},
-                    degrade_reason=f"Eastmoney 个股资金流向返回 rc={payload.get('rc')}",
-                )
-                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
-                return result
-
-            data = payload.get("data") or {}
-            klines = data.get("klines") or []
-            if not isinstance(klines, list) or not klines:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason=f"{symbol_6} 个股资金流向无可用 kline",
-                )
-                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
-                return result
-
-            bars: list[dict[str, Any]] = []
-            for item in klines:
-                parts = [part.strip() for part in str(item).split(",")]
-                if len(parts) < 6:
-                    continue
-                try:
-                    bars.append(
-                        {
-                            "ts": parts[0],
-                            "main_net_inflow": float(parts[1]),
-                            "small_net_inflow": float(parts[2]),
-                            "medium_net_inflow": float(parts[3]),
-                            "large_net_inflow": float(parts[4]),
-                            "super_large_net_inflow": float(parts[5]),
-                        }
-                    )
-                except (TypeError, ValueError):
-                    continue
-
-            if not bars:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason=f"{symbol_6} 个股资金流向 kline 解析失败",
-                )
-                self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
-                return result
-
-            latest = bars[-1]
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data={
-                    "symbol": symbol_6,
-                    "name": data.get("name"),
-                    "secid": secid,
-                    "bars": bars,
-                    "latest": latest,
-                    "latest_main_net_inflow": latest["main_net_inflow"],
-                },
-                query_info={
-                    **query,
-                    "bar_count": len(bars),
-                    "source": "eastmoney_fflow",
-                },
-            )
-            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
-            return result
-        except Exception as e:
-            stock_money_flow_breaker.record_failure()
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_stock_money_flow(qt/stock/fflow/kline/get)",
-                    query,
-                    e,
-                ),
-                query_info=query,
-            )
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
 
     def get_stock_money_flow_daily(
         self,
@@ -2411,7 +2232,7 @@ class AkshareProvider:
         limit: int = 60,
         use_cache: bool = True,
     ) -> ProviderResult:
-        """获取个股日频资金流向明细。"""
+        """个股日频资金流已从生产链路下线，保留签名兼容调用方。"""
         symbol_6 = self._to_symbol_6(symbol)
         secid = self._to_eastmoney_secid(symbol_6)
         query = {
@@ -2421,126 +2242,11 @@ class AkshareProvider:
             "secid": secid,
             "limit": limit,
         }
-        cache_key = ("stock_money_flow_daily", symbol_6, limit)
-        if use_cache:
-            cached = self._get_cache(cache_key)
-            if cached is not None:
-                return cached
-
-        if p0_stock_money_flow_daily_breaker.is_open:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="个股资金流向日频接口短时熔断中，跳过 Eastmoney 请求",
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-
-        try:
-            payload = self._eastmoney_get_json(
-                "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get",
-                params={
-                    "secid": secid,
-                    "fields1": "f1,f2,f3,f7",
-                    "fields2": (
-                        "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65"
-                    ),
-                    "klt": "101",
-                    "lmt": str(limit),
-                    "ut": "b2884a393a59ad64002292a3e90d46a5",
-                },
-                referer="https://quote.eastmoney.com/",
-            )
-            p0_stock_money_flow_daily_breaker.record_success()
-            if int(payload.get("rc", 0)) != 0:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info={**query, "rc": payload.get("rc")},
-                    degrade_reason=(
-                        f"Eastmoney 个股资金流向日频返回 rc={payload.get('rc')}"
-                    ),
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            data = payload.get("data") or {}
-            klines = data.get("klines") or []
-            if not isinstance(klines, list) or not klines:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason=f"{symbol_6} 个股资金流向日频无可用 kline",
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            parsed_klines: list[dict[str, Any]] = []
-            for item in klines:
-                parts = [part.strip() for part in str(item).split(",")]
-                if len(parts) < 13:
-                    continue
-                try:
-                    parsed_klines.append(
-                        {
-                            "trade_date": parts[0],
-                            "main_net_inflow": float(parts[1]),
-                            "small_net_inflow": float(parts[2]),
-                            "mid_net_inflow": float(parts[3]),
-                            "large_net_inflow": float(parts[4]),
-                            "super_large_net_inflow": float(parts[5]),
-                            "main_net_ratio": float(parts[6]),
-                            "small_net_ratio": float(parts[7]),
-                            "mid_net_ratio": float(parts[8]),
-                            "large_net_ratio": float(parts[9]),
-                            "super_large_net_ratio": float(parts[10]),
-                            "close": float(parts[11]),
-                            "pct_change": float(parts[12]),
-                            "raw": parts[13:] if len(parts) > 13 else [],
-                        }
-                    )
-                except (TypeError, ValueError):
-                    continue
-
-            if not parsed_klines:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason=f"{symbol_6} 个股资金流向日频 kline 解析失败",
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data={
-                    "symbol": symbol_6,
-                    "secid": secid,
-                    "klines": parsed_klines,
-                },
-                query_info={
-                    **query,
-                    "bar_count": len(parsed_klines),
-                    "source": "eastmoney_daykline",
-                },
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-        except Exception as exc:
-            p0_stock_money_flow_daily_breaker.record_failure()
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_stock_money_flow_daily(qt/stock/fflow/daykline/get)",
-                    query,
-                    exc,
-                ),
-                query_info=query,
-            )
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
 
     def get_concept_money_flow(
         self,
@@ -2548,286 +2254,29 @@ class AkshareProvider:
         page_size: int = 200,
         use_cache: bool = True,
     ) -> ProviderResult:
-        """获取概念板块资金流向概览。"""
+        """概念板块资金流已从生产链路下线，保留签名兼容调用方。"""
         query = {
             "provider": self.provider_name,
             "operation": "concept_money_flow",
             "page_size": page_size,
         }
-        cache_key = ("concept_money_flow", page_size)
-        if use_cache:
-            cached = self._get_cache(cache_key)
-            if cached is not None:
-                return cached
-
-        if p0_concept_money_flow_breaker.is_open:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="概念资金流向接口短时熔断中，跳过 Eastmoney 请求",
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-
-        try:
-            payload = self._eastmoney_get_json(
-                "https://82.push2.eastmoney.com/api/qt/clist/get",
-                params={
-                    "fs": "m:90+t:3+f:!50",
-                    "fields": (
-                        "f12,f13,f14,f62,f184,f66,f69,f72,f75,f78,f81,f84,f87,f124,f1"
-                    ),
-                    "fid": "f62",
-                    "pn": "1",
-                    "pz": str(page_size),
-                    "po": "1",
-                    "np": "1",
-                    "fltt": "2",
-                    "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                },
-                referer="https://quote.eastmoney.com/",
-            )
-            p0_concept_money_flow_breaker.record_success()
-            if int(payload.get("rc", 0)) != 0:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info={**query, "rc": payload.get("rc")},
-                    degrade_reason=f"Eastmoney 概念资金流向返回 rc={payload.get('rc')}",
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            data = payload.get("data") or {}
-            rows = data.get("diff") or []
-            if not isinstance(rows, list) or not rows:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="概念资金流向无可用数据",
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            snapshot_ts = datetime.now(_CST).isoformat(timespec="seconds")
-            items: list[dict[str, Any]] = []
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                snapshot_value = row.get("f124")
-                if snapshot_value is not None and str(snapshot_value).strip():
-                    snapshot_ts_value = str(snapshot_value).strip()
-                else:
-                    snapshot_ts_value = snapshot_ts
-                items.append(
-                    {
-                        "concept_code": row.get("f12"),
-                        "concept_name": row.get("f14"),
-                        "main_net_inflow": self._safe_float(row.get("f62")),
-                        "main_net_ratio": self._safe_float(row.get("f184")),
-                        "super_large_net_inflow": self._safe_float(row.get("f66")),
-                        "super_large_net_ratio": self._safe_float(row.get("f69")),
-                        "large_net_inflow": self._safe_float(row.get("f72")),
-                        "large_net_ratio": self._safe_float(row.get("f75")),
-                        "mid_net_inflow": self._safe_float(row.get("f78")),
-                        "mid_net_ratio": self._safe_float(row.get("f81")),
-                        "small_net_inflow": self._safe_float(row.get("f84")),
-                        "small_net_ratio": self._safe_float(row.get("f87")),
-                        "snapshot_ts": snapshot_ts_value,
-                    }
-                )
-
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data=items,
-                query_info={
-                    **query,
-                    "source": "eastmoney_clist_get",
-                    "row_count": len(items),
-                },
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-        except Exception as exc:
-            p0_concept_money_flow_breaker.record_failure()
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_concept_money_flow(82.push2.eastmoney.com/api/qt/clist/get)",
-                    query,
-                    exc,
-                ),
-                query_info=query,
-            )
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
 
     def get_market_breadth(self, *, use_cache: bool = True) -> ProviderResult:
-        """获取市场宽度统计。"""
+        """市场宽度 Eastmoney 路径已从生产链路下线，保留签名兼容调用方。"""
         query = {
             "provider": self.provider_name,
             "operation": "market_breadth",
         }
-        cache_key = ("market_breadth",)
-        if use_cache:
-            cached = self._get_cache(cache_key)
-            if cached is not None:
-                return cached
-
-        if p0_market_breadth_breaker.is_open:
-            result = ProviderResult(
-                status=ProviderStatus.MISSING_DATA,
-                query_info=query,
-                degrade_reason="市场宽度接口短时熔断中，跳过 Eastmoney 请求",
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-
-        try:
-            page_size = 1000
-            page_no = 1
-            max_pages = 20
-            rows: list[dict[str, Any]] = []
-            total_count: int | None = None
-            while True:
-                payload = self._eastmoney_get_json(
-                    "https://82.push2.eastmoney.com/api/qt/clist/get",
-                    params={
-                        "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23,m:0+t:81+s:2048",
-                        "fields": "f3,f12",
-                        "pn": str(page_no),
-                        "pz": str(page_size),
-                        "po": "1",
-                        "np": "1",
-                        "fltt": "2",
-                        "fid": "f3",
-                        "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                    },
-                    referer="https://quote.eastmoney.com/",
-                )
-                p0_market_breadth_breaker.record_success()
-                if int(payload.get("rc", 0)) != 0:
-                    result = ProviderResult(
-                        status=ProviderStatus.MISSING_DATA,
-                        query_info={**query, "rc": payload.get("rc")},
-                        degrade_reason=f"Eastmoney 市场宽度返回 rc={payload.get('rc')}",
-                    )
-                    if use_cache:
-                        self._set_cache(cache_key, ttl_seconds=60, result=result)
-                    return result
-
-                data = payload.get("data") or {}
-                diff = data.get("diff") or []
-                if not isinstance(diff, list):
-                    diff = []
-                if total_count is None:
-                    total_value = data.get("total")
-                    if isinstance(total_value, int):
-                        total_count = total_value
-                    else:
-                        try:
-                            total_count = int(total_value)
-                        except (TypeError, ValueError):
-                            total_count = None
-
-                for row in diff:
-                    if isinstance(row, dict):
-                        rows.append(row)
-
-                if total_count is None or len(rows) >= total_count or not diff:
-                    break
-                if page_no >= max_pages:
-                    logger.warning(
-                        "get_market_breadth 分页达到上限 | page_no=%s total_count=%s rows=%s",
-                        page_no,
-                        total_count,
-                        len(rows),
-                    )
-                    break
-                page_no += 1
-
-            if not rows:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="市场宽度无可用数据",
-                )
-                if use_cache:
-                    self._set_cache(cache_key, ttl_seconds=60, result=result)
-                return result
-
-            advance_count = 0
-            decline_count = 0
-            flat_count = 0
-            limit_up_count = 0
-            limit_down_count = 0
-
-            for row in rows:
-                pct_change = self._safe_float(row.get("f3"))
-                code = str(row.get("f12") or "").strip()
-                if pct_change is None:
-                    continue
-                if pct_change > 0:
-                    advance_count += 1
-                elif pct_change < 0:
-                    decline_count += 1
-                else:
-                    flat_count += 1
-
-                if code.startswith(("300", "301", "688", "689")):
-                    up_threshold = 19.9
-                    down_threshold = -19.9
-                elif (
-                    code.startswith("8")
-                    or code.startswith("4")
-                    or code.startswith("92")
-                ):
-                    up_threshold = 29.9
-                    down_threshold = -29.9
-                else:
-                    up_threshold = 9.9
-                    down_threshold = -9.9
-
-                if pct_change >= up_threshold:
-                    limit_up_count += 1
-                if pct_change <= down_threshold:
-                    limit_down_count += 1
-
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data={
-                    "trade_date": datetime.now(_CST).date().isoformat(),
-                    "advance_count": advance_count,
-                    "decline_count": decline_count,
-                    "flat_count": flat_count,
-                    "limit_up_count": limit_up_count,
-                    "limit_down_count": limit_down_count,
-                    "total_count": len(rows),
-                    "snapshot_time": datetime.now(_CST).isoformat(timespec="seconds"),
-                },
-                query_info={
-                    **query,
-                    "source": "eastmoney_clist_get",
-                    "page_count": page_no,
-                    "total_count": len(rows),
-                },
-            )
-            if use_cache:
-                self._set_cache(cache_key, ttl_seconds=60, result=result)
-            return result
-        except Exception as exc:
-            p0_market_breadth_breaker.record_failure()
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_market_breadth(82.push2.eastmoney.com/api/qt/clist/get)",
-                    query,
-                    exc,
-                ),
-                query_info=query,
-            )
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
 
     def get_performance_forecast(
         self,
@@ -3991,8 +3440,7 @@ class AkshareProvider:
 
         路由顺序：
         1. DB 缓存（daily_basic_snapshots，当日已有则命中返回）
-        2. 主链路：东财 ulist（f9=PE动态, f23=PB），写 DB 缓存
-        3. 补充链路（低频）：雪球 Screener（pe_ttm/pb/ps_ttm/股本），写 DB 缓存
+        2. 补充链路：雪球 Screener（pe_ttm/pb/ps_ttm/股本），写 DB 缓存
         任一来源成功即返回 OK；全失败返回 MISSING_DATA。
 
         所有字段 hard_filter_ready=False，仅作辅助信号。
@@ -4029,6 +3477,8 @@ class AkshareProvider:
                         .all()
                     )
                     for row in rows:
+                        if str(row.source).strip() == "eastmoney_ulist":
+                            continue
                         result_map[row.symbol] = {
                             "pe_ttm": row.pe_ttm,
                             "pb": row.pb,
@@ -4048,88 +3498,25 @@ class AkshareProvider:
                 query_info={**query, "source": "db_cache"},
             )
 
-        # 2. 主链路：东财 ulist（f9/f23）
-        if not p1_daily_basic_breaker.is_open:
-            try:
-                from app.services.data.eastmoney_realtime_provider import (
-                    EastmoneyRealtimeProvider,
-                )
-
-                em_provider = EastmoneyRealtimeProvider()
-                snapshots = em_provider.batch_get_quote_snapshots(missing)
-                if snapshots:
-                    p1_daily_basic_breaker.record_success()
-                    rows_to_write: list[dict[str, Any]] = []
-                    for sym, snap in snapshots.items():
-                        pe_val = snap.get("pe")
-                        pb_val = snap.get("pb")
-                        entry: dict[str, Any] = {
-                            "pe_ttm": pe_val,
-                            "pb": pb_val,
-                            "ps_ttm": None,
-                            "total_shares": None,
-                            "float_shares": None,
-                            "source": "eastmoney_ulist",
-                        }
-                        if sym not in result_map:
-                            result_map[sym] = entry
-                        rows_to_write.append({**entry, "symbol": sym, "trade_date": today})
-                    # 写 DB 缓存
-                    try:
-                        with SessionLocal() as db:
-                            from app.db.models import DailyBasicSnapshot
-
-                            for row in rows_to_write:
-                                existing = (
-                                    db.query(DailyBasicSnapshot)
-                                    .filter(
-                                        DailyBasicSnapshot.symbol == row["symbol"],
-                                        DailyBasicSnapshot.trade_date == row["trade_date"],
-                                    )
-                                    .first()
-                                )
-                                if existing is None:
-                                    db.add(
-                                        DailyBasicSnapshot(
-                                            symbol=row["symbol"],
-                                            trade_date=row["trade_date"],
-                                            pe_ttm=row.get("pe_ttm"),
-                                            pb=row.get("pb"),
-                                            ps_ttm=row.get("ps_ttm"),
-                                            total_shares=row.get("total_shares"),
-                                            float_shares=row.get("float_shares"),
-                                            source=row.get("source", "eastmoney_ulist"),
-                                        )
-                                    )
-                                else:
-                                    if existing.pe_ttm is None and row.get("pe_ttm") is not None:
-                                        existing.pe_ttm = row["pe_ttm"]
-                                    if existing.pb is None and row.get("pb") is not None:
-                                        existing.pb = row["pb"]
-                            db.commit()
-                    except Exception:
-                        logger.debug("get_daily_basic_batch 东财写 DB 失败", exc_info=True)
-                else:
-                    p1_daily_basic_breaker.record_failure()
-            except Exception:
-                logger.debug("get_daily_basic_batch 东财 ulist 失败", exc_info=True)
-                p1_daily_basic_breaker.record_failure()
-
-        # 3. 补充链路（低频）：雪球 Screener
+        # 2. 补充链路（低频）：雪球 Screener
         still_missing = [s for s in missing if s not in result_map]
         xueqiu_provider = self._get_xueqiu_provider()
         if still_missing and xueqiu_provider is not None:
             try:
+                xueqiu_page_size = 90
+                xueqiu_max_pages = 80
                 xq_result = xueqiu_provider.get_screener_share_records(
-                    page_size=50,
-                    max_pages=2,
-                    sleep_seconds=2.0,
+                    page_size=xueqiu_page_size,
+                    max_pages=xueqiu_max_pages,
+                    sleep_seconds=0.2,
                 )
                 if xq_result.status == ProviderStatus.OK and isinstance(
                     xq_result.data, dict
                 ):
                     xq_records: list[dict[str, Any]] = xq_result.data.get("records", [])
-                    xq_by_symbol = {r["symbol"]: r for r in xq_records if r.get("symbol")}
+                    xq_by_symbol = {
+                        r["symbol"]: r for r in xq_records if r.get("symbol")
+                    }
                     rows_to_write_xq: list[dict[str, Any]] = []
                     for sym in still_missing:
                         xq_rec = xq_by_symbol.get(sym)
@@ -4144,7 +3531,9 @@ class AkshareProvider:
                             "source": "xueqiu_screener",
                         }
                         result_map[sym] = entry
-                        rows_to_write_xq.append({**entry, "symbol": sym, "trade_date": today})
+                        rows_to_write_xq.append(
+                            {**entry, "symbol": sym, "trade_date": today}
+                        )
                     # 写 DB 缓存
                     try:
                         with SessionLocal() as db:
@@ -4155,7 +3544,8 @@ class AkshareProvider:
                                     db.query(DailyBasicSnapshot)
                                     .filter(
                                         DailyBasicSnapshot.symbol == row["symbol"],
-                                        DailyBasicSnapshot.trade_date == row["trade_date"],
+                                        DailyBasicSnapshot.trade_date
+                                        == row["trade_date"],
                                     )
                                     .first()
                                 )
@@ -4173,12 +3563,31 @@ class AkshareProvider:
                                         )
                                     )
                                 else:
-                                    for fld in ("pe_ttm", "pb", "ps_ttm", "total_shares", "float_shares"):
-                                        if getattr(existing, fld) is None and row.get(fld) is not None:
+                                    should_replace_source = (
+                                        str(existing.source).strip()
+                                        == "eastmoney_ulist"
+                                    )
+                                    for fld in (
+                                        "pe_ttm",
+                                        "pb",
+                                        "ps_ttm",
+                                        "total_shares",
+                                        "float_shares",
+                                    ):
+                                        if should_replace_source:
                                             setattr(existing, fld, row[fld])
+                                        elif (
+                                            row.get(fld) is not None
+                                            and getattr(existing, fld) is None
+                                        ):
+                                            setattr(existing, fld, row[fld])
+                                    if should_replace_source:
+                                        existing.source = "xueqiu_screener"
                             db.commit()
                     except Exception:
-                        logger.debug("get_daily_basic_batch 雪球写 DB 失败", exc_info=True)
+                        logger.debug(
+                            "get_daily_basic_batch 雪球写 DB 失败", exc_info=True
+                        )
             except Exception:
                 logger.debug("get_daily_basic_batch 雪球 Screener 失败", exc_info=True)
 
@@ -4187,13 +3596,13 @@ class AkshareProvider:
                 status=ProviderStatus.MISSING_DATA,
                 data={},
                 query_info=query,
-                degrade_reason="东财 ulist 和雪球 Screener 均未返回有效 daily_basic 数据",
+                degrade_reason="DB 缓存和雪球 Screener 均未返回有效 daily_basic 数据",
             )
 
         return ProviderResult(
             status=ProviderStatus.OK,
             data=result_map,
-            query_info=query,
+            query_info={**query, "source": "db_cache + xueqiu_screener"},
         )
 
     def _get_xueqiu_provider(self) -> XueqiuProvider | None:

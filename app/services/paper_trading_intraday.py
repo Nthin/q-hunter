@@ -61,7 +61,6 @@ _DRAGON_TIGER_INTRADAY_STRATEGIES = {
 _SECTOR_INTRADAY_STRATEGIES = {
     "sector_leader_diffusion",
 }
-_INTRADAY_RUNTIME_CANDIDATE_LIMIT = 300
 
 # 模块级按 trade_date 缓存，依赖盘中执行 guard 的串行保证，避免每分钟重复 IO/评分
 _event_cache: dict[str, tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]] = {}
@@ -260,7 +259,9 @@ def execute_intraday(
         original_runtime_candidate_count
     )
     started_manifest["runtime_overload_pruned"] = runtime_overload_pruned
-    started_manifest["runtime_candidate_limit"] = _INTRADAY_RUNTIME_CANDIDATE_LIMIT
+    started_manifest["runtime_candidate_limit"] = (
+        settings.paper_trading_intraday_runtime_candidate_limit
+    )
     started_manifest["intraday_minute_strategies_disabled"] = minute_strategies_disabled
     session.input_manifest = started_manifest
     service.db.commit()
@@ -1083,7 +1084,8 @@ def _prune_runtime_candidates_for_overload(
     candidates: list[str], local_positions: dict[str, Any]
 ) -> tuple[list[str], bool]:
     """候选过大时保留持仓和前 N 个执行候选，避免盘中轮次无法完成。"""
-    if len(candidates) <= _INTRADAY_RUNTIME_CANDIDATE_LIMIT:
+    runtime_candidate_limit = settings.paper_trading_intraday_runtime_candidate_limit
+    if len(candidates) <= runtime_candidate_limit:
         return candidates, False
     held = [symbol for symbol in candidates if symbol in local_positions]
     result = list(dict.fromkeys(held))
@@ -1091,7 +1093,7 @@ def _prune_runtime_candidates_for_overload(
         if symbol in result:
             continue
         result.append(symbol)
-        if len(result) >= _INTRADAY_RUNTIME_CANDIDATE_LIMIT:
+        if len(result) >= runtime_candidate_limit:
             break
     return result, True
 

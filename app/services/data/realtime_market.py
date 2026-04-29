@@ -1,6 +1,6 @@
 """盘中行情聚合。
 
-优先级：gmtrade quote → PyTDX → 新浪 HTTP → 腾讯 HTTP → 东财 HTTP。
+优先级：gmtrade quote → PyTDX → 新浪 HTTP → 腾讯 HTTP。
 """
 
 from __future__ import annotations
@@ -9,11 +9,10 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
-from app.services.data.eastmoney_realtime_provider import EastmoneyRealtimeProvider
 from app.services.data.provider_base import ProviderResult
 from app.services.data.pytdx_provider import PytdxProvider
 from app.services.data.sina_realtime_provider import SinaRealtimeProvider
@@ -184,7 +183,6 @@ class RealtimeMarketDataProvider:
         baostock_factory: Callable[[], Any],
         sina_provider: SinaRealtimeProvider | None = None,
         tencent_provider: TencentRealtimeProvider | None = None,
-        eastmoney_provider: EastmoneyRealtimeProvider | None = None,
     ) -> None:
         self._bridge = bridge
         self._akshare_provider = akshare_provider
@@ -192,11 +190,9 @@ class RealtimeMarketDataProvider:
         self._pytdx = PytdxProvider()
         self._sina = sina_provider or SinaRealtimeProvider()
         self._tencent = tencent_provider or TencentRealtimeProvider()
-        self._eastmoney = eastmoney_provider or EastmoneyRealtimeProvider()
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
         self._sina_cache: dict[str, dict[str, Any]] = {}
         self._tencent_cache: dict[str, dict[str, Any]] = {}
-        self._eastmoney_cache: dict[str, dict[str, Any]] = {}
         self._prefetched_codes: set[str] = set()
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
@@ -235,7 +231,6 @@ class RealtimeMarketDataProvider:
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
-        self._eastmoney_cache.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
         deadline = time.monotonic() + _PREFETCH_TIME_BUDGET_SECONDS
@@ -277,12 +272,13 @@ class RealtimeMarketDataProvider:
             cached_float_shares = getattr(self._pytdx, "get_cached_float_shares", None)
             for code, data in self._pytdx_cache.items():
                 if data.get("turnover_rate") is None and data.get("volume"):
-                    float_shares = (
+                    float_shares = cast(
+                        float | None,
                         cached_float_shares(code)
                         if callable(cached_float_shares)
-                        else None
+                        else None,
                     )
-                    if float_shares and float_shares > 0:
+                    if float_shares is not None and float_shares > 0:
                         tr = data["volume"] / float_shares * 100.0
                         data["turnover_rate"] = round(tr, 4)
         missing_codes = [
@@ -299,26 +295,15 @@ class RealtimeMarketDataProvider:
         ]
         if missing_codes:
             self._tencent_cache = self._tencent.batch_get_quote_snapshots(missing_codes)
-        missing_codes = [
-            code
-            for code in missing_codes
-            if not self._payload_has_last_price(self._tencent_cache.get(code))
-        ]
-        if missing_codes:
-            self._eastmoney_cache = self._eastmoney.batch_get_quote_snapshots(
-                missing_codes
-            )
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
-        self._eastmoney_cache.clear()
         self._prefetched_codes.clear()
         self._sina.clear_prefetch_cache()
         self._tencent.clear_prefetch_cache()
-        self._eastmoney.clear_prefetch_cache()
 
     def get_snapshot(
         self, symbol: str, *, include_bridge: bool = True
@@ -358,11 +343,14 @@ class RealtimeMarketDataProvider:
                 cached_float_shares = getattr(
                     self._pytdx, "get_cached_float_shares", None
                 )
-                float_shares = (
-                    cached_float_shares(code) if callable(cached_float_shares) else None
+                raw_float_shares = cast(
+                    float | None,
+                    cached_float_shares(code)
+                    if callable(cached_float_shares)
+                    else None,
                 )
-                if float_shares and float_shares > 0:
-                    tr = snapshot.volume / float_shares * 100.0
+                if raw_float_shares is not None and raw_float_shares > 0:
+                    tr = snapshot.volume / raw_float_shares * 100.0
                     snapshot.turnover_rate = round(tr, 4)
 
         if snapshot.last_price is None:
@@ -382,17 +370,6 @@ class RealtimeMarketDataProvider:
                 tencent_result = self._tencent.get_quote_snapshot(code)
                 if tencent_result.available and isinstance(tencent_result.data, dict):
                     snapshot.merge(tencent_result.data, "tencent")
-
-        if snapshot.last_price is None:
-            eastmoney_payload = self._eastmoney_cache.get(code)
-            if eastmoney_payload:
-                snapshot.merge(eastmoney_payload, "eastmoney")
-            if snapshot.last_price is None and code not in self._prefetched_codes:
-                eastmoney_result = self._eastmoney.get_quote_snapshot(code)
-                if eastmoney_result.available and isinstance(
-                    eastmoney_result.data, dict
-                ):
-                    snapshot.merge(eastmoney_result.data, "eastmoney")
 
         return snapshot if snapshot.available else None
 

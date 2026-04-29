@@ -822,11 +822,7 @@ class PaperTradingService:
         quote_snapshot: dict[str, Any] | None = None,
         xueqiu_hot_stock: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        extra_context: dict[str, Any] = {
-            "money_flow_loader": lambda _symbol=symbol: (
-                self.provider.get_stock_money_flow(_symbol)
-            ),
-        }
+        extra_context: dict[str, Any] = {}
         if xueqiu_hot_stock is not None:
             extra_context["xueqiu_hot_stock"] = xueqiu_hot_stock
         else:

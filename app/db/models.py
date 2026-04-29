@@ -640,7 +640,7 @@ class EventScoreSnapshot(Base):
 class DailyBasicSnapshot(Base):
     """daily_basic 估值快照（PE/PB/PS/股本）缓存表。
 
-    P1-1 补源：主源东财 ulist（f9/f23），补充源雪球 Screener。
+    P1-1 补源：雪球 Screener。历史 eastmoney_ulist 缓存不再作为有效来源。
     所有字段 hard_filter_ready=False，仅作辅助信号。
     """
 

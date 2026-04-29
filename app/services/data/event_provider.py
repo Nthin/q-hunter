@@ -202,7 +202,6 @@ class EventDataProvider:
         self._cninfo = None
         self._akshare = None
         self._llm_scorer = None
-        self._news_provider = None
 
     def _get_cninfo(self):
         if self._cninfo is None:
@@ -224,13 +223,6 @@ class EventDataProvider:
 
             self._llm_scorer = LLMEventScorer()
         return self._llm_scorer
-
-    def _get_news_provider(self):
-        if self._news_provider is None:
-            from app.services.data.news_provider import NewsProvider
-
-            self._news_provider = NewsProvider()
-        return self._news_provider
 
     @staticmethod
     def _build_business_context_text(business_data: dict[str, Any] | None) -> str:
@@ -606,20 +598,6 @@ class EventDataProvider:
                 logger.debug("AkShare 公告获取也失败", exc_info=True)
 
         self._append_symbol_akshare_events(events, symbol=symbol, trade_date=trade_date)
-
-        # P1-2: 可选追加新闻 provider 结果（由 ENABLE_NEWS_COVERAGE 配置开关控制）
-        try:
-            from app.core.config import settings
-
-            if settings.enable_news_coverage:
-                news_provider = self._get_news_provider()
-                news_result = news_provider.fetch_stock_news(symbol, max_items=10)
-                if news_result.status == ProviderStatus.OK and isinstance(
-                    news_result.data, list
-                ):
-                    events.extend(news_result.data)
-        except Exception:
-            logger.debug("新闻覆盖追加失败，跳过 | symbol=%s", symbol, exc_info=True)
 
         if not events:
             return ProviderResult(
