@@ -440,7 +440,7 @@ Phase 1 允许用户调整的有：
 - 是哪些 hunt 联合推高了最终得分
 - 这次结论用了哪些事件与哪些外部查询结果
 
-#### 5.4.1 决策快照前端展示约定（2026-04-09 更新）
+#### 5.4.1 决策快照前端展示约定（2026-04-28 更新）
 
 决策快照的持久化结构保持不变，但前端展示层已经按“结论层 → Avoid 阻断 → Hunt 评分 → 补充明细”的顺序稳定落地，文档同步约束如下：
 
@@ -448,6 +448,9 @@ Phase 1 允许用户调整的有：
 - `avoid_hits` 与 `hunt_signals` 均通过 `strategy_code + strategy_name + reason` 的结构化字段渲染，不再依赖前端硬编码英文
   code
 - `hunt_signals` 在 UI 中以三列表格展示：`策略`、`状态/评分`、`信号说明`
+- 模拟交易会话详情的交易记录清单不展示券商/bridge 委托编号，默认展示“策略快照”摘要：触发策略中文名、策略描述、综合分、动作阈值、关键实时因子值、Avoid 阻断提示。
+- 交易记录中的策略组可用性摘要来自 `paper_trading_session.input_manifest`，重点展示 `execution_prefilter_status`、`selection_filter_status`、`runtime_candidate_count`、`held_symbol_count`、字段契约降级、快照缺失、运行池裁剪等用户可判断策略组有效性的信号。
+- 前端展示标签必须使用中文映射，例如 `base_coarse_count` 显示为“主板基础池”、`execution_candidate_count` 显示为“执行候选数”、`runtime_candidate_count` 显示为“运行池数量”。
 - 空评分统一显示为 `—`，避免将 `null`/缺失值误导成 `0.000`
 - `detail` 不再统一视为“因子”；前端按 `factor_snapshot` 与聚合上下文字段拆成“底层因子 / 决策上下文”两组展示
 - 对象型 detail 值必须先展开或格式化后再展示，禁止直接输出 `[object Object]`

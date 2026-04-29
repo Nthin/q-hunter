@@ -12,6 +12,7 @@ from app.core.dependencies import get_db
 from app.db.models import (
     PaperDailySnapshot,
     PaperPosition,
+    DecisionSnapshot,
     PaperTrade,
     PaperTradingSession,
     StrategyGroup,
@@ -73,6 +74,21 @@ def _is_market_session(now_cst: datetime) -> bool:
     ) or (
         (current.hour > 13 or (current.hour == 13 and current.minute >= 0))
         and (current.hour < 15 or (current.hour == 15 and current.minute == 0))
+    )
+
+
+def _build_paper_trade_decision_snapshot_dto(
+    trade: PaperTrade,
+    decision: DecisionSnapshot,
+) -> PaperTradeDecisionSnapshotDTO:
+    payload = build_decision_snapshot_payload(
+        decision,
+        signal_dto_cls=PaperDecisionSignalSnapshotDTO,
+        include_detail=True,
+    )
+    return PaperTradeDecisionSnapshotDTO(
+        trade_id=trade.id,
+        **payload,
     )
 
 
@@ -392,6 +408,28 @@ def list_trades(
         .order_by(PaperTrade.created_at.desc())
         .all()
     )
+
+    trade_ids = [trade.id for trade in rows]
+    decision_map: dict[int, DecisionSnapshot] = {}
+    if trade_ids:
+        decisions = (
+            db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.linked_trade_id.in_(trade_ids),
+            )
+            .order_by(
+                DecisionSnapshot.linked_trade_id.asc(),
+                DecisionSnapshot.decision_time.desc(),
+            )
+            .all()
+        )
+        for decision in decisions:
+            if decision.linked_trade_id is None:
+                continue
+            decision_map.setdefault(decision.linked_trade_id, decision)
+
     items = []
     registry = get_registry()
     for trade in rows:
@@ -410,6 +448,27 @@ def list_trades(
             meta = registry.get_meta(code)
             if meta:
                 trigger_strategy_name = meta.name
+        decision_snapshot = None
+        decision = decision_map.get(trade.id)
+        if decision is None:
+            decision = find_trade_decision_snapshot(
+                db,
+                context_type="paper_trading",
+                context_id=session_id,
+                trade_id=trade.id,
+                symbol=trade.symbol,
+                trade_time_candidates=[
+                    trade.submitted_at,
+                    trade.filled_at,
+                    trade.created_at,
+                ],
+            )
+        if decision is not None:
+            decision_snapshot = _build_paper_trade_decision_snapshot_dto(
+                trade,
+                decision,
+            )
+
         dto = PaperTradeDTO.model_validate(trade)
         items.append(
             dto.model_copy(
@@ -423,6 +482,7 @@ def list_trades(
                     "ord_rej_reason": normalized_ord_rej_reason,
                     "ord_rej_reason_detail": outcome.get("ord_rej_reason_detail"),
                     "trigger_strategy_name": trigger_strategy_name,
+                    "decision_snapshot": decision_snapshot,
                 }
             )
         )
@@ -466,15 +526,7 @@ def get_trade_decision_snapshot(
     if decision is None:
         raise HTTPException(status_code=404, detail="未找到该交易对应的决策快照")
 
-    payload = build_decision_snapshot_payload(
-        decision,
-        signal_dto_cls=PaperDecisionSignalSnapshotDTO,
-        include_detail=True,
-    )
-    return PaperTradeDecisionSnapshotDTO(
-        trade_id=trade.id,
-        **payload,
-    )
+    return _build_paper_trade_decision_snapshot_dto(trade, decision)
 
 
 @router.get(

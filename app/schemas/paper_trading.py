@@ -7,6 +7,27 @@ from datetime import datetime
 from pydantic import BaseModel, Field
 
 
+class PaperDecisionSignalSnapshotDTO(BaseModel):
+    strategy_code: str
+    strategy_name: str | None = None
+    status: str | None = None
+    score: float | None = None
+    reason: str | None = None
+    detail: dict = Field(default_factory=dict)
+
+
+class PaperTradeDecisionSnapshotDTO(BaseModel):
+    trade_id: int
+    symbol: str
+    decision_time: datetime
+    final_action: str
+    final_score: float | None = None
+    reason_summary: str | None = None
+    detail: dict = Field(default_factory=dict)
+    hunt_signals: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
+    avoid_hits: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
+
+
 class PaperTradingSessionDTO(BaseModel):
     id: int
     group_id: int
@@ -71,6 +92,7 @@ class PaperTradeDTO(BaseModel):
     filled_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+    decision_snapshot: PaperTradeDecisionSnapshotDTO | None = None
 
     model_config = {"from_attributes": True}
 
@@ -78,27 +100,6 @@ class PaperTradeDTO(BaseModel):
 class PaperTradeListResponse(BaseModel):
     items: list[PaperTradeDTO]
     total: int
-
-
-class PaperDecisionSignalSnapshotDTO(BaseModel):
-    strategy_code: str
-    strategy_name: str | None = None
-    status: str | None = None
-    score: float | None = None
-    reason: str | None = None
-    detail: dict = Field(default_factory=dict)
-
-
-class PaperTradeDecisionSnapshotDTO(BaseModel):
-    trade_id: int
-    symbol: str
-    decision_time: datetime
-    final_action: str
-    final_score: float | None = None
-    reason_summary: str | None = None
-    detail: dict = Field(default_factory=dict)
-    hunt_signals: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
-    avoid_hits: list[PaperDecisionSignalSnapshotDTO] = Field(default_factory=list)
 
 
 class PaperPositionDTO(BaseModel):

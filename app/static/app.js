@@ -38,8 +38,13 @@ const state = {
 	activeSessionDetail: null,
 	activeSessionPositions: [],
 	activeSessionTrades: [],
+	activeSessionTradesById: {},
+	activeDecisionTradeId: null,
 	// Snapshot drawer
 	snapshotOpen: false,
+	decisionDrawerOpen: false,
+	decisionDrawerLastFocus: null,
+	snapshotDrawerTemplate: "",
 	// Backtest universe
 	backtestUniverseCatalog: [],
 	backtestUniverseLoaded: false,
@@ -181,9 +186,10 @@ function getGroupCandidateSummary(groupId) {
 
 function getCandidateMetricLabel(key) {
 	const labels = {
-		base_coarse_count: "全市场基础池",
-		execution_candidate_count: "策略初筛池",
-		runtime_candidate_count: "盘中运行池",
+		base_coarse_count: "主板基础池",
+		execution_candidate_count: "执行候选数",
+		runtime_candidate_count: "运行池数量",
+		held_symbol_count: "当前持仓数",
 	};
 	return labels[key] || key || "-";
 }
@@ -202,7 +208,25 @@ function getCandidateMetricTitle(key) {
 
 function getExecutionPrefilterStatusLabel(status) {
 	const labels = {
-		selection_filters_only: "Phase A 基础过滤",
+		phase_a_liquidity_prefilter: "10日流动性预筛",
+		selection_filters_only: "基础过滤降级",
+		snapshot_missing: "快照缺失",
+		hs300_index_pool: "沪深300候选池",
+	};
+	return labels[status] || status || "-";
+}
+
+function getSelectionFilterStatusLabel(status) {
+	const labels = {
+		selection_filters_ready: "筛选已生效",
+		selection_filters_applied: "筛选已生效",
+		selection_filters_contract_degraded: "字段契约降级",
+		selection_filters_only: "基础筛选",
+		snapshot_readonly: "快照只读",
+		snapshot_readonly_stale: "历史快照只读",
+		snapshot_missing_readonly: "快照缺失",
+		snapshot_missing: "快照缺失",
+		hs300_index_pool: "沪深300候选池",
 	};
 	return labels[status] || status || "-";
 }
@@ -1725,6 +1749,367 @@ function getTradeTriggerDisplay(code, name) {
 	return displayName === code ? code : `${displayName}（${code}）`;
 }
 
+function getTradeDecisionThreshold(snapshot) {
+	const detail = snapshot?.detail || {};
+	const action = String(snapshot?.final_action || "").toLowerCase();
+	const policy = detail.action_policy || {};
+	const candidates = [];
+	if (["open", "buy", "pass", "block_new_entry"].includes(action)) {
+		candidates.push(detail.open_threshold, policy.open_threshold);
+	}
+	if (action === "add")
+		candidates.push(detail.add_threshold, policy.add_threshold);
+	if (action === "reduce") {
+		candidates.push(detail.reduce_threshold, policy.reduce_threshold);
+	}
+	if (["exit", "sell"].includes(action)) {
+		candidates.push(detail.exit_threshold, policy.exit_threshold);
+	}
+	candidates.push(detail.threshold, policy.threshold);
+	return candidates.find((value) => value != null && value !== "") ?? null;
+}
+
+function renderTradeDecisionFactorText(signal) {
+	const detail = signal?.detail || {};
+	const factorEntries = Object.entries(detail)
+		.filter(([, value]) => value != null && value !== "")
+		.slice(0, 2);
+	if (factorEntries.length === 0) return "";
+	return factorEntries
+		.map(([key, value]) => {
+			const meta = typeof FACTOR_META !== "undefined" ? FACTOR_META[key] : null;
+			const label = getSnapshotFieldLabel(key, meta || {});
+			const displayValue =
+				typeof value === "number" ? fmtNumber(value, 3) : String(value);
+			return `${label} ${displayValue}`;
+		})
+		.join("｜");
+}
+
+function getTradeAvailabilityBadges(manifest) {
+	const badges = [];
+	const violationCount = Number(manifest.contract_violation_count || 0);
+	const executionStatus = String(manifest.execution_prefilter_status || "");
+	const selectionStatus = String(manifest.selection_filter_status || "");
+	const statusText = `${executionStatus} ${selectionStatus}`;
+	const hasMissingStatus = statusText.includes("missing");
+	const hasDegradedStatus = statusText.includes("degraded");
+	if (violationCount > 0) {
+		badges.push({
+			text: `字段降级 ${violationCount}`,
+			className: "badge--experimental",
+			title: "存在数据契约降级，部分因子或筛选口径可能未完全生效。",
+		});
+	} else if (hasMissingStatus) {
+		badges.push({
+			text: "快照缺失",
+			className: "badge--disabled",
+			title: "当前会话缺少候选或筛选快照，策略组可用性信息不完整。",
+		});
+	} else if (hasDegradedStatus) {
+		badges.push({
+			text: "口径降级",
+			className: "badge--experimental",
+			title: "部分筛选或数据契约已降级。",
+		});
+	} else if (
+		manifest.execution_prefilter_status ||
+		manifest.selection_filter_status
+	) {
+		badges.push({
+			text: "数据可用",
+			className: "badge--enabled",
+			title: "当前会话未记录字段降级。",
+		});
+	}
+	if (manifest.runtime_overload_pruned) {
+		badges.push({
+			text: "运行池裁剪",
+			className: "badge--experimental",
+			title: `候选过多时保留持仓和优先候选，上限 ${fmt(manifest.runtime_candidate_limit)}。`,
+		});
+	}
+	if (manifest.stale_snapshot) {
+		badges.push({
+			text: "展示快照滞后",
+			className: "badge--experimental",
+			title: "候选摘要使用了历史快照，仅用于展示判断。",
+		});
+	}
+	const status = manifest.execution_prefilter_status;
+	if (status && status !== "phase_a_liquidity_prefilter") {
+		badges.push({
+			text: getExecutionPrefilterStatusLabel(status),
+			className: "badge--disabled",
+			title: "执行预筛当前状态。",
+		});
+	}
+	return badges.slice(0, 2);
+}
+
+function getDecisionDrawerAvailabilityItems(manifest = {}) {
+	const items = [];
+	const pushItem = (label, value, tone = "neutral") => {
+		if (value == null || value === "") return;
+		items.push({ label, value, tone });
+	};
+	pushItem("运行池数量", fmt(manifest.runtime_candidate_count));
+	pushItem(
+		"当前持仓数",
+		fmt(manifest.held_symbol_count ?? state.activeSessionPositions?.length),
+	);
+	pushItem(
+		"执行预筛",
+		getExecutionPrefilterStatusLabel(manifest.execution_prefilter_status),
+		manifest.execution_prefilter_status ? "info" : "neutral",
+	);
+	pushItem(
+		"筛选状态",
+		getSelectionFilterStatusLabel(manifest.selection_filter_status),
+		manifest.selection_filter_status ? "info" : "neutral",
+	);
+	const statusText = `${manifest.execution_prefilter_status || ""} ${manifest.selection_filter_status || ""}`;
+	if (String(statusText).includes("missing")) {
+		pushItem("快照缺失", "是", "danger");
+	}
+	if (
+		String(statusText).includes("degraded") ||
+		Number(manifest.contract_violation_count || 0) > 0
+	) {
+		pushItem(
+			"字段降级",
+			fmt(manifest.contract_violation_count || 0),
+			"warning",
+		);
+	}
+	if (manifest.runtime_overload_pruned) {
+		pushItem(
+			"运行池裁剪",
+			`上限 ${fmt(manifest.runtime_candidate_limit)}`,
+			"warning",
+		);
+	}
+	if (manifest.stale_snapshot) {
+		pushItem("展示快照滞后", "是", "warning");
+	}
+	return items;
+}
+
+function renderDecisionSignalCards(signals, type = "hunt") {
+	const list = Array.isArray(signals) ? signals : [];
+	if (list.length === 0) {
+		return `<div class="decision-empty">暂无${type === "avoid" ? "阻断" : "寻机"}信号</div>`;
+	}
+	return `<div class="decision-signal-grid">${list
+		.map((signal) => {
+			const code = signal.strategy_code || "";
+			const name = signal.strategy_name || getStrategyDisplayName(code);
+			const desc = getStrategyDescription(code);
+			const statusMeta =
+				type === "avoid"
+					? {
+							label: "已命中",
+							badgeClass: "badge--avoid",
+							hint: "阻断或退出依据",
+						}
+					: getHuntSignalStatusMeta(signal.status);
+			const detail = signal.detail || {};
+			const detailEntries = Object.entries(detail).filter(
+				([, value]) => value != null && value !== "",
+			);
+			const scoreText = signal.score != null ? fmtNumber(signal.score, 3) : "—";
+			const reasonText =
+				signal.reason ||
+				(type === "avoid" ? "已触发规避条件" : statusMeta.hint);
+			return `<article class="decision-signal-card">
+				<div class="decision-signal-card__head">
+					<div class="decision-signal-card__title">
+						<strong>${escapeHtml(name)}</strong>
+						${code ? `<span class="decision-signal-card__code">${escapeHtml(code)}</span>` : ""}
+					</div>
+					<div class="decision-signal-card__meta">
+						<span class="badge ${statusMeta.badgeClass}">${escapeHtml(statusMeta.label)}</span>
+						<span class="decision-score">评分 ${escapeHtml(scoreText)}</span>
+					</div>
+				</div>
+				${desc ? `<div class="decision-signal-card__desc">${escapeHtml(desc)}</div>` : ""}
+				<div class="decision-signal-card__reason">
+					<span class="decision-inline-label">原因</span>
+					<span>${escapeHtml(reasonText)}</span>
+				</div>
+				${
+					detailEntries.length > 0
+						? `<div class="decision-signal-detail-list">${detailEntries
+								.map(([key, value]) => {
+									const meta =
+										typeof FACTOR_META !== "undefined"
+											? FACTOR_META[key]
+											: null;
+									const label = getSnapshotFieldLabel(key, meta || {});
+									return `<div class="decision-signal-detail-item">
+							<span class="decision-signal-detail-key">${escapeHtml(label)}</span>
+							<span class="decision-signal-detail-value">${escapeHtml(formatSnapshotValue(key, value, meta || {}))}</span>
+						</div>`;
+								})
+								.join("")}</div>`
+						: ""
+				}
+			</article>`;
+		})
+		.join("")}</div>`;
+}
+
+function renderDecisionManifestSummary(manifest = {}) {
+	const items = getDecisionDrawerAvailabilityItems(manifest);
+	if (items.length === 0) {
+		return `<div class="decision-empty">暂无可用于判断策略组可用性的口径信息</div>`;
+	}
+	return `<div class="decision-manifest-grid">${items
+		.map(
+			(
+				item,
+			) => `<div class="decision-manifest-card decision-manifest-card--${escapeHtml(item.tone)}">
+				<span>${escapeHtml(item.label)}</span>
+				<strong>${escapeHtml(item.value)}</strong>
+			</div>`,
+		)
+		.join("")}</div>`;
+}
+
+function getDecisionDrawerTradeTitle(trade) {
+	if (!trade) return "决策详情";
+	const symbol = formatSnapshotSymbol(trade.symbol || "");
+	const direction =
+		trade.direction === "buy"
+			? "买入"
+			: trade.direction === "sell"
+				? "卖出"
+				: fmt(trade.direction);
+	return `${symbol} · ${direction}`;
+}
+
+function getDecisionDrawerTradeHeader(trade) {
+	const direction =
+		trade.direction === "buy"
+			? "买入"
+			: trade.direction === "sell"
+				? "卖出"
+				: fmt(trade.direction);
+	const status = getOrderStatusDisplay(trade.order_status);
+	return {
+		title: getDecisionDrawerTradeTitle(trade),
+		meta: [trade.symbol, direction, status].filter(Boolean).join("｜"),
+	};
+}
+
+function renderDecisionDetailButton(trade) {
+	const disabled = !trade?.decision_snapshot;
+	const label = disabled ? "无决策详情" : "决策详情";
+	const title = disabled ? "该记录暂无决策快照" : "打开右侧决策详情抽屉";
+	return `<button type="button" class="decision-detail-btn${disabled ? " is-disabled" : ""}" data-decision-trade-id="${escapeHtml(String(trade.id))}" ${disabled ? 'disabled aria-disabled="true"' : `title="${escapeHtml(title)}"`}>
+		${escapeHtml(label)}
+	</button>`;
+}
+
+function syncBodyScrollLock() {
+	const shouldLock = state.decisionDrawerOpen;
+	document.body.classList.toggle("is-drawer-open", shouldLock);
+}
+
+function renderDecisionDrawerContent(trade) {
+	const drawer = document.getElementById("snapshot-drawer-body");
+	if (!drawer) return;
+	drawer.className = "drawer-body decision-drawer__body";
+	const snapshot = trade?.decision_snapshot || null;
+	const manifest = state.activeSessionDetail?.input_manifest || {};
+	const header = getDecisionDrawerTradeHeader(trade);
+	const action = String(snapshot?.final_action || "").toUpperCase();
+	const actionLabel = action ? getSnapshotActionLabel(action) : "未知动作";
+	const threshold = getTradeDecisionThreshold(snapshot);
+	const score = snapshot?.final_score;
+	const summary = buildSnapshotConclusionText(snapshot || {}, action);
+	const huntSignals = snapshot?.hunt_signals || [];
+	const avoidHits = snapshot?.avoid_hits || [];
+	const triggerName = getTradeTriggerDisplay(
+		trade?.trigger_strategy_code,
+		trade?.trigger_strategy_name,
+	);
+	const triggerDesc = trade?.trigger_strategy_code
+		? getStrategyDescription(trade.trigger_strategy_code)
+		: "";
+	if (!state.snapshotDrawerTemplate) {
+		state.snapshotDrawerTemplate = drawer.innerHTML;
+	}
+	drawer.innerHTML = `
+		<section class="decision-summary-card decision-summary-card--compact">
+			<div class="decision-summary-card__top">
+				<div>
+					<div class="decision-summary-card__label">标的与方向</div>
+					<div class="decision-summary-card__title">${escapeHtml(header.title)}</div>
+				</div>
+				<span class="badge ${action.includes("BLOCK") || action.includes("REJECT") ? "badge--avoid" : "badge--hunt"}">${escapeHtml(actionLabel)}</span>
+			</div>
+			<div class="decision-summary-card__desc">${escapeHtml(header.meta)}</div>
+		</section>
+		<section class="decision-summary-card">
+			<div class="decision-summary-card__top">
+				<div>
+					<div class="decision-summary-card__label">触发策略</div>
+					<div class="decision-summary-card__title">${escapeHtml(triggerName)}</div>
+				</div>
+				<span class="badge ${action.includes("BLOCK") || action.includes("REJECT") ? "badge--avoid" : "badge--hunt"}">${escapeHtml(actionLabel)}</span>
+			</div>
+			${triggerDesc ? `<div class="decision-summary-card__desc">${escapeHtml(triggerDesc)}</div>` : ""}
+			<div class="decision-summary-card__metrics">
+				<div><span>最终动作</span><strong>${escapeHtml(actionLabel)}</strong></div>
+				<div><span>综合分</span><strong>${score != null ? escapeHtml(fmtNumber(score, 3)) : "—"}</strong></div>
+				<div><span>阈值</span><strong>${threshold != null ? escapeHtml(fmtNumber(threshold, 3)) : "—"}</strong></div>
+			</div>
+			<div class="decision-summary-card__conclusion">${escapeHtml(summary || "—")}</div>
+		</section>
+		<section class="decision-section">
+			<div class="decision-section__header"><h5>策略可用性口径</h5></div>
+			${renderDecisionManifestSummary(manifest)}
+		</section>
+		<section class="decision-section">
+			<div class="decision-section__header"><h5>Hunt 信号</h5><span class="decision-section__count">${escapeHtml(String(huntSignals.length))}</span></div>
+			${renderDecisionSignalCards(huntSignals, "hunt")}
+		</section>
+		<section class="decision-section">
+			<div class="decision-section__header"><h5>Avoid 命中</h5><span class="decision-section__count">${escapeHtml(String(avoidHits.length))}</span></div>
+			${renderDecisionSignalCards(avoidHits, "avoid")}
+		</section>`;
+	document.getElementById("snapshot-drawer-title").textContent = header.title;
+}
+
+function openDecisionDrawer(tradeId) {
+	const trade = state.activeSessionTradesById?.[tradeId];
+	if (!trade) return;
+	const drawer = document.getElementById("snapshot-drawer");
+	const backdrop = document.getElementById("snapshot-drawer-backdrop");
+	if (!drawer || !backdrop) return;
+	state.decisionDrawerLastFocus = document.activeElement;
+	state.activeDecisionTradeId = tradeId;
+	renderDecisionDrawerContent(trade);
+	drawer.style.display = "";
+	backdrop.style.display = "";
+	drawer.classList.add("is-open");
+	backdrop.classList.add("is-open");
+	state.decisionDrawerOpen = true;
+	syncBodyScrollLock();
+	requestAnimationFrame(() => {
+		document.getElementById("snapshot-drawer-close")?.focus();
+	});
+}
+
+function closeDecisionDrawer() {
+	closeSnapshotDrawer();
+}
+
+function renderTradeDecisionSnapshot(trade) {
+	return renderDecisionDetailButton(trade);
+}
+
 function getTradeRejectReason(trade) {
 	if (!trade || typeof trade !== "object") return "";
 	if (trade.rejection_reason) return String(trade.rejection_reason);
@@ -1866,7 +2251,7 @@ function renderSessionTradeRecords(trades) {
 			"数量",
 			"成交价",
 			"成交金额",
-			"委托编号",
+			"决策详情",
 		];
 		activeRows = rows.filter((trade) => Number(trade.filled_quantity || 0) > 0);
 		emptyText = "暂无成交记录";
@@ -1890,7 +2275,7 @@ function renderSessionTradeRecords(trades) {
 	        <td>${fmt(filledQuantity)}</td>
 	        <td>${fmtNumber(trade.filled_price ?? trade.submitted_price, 2)}</td>
 	        <td>${fmtCurrency(amount)}</td>
-	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	        <td>${renderDecisionDetailButton(trade)}</td>
 	      </tr>`;
 		};
 	} else if (state.sessionRecordTab === "orders") {
@@ -1903,7 +2288,7 @@ function renderSessionTradeRecords(trades) {
 			"委托价",
 			"委托量",
 			"已成",
-			"委托编号",
+			"决策详情",
 		];
 		activeRows = rows.filter(
 			(trade) =>
@@ -1922,7 +2307,7 @@ function renderSessionTradeRecords(trades) {
 	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
 	        <td>${fmt(trade.quantity)}</td>
 	        <td>${fmt(trade.filled_quantity)}</td>
-	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	        <td>${renderDecisionDetailButton(trade)}</td>
 	      </tr>`;
 	} else if (state.sessionRecordTab === "open_orders") {
 		columns = [
@@ -1934,7 +2319,7 @@ function renderSessionTradeRecords(trades) {
 			"委托价",
 			"委托量",
 			"已成",
-			"委托编号",
+			"决策详情",
 		];
 		activeRows = rows.filter((trade) => openStatuses.has(trade.order_status));
 		emptyText = "暂无未结委托";
@@ -1948,7 +2333,7 @@ function renderSessionTradeRecords(trades) {
 	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
 	        <td>${fmt(trade.quantity)}</td>
 	        <td>${fmt(trade.filled_quantity)}</td>
-	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	        <td>${renderDecisionDetailButton(trade)}</td>
 	      </tr>`;
 	} else {
 		columns = [
@@ -1960,7 +2345,7 @@ function renderSessionTradeRecords(trades) {
 			"原因",
 			"委托价",
 			"委托量",
-			"委托编号",
+			"决策详情",
 		];
 		activeRows = rows.filter((trade) =>
 			["rejected", "price_rejected", "bridge_error"].includes(
@@ -1978,7 +2363,7 @@ function renderSessionTradeRecords(trades) {
 	        <td>${escapeHtml(getTradeRejectReason(trade) || getTradeRejectDetail(trade) || "-")}</td>
 	        <td>${fmtNumber(trade.submitted_price ?? trade.filled_price, 2)}</td>
 	        <td>${fmt(trade.quantity)}</td>
-	        <td>${fmt(trade.bridge_order_id || trade.id)}</td>
+	        <td>${renderDecisionDetailButton(trade)}</td>
 	      </tr>`;
 	}
 
@@ -2097,6 +2482,9 @@ async function refreshSessionDetail(sessionId) {
 	state.activeSessionDetail = session;
 	state.activeSessionPositions = positions.items || [];
 	state.activeSessionTrades = trades.items || [];
+	state.activeSessionTradesById = Object.fromEntries(
+		(state.activeSessionTrades || []).map((trade) => [trade.id, trade]),
+	);
 	updateSessionRecordTabButtons();
 
 	renderSessionDetailTables(positions.items || [], trades.items || []);
@@ -2264,6 +2652,13 @@ function formatStrategyCodeList(value) {
 	return formatted.length > 0 ? formatted.join("、") : "—";
 }
 
+function getSnapshotFieldLabel(key, meta = {}) {
+	if (meta.label) return meta.label;
+	if (!key) return "明细";
+	const normalized = String(key).replace(/[_-]+/g, " ").trim();
+	return normalized ? `明细：${normalized}` : "明细";
+}
+
 function formatSnapshotSymbol(symbol) {
 	const name = fmtStockName(symbol);
 	return name && name !== "-" ? `${name}（${symbol}）` : symbol;
@@ -2349,7 +2744,7 @@ function formatSnapshotValue(key, value, meta = {}) {
 			.filter(([, nestedValue]) => nestedValue != null && nestedValue !== "")
 			.map(([nestedKey, nestedValue]) => {
 				const nestedMeta = SNAPSHOT_DETAIL_META[nestedKey] || {};
-				const nestedLabel = nestedMeta.label || nestedKey;
+				const nestedLabel = getSnapshotFieldLabel(nestedKey, nestedMeta);
 				return `${nestedLabel}：${formatSnapshotValue(nestedKey, nestedValue, nestedMeta)}`;
 			});
 		return nested.length > 0 ? nested.join("；") : "—";
@@ -2364,7 +2759,7 @@ function createSnapshotRows(data, metaMap) {
 		const displayValue = formatSnapshotValue(key, value, meta);
 		const isNumericValue = typeof value === "number";
 		return {
-			label: meta.label || key,
+			label: getSnapshotFieldLabel(key, meta),
 			desc: meta.desc || "—",
 			value: displayValue,
 			valueType: isNumericValue ? "number" : "text",
@@ -2400,7 +2795,12 @@ async function openSnapshotDrawer(tradeId, sourceType, sourceId) {
 	const backdrop = document.getElementById("snapshot-drawer-backdrop");
 	drawer.style.display = "";
 	backdrop.style.display = "";
+	drawer.classList.add("is-open");
+	backdrop.classList.add("is-open");
 	state.snapshotOpen = true;
+	state.decisionDrawerOpen = false;
+	document.body.classList.add("is-drawer-open");
+	document.getElementById("snapshot-drawer-body").className = "drawer-body";
 
 	document.getElementById("snapshot-drawer-title").textContent =
 		`交易 #${tradeId} 决策快照`;
@@ -2553,9 +2953,30 @@ function renderSnapshotData(snapshot, sourceType, tradeId) {
 }
 
 function closeSnapshotDrawer() {
-	document.getElementById("snapshot-drawer").style.display = "none";
-	document.getElementById("snapshot-drawer-backdrop").style.display = "none";
+	const drawer = document.getElementById("snapshot-drawer");
+	const backdrop = document.getElementById("snapshot-drawer-backdrop");
+	if (drawer) {
+		drawer.style.display = "none";
+		drawer.classList.remove("is-open");
+	}
+	if (backdrop) {
+		backdrop.style.display = "none";
+		backdrop.classList.remove("is-open");
+	}
+	const body = document.getElementById("snapshot-drawer-body");
+	if (body && state.snapshotDrawerTemplate) {
+		body.innerHTML = state.snapshotDrawerTemplate;
+	}
 	state.snapshotOpen = false;
+	state.decisionDrawerOpen = false;
+	state.activeDecisionTradeId = null;
+	document.body.classList.remove("is-drawer-open");
+	document.getElementById("snapshot-drawer-title").textContent = "-";
+	const lastFocus = state.decisionDrawerLastFocus;
+	state.decisionDrawerLastFocus = null;
+	if (lastFocus && typeof lastFocus.focus === "function") {
+		lastFocus.focus();
+	}
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3930,11 +4351,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
 	// Snapshot drawer
 	document
+		.getElementById("pt-trades-body")
+		?.addEventListener("click", (event) => {
+			const button = event.target.closest("[data-decision-trade-id]");
+			if (!button || button.disabled) return;
+			openDecisionDrawer(Number(button.dataset.decisionTradeId));
+		});
+	document
 		.getElementById("snapshot-drawer-close")
 		?.addEventListener("click", closeSnapshotDrawer);
 	document
 		.getElementById("snapshot-drawer-backdrop")
 		?.addEventListener("click", closeSnapshotDrawer);
+	document.addEventListener("keydown", (event) => {
+		if (event.key === "Escape" && state.decisionDrawerOpen) {
+			closeSnapshotDrawer();
+		}
+	});
 
 	// Settings
 	document
