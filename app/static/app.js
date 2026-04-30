@@ -52,6 +52,46 @@ const state = {
 };
 
 // ═══════════════════════════════════════════════════════════
+// UI State Persistence (per-tab; survives refresh)
+// ═══════════════════════════════════════════════════════════
+const UI_STATE_KEY = "qh_ui_state_v1";
+const FILTER_ATTRS = [
+	"data-filter",
+	"data-group-filter",
+	"data-backtest-filter",
+	"data-session-filter",
+];
+const DETAIL_PANEL_IDS = new Set([
+	"strategy-detail-panel",
+	"group-detail-panel",
+	"backtest-detail-panel",
+	"session-detail-panel",
+]);
+
+function loadUIState() {
+	try {
+		return JSON.parse(sessionStorage.getItem(UI_STATE_KEY) || "{}") || {};
+	} catch {
+		return {};
+	}
+}
+
+function saveUIState(patch) {
+	try {
+		const cur = loadUIState();
+		Object.assign(cur, patch);
+		sessionStorage.setItem(UI_STATE_KEY, JSON.stringify(cur));
+	} catch {}
+}
+
+function persistFilter(attr, value) {
+	const cur = loadUIState();
+	const filters = { ...(cur.filters || {}) };
+	filters[attr] = value;
+	saveUIState({ filters });
+}
+
+// ═══════════════════════════════════════════════════════════
 // API Helpers
 // ═══════════════════════════════════════════════════════════
 const API = {
@@ -201,7 +241,7 @@ function getCandidateMetricTitle(key) {
 		execution_candidate_count:
 			"叠加策略组执行预筛后的候选数量，用于说明该策略组当日的初筛规模。",
 		runtime_candidate_count:
-			"盘中实际监控的标的数量，等于策略初筛池与当前持仓合并后再经过过载裁剪的结果。",
+			"盘中实际监控的标的数量，等于策略初筛池与当前持仓合并后再按候选预算裁剪的结果。",
 	};
 	return titles[key] || "";
 }
@@ -236,6 +276,28 @@ function getRuntimeModeLabel(mode) {
 		positions_plus_selection_filters: "当前持仓并入策略初筛池后去重",
 	};
 	return labels[mode] || mode || "-";
+}
+
+function getIntradayLoadStateLabel(state) {
+	const labels = {
+		closed: "正常",
+		half_open: "探测恢复",
+		open: "保护模式",
+	};
+	return labels[state] || state || "-";
+}
+
+function getIntradayDataLaneLabel(lane) {
+	const labels = {
+		minute_bars: "分钟线",
+		sector_data: "板块数据",
+		dragon_tiger: "龙虎榜",
+		northbound: "北向资金",
+		events: "公告事件",
+		xueqiu_hot_stock: "雪球热股",
+		new_entries: "新开仓",
+	};
+	return labels[lane] || lane || "-";
 }
 
 function getLatestSessionSortValue(session) {
@@ -729,6 +791,9 @@ function closeSlideout(panelId, backdropId) {
 	const backdrop = document.getElementById(backdropId);
 	if (panel) panel.classList.remove("is-open");
 	if (backdrop) backdrop.classList.remove("is-open");
+	if (DETAIL_PANEL_IDS.has(panelId)) {
+		saveUIState({ slideout: null });
+	}
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -754,6 +819,7 @@ function navigateTo(page) {
 	}
 
 	state.currentPage = page;
+	saveUIState({ page });
 	document.querySelectorAll(".page-view").forEach((el) => {
 		el.classList.toggle("hidden", el.dataset.pageName !== page);
 		el.classList.toggle("page-view--active", el.dataset.pageName === page);
@@ -764,25 +830,19 @@ function navigateTo(page) {
 	// Load page data on first visit
 	switch (page) {
 		case "overview":
-			loadOverview();
-			break;
+			return loadOverview();
 		case "strategies":
-			loadStrategies();
-			break;
+			return loadStrategies();
 		case "strategy-groups":
-			loadStrategyGroups();
-			break;
+			return loadStrategyGroups();
 		case "backtest":
-			loadBacktests();
-			break;
+			return loadBacktests();
 		case "paper-trading":
-			loadSessions();
-			loadBridgeStatus();
-			break;
+			return Promise.all([loadSessions(), loadBridgeStatus()]);
 		case "settings":
-			loadSettings();
-			break;
+			return loadSettings();
 	}
+	return Promise.resolve();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -1516,6 +1576,7 @@ async function showBacktestDetail(runId) {
 	}
 	state.activeBacktestId = runId;
 	openSlideout("backtest-detail-panel", "bt-slideout-backdrop");
+	saveUIState({ slideout: { type: "backtest", id: runId } });
 
 	// Highlight selected row
 	document.querySelectorAll("#backtest-list-body tr").forEach((tr) => {
@@ -1822,11 +1883,28 @@ function getTradeAvailabilityBadges(manifest) {
 			title: "当前会话未记录字段降级。",
 		});
 	}
-	if (manifest.runtime_overload_pruned) {
+	if (manifest.load_shed_applied) {
 		badges.push({
-			text: "运行池裁剪",
+			text: "盘中降载",
 			className: "badge--experimental",
-			title: `候选过多时保留持仓和优先候选，上限 ${fmt(manifest.runtime_candidate_limit)}。`,
+			title: `盘中负载状态：${getIntradayLoadStateLabel(manifest.intraday_load_state)}；候选预算 ${fmt(manifest.candidate_budget)}。`,
+		});
+	} else if (
+		manifest.candidate_count_after_budget != null &&
+		manifest.candidate_count_before_budget != null &&
+		Number(manifest.candidate_count_after_budget) <
+			Number(manifest.candidate_count_before_budget)
+	) {
+		badges.push({
+			text: "预算裁剪",
+			className: "badge--experimental",
+			title: `本轮按候选预算裁剪到 ${fmt(manifest.candidate_count_after_budget)}，不是过载。`,
+		});
+	} else if (manifest.runtime_overload_pruned) {
+		badges.push({
+			text: "旧版裁剪",
+			className: "badge--experimental",
+			title: `兼容旧字段展示，上限 ${fmt(manifest.runtime_candidate_limit)}。`,
 		});
 	}
 	if (manifest.stale_snapshot) {
@@ -1882,9 +1960,35 @@ function getDecisionDrawerAvailabilityItems(manifest = {}) {
 			"warning",
 		);
 	}
-	if (manifest.runtime_overload_pruned) {
+	if (manifest.intraday_load_state) {
 		pushItem(
-			"运行池裁剪",
+			"盘中负载状态",
+			getIntradayLoadStateLabel(manifest.intraday_load_state),
+			manifest.intraday_load_state === "open" ? "danger" : "info",
+		);
+	}
+	if (manifest.candidate_budget != null) {
+		pushItem("本轮候选预算", fmt(manifest.candidate_budget), "info");
+	}
+	if (manifest.load_shed_applied) {
+		const lanes = Array.isArray(manifest.disabled_data_lanes)
+			? manifest.disabled_data_lanes.map(getIntradayDataLaneLabel).join("、")
+			: "是";
+		pushItem("已触发降载", lanes || "是", "warning");
+	} else if (
+		manifest.candidate_count_after_budget != null &&
+		manifest.candidate_count_before_budget != null &&
+		Number(manifest.candidate_count_after_budget) <
+			Number(manifest.candidate_count_before_budget)
+	) {
+		pushItem(
+			"预算裁剪",
+			`${fmt(manifest.candidate_count_before_budget)} → ${fmt(manifest.candidate_count_after_budget)}`,
+			"info",
+		);
+	} else if (manifest.runtime_overload_pruned) {
+		pushItem(
+			"旧版裁剪",
 			`上限 ${fmt(manifest.runtime_candidate_limit)}`,
 			"warning",
 		);
@@ -2499,6 +2603,7 @@ async function showSessionDetail(sessionId) {
 	state.sessionMetricSnapshot = {};
 	clearSessionPollTimer();
 	openSlideout("session-detail-panel", "pt-slideout-backdrop");
+	saveUIState({ slideout: { type: "session", id: sessionId } });
 
 	await ensureStrategiesLoaded();
 	await ensureStockNameCache();
@@ -3862,6 +3967,7 @@ function showStrategyDetail(code) {
 	if (!s) return;
 
 	openSlideout("strategy-detail-panel", "strategy-slideout-backdrop");
+	saveUIState({ slideout: { type: "strategy", id: code } });
 
 	document.getElementById("strategy-detail-title").textContent = s.name;
 	document.getElementById("strategy-detail-badges").innerHTML = `
@@ -3962,6 +4068,7 @@ function showStrategyDetail(code) {
 // ═══════════════════════════════════════════════════════════
 async function showGroupDetail(groupId) {
 	openSlideout("group-detail-panel", "group-slideout-backdrop");
+	saveUIState({ slideout: { type: "group", id: groupId } });
 	try {
 		const detail = await API.get(`/strategy-groups/${groupId}`);
 		document.getElementById("group-detail-title").textContent = fmt(
@@ -4101,6 +4208,7 @@ function setupFilters() {
 			});
 			btn.classList.add("is-active");
 			const filter = btn.dataset.filter;
+			persistFilter("data-filter", filter);
 			let filtered = state.strategies;
 			if (filter === "hunt")
 				filtered = state.strategies.filter((s) => s.category === "hunt");
@@ -4122,6 +4230,7 @@ function setupFilters() {
 			});
 			btn.classList.add("is-active");
 			const filter = btn.dataset.groupFilter;
+			persistFilter("data-group-filter", filter);
 			let filtered = state.strategyGroups;
 			if (filter === "trading")
 				filtered = state.strategyGroups.filter((g) =>
@@ -4145,6 +4254,7 @@ function setupFilters() {
 			});
 			btn.classList.add("is-active");
 			const filter = btn.dataset.backtestFilter;
+			persistFilter("data-backtest-filter", filter);
 			let filtered = state.backtests;
 			if (filter === "completed")
 				filtered = state.backtests.filter((b) => b.status === "completed");
@@ -4162,6 +4272,7 @@ function setupFilters() {
 			});
 			btn.classList.add("is-active");
 			const filter = btn.dataset.sessionFilter;
+			persistFilter("data-session-filter", filter);
 			let filtered = state.sessions;
 			if (filter === "active")
 				filtered = state.sessions.filter((s) => s.status === "active");
@@ -4177,7 +4288,7 @@ function setupFilters() {
 // ═══════════════════════════════════════════════════════════
 // Init
 // ═══════════════════════════════════════════════════════════
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
 	// Sidebar navigation
 	document.querySelectorAll(".sidebar-item").forEach((btn) => {
 		btn.addEventListener("click", () => navigateTo(btn.dataset.pageTarget));
@@ -4382,5 +4493,39 @@ document.addEventListener("DOMContentLoaded", () => {
 
 	// Initial load
 	checkHealth();
-	loadOverview();
+	const savedUI = loadUIState();
+	const targetPage = savedUI.page || "overview";
+	await Promise.resolve(navigateTo(targetPage)).catch(() => {});
+
+	// Replay persisted filter selections (rerun click → re-render with filter)
+	const savedFilters = savedUI.filters || {};
+	for (const attr of FILTER_ATTRS) {
+		const value = savedFilters[attr];
+		if (!value || value === "all") continue;
+		const btn = document.querySelector(`[${attr}="${value}"]`);
+		if (btn && !btn.classList.contains("is-active")) btn.click();
+	}
+
+	// Replay persisted slideout
+	const slideout = savedUI.slideout;
+	if (slideout && slideout.type && slideout.id != null) {
+		try {
+			switch (slideout.type) {
+				case "strategy":
+					showStrategyDetail(slideout.id);
+					break;
+				case "group":
+					await showGroupDetail(slideout.id);
+					break;
+				case "backtest":
+					await showBacktestDetail(slideout.id);
+					break;
+				case "session":
+					await showSessionDetail(slideout.id);
+					break;
+			}
+		} catch {
+			saveUIState({ slideout: null });
+		}
+	}
 });

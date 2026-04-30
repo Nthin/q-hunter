@@ -23,9 +23,17 @@ _GMTRADE_CALL_LOCK = threading.RLock()
 _SESSION_CACHE: dict[str, dict[str, Any]] = {}
 _QUOTE_CACHE_LOCK = threading.Lock()
 _QUOTE_CACHE: dict[str, dict[str, Any]] = {}
+_ORDER_IDEMPOTENCY_LOCK = threading.Lock()
+_ORDER_IDEMPOTENCY_CACHE: dict[str, dict[str, Any]] = {}
+_ORDER_IDEMPOTENCY_INFLIGHT_LOCK = threading.Lock()
+_ORDER_IDEMPOTENCY_INFLIGHT: dict[str, threading.RLock] = {}
 _BRIDGE_CONFIG_PATH = os.getenv(
     "GM_BRIDGE_CONFIG_PATH",
     os.path.join(os.path.dirname(__file__), "bridge_config.json"),
+)
+_ORDER_IDEMPOTENCY_STORE_PATH = os.getenv(
+    "GM_BRIDGE_ORDER_IDEMPOTENCY_STORE_PATH",
+    os.path.join(os.path.dirname(_BRIDGE_CONFIG_PATH), "order_idempotency.json"),
 )
 _TERMINAL_HEALTHCHECK_SYMBOL = os.getenv(
     "GM_TERMINAL_HEALTHCHECK_SYMBOL", "SHSE.600000"
@@ -323,6 +331,82 @@ def _as_plain_object(value: Any) -> dict:
         normalized = _to_json_safe(value)
         return normalized if isinstance(normalized, dict) else {}
     return {}
+
+
+def _order_idempotency_key(account_id: str, client_order_id: str | None) -> str | None:
+    text = str(client_order_id or "").strip()
+    if not text:
+        return None
+    return f"{account_id}:{text}"
+
+
+def _load_order_idempotency_store() -> dict[str, dict[str, Any]]:
+    with _ORDER_IDEMPOTENCY_LOCK:
+        if _ORDER_IDEMPOTENCY_CACHE:
+            return dict(_ORDER_IDEMPOTENCY_CACHE)
+        try:
+            with open(_ORDER_IDEMPOTENCY_STORE_PATH, encoding="utf-8") as fh:
+                payload = json.load(fh)
+        except FileNotFoundError:
+            payload = {}
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            for key, value in payload.items():
+                if isinstance(value, dict):
+                    _ORDER_IDEMPOTENCY_CACHE[str(key)] = dict(value)
+        return dict(_ORDER_IDEMPOTENCY_CACHE)
+
+
+def _save_order_idempotency_record(key: str, record: dict[str, Any]) -> bool:
+    with _ORDER_IDEMPOTENCY_LOCK:
+        _ORDER_IDEMPOTENCY_CACHE[key] = dict(record)
+        os.makedirs(os.path.dirname(_ORDER_IDEMPOTENCY_STORE_PATH), exist_ok=True)
+        tmp_path = f"{_ORDER_IDEMPOTENCY_STORE_PATH}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    _ORDER_IDEMPOTENCY_CACHE,
+                    fh,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                )
+            os.replace(tmp_path, _ORDER_IDEMPOTENCY_STORE_PATH)
+            return True
+        except Exception:
+            return False
+
+
+def _get_order_idempotency_record(key: str | None) -> dict[str, Any] | None:
+    if not key:
+        return None
+    return _load_order_idempotency_store().get(key)
+
+
+def _find_order_idempotency_record_by_provider_order_id(
+    account_id: str, provider_order_id: str | None
+) -> dict[str, Any] | None:
+    provider_order_id = str(provider_order_id or "").strip()
+    if not provider_order_id:
+        return None
+    for record in _load_order_idempotency_store().values():
+        if (
+            str(record.get("account_id") or "").strip() == account_id
+            and str(record.get("provider_order_id") or "").strip() == provider_order_id
+        ):
+            return record
+    return None
+
+
+def _get_order_idempotency_inflight_lock(key: str | None) -> threading.RLock:
+    if not key:
+        return _GMTRADE_CALL_LOCK
+    with _ORDER_IDEMPOTENCY_INFLIGHT_LOCK:
+        lock = _ORDER_IDEMPOTENCY_INFLIGHT.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _ORDER_IDEMPOTENCY_INFLIGHT[key] = lock
+        return lock
 
 
 def _coerce_float(value: Any, fallback: float | None = 0.0) -> float:
@@ -1077,6 +1161,17 @@ def _extract_provider_order_id(payload: dict[str, Any]) -> str | None:
     return None
 
 
+def _find_order_row_by_provider_order_id(
+    order_rows: list[dict[str, Any]], provider_order_id: str | None
+) -> dict[str, Any] | None:
+    if not provider_order_id:
+        return None
+    for order_row in order_rows:
+        if _extract_provider_order_id(order_row) == provider_order_id:
+            return order_row
+    return None
+
+
 def _load_order_rows(api: dict[str, Any], account_id: str) -> list[dict[str, Any]]:
     rows = _call_optional_api_rows(
         api.get("get_orders"),
@@ -1164,6 +1259,162 @@ def _build_order_query_item(
         "execution_reports": execution_reports,
         "note": _build_order_query_note(order, execution_reports),
         "raw_order": order,
+    }
+
+
+def _build_submit_order_response(
+    *,
+    payload: OrderRequest,
+    provider_order_id: str,
+    order: dict[str, Any],
+    price_context: dict[str, Any],
+    config_error: str | None,
+    account: dict[str, Any] | None,
+    idempotent_replay: bool = False,
+) -> dict[str, Any]:
+    message = "gmtrade bridge 委托已受理。"
+    if idempotent_replay:
+        message = "gmtrade bridge 返回已存在的幂等委托。"
+    elif config_error:
+        message = f"gmtrade bridge 委托已受理，但桥接配置异常：{config_error}"
+    elif price_context["quote_validation_status"] != "validated":
+        message = "gmtrade bridge 委托已受理，但本次未完成合法价校验，已按 warning-only 策略继续下单。"
+    elif price_context["price_adjusted"] and price_context["adjust_reason"] in {
+        "below_lower_limit",
+        "above_upper_limit",
+    }:
+        message = "gmtrade bridge 委托已受理，委托价已自动收口到合法范围。"
+    elif price_context["price_adjusted"]:
+        message = "gmtrade bridge 委托已受理，委托价已做交易所精度规范化。"
+
+    response = {
+        "provider_order_id": provider_order_id,
+        "client_order_id": payload.client_order_id,
+        "idempotent_replay": idempotent_replay,
+        "order_side": payload.order_side,
+        "order_type": payload.order_type,
+        "requested_quantity": order.get("volume")
+        or order.get("requested_quantity")
+        or payload.requested_quantity,
+        "limit_price": order.get("price") or price_context["limit_price"],
+        "requested_limit_price": price_context["requested_limit_price"],
+        "quote_validation_status": price_context["quote_validation_status"],
+        "quote_warning": price_context["quote_warning"] or config_error,
+        "quote_source": price_context["quote_source"],
+        "quote_context": price_context["quote_context"],
+        "price_adjusted": price_context["price_adjusted"],
+        "adjust_reason": price_context["adjust_reason"],
+        "adjust_reference": price_context["adjust_reference"],
+        "last_price": price_context["last_price"],
+        "best_bid_price": price_context["best_bid_price"],
+        "best_ask_price": price_context["best_ask_price"],
+        "upper_limit_price": price_context["upper_limit_price"],
+        "lower_limit_price": price_context["lower_limit_price"],
+        "order_status": order.get("status") or order.get("order_status") or "submitted",
+        "filled_quantity": order.get("filled_volume")
+        or order.get("filled_quantity")
+        or 0,
+        "avg_fill_price": order.get("filled_vwap") or order.get("avg_fill_price"),
+        "message": message,
+    }
+    if account is not None:
+        response["account"] = {
+            **account,
+            "note": "gmtrade bridge 已返回下单后账户快照。",
+        }
+    return response
+
+
+def _build_submit_order_replay_from_record(
+    *,
+    payload: OrderRequest,
+    record: dict[str, Any],
+    order: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    price_context = record.get("price_context")
+    if not isinstance(price_context, dict):
+        price_context = {}
+    provider_order_id = str(record.get("provider_order_id") or "").strip()
+    order = order or {}
+    return {
+        "provider_order_id": provider_order_id,
+        "client_order_id": payload.client_order_id,
+        "idempotent_replay": True,
+        "order_side": payload.order_side,
+        "order_type": payload.order_type,
+        "requested_quantity": order.get("volume")
+        or order.get("requested_quantity")
+        or record.get("requested_quantity")
+        or payload.requested_quantity,
+        "limit_price": order.get("price")
+        or price_context.get("limit_price")
+        or record.get("limit_price"),
+        "requested_limit_price": price_context.get("requested_limit_price"),
+        "quote_validation_status": price_context.get("quote_validation_status"),
+        "quote_warning": price_context.get("quote_warning")
+        or record.get("config_error"),
+        "quote_source": price_context.get("quote_source"),
+        "quote_context": price_context.get("quote_context"),
+        "price_adjusted": price_context.get("price_adjusted"),
+        "adjust_reason": price_context.get("adjust_reason"),
+        "adjust_reference": price_context.get("adjust_reference"),
+        "last_price": price_context.get("last_price"),
+        "best_bid_price": price_context.get("best_bid_price"),
+        "best_ask_price": price_context.get("best_ask_price"),
+        "upper_limit_price": price_context.get("upper_limit_price"),
+        "lower_limit_price": price_context.get("lower_limit_price"),
+        "order_status": order.get("status")
+        or order.get("order_status")
+        or "submission_unknown",
+        "filled_quantity": order.get("filled_volume")
+        or order.get("filled_quantity")
+        or 0,
+        "avg_fill_price": order.get("filled_vwap") or order.get("avg_fill_price"),
+        "message": "gmtrade bridge 返回已存在的幂等委托。",
+    }
+
+
+def _return_idempotent_order_if_exists(
+    *,
+    api: dict[str, Any],
+    account_id: str,
+    payload: OrderRequest,
+    record: dict[str, Any],
+) -> dict[str, Any]:
+    provider_order_id = str(record.get("provider_order_id") or "").strip()
+    order = None
+    if provider_order_id:
+        order = _find_order_row_by_provider_order_id(
+            _load_order_rows(api, account_id), provider_order_id
+        )
+    return _ensure_json_serializable(
+        _build_submit_order_replay_from_record(
+            payload=payload,
+            record=record,
+            order=order,
+        ),
+        context="/orders",
+    )
+
+
+def _build_synthetic_order_query_item_from_record(
+    record: dict[str, Any], client_order_id: str | None = None
+) -> dict[str, Any]:
+    price_context = record.get("price_context")
+    if not isinstance(price_context, dict):
+        price_context = {}
+    return {
+        "provider_order_id": str(record.get("provider_order_id") or "").strip(),
+        "client_order_id": client_order_id or record.get("client_order_id"),
+        "symbol": record.get("symbol"),
+        "order_side": record.get("order_side"),
+        "requested_quantity": record.get("requested_quantity"),
+        "limit_price": record.get("limit_price") or price_context.get("limit_price"),
+        "order_status": "submission_unknown",
+        "filled_quantity": 0,
+        "avg_fill_price": None,
+        "note": "bridge 幂等记录存在，但当前订单列表暂未返回该委托。",
+        "raw_order": {},
     }
 
 
@@ -1644,6 +1895,46 @@ def submit_order(
     api = session_payload["api"]
     session_key = str(session_payload.get("session_key") or "")
     normalized_symbol = _normalize_gm_symbol(payload.symbol)
+    idempotency_key = _order_idempotency_key(account_id, payload.client_order_id)
+    idempotency_lock = _get_order_idempotency_inflight_lock(idempotency_key)
+
+    with idempotency_lock:
+        return _submit_order_locked(
+            payload=payload,
+            token=token,
+            config=config,
+            config_error=config_error,
+            account_id=account_id,
+            session_payload=session_payload,
+            api=api,
+            session_key=session_key,
+            normalized_symbol=normalized_symbol,
+            idempotency_key=idempotency_key,
+        )
+
+
+def _submit_order_locked(
+    *,
+    payload: OrderRequest,
+    token: str,
+    config: BridgeRuntimeConfig,
+    config_error: str | None,
+    account_id: str,
+    session_payload: dict[str, Any],
+    api: dict[str, Any],
+    session_key: str,
+    normalized_symbol: str,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    existing_record = _get_order_idempotency_record(idempotency_key)
+    if existing_record is not None:
+        return _return_idempotent_order_if_exists(
+            api=api,
+            account_id=account_id,
+            payload=payload,
+            record=existing_record,
+        )
+
     price_context = _resolve_submit_price(
         token=token,
         config=config,
@@ -1681,8 +1972,6 @@ def submit_order(
         orders[0] if isinstance(orders, list) and orders else orders
     )
 
-    snapshot = _fetch_account_snapshot(session_payload, account_id)
-
     provider_order_id = (
         order.get("cl_ord_id") or order.get("order_id") or order.get("ord_no")
     )
@@ -1690,50 +1979,43 @@ def submit_order(
         provider_order_id = payload.client_order_id
     if not provider_order_id:
         provider_order_id = f"bridge-{payload.event_id or 0}-{int(datetime.now(timezone.utc).timestamp())}"
+    idempotency_persisted = True
+    if idempotency_key:
+        idempotency_persisted = _save_order_idempotency_record(
+            idempotency_key,
+            {
+                "provider_order_id": provider_order_id,
+                "account_id": account_id,
+                "client_order_id": payload.client_order_id,
+                "symbol": normalized_symbol,
+                "order_side": payload.order_side,
+                "requested_quantity": payload.requested_quantity,
+                "limit_price": price_context["limit_price"],
+                "price_context": price_context,
+                "config_error": config_error,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        if not idempotency_persisted and session_key:
+            _mark_session_error(
+                session_key,
+                f"gmtrade order idempotency persist failed: {idempotency_key}",
+            )
 
-    message = "gmtrade bridge 委托已受理。"
-    if config_error:
-        message = f"gmtrade bridge 委托已受理，但桥接配置异常：{config_error}"
-    elif price_context["quote_validation_status"] != "validated":
-        message = "gmtrade bridge 委托已受理，但本次未完成合法价校验，已按 warning-only 策略继续下单。"
-    elif price_context["price_adjusted"] and price_context["adjust_reason"] in {
-        "below_lower_limit",
-        "above_upper_limit",
-    }:
-        message = "gmtrade bridge 委托已受理，委托价已自动收口到合法范围。"
-    elif price_context["price_adjusted"]:
-        message = "gmtrade bridge 委托已受理，委托价已做交易所精度规范化。"
-
-    return {
-        "provider_order_id": provider_order_id,
-        "order_side": payload.order_side,
-        "order_type": payload.order_type,
-        "requested_quantity": order.get("volume") or payload.requested_quantity,
-        "limit_price": order.get("price") or price_context["limit_price"],
-        "requested_limit_price": price_context["requested_limit_price"],
-        "quote_validation_status": price_context["quote_validation_status"],
-        "quote_warning": price_context["quote_warning"] or config_error,
-        "quote_source": price_context["quote_source"],
-        "quote_context": price_context["quote_context"],
-        "price_adjusted": price_context["price_adjusted"],
-        "adjust_reason": price_context["adjust_reason"],
-        "adjust_reference": price_context["adjust_reference"],
-        "last_price": price_context["last_price"],
-        "best_bid_price": price_context["best_bid_price"],
-        "best_ask_price": price_context["best_ask_price"],
-        "upper_limit_price": price_context["upper_limit_price"],
-        "lower_limit_price": price_context["lower_limit_price"],
-        "order_status": order.get("status") or order.get("order_status") or "submitted",
-        "filled_quantity": order.get("filled_volume")
-        or order.get("filled_quantity")
-        or 0,
-        "avg_fill_price": order.get("filled_vwap") or order.get("avg_fill_price"),
-        "message": message,
-        "account": {
-            **snapshot,
-            "note": "gmtrade bridge 已返回下单后账户快照。",
-        },
-    }
+    response = _build_submit_order_response(
+        payload=payload,
+        provider_order_id=provider_order_id,
+        order=order,
+        price_context=price_context,
+        config_error=config_error,
+        account=None,
+    )
+    response["idempotency_persisted"] = idempotency_persisted
+    if not idempotency_persisted:
+        response["idempotency_warning"] = (
+            "client_order_id 幂等记录仅保存在内存，未成功落盘。"
+        )
+    return response
 
 
 @app.post("/orders/cancel")
@@ -1813,6 +2095,7 @@ def cancel_order(
 def query_orders(
     account_id: str = Query(..., min_length=1),
     provider_order_id: str | None = Query(None),
+    client_order_id: str | None = Query(None),
     symbol: str | None = Query(None),
     authorization: str | None = Header(None),
 ):
@@ -1830,31 +2113,55 @@ def query_orders(
         reports_by_order_id.setdefault(report_order_id, []).append(report)
 
     normalized_symbol = _normalize_gm_symbol(symbol) if symbol else None
+    resolved_provider_order_id = provider_order_id
+    idempotency_record = _get_order_idempotency_record(
+        _order_idempotency_key(account_id, client_order_id)
+    )
+    if idempotency_record is not None and not resolved_provider_order_id:
+        resolved_provider_order_id = str(
+            idempotency_record.get("provider_order_id") or ""
+        ).strip()
     items = []
     for order_row in order_rows:
         current_provider_order_id = _extract_provider_order_id(order_row)
         current_symbol = str(order_row.get("symbol") or "").strip()
-        if provider_order_id and current_provider_order_id != provider_order_id:
+        if (
+            resolved_provider_order_id
+            and current_provider_order_id != resolved_provider_order_id
+        ):
             continue
         if normalized_symbol and current_symbol != normalized_symbol:
             continue
+        item = _build_order_query_item(
+            order_row,
+            reports_by_order_id.get(current_provider_order_id or "", []),
+        )
+        item_record = _find_order_idempotency_record_by_provider_order_id(
+            account_id, current_provider_order_id
+        )
+        if item_record is not None:
+            item["client_order_id"] = item_record.get("client_order_id")
+        items.append(item)
+
+    if client_order_id and idempotency_record is not None and not items:
         items.append(
-            _build_order_query_item(
-                order_row,
-                reports_by_order_id.get(current_provider_order_id or "", []),
+            _build_synthetic_order_query_item_from_record(
+                idempotency_record,
+                client_order_id=client_order_id,
             )
         )
 
-    if provider_order_id and not items:
+    if (provider_order_id or client_order_id) and not items:
         raise HTTPException(
             status_code=404,
-            detail=f"No gmtrade order found for provider_order_id={provider_order_id}",
+            detail=f"No gmtrade order found for provider_order_id={provider_order_id} client_order_id={client_order_id}",
         )
 
     return _ensure_json_serializable(
         {
             "account_id": account_id,
-            "provider_order_id": provider_order_id,
+            "provider_order_id": resolved_provider_order_id,
+            "client_order_id": client_order_id,
             "symbol": symbol,
             "items": items,
         },

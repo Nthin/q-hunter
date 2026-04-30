@@ -50,6 +50,7 @@ class TradeOrderStatus(StrEnum):
     PARTIALLY_FILLED = "partially_filled"
     FILLED = "filled"
     PENDING_CANCEL = "pending_cancel"
+    SUBMISSION_UNKNOWN = "submission_unknown"
     CANCELLED = "cancelled"
     REJECTED = "rejected"
     BRIDGE_ERROR = "bridge_error"

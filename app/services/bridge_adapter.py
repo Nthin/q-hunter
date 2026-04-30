@@ -109,7 +109,7 @@ def _to_gm_symbol(code: str) -> str:
 class BridgeAdapter:
     """gmtrade_bridge HTTP 适配器。
 
-    所有写接口（place_order）失败时不抛异常，返回带 rejected 的 dict。
+    所有写接口（place_order）失败时不抛异常；写请求超时按提交状态未知处理。
     读接口失败时返回空值或空列表。
     health_check 失败时抛异常。
     """
@@ -172,10 +172,11 @@ class BridgeAdapter:
     ) -> dict[str, Any]:
         """POST /orders — 下单。
 
-        返回值 submission_status 三种情况：
+        返回值 submission_status：
         - "accepted"         — bridge HTTP 成功且 broker 未拒绝
         - "broker_rejected"  — bridge HTTP 成功但 broker 拒绝了委托
-        - "rejected"         — bridge HTTP 失败或网络异常
+        - "rejected"         — bridge HTTP 明确失败
+        - "unknown"          — 写请求异常，订单可能已送达 broker
         """
         gm_symbol = _to_gm_symbol(symbol)
         payload: dict[str, Any] = {
@@ -208,9 +209,13 @@ class BridgeAdapter:
                     resp.status_code,
                     error_detail,
                 )
+                submission_status = "unknown" if resp.status_code >= 500 else "rejected"
+                order_status = (
+                    "submission_unknown" if resp.status_code >= 500 else "bridge_error"
+                )
                 return {
-                    "submission_status": "rejected",
-                    "order_status": "bridge_error",
+                    "submission_status": submission_status,
+                    "order_status": order_status,
                     "ord_rej_reason": None,
                     "ord_rej_reason_detail": None,
                     "error": f"HTTP {resp.status_code}: {error_detail}",
@@ -247,6 +252,8 @@ class BridgeAdapter:
                     gm_symbol,
                     reject_detail or reject_reason,
                 )
+            elif normalized == "submission_unknown":
+                data["submission_status"] = "unknown"
             else:
                 data["submission_status"] = "accepted"
 
@@ -254,13 +261,74 @@ class BridgeAdapter:
         except Exception as exc:
             logger.exception("bridge place_order exception: %s", exc)
             return {
-                "submission_status": "rejected",
-                "order_status": "bridge_error",
+                "submission_status": "unknown",
+                "order_status": "submission_unknown",
                 "ord_rej_reason": None,
                 "ord_rej_reason_detail": None,
                 "error": str(exc),
                 "error_code": None,
             }
+
+    def get_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """GET /orders/query — 查询订单列表，失败时返回空列表。"""
+        params: dict[str, Any] = {"account_id": self.account_id}
+        if symbol:
+            params["symbol"] = _to_gm_symbol(symbol)
+        try:
+            resp = requests.get(
+                f"{self.base_url}/orders/query",
+                params=params,
+                headers=self._headers,
+                timeout=_REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("items", []) if isinstance(data, dict) else []
+            for item in items:
+                if isinstance(item, dict):
+                    item["order_status"] = _normalize_order_status(
+                        item.get("order_status"), item
+                    )
+            return [item for item in items if isinstance(item, dict)]
+        except Exception as exc:
+            logger.warning("bridge get_orders failed: %s", exc)
+            return []
+
+    def get_order_by_client_order_id(
+        self, client_order_id: str
+    ) -> dict[str, Any] | None:
+        """GET /orders/query?client_order_id=X — 按客户端幂等键查询单笔订单。"""
+        try:
+            resp = requests.get(
+                f"{self.base_url}/orders/query",
+                params={
+                    "account_id": self.account_id,
+                    "client_order_id": client_order_id,
+                },
+                headers=self._headers,
+                timeout=_REQUEST_TIMEOUT,
+            )
+            if resp.status_code == 404:
+                return None
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("items", []) if isinstance(data, dict) else []
+            matched_items = [
+                item
+                for item in items
+                if isinstance(item, dict)
+                and str(item.get("client_order_id") or "").strip() == client_order_id
+            ]
+            if not matched_items:
+                return None
+            item = matched_items[0]
+            item["order_status"] = _normalize_order_status(
+                item.get("order_status"), item
+            )
+            return item
+        except Exception as exc:
+            logger.warning("bridge get_order_by_client_order_id failed: %s", exc)
+            return None
 
     def cancel_order(self, provider_order_id: str) -> dict[str, Any]:
         """POST /orders/cancel — 撤销单笔订单。"""

@@ -47,6 +47,15 @@ def normalize_bridge_position(raw_position: dict[str, Any]) -> dict[str, Any]:
         raw_position.get("quantity"),
         raw_position.get("last_volume") if has_position_balance_fields else None,
     )
+    sellable_quantity = _coerce_int(
+        raw_position.get("available_volume"),
+        raw_position.get("available_quantity"),
+        raw_position.get("available_qty"),
+        raw_position.get("can_sell_volume"),
+        raw_position.get("sellable_quantity"),
+        raw_position.get("sellable_volume"),
+        raw_position.get("available"),
+    )
     latest_price = _coerce_float(
         raw_position.get("price"),
         raw_position.get("market_price"),
@@ -79,6 +88,7 @@ def normalize_bridge_position(raw_position: dict[str, Any]) -> dict[str, Any]:
     return {
         "symbol": symbol,
         "quantity": quantity,
+        "sellable_quantity": sellable_quantity,
         "latest_price": None if latest_price is None else round(latest_price, 4),
         "avg_cost": None if avg_cost is None else round(avg_cost, 4),
         "cost_amount": None if cost_amount is None else round(cost_amount, 2),

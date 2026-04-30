@@ -100,6 +100,14 @@ class Settings(BaseSettings):
     paper_trading_intraday_exit_end: str = "14:55"
     paper_trading_intraday_quote_cache_seconds: int = 15
     paper_trading_intraday_runtime_candidate_limit: int = 600
+    paper_trading_intraday_load_target_ratio: float = 0.70
+    paper_trading_intraday_load_overrun_ratio: float = 1.20
+    paper_trading_intraday_load_ewma_alpha: float = 0.30
+    paper_trading_intraday_load_min_candidate_budget: int = 100
+    paper_trading_intraday_load_half_open_candidate_budget: int = 200
+    paper_trading_intraday_load_reserved_seconds: int = 10
+    paper_trading_intraday_load_fail_max: int = 3
+    paper_trading_intraday_load_reset_timeout_seconds: int = 120
 
     # ---------- PyTDX（盘中行情备选） ----------
     pytdx_enabled: bool = False

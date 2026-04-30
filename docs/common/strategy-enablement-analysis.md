@@ -1,6 +1,6 @@
 # 策略启用与盘中接入差距分析
 
-更新时间：2026-04-14
+更新时间：2026-04-30
 
 > 本文档聚焦两个问题：
 > 1. 策略注册状态（`ENABLED` / `EXPERIMENTAL`）与真实实现是否一致
@@ -9,6 +9,7 @@
 > 说明：
 > - **`ENABLED` 不等于“已进入盘中白名单”**。它只表示策略已实现、已注册、可在正式运行链路中使用。
 > - 盘中是否真正执行，还取决于 `paper_trading_intraday.py` 的白名单分组与对应数据注入链路。
+> - 进入盘中白名单也不等于每个 tick 必然执行；`IntradayLoadGuard` 会按本轮负载状态、deadline 剩余和禁用数据层临时移除重数据策略。
 
 ---
 
@@ -46,10 +47,11 @@
     - `tail_execution_continuation`
     - `crowded_momentum_terminal`
 4. **4 个 EXPERIMENTAL 策略仍然都卡在 tick_data / abr 因子依赖上。**
+5. **盘中动态降载只改变本轮运行集合，不改变策略注册状态或策略组成员配置。**
 
 ---
 
-## 盘中执行可用性（2026-04-14）
+## 盘中执行可用性（2026-04-30）
 
 下表回答一个更现实的问题：某策略即使已经 `ENABLED`，是否已经在 `paper_trading_intraday.py` 中真正拿到了所需数据。
 
@@ -72,9 +74,25 @@
 ### 盘中链路结论
 
 - **enabled ≠ intraday enabled**：固定有 2 个已启用策略未进入盘中白名单，另有 3 个分钟线策略受 `pytdx` 可用性约束。
+- **intraday enabled ≠ every tick enabled**：盘中负载状态为 `half_open` / `open`，或本轮 deadline 剩余不足时，事件、北向、龙虎榜、板块、分钟线等策略会按数据层临时降载；这属于运行时保护，不应回写为策略未启用。
 - `northbound_flow` 已不再只是“北向标的级短 TTL 缓存”这一条旧链路；现在还支持可选的 `money_flow_main` 资金流确认，但仅在
   live/paper 运行模式可用，未接入 backtest。
 - `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **BaoStock 主路径**。
+
+### 盘中负载保护对策略集合的影响
+
+`paper_trading_intraday.py` 先按白名单加载可运行策略，再根据 `IntradayLoadDecision.disabled_data_lanes` 做本轮剔除：
+
+| 禁用数据层 | 本轮临时移除策略 |
+| --- | --- |
+| `events` | `announcement_event`、`regulatory_risk_suppression` |
+| `northbound` | `index_rebalance`、`northbound_flow` |
+| `dragon_tiger` | `dragon_tiger` |
+| `sector_data` | `sector_leader_diffusion` |
+| `minute_bars` | `hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`，以及元数据声明依赖 `minute_bars` 的策略 |
+| `new_entries` | 不移除策略评估，但禁止新增开仓或加仓，只保留退出、减仓、止损和订单保护 |
+
+负载状态为 `open` 时，候选集合主要收敛到当前持仓，且外部重数据层全部关闭；负载状态为 `half_open` 时，使用较小候选预算和缓存优先路径探测恢复。候选数量超过预算只表示 `candidate_budget` 裁剪，不构成策略停用或 overload 触发原因。
 
 ---
 

@@ -17,8 +17,14 @@ from app.db.models import DecisionSnapshot
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.services.data.provider_base import ProviderStatus
+from app.services.intraday_load_guard import (
+    IntradayLoadGuard,
+    IntradayLoadMetrics,
+    IntradayLoadState,
+)
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
     analyze_sellable_quantity_from_trade_log,
     estimate_sellable_quantity_from_trade_log,
     make_trade_idempotency_prefix,
@@ -93,6 +99,61 @@ _sector_cache: dict[
     ],
 ] = {}
 
+_load_guard_by_session: dict[int, IntradayLoadGuard] = {}
+
+
+def _get_intraday_load_guard(session_id: int) -> IntradayLoadGuard:
+    guard = _load_guard_by_session.get(session_id)
+    if guard is None:
+        guard = IntradayLoadGuard()
+        _load_guard_by_session[session_id] = guard
+    return guard
+
+
+def _remaining_cycle_seconds(
+    cycle_started_monotonic: float, interval_seconds: int
+) -> float:
+    return max(
+        0.0, float(interval_seconds) - (_time_mod.monotonic() - cycle_started_monotonic)
+    )
+
+
+def _is_provider_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = str(exc).lower()
+    return any(
+        hint in text
+        for hint in (
+            "timeout",
+            "timed out",
+            "超时",
+            "gateway timeout",
+            "read timed out",
+        )
+    )
+
+
+def _provider_result_timed_out(result: Any) -> bool:
+    return any(
+        _provider_text_timed_out(getattr(result, attr, None))
+        for attr in ("error_message", "degrade_reason")
+    )
+
+
+def _provider_text_timed_out(value: Any) -> bool:
+    text = str(value or "").lower()
+    return any(
+        hint in text
+        for hint in (
+            "timeout",
+            "timed out",
+            "超时",
+            "gateway timeout",
+            "read timed out",
+        )
+    )
+
 
 def _refresh_manifest_candidate_counts_from_group_snapshot(
     *,
@@ -112,7 +173,115 @@ def execute_intraday(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
+    cycle_monotonic_start = _time_mod.monotonic()
     now_cst = now_cst or datetime.now(_CST)
+    if now_cst.tzinfo is None:
+        now_cst = now_cst.replace(tzinfo=_CST)
+    else:
+        now_cst = now_cst.astimezone(_CST)
+    try:
+        return _execute_intraday_impl(
+            service,
+            session_id,
+            now_cst,
+            force=force,
+            cycle_monotonic_start=cycle_monotonic_start,
+        )
+    except Exception as exc:
+        _record_intraday_exception_tick(
+            service,
+            session_id,
+            now_cst,
+            cycle_monotonic_start,
+            exc,
+        )
+        raise
+    finally:
+        try:
+            service._get_realtime_market_provider().clear_prefetch_cache()
+        except Exception:
+            logger.debug("盘中行情预取缓存清理失败", exc_info=True)
+
+
+def _record_intraday_exception_tick(
+    service: "PaperTradingService",
+    session_id: int,
+    now_cst: datetime,
+    cycle_monotonic_start: float,
+    exc: BaseException,
+) -> None:
+    try:
+        try:
+            service.db.rollback()
+        except Exception:
+            logger.debug("盘中异常记录前回滚数据库事务失败", exc_info=True)
+        session = service._get_session(session_id)
+        interval_seconds = settings.paper_trading_intraday_interval_seconds
+        guard = _get_intraday_load_guard(session.id)
+        manifest = dict(session.input_manifest or {})
+        decision = guard.begin_tick(session.id, interval_seconds, now_cst, manifest)
+        cycle_duration_seconds = _time_mod.monotonic() - cycle_monotonic_start
+        cycle_lag_seconds = max(0.0, cycle_duration_seconds - float(interval_seconds))
+        deadline_ratio = cycle_duration_seconds / max(float(interval_seconds), 1.0)
+        before_budget = int(
+            manifest.get("candidate_count_before_budget")
+            or manifest.get("runtime_candidate_count")
+            or 0
+        )
+        after_budget = int(
+            manifest.get("candidate_count_after_budget")
+            or manifest.get("runtime_candidate_count")
+            or 0
+        )
+        disabled_lanes = tuple(manifest.get("disabled_data_lanes") or ())
+        guard.complete_tick(
+            IntradayLoadMetrics(
+                session_id=session.id,
+                interval_seconds=interval_seconds,
+                now_cst=now_cst,
+                cycle_duration_seconds=cycle_duration_seconds,
+                cycle_lag_seconds=cycle_lag_seconds,
+                deadline_ratio=deadline_ratio,
+                ewma_duration_seconds=float(manifest.get("ewma_duration_seconds") or 0),
+                per_symbol_eval_ms=float(manifest.get("per_symbol_eval_ms") or 0),
+                ewma_per_symbol_eval_ms=float(
+                    manifest.get("ewma_per_symbol_eval_ms") or 0
+                ),
+                candidate_budget=int(
+                    manifest.get("candidate_budget") or decision.candidate_budget
+                ),
+                candidate_count_before_budget=before_budget,
+                candidate_count_after_budget=after_budget,
+                load_shed_applied=bool(manifest.get("load_shed_applied")),
+                disabled_data_lanes=disabled_lanes,
+                partial_evaluation=True,
+                partial_evaluation_reason=f"exception:{type(exc).__name__}",
+                provider_timeout=_is_provider_timeout_error(exc),
+                cycle_start_at=now_cst,
+                cycle_completed_at=now_cst + timedelta(seconds=cycle_duration_seconds),
+            )
+        )
+        tick_at = service._utc_now()
+        manifest = dict(session.input_manifest or {})
+        manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+        manifest["last_intraday_tick_error"] = str(exc)
+        manifest["last_intraday_tick_error_type"] = type(exc).__name__
+        manifest.update(guard.to_manifest_patch())
+        session.input_manifest = manifest
+        session.last_intraday_tick_at = tick_at
+        service.db.commit()
+    except Exception:
+        logger.debug("盘中负载失败状态记录失败", exc_info=True)
+
+
+def _execute_intraday_impl(
+    service: "PaperTradingService",
+    session_id: int,
+    now_cst: datetime,
+    *,
+    force: bool = False,
+    cycle_monotonic_start: float | None = None,
+) -> dict[str, Any]:
     if now_cst.tzinfo is None:
         now_cst = now_cst.replace(tzinfo=_CST)
     else:
@@ -120,6 +289,8 @@ def execute_intraday(
 
     trade_date = now_cst.date().isoformat()
     slot_label = now_cst.strftime("%H%M")
+    cycle_monotonic_start = cycle_monotonic_start or _time_mod.monotonic()
+    interval_seconds = settings.paper_trading_intraday_interval_seconds
     session = service._get_session(session_id)
     if session.status != "active":
         raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
@@ -179,7 +350,16 @@ def execute_intraday(
     _apply_loss_budget(service, session, session_id)
 
     gateway = service._get_realtime_market_provider()
+    service.reconcile_orders(session_id)
+    service.sync_positions(session_id)
     local_positions = service._load_local_positions(session_id)
+    load_guard = _get_intraday_load_guard(session.id)
+    load_decision = load_guard.begin_tick(
+        session.id,
+        interval_seconds,
+        now_cst,
+        session.input_manifest,
+    )
     (
         base_candidates,
         execution_candidates,
@@ -208,23 +388,54 @@ def execute_intraday(
         )
     )
     original_runtime_candidate_count = len(candidates)
-    candidates, runtime_overload_pruned = _prune_runtime_candidates_for_overload(
-        candidates,
-        local_positions,
-    )
-    minute_strategies_disabled = False
-    if runtime_overload_pruned:
-        minute_strategies_disabled = _drop_extended_strategies_for_overload(
-            strategies,
-            weights,
-            params_overrides,
-        )
-        logger.warning(
-            "paper intraday runtime overload: session=%s candidates=%s pruned_to=%s minute_strategies_disabled=%s",
+    candidates = load_guard.slice_candidates(candidates, local_positions, load_decision)
+    candidate_budget_applied = len(candidates) < original_runtime_candidate_count
+    if candidate_budget_applied:
+        logger.info(
+            "paper intraday candidate budget applied: session=%s candidates=%s budget=%s sliced_to=%s",
             session.id,
             original_runtime_candidate_count,
+            load_decision.candidate_budget,
             len(candidates),
-            minute_strategies_disabled,
+        )
+    for lane_name in (
+        "minute_bars",
+        "sector_data",
+        "dragon_tiger",
+        "northbound",
+        "events",
+        "xueqiu_hot_stock",
+        "new_entries",
+    ):
+        load_guard.should_enable_lane(
+            lane_name,
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        )
+    load_shed_removed_strategies = _drop_strategies_for_disabled_lanes(
+        service,
+        strategies,
+        weights,
+        params_overrides,
+        load_decision.disabled_data_lanes,
+    )
+    minute_strategies_disabled = "minute_bars" in load_decision.disabled_data_lanes
+    if load_decision.state is IntradayLoadState.open:
+        logger.warning(
+            "paper intraday load breaker open: session=%s reason=%s disabled_lanes=%s candidates=%s",
+            session.id,
+            load_decision.reason,
+            list(load_decision.disabled_data_lanes),
+            len(candidates),
+        )
+    elif load_decision.state is not IntradayLoadState.closed:
+        logger.warning(
+            "paper intraday load shedding active: session=%s state=%s reason=%s disabled_lanes=%s removed_strategies=%s",
+            session.id,
+            load_decision.state.value,
+            load_decision.reason,
+            list(load_decision.disabled_data_lanes),
+            sorted(load_shed_removed_strategies),
         )
     requirements = resolve_strategy_data_requirements(
         service.registry, strategies.keys()
@@ -258,11 +469,15 @@ def execute_intraday(
     started_manifest["runtime_candidate_count_before_overload"] = (
         original_runtime_candidate_count
     )
-    started_manifest["runtime_overload_pruned"] = runtime_overload_pruned
+    started_manifest["candidate_count_before_budget"] = original_runtime_candidate_count
+    started_manifest["candidate_count_after_budget"] = len(candidates)
+    started_manifest["candidate_budget"] = load_decision.candidate_budget
+    started_manifest["runtime_overload_pruned"] = False
     started_manifest["runtime_candidate_limit"] = (
         settings.paper_trading_intraday_runtime_candidate_limit
     )
     started_manifest["intraday_minute_strategies_disabled"] = minute_strategies_disabled
+    started_manifest.update(load_guard.to_manifest_patch())
     session.input_manifest = started_manifest
     service.db.commit()
 
@@ -277,12 +492,18 @@ def execute_intraday(
     )
     decision_time = now_cst.replace(second=0, microsecond=0)
     need_minute = requirements.need_minute_bars
+    provider_timeout_detected = False
 
     # ------------------------------------------------------------------
     # 加载当日事件数据（按 trade_date 缓存，盘中首次 tick 拉取，后续复用）
     # ------------------------------------------------------------------
     events_by_symbol: dict[str, list[Any]] = {}
     scores_by_symbol: dict[str, dict[str, Any]] = {}
+    events_cold_fetch_enabled = load_guard.should_enable_lane(
+        "events",
+        load_decision,
+        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+    )
     need_events = bool(
         set(strategies.keys())
         & (_EVENT_INTRADAY_STRATEGIES | _NORTHBOUND_INTRADAY_STRATEGIES)
@@ -292,6 +513,9 @@ def execute_intraday(
         day_event_scores: dict[str, "EventScoreResult"] = {}
     elif _event_cache.get(trade_date) is not None:
         day_events, day_event_scores = _event_cache[trade_date]
+    elif not events_cold_fetch_enabled:
+        day_events = []
+        day_event_scores = {}
     else:
         day_events: list["RawEventItem"] = []
         day_event_scores: dict[str, "EventScoreResult"] = {}
@@ -299,6 +523,10 @@ def execute_intraday(
         try:
             ep = service._get_event_provider()
             market_events_result = ep.fetch_market_events(trade_date, page_size=50)
+            provider_timeout_detected = (
+                provider_timeout_detected
+                or _provider_result_timed_out(market_events_result)
+            )
             if market_events_result.available:
                 day_events = market_events_result.data or []
                 if day_events:
@@ -309,7 +537,10 @@ def execute_intraday(
                         use_business_context=False,
                     )
                 event_cacheable = True
-        except Exception:
+        except Exception as exc:
+            provider_timeout_detected = (
+                provider_timeout_detected or _is_provider_timeout_error(exc)
+            )
             logger.debug(
                 "盘中事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
             )
@@ -342,12 +573,25 @@ def execute_intraday(
                 day_northbound = nb_data
             else:
                 nb_cached = None  # 过期，重新拉取
+                if not load_guard.should_enable_lane(
+                    "northbound",
+                    load_decision,
+                    _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+                ):
+                    day_northbound = nb_data
 
-        if nb_cached is None:
+        if nb_cached is None and load_guard.should_enable_lane(
+            "northbound",
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        ):
             try:
                 nb_result = service.provider.get_northbound_stock_statistics(
                     northbound_trade_date,
                     skip_cache=True,
+                )
+                provider_timeout_detected = (
+                    provider_timeout_detected or _provider_result_timed_out(nb_result)
                 )
                 if nb_result.available and nb_result.data:
                     day_northbound = nb_result.data
@@ -356,6 +600,10 @@ def execute_intraday(
                         day_northbound,
                         _time_mod.monotonic(),
                     )
+                elif _provider_result_timed_out(nb_result):
+                    old = _northbound_cache.get(trade_date)
+                    if old is not None:
+                        day_northbound = old[0]
                 elif nb_result.status == ProviderStatus.MISSING_DATA:
                     _northbound_cache.clear()
                     _northbound_cache[trade_date] = ({}, _time_mod.monotonic())
@@ -364,7 +612,10 @@ def execute_intraday(
                     old = _northbound_cache.get(trade_date)
                     if old is not None:
                         day_northbound = old[0]
-            except Exception:
+            except Exception as exc:
+                provider_timeout_detected = (
+                    provider_timeout_detected or _is_provider_timeout_error(exc)
+                )
                 logger.debug(
                     "盘中北向资金数据加载失败 | trade_date=%s",
                     trade_date,
@@ -384,19 +635,30 @@ def execute_intraday(
         dt_cached = _dragon_tiger_cache.get(trade_date)
         if dt_cached is not None:
             day_dragon_tiger = dt_cached[1]
-        else:
+        elif load_guard.should_enable_lane(
+            "dragon_tiger",
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        ):
             try:
                 prev_td = _resolve_prev_trade_date(service, trade_date)
                 if prev_td:
                     dt_result = service.provider.get_dragon_tiger_standardized(
                         prev_td,
                     )
+                    provider_timeout_detected = (
+                        provider_timeout_detected
+                        or _provider_result_timed_out(dt_result)
+                    )
                     if dt_result.available and dt_result.data:
                         day_dragon_tiger = dt_result.data
                     # 无论数据是否为空，只要请求成功即缓存，避免每 tick 重试
                     _dragon_tiger_cache.clear()
                     _dragon_tiger_cache[trade_date] = (prev_td, day_dragon_tiger)
-            except Exception:
+            except Exception as exc:
+                provider_timeout_detected = (
+                    provider_timeout_detected or _is_provider_timeout_error(exc)
+                )
                 logger.debug(
                     "盘中龙虎榜 T-1 数据加载失败 | trade_date=%s",
                     trade_date,
@@ -422,11 +684,29 @@ def execute_intraday(
                 day_ths_sector_stats = sc_ths_stats
             else:
                 sc_cached = None  # 过期，重新拉取
+                if not load_guard.should_enable_lane(
+                    "sector_data",
+                    load_decision,
+                    _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+                ):
+                    industry_map = sc_imap
+                    day_sector_stats = sc_stats
+                    ths_sector_map = sc_ths_map
+                    day_ths_sector_stats = sc_ths_stats
 
-        if sc_cached is None:
+        if sc_cached is None and load_guard.should_enable_lane(
+            "sector_data",
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        ):
             try:
                 board_result = service.provider.get_industry_board_map()
                 ths_result = service.provider.get_ths_sector_map()
+                provider_timeout_detected = (
+                    provider_timeout_detected
+                    or _provider_result_timed_out(board_result)
+                    or _provider_result_timed_out(ths_result)
+                )
                 if ths_result.available and ths_result.data:
                     ths_sector_map = ths_result.data
                 if board_result.available and board_result.data:
@@ -472,7 +752,10 @@ def execute_intraday(
                         day_sector_stats = old[1]
                         ths_sector_map = old[2]
                         day_ths_sector_stats = old[3]
-            except Exception:
+            except Exception as exc:
+                provider_timeout_detected = (
+                    provider_timeout_detected or _is_provider_timeout_error(exc)
+                )
                 logger.debug(
                     "盘中板块统计加载失败 | trade_date=%s",
                     trade_date,
@@ -491,13 +774,43 @@ def execute_intraday(
     reduce_signals: list[tuple[str, Any]] = []
     exit_signals: list[tuple[str, Any]] = []
     evaluated_count = 0
+    partial_evaluation = False
+    partial_evaluation_reason = ""
     day_xueqiu_hot_stock: dict[str, Any] | None = None
-    if not runtime_overload_pruned:
-        xueqiu_hot_result = service._load_xueqiu_hot_stock()
-        if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
-            day_xueqiu_hot_stock = xueqiu_hot_result.data
+    if load_guard.should_enable_lane(
+        "xueqiu_hot_stock",
+        load_decision,
+        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+    ):
+        try:
+            xueqiu_hot_result = service._load_xueqiu_hot_stock()
+            provider_timeout_detected = (
+                provider_timeout_detected
+                or _provider_result_timed_out(xueqiu_hot_result)
+            )
+            if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
+                day_xueqiu_hot_stock = xueqiu_hot_result.data
+        except Exception as exc:
+            provider_timeout_detected = (
+                provider_timeout_detected or _is_provider_timeout_error(exc)
+            )
+            logger.debug("盘中雪球热股加载失败", exc_info=True)
 
     for symbol in candidates:
+        remaining_seconds = _remaining_cycle_seconds(
+            cycle_monotonic_start,
+            interval_seconds,
+        )
+        if not load_guard.should_continue_candidate_loop(
+            evaluated_count,
+            remaining_seconds,
+            has_position=symbol in local_positions,
+        ):
+            partial_evaluation = True
+            partial_evaluation_reason = "deadline_reserved_for_orders"
+            load_decision.partial_evaluation = True
+            load_decision.partial_evaluation_reason = partial_evaluation_reason
+            break
         snapshot = gateway.get_snapshot(
             symbol, include_bridge=symbol in local_positions
         )
@@ -515,10 +828,36 @@ def execute_intraday(
             continue
 
         minute_bars = None
-        if need_minute:
-            minute_result = gateway.get_minute_bars(symbol, trade_date, freq="5")
-            if minute_result.available and minute_result.data is not None:
-                minute_bars = _patch_minute_bars(minute_result.data, snapshot)
+        if need_minute and load_guard.should_enable_lane(
+            "minute_bars",
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        ):
+            try:
+                minute_result = gateway.get_minute_bars(symbol, trade_date, freq="5")
+                provider_timeout_detected = (
+                    provider_timeout_detected
+                    or _provider_result_timed_out(minute_result)
+                )
+                if minute_result.available and minute_result.data is not None:
+                    minute_bars = _patch_minute_bars(minute_result.data, snapshot)
+                elif minute_result.status == ProviderStatus.ERROR:
+                    provider_timeout_detected = (
+                        provider_timeout_detected
+                        or _is_provider_timeout_error(
+                            RuntimeError(minute_result.error_message or "")
+                        )
+                    )
+            except Exception as exc:
+                provider_timeout_detected = (
+                    provider_timeout_detected or _is_provider_timeout_error(exc)
+                )
+                logger.debug(
+                    "盘中分钟线加载失败 | trade_date=%s symbol=%s",
+                    trade_date,
+                    symbol,
+                    exc_info=True,
+                )
 
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         symbol_event_cache_key = (trade_date, symbol)
@@ -529,21 +868,45 @@ def execute_intraday(
             symbol_events, symbol_event_scores = _symbol_event_view_cache[
                 symbol_event_cache_key
             ]
-        else:
+        elif load_guard.should_enable_lane(
+            "events",
+            load_decision,
+            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        ):
             symbol_events, symbol_event_scores = (
-                service._get_event_provider().build_symbol_event_view(
-                    symbol=symbol,
-                    trade_date=trade_date,
-                    base_events=events_by_symbol.get(symbol, []),
-                    base_scores=scores_by_symbol.get(symbol, {}),
-                    context_type="paper_trading",
-                    context_id=session.id,
+                [],
+                {},
+            )
+            try:
+                symbol_events, symbol_event_scores = (
+                    service._get_event_provider().build_symbol_event_view(
+                        symbol=symbol,
+                        trade_date=trade_date,
+                        base_events=events_by_symbol.get(symbol, []),
+                        base_scores=scores_by_symbol.get(symbol, {}),
+                        context_type="paper_trading",
+                        context_id=session.id,
+                        allow_cold_fetch=False,
+                        allow_llm_score=False,
+                    )
                 )
-            )
-            _symbol_event_view_cache[symbol_event_cache_key] = (
-                symbol_events,
-                symbol_event_scores,
-            )
+                _symbol_event_view_cache[symbol_event_cache_key] = (
+                    symbol_events,
+                    symbol_event_scores,
+                )
+            except Exception as exc:
+                provider_timeout_detected = (
+                    provider_timeout_detected or _is_provider_timeout_error(exc)
+                )
+                logger.debug(
+                    "盘中标的事件视图构建失败 | trade_date=%s symbol=%s",
+                    trade_date,
+                    symbol,
+                    exc_info=True,
+                )
+        else:
+            symbol_events = []
+            symbol_event_scores = {}
 
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         sector_data = resolve_symbol_sector_data(
@@ -604,13 +967,19 @@ def execute_intraday(
 
         trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
         if in_entry_window and aggregated.verdict == ActionVerdict.OPEN:
-            open_signals.append(
-                (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
-            )
+            if load_guard.should_enable_lane(
+                "new_entries",
+                load_decision,
+                _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            ):
+                open_signals.append(
+                    (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
+                )
         if in_entry_window and aggregated.verdict == ActionVerdict.ADD:
-            add_signals.append(
-                (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
-            )
+            if not load_decision.protective_exit_only:
+                add_signals.append(
+                    (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
+                )
         if (
             in_exit_window
             and symbol in local_positions
@@ -651,6 +1020,7 @@ def execute_intraday(
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
     if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
         open_sell_trade_map = service.get_open_sell_trade_map(session_id)
+        uncertain_sell_cache: dict[str, bool] = {}
         for symbol, snapshot in exit_signals:
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
@@ -674,6 +1044,14 @@ def execute_intraday(
                 sell_reject_cooldown_cache,
             ):
                 continue
+            if _should_skip_symbol_for_uncertain_submission(
+                service,
+                session.id,
+                trade_date,
+                symbol,
+                uncertain_sell_cache,
+            ):
+                continue
             priced_snapshot = (
                 gateway.get_snapshot(symbol, include_bridge=True) or snapshot
             )
@@ -684,7 +1062,7 @@ def execute_intraday(
             if sellable_qty <= 0:
                 if symbol in time_stop_holding_days:
                     logger.info(
-                        "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s",
+                        "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                         session.id,
                         now_cst.isoformat(),
                         symbol,
@@ -696,6 +1074,7 @@ def execute_intraday(
                         sellable_summary.get("bought_today"),
                         sellable_summary.get("sold_today"),
                         sellable_summary.get("open_sell_frozen"),
+                        sellable_summary.get("uncertain_sell_frozen"),
                     )
                 continue
             price = priced_snapshot.best_bid_price or priced_snapshot.last_price
@@ -768,6 +1147,14 @@ def execute_intraday(
                 sell_reject_cooldown_cache,
             ):
                 continue
+            if _should_skip_symbol_for_uncertain_submission(
+                service,
+                session.id,
+                trade_date,
+                symbol,
+                uncertain_sell_cache,
+            ):
+                continue
             reduce_qty = (
                 int(pos.quantity * reduce_fraction / service._lot_size())
                 * service._lot_size()
@@ -831,7 +1218,16 @@ def execute_intraday(
     )
     active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
 
-    if in_entry_window and _is_now_in_market_session(datetime.now(_CST)):
+    new_entries_enabled = load_guard.should_enable_lane(
+        "new_entries",
+        load_decision,
+        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+    )
+    if (
+        in_entry_window
+        and new_entries_enabled
+        and _is_now_in_market_session(datetime.now(_CST))
+    ):
         add_signals.sort(key=lambda item: item[1], reverse=True)
         open_signals.sort(key=lambda item: item[1], reverse=True)
         for symbol, _score, trigger_code, snapshot in add_signals:
@@ -1014,6 +1410,56 @@ def execute_intraday(
     service.reconcile_orders(session_id)
     tick_at = service._utc_now()
     session.last_intraday_tick_at = tick_at
+    cycle_duration_seconds = _time_mod.monotonic() - cycle_monotonic_start
+    cycle_lag_seconds = max(0.0, cycle_duration_seconds - float(interval_seconds))
+    deadline_ratio = cycle_duration_seconds / max(float(interval_seconds), 1.0)
+    per_symbol_eval_ms = (
+        (cycle_duration_seconds * 1000.0) / evaluated_count
+        if evaluated_count > 0
+        else 0.0
+    )
+    completed_decision = load_guard.complete_tick(
+        IntradayLoadMetrics(
+            session_id=session.id,
+            interval_seconds=interval_seconds,
+            now_cst=now_cst,
+            cycle_duration_seconds=cycle_duration_seconds,
+            cycle_lag_seconds=cycle_lag_seconds,
+            deadline_ratio=deadline_ratio,
+            ewma_duration_seconds=load_decision.ewma_duration_seconds,
+            per_symbol_eval_ms=per_symbol_eval_ms,
+            ewma_per_symbol_eval_ms=load_decision.ewma_per_symbol_eval_ms,
+            candidate_budget=load_decision.candidate_budget,
+            candidate_count_before_budget=original_runtime_candidate_count,
+            candidate_count_after_budget=len(candidates),
+            load_shed_applied=load_decision.load_shed_applied,
+            disabled_data_lanes=load_decision.disabled_data_lanes,
+            partial_evaluation=partial_evaluation,
+            partial_evaluation_reason=partial_evaluation_reason,
+            provider_timeout=provider_timeout_detected,
+            cycle_start_at=now_cst,
+            cycle_completed_at=now_cst + timedelta(seconds=cycle_duration_seconds),
+        )
+    )
+    if completed_decision.state is IntradayLoadState.open:
+        logger.warning(
+            "paper intraday load breaker open: session=%s reason=%s duration=%.3f deadline_ratio=%.3f lag=%.3f",
+            session.id,
+            completed_decision.reason,
+            cycle_duration_seconds,
+            deadline_ratio,
+            cycle_lag_seconds,
+        )
+    elif completed_decision.load_shed_applied:
+        logger.warning(
+            "paper intraday load shedding active: session=%s state=%s reason=%s duration=%.3f deadline_ratio=%.3f disabled_lanes=%s",
+            session.id,
+            completed_decision.state.value,
+            completed_decision.reason,
+            cycle_duration_seconds,
+            deadline_ratio,
+            list(completed_decision.disabled_data_lanes),
+        )
 
     # 刷新 input_manifest 中的盘中心跳和候选数
     manifest = _refresh_manifest_candidate_counts_from_group_snapshot(
@@ -1024,28 +1470,37 @@ def execute_intraday(
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+    manifest["runtime_candidate_count"] = len(candidates)
+    manifest["runtime_candidate_count_before_overload"] = (
+        original_runtime_candidate_count
+    )
+    manifest["candidate_count_before_budget"] = original_runtime_candidate_count
+    manifest["candidate_count_after_budget"] = len(candidates)
+    manifest["runtime_overload_pruned"] = False
+    manifest.update(load_guard.to_manifest_patch())
     session.input_manifest = manifest
     service.db.commit()
 
-    try:
-        return {
-            "trade_date": trade_date,
-            "tick_time": now_cst.isoformat(),
-            "evaluated_count": evaluated_count,
-            "trades_count": exit_count + open_count,
-            "open_count": open_count,
-            "exit_count": exit_count,
-            "entry_window_open": in_entry_window,
-            "exit_window_open": in_exit_window,
-            "intraday_strategy_codes": sorted(strategies.keys()),
-            "positions_synced": len(synced_positions),
-            "candidate_trade_date": used_snapshot_trade_date,
-            "used_snapshot_trade_date": used_snapshot_trade_date,
-            "stale_snapshot": stale_snapshot,
-            "selection_filter_status": selection_filter_status,
-        }
-    finally:
-        gateway.clear_prefetch_cache()
+    return {
+        "trade_date": trade_date,
+        "tick_time": now_cst.isoformat(),
+        "evaluated_count": evaluated_count,
+        "trades_count": exit_count + open_count,
+        "open_count": open_count,
+        "exit_count": exit_count,
+        "entry_window_open": in_entry_window,
+        "exit_window_open": in_exit_window,
+        "intraday_strategy_codes": sorted(strategies.keys()),
+        "positions_synced": len(synced_positions),
+        "intraday_load_state": completed_decision.state.value,
+        "candidate_budget": completed_decision.candidate_budget,
+        "load_shed_applied": completed_decision.load_shed_applied,
+        "disabled_data_lanes": list(completed_decision.disabled_data_lanes),
+        "candidate_trade_date": used_snapshot_trade_date,
+        "used_snapshot_trade_date": used_snapshot_trade_date,
+        "stale_snapshot": stale_snapshot,
+        "selection_filter_status": selection_filter_status,
+    }
 
 
 def _load_intraday_strategies(
@@ -1080,40 +1535,34 @@ def _load_intraday_strategies(
     return strategies, weights, params_overrides
 
 
-def _prune_runtime_candidates_for_overload(
-    candidates: list[str], local_positions: dict[str, Any]
-) -> tuple[list[str], bool]:
-    """候选过大时保留持仓和前 N 个执行候选，避免盘中轮次无法完成。"""
-    runtime_candidate_limit = settings.paper_trading_intraday_runtime_candidate_limit
-    if len(candidates) <= runtime_candidate_limit:
-        return candidates, False
-    held = [symbol for symbol in candidates if symbol in local_positions]
-    result = list(dict.fromkeys(held))
-    for symbol in candidates:
-        if symbol in result:
-            continue
-        result.append(symbol)
-        if len(result) >= runtime_candidate_limit:
-            break
-    return result, True
-
-
-def _drop_extended_strategies_for_overload(
+def _drop_strategies_for_disabled_lanes(
+    service: "PaperTradingService",
     strategies: dict[str, Any],
     weights: dict[str, float],
     params_overrides: dict[str, dict[str, Any]],
-) -> bool:
-    removed = False
-    external_or_heavy = (
-        _EXTENDED_INTRADAY_STRATEGIES
-        | _EVENT_INTRADAY_STRATEGIES
-        | _NORTHBOUND_INTRADAY_STRATEGIES
-        | _DRAGON_TIGER_INTRADAY_STRATEGIES
-        | _SECTOR_INTRADAY_STRATEGIES
-    )
-    for code in list(external_or_heavy):
+    disabled_data_lanes: tuple[str, ...],
+) -> set[str]:
+    removed: set[str] = set()
+    disabled = set(disabled_data_lanes)
+    strategy_codes: set[str] = set()
+    if "events" in disabled:
+        strategy_codes |= _EVENT_INTRADAY_STRATEGIES
+    if "northbound" in disabled:
+        strategy_codes |= _NORTHBOUND_INTRADAY_STRATEGIES
+    if "dragon_tiger" in disabled:
+        strategy_codes |= _DRAGON_TIGER_INTRADAY_STRATEGIES
+    if "sector_data" in disabled:
+        strategy_codes |= _SECTOR_INTRADAY_STRATEGIES
+    if "minute_bars" in disabled:
+        strategy_codes |= _EXTENDED_INTRADAY_STRATEGIES
+        for code in list(strategies.keys()):
+            meta = service.registry.get_meta(code)
+            if meta is not None and "minute_bars" in meta.data_dependencies:
+                strategy_codes.add(code)
+
+    for code in strategy_codes:
         if code in strategies:
-            removed = True
+            removed.add(code)
         strategies.pop(code, None)
         weights.pop(code, None)
         params_overrides.pop(code, None)
@@ -1444,6 +1893,28 @@ def _should_skip_symbol_for_recommended_action(
         if isinstance(trade.extra, dict)
     )
     cache[cache_key] = should_skip
+    return should_skip
+
+
+def _should_skip_symbol_for_uncertain_submission(
+    service: "PaperTradingService",
+    session_id: int,
+    trade_date: str,
+    symbol: str,
+    cache: dict[str, bool],
+) -> bool:
+    cached = cache.get(symbol)
+    if cached is not None:
+        return cached
+
+    blocking_trade = service.find_same_day_blocking_sell_trade(
+        session_id, symbol, trade_date
+    )
+    should_skip = blocking_trade is not None and blocking_trade.order_status in {
+        "bridge_error",
+        ORDER_STATUS_SUBMISSION_UNKNOWN,
+    }
+    cache[symbol] = should_skip
     return should_skip
 
 

@@ -674,6 +674,8 @@ class EventDataProvider:
         base_scores: dict[str, EventScoreResult] | None = None,
         context_type: str | None = None,
         context_id: int | None = None,
+        allow_cold_fetch: bool = True,
+        allow_llm_score: bool = True,
     ) -> tuple[list[RawEventItem], dict[str, EventScoreResult]]:
         """构建标的级事件视图：合并市场级基线 + symbol 专属补充，并增量评分。"""
         normalized_symbol = _normalize_symbol_text(symbol)
@@ -694,17 +696,20 @@ class EventDataProvider:
                 continue
             merged_scores[fp] = score
 
-        try:
-            symbol_result = self.fetch_events(symbol, trade_date)
-            symbol_events = symbol_result.data or [] if symbol_result.available else []
-        except Exception:
-            logger.debug(
-                "构建标的事件视图时拉取 symbol 事件失败 | symbol=%s trade_date=%s",
-                symbol,
-                trade_date,
-                exc_info=True,
-            )
-            symbol_events = []
+        symbol_events: list[RawEventItem] = []
+        if allow_cold_fetch:
+            try:
+                symbol_result = self.fetch_events(symbol, trade_date)
+                symbol_events = (
+                    symbol_result.data or [] if symbol_result.available else []
+                )
+            except Exception:
+                logger.debug(
+                    "构建标的事件视图时拉取 symbol 事件失败 | symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )
 
         incremental_events: list[RawEventItem] = []
         for event in symbol_events:
@@ -717,7 +722,7 @@ class EventDataProvider:
             if event.event_fingerprint not in merged_scores:
                 incremental_events.append(event)
 
-        if incremental_events:
+        if incremental_events and allow_llm_score:
             try:
                 incremental_scores = self.score_events(
                     incremental_events,

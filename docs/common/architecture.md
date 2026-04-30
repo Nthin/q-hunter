@@ -2,7 +2,7 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-04-20
+> 最后更新：2026-04-30
 
 ## 1. 系统定位
 
@@ -220,6 +220,7 @@ app/
 │   ├── bridge_adapter.py                # gmtrade_bridge HTTP 适配器
 │   ├── paper_trading_service.py         # 模拟交易管理（含 time_stop_days / 卖出价格兜底）
 │   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
+│   ├── intraday_load_guard.py           # 盘中负载守卫（Circuit Breaker + 动态候选预算）
 │   ├── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
 │   ├── decision_snapshot_helper.py      # 决策快照辅助函数
 │   └── cache_warmup_service.py          # 缓存预热服务
@@ -777,17 +778,32 @@ PaperTradingScheduler 守护线程 → 每个交易日 15:00 后触发
 #### 9.2.2 盘中实时执行（Intraday Execution）
 
 ```
-PaperTradingScheduler → 仅在 GMT+8 交易时段按 60s 触发；非交易时段进入待机并降频唤醒
+PaperTradingScheduler → GMT+8 交易时段按 60s 触发；盘中交易强制常开，不提供关闭配置
     ↓
-  候选池筛选（主板 A 股 ≤300 只）
+  持仓同步 + 未终态订单对账 + 本地持仓加载
+    ↓
+  IntradayLoadGuard.begin_tick()
+    ├─ Closed：正常评估，按动态预算裁剪候选
+    ├─ Half-Open：小预算探测，轻策略 + 缓存优先
+    └─ Open：保护模式，只做退出/止损/订单对账/持仓同步，不开新仓
+    ↓
+  读取当日 strategy_group_candidate_snapshot（snapshot-only）
+    └─ execution candidates ∪ 当前持仓；缺当日快照时只保留持仓做保护性处理
+    ↓
+  按 candidate_budget 裁剪候选（持仓标的永远优先）
     ↓
   RealtimeMarketDataProvider 批量预取快照
-  （bridge → PyTDX batch_get_quote_snapshots → AkShare 三级降级）
+    └─ bridge `/quotes/snapshot` → PyTDX 批量快照
     ↓
-  逐候选评估:
-    ├─ 实时快照 → 因子计算（量价+动量）
-    ├─ PyTDX 分钟线 → 分钟级因子（DevVWAP 等）
-    └─ Strategy 逐个评估 → Signal Aggregator 聚合
+  按剩余 deadline 分级启用数据层
+    ├─ 基础层：实时快照 + 日线缓存
+    ├─ 分钟线层：minute_bars
+    ├─ 板块层：sector_data
+    ├─ 低频资金/席位层：northbound / dragon_tiger
+    └─ 外部重数据与开仓层：events / xueqiu_hot_stock / new_entries
+    ↓
+  逐候选评估：因子计算 → Strategy 评估 → Signal Aggregator 聚合
+    └─ 候选循环持续检查 deadline，必须为订单、同步和收尾预留时间
     ↓
   _is_now_in_market_session() 二次校验（GMT+8）
     ↓
@@ -799,6 +815,31 @@ PaperTradingScheduler → 仅在 GMT+8 交易时段按 60s 触发；非交易时
     ↓
   清理 prefetch cache
 ```
+
+盘中过载只由周期执行健康度判定，不由候选数量直接触发：
+
+- `cycle_duration_seconds / interval_seconds` 超过阈值、`cycle_lag_seconds` 超过一个调度周期、周期耗时 EWMA 连续偏高、关键 provider 超时、或候选循环因 deadline 预留而提前中止，才计入负载失败。
+- `candidate_budget` 是按时间预算和单标的评估耗时推导出的结果；候选数超过预算只记录为预算裁剪，不记录为 overload。
+- `paper_trading_intraday_runtime_candidate_limit` 保留，但语义是动态候选预算上限，不再是 overload 触发阈值。
+- Open 不是停止盘中交易，而是暂停新增风险暴露；持仓同步、订单对账、退出、止损和已有卖单保护必须继续执行。
+
+盘中负载状态机：
+
+| 状态 | 运行模式 | 行为 |
+| --- | --- | --- |
+| `closed` | `normal` | 正常执行；按动态预算裁剪候选；数据层按 deadline 剩余逐级启用 |
+| `half_open` | `probe` | 小预算探测；轻策略和缓存优先；连续健康后恢复 `closed` |
+| `open` | `protective_exit_only` | 保护模式；只处理持仓、退出/止损、订单对账和持仓同步；禁用新开仓与外部重数据冷启动 |
+
+盘中数据层降载顺序：
+
+1. 必须保留：持仓同步、订单对账、退出/止损、已有卖单保护。
+2. 基础评估层：实时快照、日线缓存、轻量价量策略。
+3. `minute_bars`：仅在 deadline 充足时启用；不足时禁用依赖分钟线的策略。
+4. `sector_data`：优先读取缓存；时间不足时跳过新拉取。
+5. `dragon_tiger` / `northbound`：只用 T-1、短 TTL 或既有缓存；不足时禁用相关策略。
+6. `events` / `xueqiu_hot_stock`：盘中优先消费缓存；时间紧张时禁止批量冷启动抓取或 LLM 评分。
+7. `new_entries`：Open 保护模式下关闭；Closed / Half-Open 也必须受剩余 deadline 约束。
 
 ### 9.3 Run Input Manifest / Query Manifest
 
@@ -814,6 +855,16 @@ PaperTradingScheduler → 仅在 GMT+8 交易时段按 60s 触发；非交易时
 - 标的池过滤条件：是否排除创业板、ST、停牌等
 - 降级策略：缺 1m 数据时是否降级日线、缺事件时是否跳过策略
 - LLM 配置：模型名、提示词版本、评分阈值
+
+盘中模拟交易还必须在 `PaperTradingSession.input_manifest` 中记录负载摘要，作为不新增迁移表的运行审计落位：
+
+- 状态与原因：`intraday_load_state`、`intraday_load_mode`、`intraday_load_reason`
+- 周期耗时：`cycle_duration_seconds`、`cycle_lag_seconds`、`deadline_ratio`、`ewma_duration_seconds`
+- 单标的评估耗时：`per_symbol_eval_ms`、`ewma_per_symbol_eval_ms`
+- 候选预算：`candidate_budget`、`next_candidate_budget`、`candidate_count_before_budget`、`candidate_count_after_budget`
+- 降载结果：`load_shed_applied`、`disabled_data_lanes`、`partial_evaluation`、`partial_evaluation_reason`
+
+兼容字段 `runtime_candidate_count_before_overload` 与 `runtime_overload_pruned` 可继续保留一版供旧展示读取，但新逻辑不得再依赖“候选数超限即 overload”的语义；新代码优先读取 `candidate_count_before_budget`、`candidate_count_after_budget` 与 `load_shed_applied`。
 
 #### Query Manifest
 
@@ -1015,6 +1066,7 @@ bridge 返回状态统一映射为：
 | L2数据   | iTick API                                    | 预留接口，初期可选                                                   |
 | 事件分类   | 关键词规则引擎 + LLM 精判                             | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结                       |
 | LLM集成  | OpenAI 兼容协议                                  | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API                   |
+| 盘中负载保护 | circuitbreaker + 内部适配层                         | `IntradayLoadGuard` 封装 Closed / Open / Half-Open 状态机，业务代码不直接依赖第三方 API |
 | 数值计算   | pandas + numpy                               | 因子计算                                                        |
 | 定时任务   | 自定义 daemon thread scheduler                  | 模拟交易定时执行（每日调度 + 盘中轮询 + 恢复补执行）                               |
 | 模拟交易执行 | gmtrade_bridge                               | 保持现有实现，通过 HTTP 接口对接                                         |

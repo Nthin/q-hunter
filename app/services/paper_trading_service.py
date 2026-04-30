@@ -122,6 +122,7 @@ def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str
 
 
 RAW_EXECUTION_EXTRA_KEYS = {
+    "client_order_id",
     "submission_status",
     "order_status",
     "error_code",
@@ -143,15 +144,26 @@ RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY = "block_symbol_today"
 RECOMMENDED_ACTION_RETRY_LATER = "retry_later"
 RECOMMENDED_ACTION_DISPLAY_ONLY = "display_only"
 
+ORDER_STATUS_SUBMISSION_UNKNOWN = "submission_unknown"
+
+_SUBMISSION_UNCERTAIN_ORDER_STATUSES = {
+    "bridge_error",
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
+}
+_SUBMISSION_UNCERTAIN_STATUSES = {"bridge_error", "unknown"}
 _OPEN_BUY_ORDER_STATUSES = {
     "submitted",
     "pending",
     "pending_new",
     "partially_filled",
     "pending_cancel",
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
 }
 
 _OPEN_SELL_ORDER_STATUSES = set(_OPEN_BUY_ORDER_STATUSES)
+_RECONCILABLE_ORDER_STATUSES = _OPEN_BUY_ORDER_STATUSES | {
+    "bridge_error",
+}
 
 _RECONCILE_MISSING_ORDER_COUNT_KEY = "reconcile_missing_order_count"
 _RECONCILE_MISSING_ORDER_LAST_AT_KEY = "reconcile_missing_order_last_at"
@@ -251,7 +263,12 @@ def classify_trade_submission_result(
         payload.get("error") or payload.get("raw_error_message")
     )
 
-    if submission_status == "bridge_error":
+    submission_uncertain = (
+        submission_status in _SUBMISSION_UNCERTAIN_STATUSES
+        or order_status in _SUBMISSION_UNCERTAIN_ORDER_STATUSES
+        or (submission_status == "rejected" and order_status == "bridge_error")
+    )
+    if submission_uncertain:
         reason_blob = " ".join(
             [
                 error_code,
@@ -484,6 +501,7 @@ def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
         "pending_new",
         "partially_filled",
         "pending_cancel",
+        ORDER_STATUS_SUBMISSION_UNKNOWN,
         "filled",
     }
 
@@ -588,9 +606,21 @@ def summarize_sellable_quantity(
         if _to_normalized_text(getattr(trade, "direction", None)) == "sell"
         and _is_open_sell_order_status(getattr(trade, "order_status", None))
     )
+    uncertain_sell_frozen = sum(
+        max(
+            0,
+            _coerce_positive_int(getattr(trade, "quantity", 0))
+            - _coerce_positive_int(getattr(trade, "filled_quantity", 0)),
+        )
+        for trade in today_trades
+        if _to_normalized_text(getattr(trade, "direction", None)) == "sell"
+        and _is_submission_uncertain_trade(trade)
+        and not _is_open_sell_order_status(getattr(trade, "order_status", None))
+    )
+    total_sell_frozen = open_sell_frozen + uncertain_sell_frozen
     sellable_qty = max(
         0,
-        int(current_qty) - max(0, bought_today - sold_today) - open_sell_frozen,
+        int(current_qty) - max(0, bought_today - sold_today) - total_sell_frozen,
     )
 
     reason: str | None = None
@@ -600,6 +630,8 @@ def summarize_sellable_quantity(
             reason = "no_position"
         elif net_bought_today >= int(current_qty):
             reason = "bought_today_t_plus_1"
+        elif uncertain_sell_frozen > 0:
+            reason = "submission_unknown_sell_frozen"
         elif open_sell_frozen > 0:
             reason = "open_sell_frozen"
         else:
@@ -610,6 +642,7 @@ def summarize_sellable_quantity(
         "bought_today": bought_today,
         "sold_today": sold_today,
         "open_sell_frozen": open_sell_frozen,
+        "uncertain_sell_frozen": uncertain_sell_frozen,
         "reason": reason,
     }
 
@@ -654,6 +687,48 @@ def _is_open_buy_order_status(status: str | None) -> bool:
 
 def _is_open_sell_order_status(status: str | None) -> bool:
     return _to_normalized_text(status) in _OPEN_SELL_ORDER_STATUSES
+
+
+def _is_submission_uncertain_trade(trade: Any) -> bool:
+    order_status = _to_normalized_text(getattr(trade, "order_status", None))
+    if order_status in _SUBMISSION_UNCERTAIN_ORDER_STATUSES:
+        return True
+    extra = getattr(trade, "extra", None)
+    if not isinstance(extra, dict):
+        return False
+    submission_status = _to_normalized_text(extra.get("submission_status"))
+    return submission_status in _SUBMISSION_UNCERTAIN_STATUSES
+
+
+def _should_block_same_day_sell_retry(trade: Any) -> bool:
+    if _to_normalized_text(getattr(trade, "direction", None)) != "sell":
+        return False
+    if _is_submission_uncertain_trade(trade):
+        return True
+    extra = getattr(trade, "extra", None)
+    return (
+        isinstance(extra, dict)
+        and _to_normalized_text(extra.get("recommended_action"))
+        == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+    )
+
+
+def _should_auto_close_missing_uncertain_trade(
+    trade: Any, miss_count: int, order_age: timedelta
+) -> bool:
+    if not _is_submission_uncertain_trade(trade):
+        return False
+    if miss_count < _RECONCILE_MISSING_ORDER_THRESHOLD:
+        return False
+    if order_age >= _RECONCILE_MISSING_ORDER_MIN_AGE:
+        return True
+    submitted_at = getattr(trade, "submitted_at", None)
+    if submitted_at is None:
+        submitted_at = getattr(trade, "created_at", None)
+    if submitted_at is None:
+        return False
+    trade_date = submitted_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    return _utc_now().astimezone(ZoneInfo("Asia/Shanghai")).date() > trade_date
 
 
 def _utc_now() -> datetime:
@@ -907,6 +982,28 @@ class PaperTradingService:
         for trade in self.get_open_sell_trades(session_id):
             trade_map.setdefault(trade.symbol, []).append(trade)
         return trade_map
+
+    def find_same_day_blocking_sell_trade(
+        self, session_id: int, symbol: str, trade_date: str
+    ) -> PaperTrade | None:
+        idempotency_prefix = make_trade_idempotency_prefix(
+            session_id, trade_date, symbol
+        )
+        trades = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.symbol == symbol,
+                PaperTrade.direction == "sell",
+                PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
+            )
+            .order_by(PaperTrade.created_at.desc())
+            .all()
+        )
+        for trade in trades:
+            if _should_block_same_day_sell_retry(trade):
+                return trade
+        return None
 
     def predownload_minute_bars_for_session(
         self, session_id: int, trade_date: str
@@ -1629,7 +1726,7 @@ class PaperTradingService:
             if sellable_qty <= 0:
                 if symbol in time_stop_holding_days:
                     logger.info(
-                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s",
+                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                         session.id,
                         symbol,
                         trade_date,
@@ -1641,6 +1738,7 @@ class PaperTradingService:
                         sellable_summary.get("bought_today"),
                         sellable_summary.get("sold_today"),
                         sellable_summary.get("open_sell_frozen"),
+                        sellable_summary.get("uncertain_sell_frozen"),
                     )
                 continue
             prev_close = self._get_prev_close(symbol, trade_date)
@@ -1925,32 +2023,42 @@ class PaperTradingService:
             self.db.query(PaperTrade)
             .filter(
                 PaperTrade.session_id == session_id,
-                PaperTrade.order_status.in_(
-                    [
-                        "pending",
-                        "submitted",
-                        "partially_filled",
-                        "pending_new",
-                        "pending_cancel",
-                    ]
-                ),
+                PaperTrade.order_status.in_(sorted(_RECONCILABLE_ORDER_STATUSES)),
             )
             .all()
         )
-        if pending_trades and self.bridge.get_account_snapshot() is None:
-            logger.warning(
-                "skip reconcile_orders: bridge account snapshot unavailable for session_id=%s pending_count=%s",
-                session_id,
-                len(pending_trades),
-            )
-            return []
 
         updated = []
+        recovered_trade_ids: set[int] = set()
         for trade in pending_trades:
-            if not trade.bridge_order_id:
-                continue
-
-            order_info = self.bridge.get_order(trade.bridge_order_id)
+            order_info = None
+            if trade.bridge_order_id:
+                order_info = self.bridge.get_order(trade.bridge_order_id)
+            else:
+                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+                client_order_id = str(
+                    extra.get("client_order_id") or trade.idempotency_key or ""
+                ).strip()
+                if client_order_id:
+                    order_info = self.bridge.get_order_by_client_order_id(
+                        client_order_id
+                    )
+                    if order_info is not None:
+                        provider_order_id = str(
+                            order_info.get("provider_order_id") or ""
+                        ).strip()
+                        if provider_order_id:
+                            trade.bridge_order_id = provider_order_id
+                            recovered_trade_ids.add(trade.id)
+                            updated.append(
+                                {
+                                    "trade_id": trade.id,
+                                    "bridge_order_id": provider_order_id,
+                                    "old_status": trade.order_status,
+                                    "new_status": trade.order_status,
+                                    "filled_quantity": int(trade.filled_quantity or 0),
+                                }
+                            )
             if order_info is None:
                 extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
                 miss_count = (
@@ -1967,6 +2075,8 @@ class PaperTradingService:
                 can_auto_close = (
                     miss_count >= _RECONCILE_MISSING_ORDER_THRESHOLD
                     and order_age >= _RECONCILE_MISSING_ORDER_MIN_AGE
+                ) or _should_auto_close_missing_uncertain_trade(
+                    trade, miss_count, order_age
                 )
                 if can_auto_close:
                     old_status = trade.order_status
@@ -1997,6 +2107,8 @@ class PaperTradingService:
                             "filled_quantity": filled_qty,
                         }
                     )
+                elif _is_submission_uncertain_trade(trade):
+                    extra["reconcile_submission_unknown_last_at"] = now.isoformat()
                 trade.extra = extra
                 continue
 
@@ -2104,6 +2216,10 @@ class PaperTradingService:
                 changed = True
 
             if changed:
+                if trade.id in recovered_trade_ids:
+                    updated = [
+                        item for item in updated if item.get("trade_id") != trade.id
+                    ]
                 updated.append(
                     {
                         "trade_id": trade.id,
@@ -3025,11 +3141,7 @@ class PaperTradingService:
             .first()
         )
         if existing_trade is not None:
-            if existing_trade.order_status != "bridge_error":
-                return existing_trade
-            # bridge_error: 删除旧记录，允许重试
-            self.db.delete(existing_trade)
-            self.db.flush()
+            return existing_trade
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -3117,10 +3229,22 @@ class PaperTradingService:
                     or resp.get("ord_rej_reason")
                 ),
             }
+        elif submission == "unknown":
+            trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **bridge_raw_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": "unknown",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+            }
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
                 **bridge_raw_extra,
+                "client_order_id": idempotency_key,
                 "submission_error": resp.get("error"),
                 "submission_status": resp.get("submission_status", "rejected"),
                 "rejection_category": rejection_category,
@@ -3187,11 +3311,19 @@ class PaperTradingService:
             .first()
         )
         if existing_trade is not None:
-            if existing_trade.order_status != "bridge_error":
-                return existing_trade
-            # bridge_error: 删除旧记录，允许重试
-            self.db.delete(existing_trade)
-            self.db.flush()
+            return existing_trade
+        blocking_trade = self.find_same_day_blocking_sell_trade(
+            session.id, symbol, trade_date
+        )
+        if blocking_trade is not None:
+            logger.warning(
+                "sell order blocked by same-day uncertain/rejected trade: session=%s symbol=%s blocking_trade_id=%s blocking_status=%s",
+                session.id,
+                symbol,
+                blocking_trade.id,
+                blocking_trade.order_status,
+            )
+            return blocking_trade
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -3279,10 +3411,22 @@ class PaperTradingService:
                     or resp.get("ord_rej_reason")
                 ),
             }
+        elif submission == "unknown":
+            trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **trade_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": "unknown",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+            }
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
                 **trade_extra,
+                "client_order_id": idempotency_key,
                 "submission_error": resp.get("error"),
                 "submission_status": resp.get("submission_status", "rejected"),
                 "rejection_category": rejection_category,
