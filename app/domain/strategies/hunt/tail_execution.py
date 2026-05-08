@@ -61,7 +61,12 @@ class TailExecutionContinuationStrategy:
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(min(1.0, score), 4),
                 reason=f"尾盘量比 {tail_vol:.3f} >= {tail_vol_threshold}，偏离 VWAP {dev_vwap:.4f} >= {dev_vwap_min}",
-                detail={"tail_volume_ratio": tail_vol, "dev_vwap": dev_vwap, "gap": gap_val},
+                detail={
+                    "tail_volume_ratio": tail_vol,
+                    "dev_vwap": dev_vwap,
+                    "gap": gap_val,
+                    "score_method": "legacy_no_history",
+                },
             )
         return StrategyResult(
             strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,

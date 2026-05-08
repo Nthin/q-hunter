@@ -174,7 +174,7 @@ class CacheWarmupService:
         def _fetch_daily(sym: str) -> None:
             nonlocal done
             try:
-                self._akshare.get_daily_bars(sym, lookback_start, trade_date)
+                self._akshare.bars.get_daily_bars(sym, lookback_start, trade_date)
             except Exception:
                 pass
             with lock:
@@ -188,7 +188,7 @@ class CacheWarmupService:
 
         # 北向资金
         try:
-            self._akshare.get_northbound_stock_statistics(trade_date)
+            self._akshare.market_flow.get_northbound_holdings_today_rank()
             summary["northbound"] = "ok"
         except Exception as e:
             summary["northbound"] = "failed"
@@ -196,7 +196,7 @@ class CacheWarmupService:
 
         # 龙虎榜
         try:
-            self._akshare.get_dragon_tiger_standardized(trade_date)
+            self._akshare.market_flow.get_dragon_tiger_standardized(trade_date)
             summary["dragon_tiger"] = "ok"
         except Exception as e:
             summary["dragon_tiger"] = "failed"
@@ -204,7 +204,7 @@ class CacheWarmupService:
 
         # 行业板块映射（刷新）
         try:
-            self._akshare.get_industry_board_map()
+            self._akshare.market_flow.get_industry_board_map()
             summary["industry_map"] = "ok"
         except Exception as e:
             summary["industry_map"] = "failed"
@@ -243,7 +243,7 @@ class CacheWarmupService:
 
         # 低频缺失回填：补 security_instruments 中缺失股本字段/上市日期的前 N 只
         try:
-            summary["shares_backfill"] = self._akshare.backfill_missing_share_fields(
+            summary["shares_backfill"] = self._akshare.security_master.backfill_missing_share_fields(
                 limit=_DAILY_SHARES_BACKFILL_LIMIT
             )
         except Exception as e:
@@ -264,7 +264,7 @@ class CacheWarmupService:
             try:
                 summary["strategy_group_candidate_snapshots"] = PaperTradingService(
                     db
-                ).warmup_enabled_group_candidate_snapshots(trade_date)
+                ).candidates.warmup_enabled_group_candidate_snapshots(trade_date)
                 snapshot_errors = summary["strategy_group_candidate_snapshots"].get(
                     "errors", []
                 )
@@ -286,7 +286,7 @@ class CacheWarmupService:
 
     def _get_sh_sz_symbols(self) -> list[str]:
         """获取沪深主板股票列表。"""
-        result = self._akshare.get_stock_list()
+        result = self._akshare.security_master.get_stock_list()
         if not result.available or result.data is None:
             return []
         df = result.data
@@ -310,7 +310,7 @@ class CacheWarmupService:
 
     def _warmup_trade_calendar(self, start_date: str, end_date: str) -> list[str]:
         _update_state(stage="trade_calendar", progress_pct=1.0)
-        result = self._akshare.get_trade_calendar(start_date, end_date)
+        result = self._akshare.bars.get_trade_calendar(start_date, end_date)
         if not result.ok or not result.data:
             return []
         return result.data
@@ -328,7 +328,7 @@ class CacheWarmupService:
         def _fetch(sym: str) -> None:
             nonlocal completed
             try:
-                self._akshare.get_daily_bars(sym, preload_start, end_date)
+                self._akshare.bars.get_daily_bars(sym, preload_start, end_date)
             except Exception:
                 logger.debug("日线预缓存失败 | symbol=%s", sym, exc_info=True)
             with lock:
@@ -348,16 +348,17 @@ class CacheWarmupService:
         _update_state(progress_pct=32.0, daily_bars_done=total)
 
     def _warmup_market_daily_data(self, trade_dates: list[str]) -> None:
-        """逐交易日拉取北向资金标的级 + 龙虎榜。"""
+        """逐交易日拉取龙虎榜；北向今日排行接口仅支持当前快照，统一只调 1 次。"""
         _update_state(stage="market_daily", progress_pct=32.0)
+        # 北向：今日排行接口无法按历史日期回溯，调一次即可（仅内存 4h）
+        try:
+            self._akshare.market_flow.get_northbound_holdings_today_rank()
+        except Exception:
+            logger.debug("北向今日排行预缓存失败", exc_info=True)
         total = len(trade_dates)
         for idx, td in enumerate(trade_dates, 1):
             try:
-                self._akshare.get_northbound_stock_statistics(td)
-            except Exception:
-                logger.debug("北向资金预缓存失败 | trade_date=%s", td, exc_info=True)
-            try:
-                self._akshare.get_dragon_tiger_standardized(td)
+                self._akshare.market_flow.get_dragon_tiger_standardized(td)
             except Exception:
                 logger.debug("龙虎榜预缓存失败 | trade_date=%s", td, exc_info=True)
             pct = 32.0 + 10.0 * idx / max(total, 1)
@@ -366,7 +367,7 @@ class CacheWarmupService:
     def _warmup_industry_map(self) -> None:
         _update_state(stage="industry_map", progress_pct=42.0)
         try:
-            self._akshare.get_industry_board_map()
+            self._akshare.market_flow.get_industry_board_map()
         except Exception:
             logger.debug("行业板块映射预缓存失败", exc_info=True)
         _update_state(progress_pct=45.0)
@@ -511,7 +512,7 @@ class CacheScheduler:
         from app.services.data.akshare_provider import AkshareProvider
 
         provider = AkshareProvider()
-        cal_result = provider.get_trade_calendar(today_str, today_str)
+        cal_result = provider.bars.get_trade_calendar(today_str, today_str)
         if not cal_result.ok or not cal_result.data or today_str not in cal_result.data:
             # 非交易日，标记为已完成避免重复检查
             self._today_done = today_str

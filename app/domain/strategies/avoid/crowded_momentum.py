@@ -1,6 +1,7 @@
 """拥挤动量末端规避策略：crowded_momentum_terminal。"""
 from __future__ import annotations
 
+from app.domain.factors.rolling import cross_section_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -46,13 +47,38 @@ class CrowdedMomentumTerminalStrategy:
         triggered = too_crowded and (rsi_hot or momentum_hot)
 
         if triggered:
-            score = min(1.0, crowding)
+            legacy_score = min(1.0, crowding)
+
+            # 横向分位：同日候选池 crowding_score 分布
+            xs_factors = ctx.factor_ctx.extra.get("cross_section_factors") or {}
+            cr_map = (
+                xs_factors.get("crowding_score")
+                if isinstance(xs_factors, dict)
+                else None
+            )
+            pct = cross_section_percentile(cr_map, symbol, min_samples=30)
+
+            if pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_no_cross_section"
+            else:
+                # 拥挤度越高风险越大 → 直接用横向分位
+                score = round(pct, 4)
+                score_method = "cross_section_pct"
+
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(score, 4),
+                score=score,
                 reason=f"拥挤度 {crowding:.3f} >= {crowding_score_max}，RSI={rsi}，ret20={f'{ret20:.3f}' if ret20 is not None else 'N/A'}",
-                detail={"crowding_score": crowding, "ret_20": ret20, "rsi_14": rsi},
+                detail={
+                    "crowding_score": crowding,
+                    "ret_20": ret20,
+                    "rsi_14": rsi,
+                    "score_method": score_method,
+                    "crowding_pct_xs": pct,
+                    "legacy_score": round(legacy_score, 4),
+                },
             )
         reason_parts = []
         if not too_crowded:

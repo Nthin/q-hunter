@@ -2,7 +2,7 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-04-30
+> 最后更新：2026-05-07（含 Phase B-9 execution_prefilter 解耦 / B-10 IntradayCache 统一 / B-11 决策快照 retention；同日后续整改：B-10 4 处 fetch 直改为 `intraday_lane_call(...)` 删除 4 个 compat wrapper；B-11 在 qh 远端容器一次性提前完成首次 retention 清理）
 
 ## 1. 系统定位
 
@@ -114,16 +114,25 @@
   runtime candidate 摘要。
 - **Phase A 性能保护**：`StrategyGroupService` 对股票列表 provider 结果增加 300 秒进程内缓存，减少候选统计与前端重复查询时的外部源压力；持仓相关
   `runtime_candidate_count` 仍按请求实时合成，避免缓存造成盘中持仓口径滞后。
-- **THS / AkShare 低频增强已接入**：`AkshareProvider` 新增主营业务、THS 概念板块映射、股东/高管变动、盈利预测能力；`EventDataProvider`
+- **THS / AkShare 低频增强已接入**：`AkshareProvider` facade 下 `provider.security_master` 提供主营业务 / 股东高管变动 / 盈利预测能力，`provider.sector` 提供 THS 概念板块映射；`EventDataProvider`
   会把主营业务上下文拼入评分文本，并把股东/高管/盈利预测转成 symbol 级事件进入 `build_symbol_event_view()`；`resolve_symbol_sector_data()`
   以 THS 概念板块优先、BaoStock 行业分类兜底生成 `sector_data`。本轮未接入全球资讯。
-- **日线持久化链路已补齐**：`app/db/engine.py:init_db()` 会自动创建 `daily_bars`；`AkshareProvider.get_daily_bars()`
+- **日线持久化链路已补齐**：`app/db/engine.py:init_db()` 会自动创建 `daily_bars`；`AkshareProvider().bars.get_daily_bars()`（`BarsProvider.get_daily_bars`）
   在命中内存缓存、Redis 缓存、Sina 源或 GM fallback 成功返回日线后，都会将同一份 DataFrame upsert 到 Postgres。Redis
   继续承担缓存职责，`execution_prefilter` 与候选摘要统一读取 `daily_bars` 作为持久化数据源。
+- **AkShare provider 拆分完成（2026-05-06）**：原 3586 行 “上帝类” `AkshareProvider` 拆为 1 base + 4 sub-provider 联合 facade。调用方仍以 `AkshareProvider()` 实例化，但访问路径改走子属性 `provider.bars` / `provider.market_flow` / `provider.security_master` / `provider.sector`；facade 内 4 个 sub-provider 共享 `_ProviderCache`、熔断器与 HTTP helper。所有方法签名 / 返回结构 / 缓存 key / TTL 与拆分前一致，provider 能力范围未变。
+- **PaperTradingService 拆分完成（2026-05-07）**：原 ~3670 行 `PaperTradingService` 上帝类按职责域拆为 1 base + 6 sub-service（`lifecycle` / `candidates` / `reconciler` / `orders` / `snapshot` / `daily`）+ `paper_trading_helpers` 模块；facade 重写为 ~130 行。调用方实例化方式不变（`PaperTradingService(db)`），所有方法访问改走子属性：`svc.lifecycle.create_session(...)` / `svc.daily.execute_daily(...)` / `svc.daily.execute_intraday(...)` / `svc.reconciler.sync_positions(...)` / `svc.reconciler.reconcile_orders(...)` / `svc.candidates.warmup_enabled_group_candidate_snapshots(...)` / `svc.orders.place_buy_order(...)` 等。Sub-service 通过 `self._service` back-ref 共享 `db / bridge / provider / registry` 与跨域调用；`_execute_daily_impl` 顺手拆为 7 个 `_step_xxx` 子方法（止损检查 / 候选载入 / 市场预加载 / 信号评估 / time_stop / 卖出 / 买入 / 收尾）。所有方法签名 / 返回结构 / 缓存 key / 熔断器与拆分前一致；4 个调用方（`api/paper_trading.py` / `paper_trading_scheduler.py` / `paper_trading_intraday.py` / `cache_warmup_service.py`）共 ~70 处零兼容 shim 全量迁移。
+- **任务 #6 模拟盘策略级收益归因 + 多策略组对比（2026-05-07）已落地**：facade 新增 `svc.comparison`（`paper_trading_comparison.py`，~530 行）与 `svc.attribution`（`paper_trading_attribution.py`，~440 行）两个 sub-service。`svc.comparison.compare_sessions(session_ids, normalize='relative', include_closed=False)` 与 `compare_groups(...)` 在共同期窗口对齐后输出 7 个 KPI（cumulative_return / annualized_return / max_drawdown / current_drawdown / sharpe / win_day_rate / calmar），默认 `relative` 归一化（`portfolio_value / baseline_equity`，`baseline_equity<=0` fallback `initial_cash`，再为 0 → warnings + 绝对值），closed session 默认排除并写入 `excluded_session_ids`。归因方法学 = score_weighted：从 `DecisionSnapshot.hunt_signals` 取 `status='ok' && score>0` 的策略按 score 占比加权分摊到新表 `paper_trade_attribution`（trade_id × strategy_code 唯一约束）；buy 路径直接读 hunt_signals，sell 路径 FIFO 沿用同 symbol 上一笔 buy 的权重；任何分支拿不到信号 → 单条 `strategy_code='unattributed'` weight=1.0。归因写入接在 `OrderPlacementService.place_buy_order` / `place_sell_order` commit 之后与 `OrderReconcilerService.apply_trade_pnl_if_possible` 之内，service 内部 try/except + logger.warning，**不**阻塞主交易链路。新增 5 个 API 端点：`GET /comparison/sessions`、`GET /comparison/groups`、`GET /sessions/{id}/strategy-attribution`、`GET /sessions/{id}/strategy-attribution/daily`、`GET /sessions/{id}/trades?strategy_code=`；前端新增顶级「多组对比」页 + session 详情抽屉「策略归因」tab，B → A 形成下钻闭环。
+- **任务 #8 盘中可执行性下沉到 StrategyMeta（2026-05-07）已落地**：`StrategyMeta` 新增 `intraday_executable: bool` 与 `intraday_required_lanes: tuple[str, ...]` 字段（合法 lane：`minute_bars` / `events` / `northbound` / `dragon_tiger` / `sector_data`）；17 个内置策略元数据全部显式标注。`paper_trading_intraday.py` 删除 6 个 module-level set（`_BASE_INTRADAY_STRATEGIES` / `_EXTENDED` / `_EVENT` / `_NORTHBOUND` / `_DRAGON_TIGER` / `_SECTOR`），`_load_intraday_strategies` 改由 `meta.intraday_executable` + `intraday_required_lanes` + `pytdx_enabled` 驱动，`_drop_strategies_for_disabled_lanes` 与 4 处 `need_xxx` 数据加载判定改用 `strategy_runtime` 新增的 `intraday_strategies_need_lane(...)` / `collect_intraday_strategies_blocked_by_disabled_lanes(...)` / `filter_intraday_executable_strategy_codes(...)` 三个 helper。daily 主流程 / `paper_trading_lifecycle.create_session` / IntradayLoadGuard 语义全部不变；新增策略未来仅需在 `registry.py` 标注 2 个字段即可参与盘中执行。`index_rebalance` 从「按 northbound drop + 顺带拉 events」统一为 `intraday_required_lanes=("northbound","events")`，事实更严格但功能等价。
+- **任务 #9 execution_prefilter 规则脱离 group_id 硬编码（2026-05-07）已落地**：`app/services/execution_prefilter.py` 删除 `_GROUP_RULES` 字典；新增 `DEFAULT_EXECUTION_PREFILTER_RULES`（≈ 旧 group_id=2 阈值）+ `EXECUTION_PREFILTER_RULES_KEY` + `resolve_execution_prefilter_rules(selection_filters)`；`build_phase_a_execution_candidates` 增加 `selection_filters: dict | None` 与 `rules: dict | None` 两个 keyword 参数（优先级 `rules > selection_filters > DEFAULT`），`group_id` 仅作 diagnostic。规则源切到策略组的 `selection_filters.execution_prefilter`（推荐子键写法 + 顶层兼容写法）；越界 / 类型不合法静默回退默认。`build_selection_filter_hash` 把生效阈值显式写入 `execution_prefilter.thresholds` 子节，`_CANDIDATE_FINGERPRINT_VERSION` 升级 v2 → v3（`phase_a_v3_rule_aware_10d_liquidity`），保证不同阈值的策略组拿到独立快照。`daily_bars` 表缺失错误匹配兼容 PostgreSQL / SQLite / MySQL 三种 backend。
+- **任务 #10 统一 IntradayCache + 短熔断 / 降级装饰链（2026-05-07）已落地**：新增 `app/services/intraday_cache.py`（340 行）提供 `IntradayLaneCache[T]`（单 lane 单 trade_date TTL cache，支持 `ttl_seconds=None` 一日有效）+ `IntradayLaneShortCircuit`（lane 级短熔断，默认 3 fail 触发 / 60s 冷却 / 单次 record_success 复位）+ `intraday_lane_call(...)`（cache → lane_enabled → short_circuit → fetch → exception / timeout / empty fallback 装饰链，统一返回 `IntradayLaneResult(value, source, provider_timed_out)`）+ `IntradayLaneRegistry`（lane 名 → cache + short-circuit 单例 + reset_all）。`paper_trading_intraday.py` **4 处 fetch 业务路径直改为 `intraday_lane_call(...)`** 调用，每处 fetch 闭包仅返回成功值或 `None`（None = 触发 record_failure + stale fallback）；4 个 module-level dict cache（`_event_cache` / `_northbound_cache` / `_dragon_tiger_cache` / `_sector_cache`）与 4 个 compat wrapper 类（`_EventCacheCompat` 等）已彻底删除（同日后续整改）；北向 `ProviderStatus.MISSING_DATA` 由 fetch 闭包显式返回 `{}` 视为成功写空 dict 缓存（不计 short-circuit 失败）。`IntradayLoadGuard` / `_provider_result_timed_out` / `_is_provider_timeout_error` 不变，作为 `intraday_lane_call(lane_enabled=..., is_timeout_result=..., is_timeout_exception=...)` 的输入；`_symbol_event_view_cache`（symbol-level secondary cache）保留，仅在 events lane `source=='fresh'` 时联动清理。
+- **任务 #11 决策快照 retention 任务（2026-05-07）已落地**：`DecisionSnapshotService.purge_expired_decision_snapshots(*, retention_days=None, batch_size=None, keep_linked=None, now=None)` 按 `settings.decision_snapshot_retention_days`（默认 90 天）批量分页删除过期 `DecisionSnapshot`，分批以 `settings.decision_snapshot_retention_batch_size`（默认 5000）减少长事务持锁；默认 `keep_linked=True` 保留已 link 到 `PaperTrade` 的快照（attribution 反查链路完整性）。`paper_trading_scheduler` 在每个交易日盘前 09:20 前一次性调度 `_run_decision_snapshot_retention(trade_date)`，独立 SessionLocal + try/except 不阻塞主 tick。`retention_days <= 0 → status=disabled`；mid-flight 失败 → rollback + status=error + partial 计数，下次再跑可继续。`DecisionSnapshot` 表结构 / 索引 / TimescaleDB hypertable 配置不变；retention 仅做 DML（DELETE）。新增 settings：`decision_snapshot_retention_days` / `decision_snapshot_retention_batch_size` / `decision_snapshot_retention_keep_linked`。**首次手工清理（2026-05-07）**：在 qh 远端 `q_hunter_app` 容器内 `docker exec` 调 `purge_expired_decision_snapshots(...)` 两次：默认 90d 路径（deleted=0 / cutoff 2026-02-06 / 0 batches，确认线路 work）+ 演练 30d / batch_size=300（deleted=899 / 3 batches / 154ms，全部为 unlinked stale 决策快照）；线上行数 514470 → 513571，最早 `decision_time` 推进到 2026-04-08，30d / 90d cutoff 之外均为 0；后续 scheduler 每日盘前增量删除即可，无长 DELETE 风险。
 - **策略组候选快照已成为执行边界**：`strategy_group_candidate_snapshot` 按 `group_id + trade_date` 保存每组日级候选摘要与
-  `candidate_symbols`，`selection_filter_hash` 当前字段名保留，但实际语义是候选集 fingerprint：覆盖 `selection_filters`、解析后的
-  `candidate_source/default_candidate_source`、`universe_scope` 以及 Phase A `execution_prefilter` 规则版本/参数。当前同一
-  group/date 仍只有一条快照，不支持多 fingerprint 并存；实时执行遇到不同 fingerprint 的既有快照时不得误用或覆盖，避免把旧候选用于新配置开仓。
+  `candidate_symbols`，`selection_filter_hash` 当前字段名保留，但实际语义是候选集 fingerprint：覆盖 `selection_filters`、
+  `universe_scope` 以及 Phase A `execution_prefilter` 规则版本/参数（fingerprint version 当前为
+  `phase_a_v3_rule_aware_10d_liquidity`，Phase B-9 升级，把生效阈值显式写入指纹载荷以隔离不同策略组规则；
+  v2 / v1 历史快照在下次 warmup 前不会被读取）。当前同一 group/date 仍只有一条快照，不支持多 fingerprint 并存；
+  实时执行遇到不同 fingerprint 的既有快照时不得误用或覆盖，避免把旧候选用于新配置开仓。
 - **daily 与 intraday 对快照的语义不同**：daily execute 只接受同日匹配快照，缺失时允许实时计算候选并继续执行；intraday execute
   必须 snapshot-only 且 `snapshot_fallback_trade_days=0`，无当日匹配快照时只保留已有持仓做退出/风控，不回退旧候选开新仓，也不在盘中慢算或写入候选快照。
   策略组 candidate summary/preview 属于展示接口，可以回退展示 stale snapshot，但必须透出 `used_snapshot_trade_date`、
@@ -204,7 +213,12 @@ app/
 │   ├── data/
 │   │   ├── __init__.py
 │   │   ├── provider_base.py             # 数据提供者抽象接口
-│   │   ├── akshare_provider.py          # AkShare 实现 (日线+北向/龙虎榜+指数成分+A股列表+THS低频增强；不稳定源短熔断)
+│   │   ├── akshare_provider.py          # AkshareProvider facade (聚合 4 sub-provider，调用方走 .bars/.market_flow/.security_master/.sector)
+│   │   ├── akshare_provider_base.py     # _ProviderCache + _ApiCircuitBreaker + BaseAkshareProvider；模块级 northbound_holdings_today_breaker / dragon_tiger_breaker / p0_datacenter_breaker
+│   │   ├── akshare_bars_provider.py     # BarsProvider：日线 / 分钟线 / 交易日历 / 指数成分变更
+│   │   ├── akshare_market_flow_provider.py # MarketFlowProvider：北向 / 龙虎榜 / 公告 / 行业板块映射 / 板块成分 / 已下线资金流与市场宽度兼容签名
+│   │   ├── akshare_security_master_provider.py # SecurityMasterProvider：A 股列表 / 个股股本 / 业务基础信息 / 股东高管变动 / 业绩预测 / daily_basic 估值
+│   │   ├── akshare_sector_provider.py   # SectorProvider：同花顺概念板块 / 业绩预告 / 财报预约
 │   │   ├── baostock_provider.py         # BaoStock 实现 (分钟线历史回退+行业分类主路径+TimescaleDB minute_bars)
 │   │   ├── cninfo_provider.py           # 巨潮资讯网公告 API
 │   │   ├── itick_provider.py            # iTick 实现 (L2, 预留接口)
@@ -218,8 +232,19 @@ app/
 │   ├── backtest_service.py              # 回测引擎
 │   ├── backtest_runtime.py              # 回测后台运行时（线程池异步执行）
 │   ├── bridge_adapter.py                # gmtrade_bridge HTTP 适配器
-│   ├── paper_trading_service.py         # 模拟交易管理（含 time_stop_days / 卖出价格兜底）
+│   ├── paper_trading_service.py         # PaperTradingService facade（聚合 8 sub-service，调用方走 .lifecycle/.candidates/.reconciler/.orders/.snapshot/.daily/.comparison/.attribution）
+│   ├── paper_trading_base.py            # BasePaperSubService：sub-service 共享基类（self._service 反向引用 + db）
+│   ├── paper_trading_helpers.py         # 共享纯函数 / 模块级常量 / _ExecutionGuard / 涨跌停校验 / classification 函数 / 可卖数量分析
+│   ├── paper_trading_lifecycle.py       # LifecycleService：会话生命周期 + get_session + build_run_snapshots
+│   ├── paper_trading_candidates.py      # CandidatePoolService：候选池粗筛/快照/runtime manifest/横向分位/雪球评分/板块统计/入场冷却
+│   ├── paper_trading_reconciler.py      # OrderReconcilerService：sync_positions / reconcile_orders / open_buy/sell map / PnL 回填 / stale buy 撤单
+│   ├── paper_trading_orders.py          # OrderPlacementService：place_buy_order / place_sell_order / 价格 helper（close / prev_close / sell fallback）
+│   ├── paper_trading_snapshot.py        # DecisionSnapshotService：create_daily_snapshot / link_decision_snapshot_to_trade
+│   ├── paper_trading_daily.py           # DailyRunService：execute_daily / execute_intraday / predownload_minute_bars / detect_time_stop_exits；_execute_daily_impl 拆为 7 个 _step_xxx
+│   ├── paper_trading_comparison.py      # ComparisonService（任务 #6 - B）：跨 session 净值对齐 + 7 KPI 计算 + group → session 解析
+│   ├── paper_trading_attribution.py     # AttributionService（任务 #6 - A）：score_weighted 归因写入 / PnL 分摊 / session × strategy KPI 聚合
 │   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
+│   ├── intraday_cache.py                # IntradayLaneCache + IntradayLaneShortCircuit + intraday_lane_call 装饰链 + Registry（Phase B-10）
 │   ├── intraday_load_guard.py           # 盘中负载守卫（Circuit Breaker + 动态候选预算）
 │   ├── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
 │   ├── decision_snapshot_helper.py      # 决策快照辅助函数
@@ -245,14 +270,21 @@ app/
 ```python
 @dataclass
 class StrategyMeta:
-    id: str  # 唯一标识，如 "tail_execution_continuation"
-    name: str  # 显示名称，如 "尾盘执行残留延续"
-    category: StrategyCategory  # hunt | avoid
-    horizon: str  # 持仓周期描述，如 "T+1 到 T+5"
-    description: str  # 策略逻辑说明
-    data_requirements: list[str]  # 所需数据类型，如 ["1m_kline", "vwap", "tick"]
-    factor_dependencies: list[str]  # 依赖的因子ID列表
-    default_params: dict  # 默认参数（阈值等）
+    code: str                                # 唯一标识，如 "tail_execution_continuation"
+    name: str                                # 显示名称，如 "尾盘执行残留延续"
+    category: StrategyCategory               # hunt | avoid
+    status: StrategyStatus                   # enabled | experimental | disabled
+    description: str                         # 策略逻辑说明
+    factor_dependencies: list[str]           # 依赖的因子 ID 列表
+    data_dependencies: list[str]             # 数据依赖标签，如 ["daily_bars", "minute_bars"]
+    holding_period: str                      # "intraday" | "1d" | "2-3d" | "5-10d"
+    default_params: dict                     # 默认参数（阈值等）
+    # ↓ Phase B-8 下沉的盘中可执行性元数据
+    intraday_executable: bool = False        # 是否允许在盘中 tick 中评估
+    intraday_required_lanes: tuple[str, ...] = ()
+                                             # 盘中执行所需 data lane；任一 lane 不可用 → 剖除
+                                             # 合法取值：minute_bars / events / northbound /
+                                             #         dragon_tiger / sector_data
 ```
 
 ### 5.2 数据库模型
@@ -328,9 +360,18 @@ class StrategyMeta:
 │ price, qty   │      │ cumulative_return         │
 │ amount       │      └──────────────────────────┘
 │ commission   │
-│ signal_reason│
-│ bridge_order_id│ ← 桥接订单ID(可选)
-└──────────────┘
+│ signal_reason│        ┌──────────────────────────────┐
+│ bridge_order_id│ ←─N─│ paper_trade_attribution        │
+└──────┬───────┘       │──────────────────────────────│
+       │ 1:N           │ id (PK)                       │
+       │               │ trade_id (FK paper_trades_v2) │
+       └───────────────│ session_id (FK)               │
+                       │ strategy_code                  │
+                       │ weight (score / sum scores)    │
+                       │ gross_pnl_share / net_pnl_share│
+                       │ attribution_method             │
+                       │ UQ(trade_id, strategy_code)    │
+                       └──────────────────────────────┘
 ```
 
 > 上图只展示主干关系，未展开运行期约束字段与运行快照字段，详见下一节。
@@ -1219,9 +1260,9 @@ experimental** 的方案。
 | 优化点                            | 现状                                                                                                          | 影响                           | 优先级 |
 |--------------------------------|-------------------------------------------------------------------------------------------------------------|------------------------------|-----|
 | 每日执行与盘中执行的 action_policy 传递不一致 | `execute_daily` 使用 session 冻结的 `action_policy_snapshot`，`execute_intraday` 直接从 `group` 实体读取 `action_policy` | 运行时修改策略组配置会导致盘中行为变化但日线路径不受影响 | 高   |
-| 卖出拒单后无重试机制                     | broker_rejected / bridge_error 的卖单仅记录，不在后续 tick 重试                                                          | 应退出的持仓可能因单次拒单而继续持有           | 高   |
+| ~~卖出拒单后无重试机制~~                  | ✅ 已落地（2026-05-07，phases.md Phase B-7）：`OrderReconcilerService.retry_rejected_orders` 在 intraday tick 内按 60s/180s/540s 指数退避自动重试 broker_rejected (retry_later) / submission_unknown trade，最多 3 次；buy / sell 双方向均覆盖 | -                            | -    |
 | 订单超时未终态清理                      | `reconcile_orders` 仅在执行周期末尾调用，对长期 pending 订单无超时清理                                                           | 极端情况下订单状态可能永远卡在 submitted    | 中   |
-| 拒单分类与处置不够自动化                   | `classify_trade_submission_result` 返回 recommended_action，但仅 `block_symbol_today` 被实际消费                      | `retry_later` 等推荐动作未真正执行     | 中   |
+| ~~拒单分类与处置不够自动化~~                | ✅ 已落地（2026-05-07，phases.md Phase B-7）：`recommended_action == retry_later` 与 `submission_unknown`（经 `reconcile_orders` 反查 broker 确认无单后）由 `retry_rejected_orders` 自动消费；`block_symbol_today` 仍由 `_should_skip_symbol_for_recommended_action` 消费 | -                            | -    |
 
 ### 14.5 收益追踪
 

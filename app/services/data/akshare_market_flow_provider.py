@@ -1,0 +1,764 @@
+"""AkShare 市场资金流 / 热度 sub-provider。
+
+包含：北向资金 / 龙虎榜 / 公告 / 行业板块映射 / 板块成分 / 资金流（已下线）/ 市场宽度（已下线）。
+由原 ``AkshareProvider`` 拆出（Phase B-4）。
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any
+
+import akshare as ak
+import pandas as pd
+
+from app.services.data.akshare_provider_base import (
+    BaseAkshareProvider,
+    dragon_tiger_breaker,
+    logger,
+    northbound_holdings_today_breaker,
+)
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+
+class MarketFlowProvider(BaseAkshareProvider):
+    """北向 / 龙虎榜 / 公告 / 行业板块 / 资金流（下线）/ 市场宽度（下线）。"""
+
+    # ------------------------------------------------------------------
+    # 北向资金（历史日序列）
+    # ------------------------------------------------------------------
+
+    def get_northbound_flow(
+        self,
+        trade_date: str,
+    ) -> ProviderResult:
+        """获取北向资金净买入历史数据，过滤指定交易日。
+
+        调用 ak.stock_hsgt_hist_em(symbol='北向资金')。
+        """
+        query = {"provider": self.provider_name, "trade_date": trade_date}
+        td_norm = trade_date.replace("/", "-")
+        if len(td_norm) == 8 and "-" not in td_norm:
+            td_norm = f"{td_norm[:4]}-{td_norm[4:6]}-{td_norm[6:]}"
+        cache_key = ("northbound_flow", td_norm)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = self._call_with_retry(ak.stock_hsgt_hist_em, symbol="北向资金")
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 北向资金返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            # 统一日期格式后过滤
+            date_col = df.columns[0]  # 第一列通常为日期
+            df[date_col] = df[date_col].astype(str).str.replace("/", "-")
+            row = df[df[date_col] == td_norm]
+            if row.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"北向资金数据中未找到 {trade_date} 对应行",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=row.reset_index(drop=True),
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_northbound_flow(stock_hsgt_hist_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 北向标的级今日排行
+    # ------------------------------------------------------------------
+
+    def get_northbound_holdings_today_rank(self) -> ProviderResult:
+        """获取北向资金标的级今日排行（净买入估算，单位万元）。
+
+        调用 ak.stock_hsgt_hold_stock_em(market='北向', indicator='今日排行')。
+        AkShare 返回 16 列 × ~2700 行，本方法只抽取关键字段：
+        - 代码（6 位 zfill）
+        - 日期
+        - 今日增持估计-市值（万元；正数=北向净买入估算，负数=净卖出）
+
+        返回：
+            ProviderResult(
+                status=OK,
+                data={code: 净买入万元, ...},
+                query_info={..., "snapshot_date": "YYYY-MM-DD",
+                            "row_count": 2700, "value_unit": "10000_cny",
+                            "value_semantics": "today_net_buy_estimate"}
+            )
+
+        AkShare 该接口返回的 "日期" 长期滞后于真实 trade_date（实测固定返回历史快照）；
+        本方法在 provider 内部判定 snapshot_date 与今日相差 > 7 天即降级为 MISSING_DATA，
+        避免陈旧数据进入 northbound_flow 因子。
+        缓存策略：仅内存 4h，不写磁盘（避免 lag 数据被永久持久化）。
+        """
+        query = {
+            "provider": self.provider_name,
+            "akshare_func": "stock_hsgt_hold_stock_em",
+            "akshare_market": "北向",
+            "akshare_indicator": "今日排行",
+            "value_unit": "10000_cny",
+            "value_semantics": "today_net_buy_estimate",
+        }
+        cache_key = ("northbound_holdings_today_rank",)
+
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        def _missing_result(
+            *,
+            degrade_reason: str,
+            stage: str,
+            extra_query_info: dict[str, Any] | None = None,
+        ) -> ProviderResult:
+            r = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={
+                    **query,
+                    "degrade_stage": stage,
+                    **(extra_query_info or {}),
+                },
+                degrade_reason=degrade_reason,
+            )
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=r)
+            return r
+
+        if northbound_holdings_today_breaker.is_open:
+            return _missing_result(
+                degrade_reason="北向今日排行接口短时熔断中，跳过 AkShare 请求",
+                stage="circuit_breaker_open",
+            )
+
+        df: pd.DataFrame | None = None
+        try:
+            df = self._call_with_retry(
+                ak.stock_hsgt_hold_stock_em,
+                market="北向",
+                indicator="今日排行",
+            )
+        except Exception as exc:
+            northbound_holdings_today_breaker.record_failure()
+            logger.debug("北向今日排行接口异常", exc_info=True)
+            return _missing_result(
+                degrade_reason=(
+                    f"AkShare 北向今日排行接口异常 | "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+                stage="api_exception",
+                extra_query_info={
+                    "exception_type": type(exc).__name__,
+                    "exception_message": str(exc),
+                },
+            )
+
+        if df is None or df.empty:
+            return _missing_result(
+                degrade_reason="AkShare 北向今日排行接口返回空",
+                stage="empty_response",
+                extra_query_info={
+                    "rows": 0 if df is None else len(df),
+                    "columns": []
+                    if df is None
+                    else [str(c) for c in df.columns],
+                },
+            )
+
+        code_col = self._pick_df_column(df, ("代码", "code", "股票代码"))
+        value_col = self._pick_df_column(df, ("今日增持估计-市值",))
+        date_col = self._pick_df_column(df, ("日期", "date"))
+        if code_col is None or value_col is None:
+            return _missing_result(
+                degrade_reason=(
+                    f"AkShare 北向今日排行接口列缺失 | "
+                    f"code_col={code_col} value_col={value_col}"
+                ),
+                stage="schema_drift",
+                extra_query_info={
+                    "rows": len(df),
+                    "columns": [str(c) for c in df.columns],
+                },
+            )
+
+        snapshot_date: str | None = None
+        if date_col is not None:
+            try:
+                raw_date = str(df.iloc[0][date_col]).strip()
+                if len(raw_date) >= 10:
+                    snapshot_date = raw_date[:10]
+            except Exception:
+                snapshot_date = None
+
+        result_data: dict[str, float] = {}
+        parsed_rows = 0
+        for _, row in df.iterrows():
+            raw_code = str(row[code_col]).strip()
+            digits = "".join(ch for ch in raw_code if ch.isdigit())
+            if len(digits) < 6:
+                continue
+            code = digits[:6].zfill(6)
+            val = self._parse_share_value(row[value_col])
+            if val is None:
+                continue
+            parsed_rows += 1
+            result_data[code] = float(val)
+
+        northbound_holdings_today_breaker.record_success()
+
+        if not result_data:
+            return _missing_result(
+                degrade_reason="AkShare 北向今日排行接口解析 0 行有效记录",
+                stage="parsed_zero_rows",
+                extra_query_info={
+                    "rows": len(df),
+                    "code_column": str(code_col),
+                    "value_column": str(value_col),
+                    "parsed_rows": parsed_rows,
+                },
+            )
+
+        # snapshot_date 与今日相差超过阈值则视为不可用：AkShare 该接口长期返回历史快照，
+        # 用陈旧数据驱动 northbound_flow 因子等同噪声。7 天兼顾长假，留接口偶尔恢复时复用空间。
+        lag_days: int | None = None
+        if snapshot_date:
+            try:
+                lag_days = (date.today() - date.fromisoformat(snapshot_date)).days
+            except ValueError:
+                lag_days = None
+        if lag_days is None or lag_days > 7:
+            return _missing_result(
+                degrade_reason=(
+                    f"AkShare 北向今日排行 snapshot_date={snapshot_date} "
+                    f"lag_days={lag_days} 超过 7 天，数据陈旧不采纳"
+                ),
+                stage="snapshot_lag_too_large",
+                extra_query_info={
+                    "snapshot_date": snapshot_date,
+                    "lag_days": lag_days,
+                    "row_count": len(df),
+                    "stock_count": len(result_data),
+                },
+            )
+
+        result = ProviderResult(
+            status=ProviderStatus.OK,
+            data=result_data,
+            query_info={
+                **query,
+                "snapshot_date": snapshot_date,
+                "lag_days": lag_days,
+                "row_count": len(df),
+                "stock_count": len(result_data),
+                "code_column": str(code_col),
+                "value_column": str(value_col),
+                "parsed_rows": parsed_rows,
+            },
+        )
+        self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+        return result
+
+    # ------------------------------------------------------------------
+    # 龙虎榜
+    # ------------------------------------------------------------------
+
+    def get_dragon_tiger(
+        self,
+        trade_date: str,
+    ) -> ProviderResult:
+        """获取龙虎榜明细。
+
+        调用 ak.stock_lhb_detail_em(start_date, end_date)。
+        日期格式需为 YYYYMMDD。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+        """
+        query = {"provider": self.provider_name, "trade_date": trade_date}
+        # 将 YYYY-MM-DD 转为 YYYYMMDD
+        td_plain = trade_date.replace("-", "")
+        cache_key = ("dragon_tiger", td_plain)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        # 磁盘缓存（历史数据不变，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"dragon_tiger_{td_plain}"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+        if disk_data is not None and isinstance(disk_data, list):
+            try:
+                df = pd.DataFrame(disk_data)
+                if not df.empty:
+                    result = ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "disk_cache"},
+                    )
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                    return result
+            except Exception:
+                logger.debug(
+                    "龙虎榜磁盘缓存反序列化失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+
+        if dragon_tiger_breaker.is_open:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="龙虎榜接口短时熔断中，跳过 AkShare 请求",
+            )
+            self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(
+                ak.stock_lhb_detail_em,
+                start_date=td_plain,
+                end_date=td_plain,
+            )
+            dragon_tiger_breaker.record_success()
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"{trade_date} 无龙虎榜数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                return result
+            # 写入磁盘缓存
+            try:
+                disk_cache.put_static(disk_key, df.to_dict(orient="records"))
+            except Exception:
+                logger.debug(
+                    "龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True
+                )
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            dragon_tiger_breaker.record_failure()
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_dragon_tiger(stock_lhb_detail_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    def get_dragon_tiger_standardized(
+        self,
+        trade_date: str,
+    ) -> ProviderResult:
+        """获取龙虎榜数据并标准化为 list[dict] 格式。
+
+        每个 dict 包含: symbol, code, name, net_buy, net_buy_amount 等字段。
+        """
+        raw_result = self.get_dragon_tiger(trade_date)
+        if not raw_result.available or raw_result.data is None:
+            return raw_result
+
+        df = raw_result.data
+        if df.empty:
+            return raw_result
+
+        standardized: list[dict[str, Any]] = []
+        # 寻找关键列
+        code_col = name_col = buy_col = sell_col = net_col = None
+        for col in df.columns:
+            col_str = str(col)
+            if "代码" in col_str or col_str == "code":
+                code_col = col
+            elif "名称" in col_str or col_str == "name":
+                name_col = col
+            elif "买入" in col_str and "净" not in col_str:
+                buy_col = col
+            elif "卖出" in col_str and "净" not in col_str:
+                sell_col = col
+            elif "净" in col_str and ("买" in col_str or "额" in col_str):
+                net_col = col
+
+        if code_col is None:
+            return raw_result
+
+        for _, row in df.iterrows():
+            code = str(row[code_col]).strip().zfill(6)
+            name = str(row[name_col]).strip() if name_col else ""
+            buy_amt = (
+                float(row[buy_col]) if buy_col and row[buy_col] is not None else 0.0
+            )
+            sell_amt = (
+                float(row[sell_col]) if sell_col and row[sell_col] is not None else 0.0
+            )
+            if net_col and row[net_col] is not None:
+                try:
+                    net_buy = float(row[net_col])
+                except (ValueError, TypeError):
+                    net_buy = buy_amt - sell_amt
+            else:
+                net_buy = buy_amt - sell_amt
+            standardized.append(
+                {
+                    "symbol": code,
+                    "code": code,
+                    "name": name,
+                    "net_buy": net_buy,
+                    "net_buy_amount": net_buy,
+                    "buy_amount": buy_amt,
+                    "sell_amount": sell_amt,
+                }
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=standardized,
+            query_info={
+                **raw_result.query_info,
+                "standardized_count": len(standardized),
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # 公告
+    # ------------------------------------------------------------------
+
+    def get_announcements(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+    ) -> ProviderResult:
+        """获取个股公告列表。
+
+        akshare 公告接口功能有限，此处使用 ak.stock_notice_report 尝试获取。
+        若接口不稳定，返回 MISSING_DATA 并说明降级原因；
+        后续详细公告解析由 event_provider.py 负责。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "start_date": start_date,
+            "end_date": end_date,
+        }
+        try:
+            df = self._call_with_retry(ak.stock_notice_report, symbol=symbol_6)
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 公告接口返回空数据",
+                )
+            # 尝试按日期过滤（列名因版本而异，容错处理）
+            date_cols = [
+                c for c in df.columns if "日期" in str(c) or "date" in str(c).lower()
+            ]
+            if date_cols:
+                dc = date_cols[0]
+                df[dc] = df[dc].astype(str)
+                df = df[
+                    (df[dc] >= start_date.replace("-", ""))
+                    & (df[dc] <= end_date.replace("-", ""))
+                ]
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df.reset_index(drop=True),
+                query_info=query,
+            )
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=(
+                    f"{self._build_error_message('get_announcements(stock_notice_report)', query, e)} "
+                    "| 建议由 event_provider 补充"
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # 行业板块映射
+    # ------------------------------------------------------------------
+
+    def get_industry_board_map(self) -> ProviderResult:
+        """构建行业板块双向映射：symbol→industry / industry→[symbols]。
+
+        优先使用 BaoStock 证监会行业分类。结果缓存 24 小时。
+        返回 data = {"symbol_to_industry": dict, "industry_to_symbols": dict}
+        """
+        query = {"provider": self.provider_name, "operation": "industry_board_map"}
+        cache_key = ("industry_board_map",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        # 磁盘缓存（TTL 24 小时）
+        disk_cache = self._get_disk_cache()
+        disk_key = "industry_board_map"
+        disk_data = disk_cache.get_static(disk_key, ttl_seconds=24 * 60 * 60)
+        if disk_data is not None and isinstance(disk_data, dict):
+            s2i = disk_data.get("symbol_to_industry")
+            i2s = disk_data.get("industry_to_symbols")
+            if s2i and i2s:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=disk_data,
+                    query_info={
+                        **query,
+                        "source": "disk_cache",
+                        "board_count": len(i2s),
+                        "symbol_count": len(s2i),
+                    },
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+
+        try:
+            baostock_data = self._get_industry_board_map_baostock()
+            if baostock_data is None:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="BaoStock 行业分类无数据",
+                )
+            try:
+                disk_cache.put_static(disk_key, baostock_data)
+            except Exception:
+                logger.debug("行业板块映射磁盘缓存写入失败", exc_info=True)
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=baostock_data,
+                query_info={
+                    **query,
+                    "source": "baostock",
+                    "board_count": len(baostock_data.get("industry_to_symbols", {})),
+                    "symbol_count": len(baostock_data.get("symbol_to_industry", {})),
+                },
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_industry_board_map(baostock)", query, e
+                ),
+                query_info=query,
+            )
+
+    @staticmethod
+    def _get_industry_board_map_baostock() -> dict[str, Any] | None:
+        """通过 BaoStock query_stock_industry 构建行业板块映射（降级路径）。"""
+        import baostock as bs
+
+        lg = bs.login()
+        if lg.error_code != "0":
+            return None
+        try:
+            rs = bs.query_stock_industry()
+            symbol_to_industry: dict[str, str] = {}
+            industry_to_symbols: dict[str, list[str]] = {}
+            while rs.error_code == "0" and rs.next():
+                row = rs.get_row_data()
+                # row: [updateDate, code(sh.600000), code_name, industry, classification]
+                raw_code = row[1]  # sh.600000
+                industry = row[3]  # J66货币金融服务
+                # 转为 6 位代码
+                code = (
+                    raw_code.split(".")[-1].strip().zfill(6)
+                    if "." in raw_code
+                    else raw_code.strip().zfill(6)
+                )
+                if not code or len(code) < 6:
+                    continue
+                symbol_to_industry[code] = industry
+                industry_to_symbols.setdefault(industry, []).append(code)
+
+            if not symbol_to_industry:
+                return None
+            return {
+                "symbol_to_industry": symbol_to_industry,
+                "industry_to_symbols": industry_to_symbols,
+            }
+        finally:
+            bs.logout()
+
+    # ------------------------------------------------------------------
+    # 板块成分
+    # ------------------------------------------------------------------
+
+    def get_sector_stocks(
+        self,
+        sector: str,
+    ) -> ProviderResult:
+        """获取板块/行业成分股列表。
+
+        优先使用行业映射缓存/BaoStock 行业分类，失败后降级到概念板块接口。
+        """
+        query = {"provider": self.provider_name, "sector": sector}
+        try:
+            industry_result = self.get_industry_board_map()
+            if industry_result.available and isinstance(industry_result.data, dict):
+                codes = (industry_result.data.get("industry_to_symbols") or {}).get(
+                    sector
+                ) or []
+                if codes:
+                    df = pd.DataFrame({"code": list(dict.fromkeys(codes))})
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=df,
+                        query_info={**query, "source": "industry_board_map"},
+                    )
+        except Exception as e:
+            industry_error = e
+        else:
+            industry_error = None
+
+        try:
+            df = self._call_with_retry(ak.stock_board_concept_cons_em, symbol=sector)
+            if df is None or df.empty:
+                reason = f"行业/概念板块 '{sector}' 无成分股数据"
+                if industry_error is not None:
+                    reason = f"{reason} | industry_map_error: {type(industry_error).__name__}: {industry_error}"
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=reason,
+                )
+            return ProviderResult(
+                status=ProviderStatus.DEGRADED,
+                data=df,
+                query_info={**query, "source": "stock_board_concept_cons_em"},
+                degrade_reason=(
+                    "get_sector_stocks 降级成功 | "
+                    f"query: {self._format_query(query)} | "
+                    + (
+                        f"industry_map_error: {type(industry_error).__name__}: {industry_error} | "
+                        if industry_error is not None
+                        else ""
+                    )
+                    + "fallback=stock_board_concept_cons_em"
+                ),
+            )
+        except Exception as e2:
+            if industry_error is None:
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    error_message=self._build_error_message(
+                        "get_sector_stocks(stock_board_concept_cons_em)", query, e2
+                    ),
+                    query_info=query,
+                )
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=(
+                    f"{self._build_error_message('get_sector_stocks(industry_board_map)', query, industry_error)} | "
+                    f"fallback_error: {type(e2).__name__}: {e2}"
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 资金流（已下线，保留签名兼容调用方）
+    # ------------------------------------------------------------------
+
+    def get_stock_money_flow(
+        self,
+        symbol: str,
+        *,
+        klt: int = 15,
+        lmt: int = 5,
+    ) -> ProviderResult:
+        """个股资金流向 K 线已从生产链路下线，保留签名兼容调用方。"""
+        symbol_6 = self._to_symbol_6(symbol)
+        secid = self._to_eastmoney_secid(symbol_6)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol_6,
+            "secid": secid,
+            "klt": klt,
+            "lmt": lmt,
+        }
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
+
+    def get_stock_money_flow_daily(
+        self,
+        symbol: str,
+        *,
+        limit: int = 60,
+        use_cache: bool = True,
+    ) -> ProviderResult:
+        """个股日频资金流已从生产链路下线，保留签名兼容调用方。"""
+        symbol_6 = self._to_symbol_6(symbol)
+        secid = self._to_eastmoney_secid(symbol_6)
+        query = {
+            "provider": self.provider_name,
+            "operation": "stock_money_flow_daily",
+            "symbol": symbol_6,
+            "secid": secid,
+            "limit": limit,
+        }
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
+
+    def get_concept_money_flow(
+        self,
+        *,
+        page_size: int = 200,
+        use_cache: bool = True,
+    ) -> ProviderResult:
+        """概念板块资金流已从生产链路下线，保留签名兼容调用方。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "concept_money_flow",
+            "page_size": page_size,
+        }
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )
+
+    def get_market_breadth(self, *, use_cache: bool = True) -> ProviderResult:
+        """市场宽度 Eastmoney 路径已从生产链路下线，保留签名兼容调用方。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "market_breadth",
+        }
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=query,
+            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
+        )

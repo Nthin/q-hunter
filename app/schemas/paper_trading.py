@@ -170,3 +170,103 @@ class PaperTradingIntradayRuntimeDTO(BaseModel):
     runtime_enabled: bool
     config_enabled: bool
     interval_seconds: int
+
+
+# ---------------------------------------------------------------------------
+# 多策略组对比（B：跨 session 对比）
+# ---------------------------------------------------------------------------
+
+
+class ComparisonSessionPointDTO(BaseModel):
+    """单个 session 在某个 trade_date 上的等权数据点。"""
+
+    trade_date: str
+    portfolio_value: float
+    normalized_value: float
+
+
+class ComparisonSessionSeriesDTO(BaseModel):
+    """单个 session 在共同期内的完整序列 + 元信息。"""
+
+    session_id: int
+    group_id: int
+    group_name: str | None = None
+    status: str
+    baseline_equity: float
+    initial_cash: float
+    started_at: datetime | None = None
+    points: list[ComparisonSessionPointDTO] = Field(default_factory=list)
+
+
+class ComparisonKPIRowDTO(BaseModel):
+    """单个 session 的 KPI 排名条目。"""
+
+    session_id: int
+    group_id: int
+    group_name: str | None = None
+    cumulative_return: float | None = None
+    annualized_return: float | None = None
+    max_drawdown: float | None = None
+    current_drawdown: float | None = None
+    sharpe: float | None = None
+    win_day_rate: float | None = None
+    calmar: float | None = None
+    point_count: int = 0
+
+
+class ComparisonResponseDTO(BaseModel):
+    """多策略组对比响应。"""
+
+    align_start: str | None = None
+    align_end: str | None = None
+    normalize: str = "relative"
+    series: list[ComparisonSessionSeriesDTO] = Field(default_factory=list)
+    kpis: list[ComparisonKPIRowDTO] = Field(default_factory=list)
+    excluded_session_ids: list[int] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 策略归因（A：score-weighted）
+# ---------------------------------------------------------------------------
+
+
+class StrategyAttributionKpiDTO(BaseModel):
+    """单策略在 session 内的归因 KPI 排名行。"""
+
+    strategy_code: str
+    strategy_name: str | None = None
+    cumulative_gross_pnl: float = 0.0
+    cumulative_net_pnl: float = 0.0
+    trade_count: int = 0
+    win_rate: float = 0.0
+    avg_profit: float | None = None
+    avg_loss: float | None = None
+    max_single_gain: float | None = None
+    max_single_loss: float | None = None
+    sharpe: float | None = None
+
+
+class StrategyAttributionDailyRowDTO(BaseModel):
+    """session × 日 × 策略矩阵的单元格。"""
+
+    trade_date: str
+    strategy_code: str
+    gross_pnl: float = 0.0
+    net_pnl: float = 0.0
+    trade_count: int = 0
+
+
+class StrategyAttributionResponseDTO(BaseModel):
+    """`/sessions/{id}/strategy-attribution` 响应。"""
+
+    session_id: int
+    attribution_method: str = "score_weighted"
+    rows: list[StrategyAttributionKpiDTO] = Field(default_factory=list)
+
+
+class StrategyAttributionDailyResponseDTO(BaseModel):
+    """`/sessions/{id}/strategy-attribution/daily` 响应。"""
+
+    session_id: int
+    rows: list[StrategyAttributionDailyRowDTO] = Field(default_factory=list)

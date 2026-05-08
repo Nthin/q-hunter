@@ -1,0 +1,1115 @@
+"""模拟交易每日 / 盘中执行 sub-service。
+
+负责：
+- `execute_daily`：T9 单日执行入口（带 `_get_execution_guard` 防重入），分步执行
+  `_step_*` helper：止损检查 / 候选 / 市场级数据预加载 / 信号评估 /
+  时间止损 / 卖出 / 买入 / 收尾。
+- `execute_intraday`：盘中入口（带 intraday guard + 单 active 会话保护，
+  内部 delegate 到 `paper_trading_intraday.execute_intraday(service, ...)`）。
+- `predownload_minute_bars_for_session`：为指定会话预下载当日候选池分钟线。
+- `detect_time_stop_exits`：基于 FIFO 仓位回放的 time_stop 检测（intraday 也用）。
+- `_from_gm_symbol`：GM 代码 → 6 位代码工具。
+
+跨域调用：
+- 几乎全域：lifecycle / candidates / reconciler / orders / snapshot 都在 daily
+  循环里被串起来，daily service 仅作为 orchestrator。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date as date_type, datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.db.models import (
+    DecisionSnapshot,
+    PaperDailySnapshot,
+    PaperPosition,
+    PaperTrade,
+    PaperTradingSession,
+)
+from app.domain.strategies.base import StrategyStatus
+from app.domain.strategies.signal_aggregator import ActionVerdict
+from app.domain.trading_constants import _LOT_SIZE
+from app.services.decision_snapshot_helper import trade_datetime_cst
+from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_candidates import build_selection_filter_hash
+from app.services.paper_trading_helpers import (
+    _counts_as_effective_order,
+    _get_execution_guard,
+    _is_open_buy_order_status,
+    _utc_now,
+    analyze_sellable_quantity_from_trade_log,
+    estimate_sellable_quantity_from_trade_log,
+)
+from app.services.strategy_runtime import (
+    compute_reserved_cash,
+    evaluate_symbol_strategies,
+    resolve_strategy_data_requirements,
+    resolve_symbol_sector_data,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class DailyRunService(BasePaperSubService):
+    """每日 / 盘中执行 sub-service。"""
+
+    # ---- 公共入口 -----------------------------------------------------------
+
+    def execute_daily(self, session_id: int, trade_date: str) -> dict[str, Any]:
+        guard = _get_execution_guard("daily", session_id)
+        if not guard.try_enter():
+            return {
+                "trades_count": 0,
+                "skipped": True,
+                "reason": "该会话已有每日执行任务进行中",
+            }
+        try:
+            return self._execute_daily_impl(session_id, trade_date)
+        finally:
+            guard.leave()
+
+    def execute_intraday(
+        self,
+        session_id: int,
+        now_cst: datetime | None = None,
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        from app.services.paper_trading_intraday import execute_intraday
+
+        guard = _get_execution_guard("intraday", session_id)
+        if not guard.try_enter():
+            return {
+                "trades_count": 0,
+                "open_count": 0,
+                "exit_count": 0,
+                "skipped": True,
+                "reason": "该会话已有盘中执行任务进行中",
+            }
+        try:
+            current_session = self._service.lifecycle.get_session(session_id)
+            another_active = (
+                self.db.query(PaperTradingSession)
+                .filter(
+                    PaperTradingSession.status == "active",
+                    PaperTradingSession.group_id == current_session.group_id,
+                    PaperTradingSession.id != session_id,
+                )
+                .first()
+            )
+            if another_active is not None:
+                raise ValueError(
+                    f"当前策略组 {current_session.group_id} 已有另一 active 会话 {another_active.id}，盘中执行每个策略组仅允许单 active 会话"
+                )
+            return execute_intraday(
+                self._service, session_id, now_cst=now_cst, force=force
+            )
+        finally:
+            guard.leave()
+
+    def predownload_minute_bars_for_session(
+        self, session_id: int, trade_date: str
+    ) -> None:
+        """为指定会话预下载当日候选池分钟线。"""
+        session = self._service.lifecycle.get_session(session_id)
+        group = self._service.candidates.materialize_frozen_group(
+            session.group_id,
+            session.group_snapshot,
+            session.action_policy_snapshot,
+        )
+        _, execution_candidates, _, _, _, _, _, _, _ = (
+            self._service.candidates.get_execution_candidates(
+                session.group_id,
+                group.selection_filters,
+                trade_date=trade_date,
+                prefer_snapshot=True,
+                snapshot_fallback_trade_days=0,
+                universe_scope=group.universe_scope,
+            )
+        )
+        if not execution_candidates:
+            return
+        self._service._get_baostock_provider().predownload_minute_bars(
+            execution_candidates,
+            trade_date,
+            freq="5",
+        )
+
+    # ---- 主执行循环 ---------------------------------------------------------
+
+    def _execute_daily_impl(self, session_id: int, trade_date: str) -> dict[str, Any]:
+        """执行单日模拟交易。
+
+        流程：
+        1. 粗筛候选池
+        2. 构建 FactorContext → 策略 evaluate → 聚合信号
+        3. 保存 DecisionSnapshot
+        4. EXIT 信号 → bridge 卖出
+        5. OPEN 信号 → bridge 买入
+        6. 同步 bridge 账户状态
+        7. 保存 PaperDailySnapshot
+        """
+        existing_result = self._step_check_existing_daily_snapshot(
+            session_id, trade_date
+        )
+        if existing_result is not None:
+            return existing_result
+
+        session = self._service.lifecycle.get_session(session_id)
+        if session.status != "active":
+            raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
+
+        max_loss_result = self._step_check_max_loss_budget(session)
+        if max_loss_result is not None:
+            return max_loss_result
+
+        group = self._service.candidates.materialize_frozen_group(
+            session.group_id,
+            session.group_snapshot,
+            session.action_policy_snapshot,
+        )
+        members = self._service.candidates.materialize_frozen_members(
+            session.group_id,
+            (session.group_snapshot or {}).get("members", []),
+        )
+
+        strategies, weights, params_overrides = self._step_load_strategies(
+            members, group_id=session.group_id
+        )
+
+        # 先同步 bridge 真相源，再加载本地投影用于后续计算
+        self._service.reconciler.sync_positions(session_id)
+
+        # 1. 候选池（粗筛 + Phase A 执行预筛）
+        runtime_ctx = self._step_load_runtime_candidates(
+            session=session,
+            group=group,
+            trade_date=trade_date,
+        )
+        local_positions = runtime_ctx["local_positions"]
+        execution_candidates = runtime_ctx["execution_candidates"]
+
+        # 2-3. 预加载市场级 + 个股级数据，并评估全部 symbol
+        market_ctx = self._step_preload_market_data(
+            session=session,
+            group=group,
+            strategies=strategies,
+            trade_date=trade_date,
+            execution_candidates=execution_candidates,
+            local_positions=local_positions,
+        )
+
+        signals = self._step_evaluate_symbols(
+            session=session,
+            group=group,
+            trade_date=trade_date,
+            strategies=strategies,
+            params_overrides=params_overrides,
+            weights=weights,
+            local_positions=local_positions,
+            market_ctx=market_ctx,
+        )
+
+        self.db.commit()
+
+        # 3.5 time_stop_days 超时止损
+        time_stop_holding_days = self._step_apply_time_stop(
+            session=session,
+            group=group,
+            trade_date=trade_date,
+            local_positions=local_positions,
+            exit_signals=signals["exit_signals"],
+        )
+
+        # 4. 执行卖出（exit + reduce）
+        exit_count = self._step_execute_exits_and_reduces(
+            session=session,
+            group=group,
+            trade_date=trade_date,
+            local_positions=local_positions,
+            exit_signals=signals["exit_signals"],
+            reduce_signals=signals["reduce_signals"],
+            time_stop_holding_days=time_stop_holding_days,
+        )
+
+        # 5. 执行买入/加仓
+        open_count = self._step_execute_opens_and_adds(
+            session=session,
+            group=group,
+            trade_date=trade_date,
+            local_positions=local_positions,
+            open_signals=signals["open_signals"],
+            add_signals=signals["add_signals"],
+        )
+
+        # 6-7. 收尾：同步 bridge / 对账 / 写日快照 / 更新 last_daily_executed_at
+        snapshot_data = self._step_finalize(session, session_id, trade_date)
+
+        return {
+            "trades_count": exit_count + open_count,
+            "open_count": open_count,
+            "exit_count": exit_count,
+            "snapshot": snapshot_data,
+        }
+
+    # ---- 子步骤 -------------------------------------------------------------
+
+    def _step_check_existing_daily_snapshot(
+        self, session_id: int, trade_date: str
+    ) -> dict[str, Any] | None:
+        existing_snapshot = (
+            self.db.query(PaperDailySnapshot)
+            .filter(
+                PaperDailySnapshot.session_id == session_id,
+                PaperDailySnapshot.trade_date == trade_date,
+            )
+            .first()
+        )
+        if existing_snapshot is None:
+            return None
+        return {
+            "trades_count": 0,
+            "open_count": 0,
+            "exit_count": 0,
+            "already_executed": True,
+            "snapshot": {
+                "trade_date": existing_snapshot.trade_date,
+                "portfolio_value": existing_snapshot.portfolio_value,
+                "cash": existing_snapshot.cash,
+                "daily_return": existing_snapshot.daily_return,
+            },
+        }
+
+    def _step_check_max_loss_budget(
+        self, session: PaperTradingSession
+    ) -> dict[str, Any] | None:
+        if session.max_loss_budget <= 0 or session.baseline_equity <= 0:
+            return None
+        bridge_equity_snap = self._service.bridge.get_account_snapshot()
+        if bridge_equity_snap is None:
+            return None
+        current_equity = float(
+            bridge_equity_snap.get("total_equity", session.baseline_equity)
+        )
+        loss = session.baseline_equity - current_equity
+        if loss < session.max_loss_budget:
+            return None
+        session.status = "paused"
+        manifest = dict(session.input_manifest or {})
+        manifest["auto_paused_reason"] = (
+            f"止损触发: 亏损 {loss:.2f} >= 阈值 {session.max_loss_budget:.2f}"
+            f"（基准 {session.baseline_equity:.2f}, 当前 {current_equity:.2f}）"
+        )
+        session.input_manifest = manifest
+        self.db.commit()
+        self.db.refresh(session)
+        logger.warning(
+            "paper session %d auto-paused: loss=%.2f >= budget=%.2f",
+            session.id,
+            loss,
+            session.max_loss_budget,
+        )
+        return {
+            "trades_count": 0,
+            "open_count": 0,
+            "exit_count": 0,
+            "auto_paused": True,
+            "reason": manifest["auto_paused_reason"],
+        }
+
+    def _step_load_strategies(
+        self, members: list[Any], *, group_id: int
+    ) -> tuple[dict[str, Any], dict[str, float], dict[str, dict[str, Any]]]:
+        strategies: dict[str, Any] = {}
+        registry = self._service.registry
+        for member in members:
+            instance = registry.get_instance(member.strategy_code)
+            meta = registry.get_meta(member.strategy_code)
+            if (
+                instance is not None
+                and meta is not None
+                and meta.status == StrategyStatus.ENABLED
+            ):
+                strategies[member.strategy_code] = instance
+        if not strategies:
+            raise RuntimeError(
+                f"策略组 {group_id} 当前没有可执行的正式模拟盘策略"
+            )
+
+        weights = {m.strategy_code: m.weight for m in members}
+        params_overrides = {m.strategy_code: (m.params_override or {}) for m in members}
+        return strategies, weights, params_overrides
+
+    def _step_load_runtime_candidates(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        trade_date: str,
+    ) -> dict[str, Any]:
+        candidates_svc = self._service.candidates
+        (
+            base_candidates,
+            execution_candidates,
+            execution_prefilter_status,
+            selection_filter_status,
+            market_cap_coverage_summary,
+            selection_filter_notes,
+            field_contracts,
+            used_snapshot_trade_date,
+            stale_snapshot,
+        ) = candidates_svc.get_execution_candidates(
+            session.group_id,
+            group.selection_filters,
+            trade_date=trade_date,
+            prefer_snapshot=True,
+            snapshot_fallback_trade_days=0,
+            universe_scope=group.universe_scope,
+        )
+
+        # 2. 加载已同步的本地持仓投影
+        local_positions = self._service.reconciler.load_local_positions(session.id)
+        candidates_svc.update_runtime_candidate_manifest(
+            session,
+            base_candidate_symbols=base_candidates,
+            execution_candidate_symbols=execution_candidates,
+            position_symbols=list(local_positions.keys()),
+            execution_prefilter_status=execution_prefilter_status,
+            selection_filter_status=selection_filter_status,
+            market_cap_coverage_summary=market_cap_coverage_summary,
+            selection_filter_notes=selection_filter_notes,
+            field_contracts=field_contracts,
+            candidate_trade_date=trade_date,
+            used_snapshot_trade_date=used_snapshot_trade_date,
+            stale_snapshot=stale_snapshot,
+        )
+        if not used_snapshot_trade_date:
+            snapshot_written = candidates_svc.upsert_group_candidate_snapshot(
+                group_id=session.group_id,
+                trade_date=trade_date,
+                selection_filter_hash=build_selection_filter_hash(
+                    group.selection_filters, universe_scope=group.universe_scope
+                ),
+                base_candidate_symbols=base_candidates,
+                execution_candidate_symbols=execution_candidates,
+                position_symbols=list(local_positions.keys()),
+                execution_prefilter_status=execution_prefilter_status,
+                selection_filter_status=selection_filter_status,
+                market_cap_coverage_summary=market_cap_coverage_summary,
+                selection_filter_notes=selection_filter_notes,
+                field_contracts=field_contracts,
+            )
+            if not snapshot_written:
+                manifest = dict(session.input_manifest or {})
+                notes = list(manifest.get("selection_filter_notes") or [])
+                notes.append(
+                    "snapshot_fingerprint_conflict：同日已存在不同候选配置指纹快照，本次实时候选未覆盖快照。"
+                )
+                manifest["selection_filter_notes"] = notes
+                manifest["snapshot_fingerprint_conflict"] = True
+                session.input_manifest = manifest
+
+        return {
+            "base_candidates": base_candidates,
+            "execution_candidates": execution_candidates,
+            "local_positions": local_positions,
+        }
+
+    def _step_preload_market_data(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        strategies: dict[str, Any],
+        trade_date: str,
+        execution_candidates: list[str],
+        local_positions: dict[str, PaperPosition],
+    ) -> dict[str, Any]:
+        td = date_type.fromisoformat(trade_date)
+        lookback_start = (td - timedelta(days=60)).isoformat()
+
+        # ------------------------------------------------------------------
+        # 预加载当日市场级数据
+        # ------------------------------------------------------------------
+        day_events: list[Any] = []
+        day_event_scores: dict[str, Any] = {}
+        day_northbound: dict[str, float] = {}
+        day_dragon_tiger: list[dict[str, Any]] = []
+
+        # 事件数据 + LLM 评分
+        ep = self._service._get_event_provider()
+        target_symbols = set(execution_candidates) | set(local_positions.keys())
+        try:
+            market_events_result = ep.fetch_market_events(
+                trade_date,
+                page_size=50,
+                target_symbols=target_symbols,
+            )
+            if market_events_result.available and market_events_result.data:
+                day_events = market_events_result.data
+                day_event_scores = ep.score_events(
+                    day_events,
+                    context_type="paper_trading",
+                    context_id=session.id,
+                    use_business_context=False,
+                )
+        except Exception:
+            logger.debug(
+                "模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
+
+        # 预构建 symbol → events / event_scores 索引
+        events_by_symbol: dict[str, list[Any]] = {}
+        for e in day_events:
+            sym = getattr(e, "symbol", "")
+            events_by_symbol.setdefault(sym, []).append(e)
+        scores_by_symbol: dict[str, dict[str, Any]] = {}
+        for fp, score in day_event_scores.items():
+            sym = getattr(score, "symbol", "")
+            scores_by_symbol.setdefault(sym, {})[fp] = score
+
+        # 北向资金标的级
+        try:
+            nb_result = (
+                self._service.provider.market_flow.get_northbound_holdings_today_rank()
+            )
+            if nb_result.available and nb_result.data:
+                day_northbound = nb_result.data
+        except Exception:
+            logger.debug(
+                "模拟盘北向资金加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
+
+        # 龙虎榜
+        try:
+            dt_result = self._service.provider.market_flow.get_dragon_tiger_standardized(
+                trade_date
+            )
+            if dt_result.available and dt_result.data:
+                day_dragon_tiger = dt_result.data
+        except Exception:
+            logger.debug(
+                "模拟盘龙虎榜加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
+
+        # 行业板块映射 + 板块统计
+        requirements = resolve_strategy_data_requirements(
+            self._service.registry, strategies.keys()
+        )
+        need_sector = requirements.need_sector_data
+        industry_map: dict[str, Any] | None = None
+        ths_sector_map: dict[str, Any] | None = None
+        day_sector_stats: dict[str, dict[str, Any]] | None = None
+        day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
+        if need_sector:
+            try:
+                board_result = self._service.provider.market_flow.get_industry_board_map()
+                if board_result.available and board_result.data:
+                    industry_map = board_result.data
+            except Exception:
+                logger.debug("模拟盘行业板块映射加载失败", exc_info=True)
+            try:
+                ths_result = self._service.provider.sector.get_ths_sector_map()
+                if ths_result.available and ths_result.data:
+                    ths_sector_map = ths_result.data
+            except Exception:
+                logger.debug(
+                    "模拟盘 THS 板块映射加载失败，自动回退 BaoStock 行业",
+                    exc_info=True,
+                )
+
+        # 板块统计预计算（需要候选股当日涨跌幅）
+        if need_sector and industry_map is not None:
+            day_sector_stats = self._service.candidates.compute_sector_stats_simple(
+                industry_map=industry_map,
+                day_northbound=day_northbound,
+                day_dragon_tiger=day_dragon_tiger,
+            )
+        if need_sector and ths_sector_map is not None:
+            day_ths_sector_stats = self._service.candidates.compute_sector_stats_simple(
+                industry_map={
+                    "industry_to_symbols": ths_sector_map.get("sector_to_symbols", {}),
+                },
+                day_northbound=day_northbound,
+                day_dragon_tiger=day_dragon_tiger,
+            )
+
+        need_minute = requirements.need_minute_bars
+        daily_bars_cache: dict[str, Any] = {}
+        day_xueqiu_hot_stock: dict[str, Any] | None = None
+        xueqiu_hot_result = self._service.candidates.load_xueqiu_hot_stock()
+        if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
+            day_xueqiu_hot_stock = xueqiu_hot_result.data
+        runtime_candidates = list(
+            dict.fromkeys([*local_positions.keys(), *execution_candidates])
+        )
+        for symbol in runtime_candidates:
+            daily_result = self._service.provider.bars.get_daily_bars(
+                symbol, lookback_start, trade_date
+            )
+            if not daily_result.available or daily_result.data is None:
+                continue
+            daily_bars = daily_result.data
+            if daily_bars.empty:
+                continue
+            daily_bars_cache[symbol] = daily_bars
+
+        # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
+        cross_section_factors = self._service.candidates.build_cross_section_factors(
+            symbols=runtime_candidates,
+            day_northbound=day_northbound,
+            day_dragon_tiger=day_dragon_tiger,
+            day_sector_stats=day_sector_stats,
+            industry_map=industry_map,
+            daily_bars_cache=daily_bars_cache,
+            day_xueqiu_hot_stock=day_xueqiu_hot_stock,
+        )
+
+        return {
+            "ep": ep,
+            "events_by_symbol": events_by_symbol,
+            "scores_by_symbol": scores_by_symbol,
+            "day_northbound": day_northbound,
+            "day_dragon_tiger": day_dragon_tiger,
+            "industry_map": industry_map,
+            "ths_sector_map": ths_sector_map,
+            "day_sector_stats": day_sector_stats,
+            "day_ths_sector_stats": day_ths_sector_stats,
+            "daily_bars_cache": daily_bars_cache,
+            "day_xueqiu_hot_stock": day_xueqiu_hot_stock,
+            "cross_section_factors": cross_section_factors,
+            "runtime_candidates": runtime_candidates,
+            "need_minute": need_minute,
+        }
+
+    def _step_evaluate_symbols(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        trade_date: str,
+        strategies: dict[str, Any],
+        params_overrides: dict[str, dict[str, Any]],
+        weights: dict[str, float],
+        local_positions: dict[str, PaperPosition],
+        market_ctx: dict[str, Any],
+    ) -> dict[str, Any]:
+        ep = market_ctx["ep"]
+        events_by_symbol = market_ctx["events_by_symbol"]
+        scores_by_symbol = market_ctx["scores_by_symbol"]
+        day_northbound = market_ctx["day_northbound"]
+        day_dragon_tiger = market_ctx["day_dragon_tiger"]
+        industry_map = market_ctx["industry_map"]
+        ths_sector_map = market_ctx["ths_sector_map"]
+        day_sector_stats = market_ctx["day_sector_stats"]
+        day_ths_sector_stats = market_ctx["day_ths_sector_stats"]
+        daily_bars_cache = market_ctx["daily_bars_cache"]
+        day_xueqiu_hot_stock = market_ctx["day_xueqiu_hot_stock"]
+        cross_section_factors = market_ctx["cross_section_factors"]
+        runtime_candidates = market_ctx["runtime_candidates"]
+        need_minute = market_ctx["need_minute"]
+
+        open_signals: list[tuple[str, float, str]] = []
+        add_signals: list[tuple[str, float, str]] = []
+        reduce_signals: set[str] = set()
+        exit_signals: set[str] = set()
+
+        # 3. 逐候选股评估
+        for symbol in runtime_candidates:
+            daily_bars = daily_bars_cache.get(symbol)
+            if daily_bars is None:
+                continue
+
+            # 按标的过滤事件和评分
+            symbol_events = events_by_symbol.get(symbol, [])
+            symbol_event_scores = scores_by_symbol.get(symbol, {})
+            symbol_events, symbol_event_scores = ep.build_symbol_event_view(
+                symbol=symbol,
+                trade_date=trade_date,
+                base_events=symbol_events,
+                base_scores=symbol_event_scores,
+                context_type="paper_trading",
+                context_id=session.id,
+            )
+            northbound_data = day_northbound.get(symbol)
+
+            # 分钟线按需加载
+            minute_bars = None
+            if need_minute:
+                try:
+                    bp = self._service._get_baostock_provider()
+                    mb_result = bp.get_minute_bars(symbol, trade_date, freq="5")
+                    if mb_result.available and mb_result.data is not None:
+                        minute_bars = mb_result.data
+                except Exception:
+                    pass
+
+            # 板块数据
+            sector_data = resolve_symbol_sector_data(
+                symbol=symbol,
+                baostock_map=industry_map,
+                baostock_stats=day_sector_stats,
+                ths_sector_map=ths_sector_map,
+                ths_sector_stats=day_ths_sector_stats,
+            )
+
+            try:
+                evaluation = evaluate_symbol_strategies(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    daily_bars=daily_bars,
+                    minute_bars=minute_bars,
+                    northbound=northbound_data,
+                    dragon_tiger=day_dragon_tiger,
+                    events=symbol_events,
+                    event_scores=symbol_event_scores,
+                    sector_data=sector_data,
+                    extra_context=self._service.candidates.build_strategy_extra_context(
+                        symbol,
+                        xueqiu_hot_stock=day_xueqiu_hot_stock,
+                        cross_section_factors=cross_section_factors,
+                    ),
+                    strategies=strategies,
+                    registry=self._service.registry,
+                    params_overrides=params_overrides,
+                    weights=weights,
+                    signal_threshold=group.signal_threshold,
+                    avoid_policy=group.avoid_policy,
+                    weight_mode=group.weight_mode,
+                    action_policy=group.action_policy or {},
+                    has_position=(
+                        symbol in local_positions
+                        and local_positions[symbol].quantity > 0
+                    ),
+                    logger=logger,
+                )
+            except Exception:
+                logger.error(
+                    "evaluate_symbol_strategies failed: symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )
+                continue
+            factor_cache = evaluation.factor_cache
+            hunt_results = evaluation.hunt_results
+            aggregated = evaluation.aggregated
+
+            # DecisionSnapshot
+            decision_time = trade_datetime_cst(trade_date, 15, 0, 0)
+            snap = (
+                self.db.query(DecisionSnapshot)
+                .filter(
+                    DecisionSnapshot.context_type == "paper_trading",
+                    DecisionSnapshot.context_id == session.id,
+                    DecisionSnapshot.symbol == symbol,
+                    DecisionSnapshot.decision_time == decision_time,
+                )
+                .first()
+            )
+            if snap is None:
+                snap = DecisionSnapshot(
+                    context_type="paper_trading",
+                    context_id=session.id,
+                    symbol=symbol,
+                    decision_time=decision_time,
+                )
+                self.db.add(snap)
+
+            snap.hunt_signals = [
+                {
+                    "strategy_code": r.strategy_code,
+                    "status": r.status.value,
+                    "score": r.score,
+                    "reason": r.reason,
+                    "detail": r.detail or {},
+                }
+                for r in hunt_results
+            ]
+            snap.avoid_hits = [
+                {
+                    "strategy_code": r.strategy_code,
+                    "status": r.status.value,
+                    "score": r.score,
+                    "reason": r.reason,
+                    "detail": r.detail or {},
+                }
+                for r in aggregated.avoid_hits
+            ]
+            snap.final_action = aggregated.verdict.value
+            snap.final_score = aggregated.hunt_score
+            snap.reason_summary = aggregated.reason_summary
+            snap.extra = aggregated.detail
+
+            # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
+            _factor_snapshot: dict[str, Any] = {}
+            for _fn, _fr in factor_cache.items():
+                if _fr.status.value == "ok" and _fr.value is not None:
+                    try:
+                        # 确保值可 JSON 序列化
+                        if isinstance(_fr.value, (int, float, bool, str)):
+                            _factor_snapshot[_fn] = _fr.value
+                        else:
+                            _factor_snapshot[_fn] = str(_fr.value)
+                    except Exception:
+                        pass
+            if _factor_snapshot:
+                snap.extra = {**aggregated.detail, "factor_snapshot": _factor_snapshot}
+
+            trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
+
+            if aggregated.verdict == ActionVerdict.OPEN:
+                open_signals.append(
+                    (symbol, aggregated.hunt_score or 0.0, trigger_code)
+                )
+
+            if aggregated.verdict == ActionVerdict.ADD:
+                add_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
+
+            if symbol in local_positions and aggregated.verdict == ActionVerdict.EXIT:
+                exit_signals.add(symbol)
+
+            if symbol in local_positions and aggregated.verdict == ActionVerdict.REDUCE:
+                reduce_signals.add(symbol)
+
+        return {
+            "open_signals": open_signals,
+            "add_signals": add_signals,
+            "exit_signals": exit_signals,
+            "reduce_signals": reduce_signals,
+        }
+
+    def _step_apply_time_stop(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        trade_date: str,
+        local_positions: dict[str, PaperPosition],
+        exit_signals: set[str],
+    ) -> dict[str, int]:
+        time_stop_holding_days: dict[str, int] = {}
+        time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
+        if time_stop_days > 0:
+            time_stop_exits = self.detect_time_stop_exits(
+                session.id, local_positions, trade_date, time_stop_days
+            )
+            for sym, holding_days in time_stop_exits.items():
+                if sym not in exit_signals:
+                    exit_signals.add(sym)
+                time_stop_holding_days[sym] = holding_days
+        return time_stop_holding_days
+
+    def _step_execute_exits_and_reduces(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        trade_date: str,
+        local_positions: dict[str, PaperPosition],
+        exit_signals: set[str],
+        reduce_signals: set[str],
+        time_stop_holding_days: dict[str, int],
+    ) -> int:
+        time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
+        exit_count = 0
+        for symbol in list(exit_signals):
+            pos = local_positions.get(symbol)
+            if pos is None or pos.quantity <= 0:
+                continue
+            sellable_summary = analyze_sellable_quantity_from_trade_log(
+                self._service, session.id, symbol, pos.quantity, trade_date
+            )
+            sellable_qty = int(sellable_summary["sellable_qty"] or 0)
+            if sellable_qty <= 0:
+                if symbol in time_stop_holding_days:
+                    logger.info(
+                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
+                        session.id,
+                        symbol,
+                        trade_date,
+                        time_stop_holding_days[symbol],
+                        time_stop_days,
+                        pos.quantity,
+                        sellable_qty,
+                        sellable_summary.get("reason"),
+                        sellable_summary.get("bought_today"),
+                        sellable_summary.get("sold_today"),
+                        sellable_summary.get("open_sell_frozen"),
+                        sellable_summary.get("uncertain_sell_frozen"),
+                    )
+                continue
+            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
+            trigger = "time_stop" if symbol in time_stop_holding_days else "exit_signal"
+            if symbol in time_stop_holding_days:
+                logger.info(
+                    "time_stop: session=%s symbol=%s trade_date=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
+                    session.id,
+                    symbol,
+                    trade_date,
+                    time_stop_holding_days[symbol],
+                    time_stop_days,
+                    sellable_qty,
+                )
+            trade = self._service.orders.place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=sellable_qty,
+                trade_date=trade_date,
+                trigger_code=trigger,
+                prev_close=prev_close,
+                slot_label=trigger,
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                exit_count += 1
+                self._service.snapshot.link_decision_snapshot_to_trade(
+                    session.id, trade, trade_date
+                )
+
+        reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
+        for symbol in list(reduce_signals):
+            pos = local_positions.get(symbol)
+            if pos is None or pos.quantity <= 0:
+                continue
+            reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
+            if reduce_qty <= 0:
+                continue
+            sellable_qty = estimate_sellable_quantity_from_trade_log(
+                self._service, session.id, symbol, pos.quantity, trade_date
+            )
+            sellable_qty = min(sellable_qty, reduce_qty)
+            if sellable_qty <= 0:
+                continue
+            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
+            trade = self._service.orders.place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=sellable_qty,
+                trade_date=trade_date,
+                trigger_code="reduce_signal",
+                prev_close=prev_close,
+                slot_label="reduce_signal",
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                exit_count += 1
+                self._service.snapshot.link_decision_snapshot_to_trade(
+                    session.id, trade, trade_date
+                )
+        return exit_count
+
+    def _step_execute_opens_and_adds(
+        self,
+        *,
+        session: PaperTradingSession,
+        group: Any,
+        trade_date: str,
+        local_positions: dict[str, PaperPosition],
+        open_signals: list[tuple[str, float, str]],
+        add_signals: list[tuple[str, float, str]],
+    ) -> int:
+        # 5. 执行买入/加仓（按分数排序）
+        add_signals.sort(key=lambda x: x[1], reverse=True)
+        open_signals.sort(key=lambda x: x[1], reverse=True)
+        open_count = 0
+
+        # 获取可用资金（从 bridge 或本地）
+        bridge_snap = self._service.bridge.get_account_snapshot()
+        available_cash = session.current_cash
+        if bridge_snap is not None:
+            available_cash = float(bridge_snap.get("available_cash", available_cash))
+        active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
+        open_buy_trade_map = self._service.reconciler.get_open_buy_trade_map(session.id)
+
+        def _calc_buy_qty(symbol: str, price: float) -> int:
+            portfolio_value = available_cash + sum(
+                (p.market_value or p.quantity * (p.avg_cost or 0))
+                for p in local_positions.values()
+                if p.quantity > 0
+            )
+            max_invest = group.max_position_pct * portfolio_value
+            reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
+            current_position_value = 0.0
+            if symbol in local_positions and local_positions[symbol].quantity > 0:
+                current_position_value = local_positions[symbol].quantity * price
+            remaining_invest = max(0.0, max_invest - current_position_value)
+            max_by_pct = int(remaining_invest / price / _LOT_SIZE) * _LOT_SIZE
+            spendable_cash = max(0.0, available_cash - reserved_cash)
+            max_by_cash = int(spendable_cash / price / _LOT_SIZE) * _LOT_SIZE
+            return min(max_by_pct, max_by_cash)
+
+        for symbol, _hunt_score, trigger_code in add_signals:
+            if symbol not in local_positions or local_positions[symbol].quantity <= 0:
+                continue
+            if open_buy_trade_map.get(symbol):
+                continue
+            if self._service.candidates.is_symbol_in_entry_cooldown(
+                session.id, symbol, trade_date, group
+            ):
+                continue
+            price = self._service.orders.get_close_price(symbol, trade_date)
+            if price is None or price <= 0:
+                continue
+            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
+            qty = _calc_buy_qty(symbol, price)
+            if qty <= 0:
+                continue
+
+            trade = self._service.orders.place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=qty,
+                price=price,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+                slot_label=trigger_code,
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                open_count += 1
+                available_cash -= qty * price
+                if _is_open_buy_order_status(trade.order_status):
+                    open_buy_trade_map.setdefault(symbol, []).append(trade)
+                self._service.snapshot.link_decision_snapshot_to_trade(
+                    session.id, trade, trade_date
+                )
+
+        for symbol, _hunt_score, trigger_code in open_signals:
+            if symbol in local_positions and local_positions[symbol].quantity > 0:
+                continue
+
+            if open_buy_trade_map.get(symbol):
+                continue
+
+            if self._service.candidates.is_symbol_in_entry_cooldown(
+                session.id, symbol, trade_date, group
+            ):
+                continue
+
+            if active_positions >= group.max_positions:
+                break
+
+            price = self._service.orders.get_close_price(symbol, trade_date)
+            if price is None or price <= 0:
+                continue
+
+            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
+            qty = _calc_buy_qty(symbol, price)
+            if qty <= 0:
+                continue
+
+            trade = self._service.orders.place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=qty,
+                price=price,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+                slot_label=trigger_code,
+            )
+            if trade is not None and _counts_as_effective_order(trade):
+                open_count += 1
+                available_cash -= qty * price  # 粗估扣减
+                active_positions += 1
+                if _is_open_buy_order_status(trade.order_status):
+                    open_buy_trade_map.setdefault(symbol, []).append(trade)
+                self._service.snapshot.link_decision_snapshot_to_trade(
+                    session.id, trade, trade_date
+                )
+        return open_count
+
+    def _step_finalize(
+        self,
+        session: PaperTradingSession,
+        session_id: int,
+        trade_date: str,
+    ) -> dict[str, Any]:
+        # 6. 同步 bridge 账户状态
+        self._service.reconciler.sync_positions(session_id)
+        self._service.reconciler.reconcile_orders(session_id)
+
+        # 7. 保存 PaperDailySnapshot
+        snapshot_data = self._service.snapshot.create_daily_snapshot(session, trade_date)
+
+        # 写入 trade_date 对应的收盘时间（15:00 CST → UTC），而非当前墙钟时间
+        # 这确保 last_daily_executed_at 语义上代表"已执行到的最新交易日"
+        _trade_dt = datetime.strptime(trade_date, "%Y-%m-%d").replace(
+            hour=15, minute=0, tzinfo=ZoneInfo("Asia/Shanghai")
+        )
+        session.last_daily_executed_at = _trade_dt.astimezone(timezone.utc)
+        self.db.commit()
+        return snapshot_data
+
+    # ---- time_stop 检测（intraday 也用） ------------------------------------
+
+    def detect_time_stop_exits(
+        self,
+        session_id: int,
+        local_positions: dict[str, PaperPosition],
+        trade_date: str,
+        time_stop_days: int,
+    ) -> dict[str, int]:
+        """检测持仓超过 time_stop_days 天的标的，返回 symbol -> holding_days。"""
+        if not local_positions or time_stop_days <= 0:
+            return {}
+
+        td = date_type.fromisoformat(trade_date)
+        symbols = [s for s, p in local_positions.items() if p.quantity > 0]
+        if not symbols:
+            return {}
+
+        rows = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.symbol.in_(symbols),
+                PaperTrade.order_status.in_(["filled", "partially_filled"]),
+            )
+            .order_by(
+                PaperTrade.symbol.asc(),
+                PaperTrade.submitted_at.asc(),
+                PaperTrade.id.asc(),
+            )
+            .all()
+        )
+
+        trades_by_symbol: dict[str, list[PaperTrade]] = {}
+        for trade in rows:
+            trades_by_symbol.setdefault(trade.symbol, []).append(trade)
+
+        result: dict[str, int] = {}
+        cst = ZoneInfo("Asia/Shanghai")
+        from app.services.paper_trading_helpers import (
+            resolve_remaining_position_entry_time,
+        )
+
+        for symbol in symbols:
+            position = local_positions.get(symbol)
+            if position is None or position.quantity <= 0:
+                continue
+            entry_time = resolve_remaining_position_entry_time(
+                trades_by_symbol.get(symbol, []), int(position.quantity or 0)
+            )
+            if entry_time is None:
+                continue
+            buy_date = entry_time.astimezone(cst).date()
+            holding_days = max(0, (td - buy_date).days)
+            if holding_days >= time_stop_days:
+                result[symbol] = holding_days
+        return result
+
+    # ---- GM symbol 转换 -----------------------------------------------------
+
+    @staticmethod
+    def from_gm_symbol(gm_symbol: str) -> str:
+        """GM 格式 (SHSE.600000) → 6 位数字。"""
+        if gm_symbol.startswith("SHSE."):
+            return gm_symbol[5:]
+        if gm_symbol.startswith("SZSE."):
+            return gm_symbol[5:]
+        # 尝试提取数字部分
+        digits = "".join(c for c in gm_symbol if c.isdigit())
+        return digits.zfill(6) if len(digits) >= 6 else ""

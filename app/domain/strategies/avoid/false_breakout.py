@@ -1,6 +1,7 @@
 """假突破陷阱规避策略：false_breakout_trap。"""
 from __future__ import annotations
 
+from app.domain.factors.rolling import gap_series, rolling_percentile, rsi_14_series
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -60,18 +61,46 @@ class FalseBreakoutTrapStrategy:
         triggered = (broke_high and closed_below) or rsi_hot
 
         if triggered:
-            score = 0.0
+            legacy_score = 0.0
             if broke_high and closed_below:
-                score += 0.5
+                legacy_score += 0.5
             if rsi_hot and rsi is not None:
-                score += min(0.5, (rsi - rsi_overbought) / 20)
+                legacy_score += min(0.5, (rsi - rsi_overbought) / 20)
+            legacy_score = min(1.0, legacy_score)
+
+            # 滚动分位：rsi_14 越高风险越大；break_ratio 越大越异常
+            bars = ctx.factor_ctx.daily_bars
+            rsi_pct = rolling_percentile(rsi_14_series(bars), rsi, window=60, min_samples=30)
+            break_ratio_today = (today_high / hhv - 1) if hhv > 0 else None
+            # gap 在 60 日分位作为辅助（高跳空假突破更危险）
+            gap_pct = rolling_percentile(gap_series(bars), gap_val, window=60, min_samples=30)
+
+            if rsi_pct is None and gap_pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_fallback"
+            else:
+                # 取两者中较高的（任一极端都触发警觉）
+                candidates = [v for v in (rsi_pct, gap_pct) if v is not None]
+                score = round(max(candidates), 4) if candidates else round(legacy_score, 4)
+                score_method = "rolling_pct_60d"
+
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(min(1.0, score), 4),
+                score=score,
                 reason=f"假突破信号：破前高{today_high:.2f}/前高{hhv:.2f}={broke_high}，收盘回落={closed_below}，RSI={rsi}",
-                detail={"hhv_20_prev": hhv, "today_high": today_high, "today_close": today_close, "rsi_14": rsi,
-                        "gap": gap_val},
+                detail={
+                    "hhv_20_prev": hhv,
+                    "today_high": today_high,
+                    "today_close": today_close,
+                    "rsi_14": rsi,
+                    "gap": gap_val,
+                    "break_ratio_today": break_ratio_today,
+                    "score_method": score_method,
+                    "rsi_pct_60d": rsi_pct,
+                    "gap_pct_60d": gap_pct,
+                    "legacy_score": round(legacy_score, 4),
+                },
             )
         return StrategyResult(
             strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,

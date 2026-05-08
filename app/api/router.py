@@ -5,7 +5,6 @@ import time
 
 from fastapi import APIRouter
 
-from app.api.backtest import router as backtest_router
 from app.api.cache_warmup import router as cache_warmup_router
 from app.api.paper_trading import router as paper_trading_router
 from app.api.strategies import router as strategies_router
@@ -13,6 +12,7 @@ from app.api.strategy_groups import (
     market_universe_router,
     router as strategy_groups_router,
 )
+from app.api.universe import router as universe_router
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
@@ -25,7 +25,7 @@ api_router = APIRouter(prefix="/api")
 api_router.include_router(strategies_router)
 api_router.include_router(strategy_groups_router)
 api_router.include_router(market_universe_router)
-api_router.include_router(backtest_router)
+api_router.include_router(universe_router)
 api_router.include_router(paper_trading_router)
 api_router.include_router(cache_warmup_router)
 

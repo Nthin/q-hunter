@@ -51,6 +51,13 @@ class StrategyMeta:
     data_dependencies: list[str] = field(default_factory=list)
     holding_period: str = "intraday"  # intraday | 1d | 2-3d | 5-10d
     default_params: dict[str, Any] = field(default_factory=dict)
+    # 盘中可执行性（Phase B-8 下沉到 meta，替代 paper_trading_intraday.py 中的 6 个硬编码 set）。
+    # - intraday_executable=False：策略不在盘中 tick 中评估（如尾盘策略、纯日线策略、experimental）。
+    # - intraday_required_lanes：盘中执行所需的数据 lane；任一 lane 不可用时该策略被剔除。
+    #   合法 lane 取值与 IntradayLoadGuard / load_decision.disabled_data_lanes 对齐：
+    #   "minute_bars" | "events" | "northbound" | "dragon_tiger" | "sector_data"
+    intraday_executable: bool = False
+    intraday_required_lanes: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------

@@ -68,6 +68,8 @@ class ScoreFreezeManifest:
     from_cache: int = 0
     newly_scored: int = 0
     skipped: int = 0
+    llm_budget: int | None = None
+    llm_truncated: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +243,7 @@ class EventDataProvider:
     def _get_symbol_business_context(self, symbol: str) -> str:
         try:
             akshare = self._get_akshare()
-            result = akshare.get_stock_business_info(symbol)
+            result = akshare.security_master.get_stock_business_info(symbol)
             if result.available and isinstance(result.data, dict):
                 return self._build_business_context_text(result.data)
         except Exception:
@@ -318,7 +320,7 @@ class EventDataProvider:
             return
 
         try:
-            management = akshare.get_management_change(symbol)
+            management = akshare.security_master.get_management_change(symbol)
             if management.available:
                 self._append_df_events(
                     events,
@@ -346,7 +348,7 @@ class EventDataProvider:
             logger.debug("高管持股变动接入失败 | symbol=%s", symbol, exc_info=True)
 
         try:
-            shareholder = akshare.get_shareholder_change(symbol)
+            shareholder = akshare.security_master.get_shareholder_change(symbol)
             if shareholder.available:
                 self._append_df_events(
                     events,
@@ -373,7 +375,7 @@ class EventDataProvider:
             logger.debug("股东持股变动接入失败 | symbol=%s", symbol, exc_info=True)
 
         try:
-            profit = akshare.get_profit_forecast(symbol, indicator="盈利预测详表")
+            profit = akshare.security_master.get_profit_forecast(symbol, indicator="盈利预测详表")
             if profit.available:
                 self._append_df_events(
                     events,
@@ -563,7 +565,7 @@ class EventDataProvider:
         if not events:
             try:
                 akshare = self._get_akshare()
-                result = akshare.get_announcements(symbol, trade_date, trade_date)
+                result = akshare.market_flow.get_announcements(symbol, trade_date, trade_date)
                 if (
                     result.available
                     and result.data is not None
@@ -617,12 +619,34 @@ class EventDataProvider:
         self,
         trade_date: str,
         page_size: int = 50,
+        max_pages: int | None = None,
+        target_symbols: set[str] | None = None,
     ) -> ProviderResult:
-        """抓取全市场当日公告事件（不限定标的）。"""
+        """抓取全市场当日公告事件（不限定标的）。
+
+        ``max_pages`` 控制单 column 翻页上限；None 时取 settings.event_market_max_pages。
+        ``target_symbols`` 非空时在 RawEventItem 转换前按 6 位代码过滤，避免后续 score_events
+        浪费 LLM 调用在不参与 evaluate 的标的上。
+        """
+        from app.core.config import settings
+
+        effective_max_pages = (
+            int(max_pages) if max_pages is not None else int(settings.event_market_max_pages)
+        )
+        normalized_targets: set[str] | None = None
+        if target_symbols:
+            normalized_targets = {
+                str(s).strip().zfill(6) for s in target_symbols if s
+            }
+            if not normalized_targets:
+                normalized_targets = None
+
         query_info = {
             "provider": self.provider_name,
             "trade_date": trade_date,
             "scope": "market",
+            "max_pages": effective_max_pages,
+            "target_symbol_count": len(normalized_targets) if normalized_targets else 0,
         }
         try:
             cninfo = self._get_cninfo()
@@ -631,16 +655,21 @@ class EventDataProvider:
                 start_date=trade_date,
                 end_date=trade_date,
                 page_size=page_size,
+                max_pages=effective_max_pages,
             )
             if result.available and result.data:
                 events: list[RawEventItem] = []
+                pre_filter_count = len(result.data)
                 for ann in result.data:
+                    code6 = ann.sec_code.zfill(6)
+                    if normalized_targets is not None and code6 not in normalized_targets:
+                        continue
                     event_type, _, _ = _classify_event(ann.title)
                     fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
                     events.append(
                         RawEventItem(
                             event_fingerprint=fp,
-                            symbol=ann.sec_code.zfill(6),
+                            symbol=code6,
                             event_type=event_type,
                             raw_text=ann.title,
                             source_url=ann.pdf_url,
@@ -654,7 +683,13 @@ class EventDataProvider:
                 return ProviderResult(
                     status=ProviderStatus.OK,
                     data=events,
-                    query_info={**query_info, "count": len(events)},
+                    query_info={
+                        **query_info,
+                        "pre_filter_count": pre_filter_count,
+                        "post_filter_count": len(events),
+                        "count": len(events),
+                        "pages_fetched": (result.query_info or {}).get("pages_fetched"),
+                    },
                 )
         except Exception:
             logger.debug("全市场公告获取失败", exc_info=True)
@@ -751,10 +786,14 @@ class EventDataProvider:
         context_type: str | None = None,
         context_id: int | None = None,
         use_business_context: bool = True,
+        llm_call_budget: int | None = None,
     ) -> dict[str, EventScoreResult]:
         """对事件列表评分，带冻结机制。
 
-        链路：冻结缓存 → 关键词粗分 → LLM 精判（仅非 neutral 事件）→ 批量持久化冻结
+        链路：冻结缓存 → 关键词粗分 → LLM 精判（仅非 neutral 事件）→ 批量持久化冻结。
+        ``llm_call_budget`` 限制本次 score_events 调用进入 LLM 批量评分的事件数；
+        None 时使用 ``settings.llm_call_budget_per_run``，传 ``0`` 等同禁用 LLM。
+        超出预算的 LLM-worthy 事件回落到 keyword 评分（已有 fallback 路径）。
         """
         if not events:
             return {}
@@ -813,11 +852,22 @@ class EventDataProvider:
                 context_text,
             )
 
-        if llm_enabled and scorer is not None:
+        # 解析 LLM 调用预算：显式传入优先，None 时取配置默认；0 等同禁用 LLM
+        if llm_call_budget is not None:
+            effective_budget = max(0, int(llm_call_budget))
+        else:
+            effective_budget = max(0, int(settings.llm_call_budget_per_run))
+        manifest.llm_budget = effective_budget
+
+        if llm_enabled and scorer is not None and effective_budget > 0:
             for idx, event in enumerate(events_to_score):
                 if event.event_type not in _LLM_WORTHY_TYPES:
                     continue
                 llm_candidates.append((idx, event))
+
+            if len(llm_candidates) > effective_budget:
+                manifest.llm_truncated = len(llm_candidates) - effective_budget
+                llm_candidates = llm_candidates[:effective_budget]
 
             if llm_candidates:
                 llm_batch_size = max(1, settings.llm_batch_size)
@@ -918,10 +968,12 @@ class EventDataProvider:
                 scores[fp].frozen = True
 
         logger.debug(
-            "事件评分完成 | requested=%d from_cache=%d newly_scored=%d",
+            "事件评分完成 | requested=%d from_cache=%d newly_scored=%d llm_budget=%s llm_truncated=%d",
             manifest.requested,
             manifest.from_cache,
             manifest.newly_scored,
+            manifest.llm_budget,
+            manifest.llm_truncated,
         )
         return scores
 

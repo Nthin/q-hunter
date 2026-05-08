@@ -63,11 +63,6 @@ def init_db() -> None:
         )
         conn.execute(
             text(
-                "SELECT create_hypertable('backtest_daily_snapshots', 'time', if_not_exists => TRUE)"
-            )
-        )
-        conn.execute(
-            text(
                 "SELECT create_hypertable('paper_daily_snapshots', 'time', if_not_exists => TRUE)"
             )
         )
@@ -154,5 +149,42 @@ def init_db() -> None:
         conn.execute(
             text(
                 "CREATE INDEX IF NOT EXISTS ix_sgcs_group_date_filter_hash ON strategy_group_candidate_snapshot (group_id, trade_date, selection_filter_hash)"
+            )
+        )
+        # 任务 #6 - A：策略归因明细表（idempotent；旧库无需手动迁移）
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS paper_trade_attribution (
+                    id SERIAL PRIMARY KEY,
+                    trade_id INTEGER NOT NULL REFERENCES paper_trades_v2(id),
+                    session_id INTEGER NOT NULL REFERENCES paper_trading_sessions(id),
+                    strategy_code VARCHAR(128) NOT NULL,
+                    weight DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    gross_pnl_share DOUBLE PRECISION NULL,
+                    net_pnl_share DOUBLE PRECISION NULL,
+                    attribution_method VARCHAR(32) NOT NULL DEFAULT 'score_weighted',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_pta_trade_strategy "
+                "ON paper_trade_attribution (trade_id, strategy_code)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_pta_session_strategy "
+                "ON paper_trade_attribution (session_id, strategy_code)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_pta_trade_id "
+                "ON paper_trade_attribution (trade_id)"
             )
         )

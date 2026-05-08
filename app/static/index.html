@@ -59,14 +59,6 @@
                 </svg>
                 <span>策略组</span>
             </button>
-            <button class="sidebar-item" data-page-target="backtest" title="回测中心" type="button">
-                <svg class="sidebar-icon" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"
-                     stroke-width="1.8" viewBox="0 0 24 24">
-                    <title>回测中心</title>
-                    <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
-                </svg>
-                <span>回测中心</span>
-            </button>
             <button class="sidebar-item" data-page-target="paper-trading" title="模拟交易" type="button">
                 <svg class="sidebar-icon" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"
                      stroke-width="1.8" viewBox="0 0 24 24">
@@ -75,6 +67,15 @@
                     <path d="M17 5H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/>
                 </svg>
                 <span>模拟交易</span>
+            </button>
+            <button class="sidebar-item" data-page-target="comparison" title="多组对比" type="button">
+                <svg class="sidebar-icon" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"
+                     stroke-width="1.8" viewBox="0 0 24 24">
+                    <title>多组对比</title>
+                    <polyline points="3 17 9 11 13 15 21 7"/>
+                    <polyline points="15 7 21 7 21 13"/>
+                </svg>
+                <span>多组对比</span>
             </button>
             <button class="sidebar-item" data-page-target="settings" title="系统接入" type="button">
                 <svg class="sidebar-icon" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"
@@ -105,7 +106,7 @@
                     <p class="section-kicker">工作台</p>
                     <h2>策略评估总览</h2>
                 </div>
-                <p class="section-copy">快速查看策略组运行状态、最近回测结果与模拟交易摘要。</p>
+                <p class="section-copy">快速查看策略组运行状态与模拟交易摘要。</p>
             </div>
 
             <!-- KPI 卡片行 -->
@@ -120,19 +121,6 @@
                         <div>
                             <strong id="ov-group-active">-</strong>
                             <small>模拟中</small>
-                        </div>
-                    </div>
-                </article>
-                <article class="kpi-card">
-                    <span class="kpi-label">回测</span>
-                    <div class="kpi-dual">
-                        <div>
-                            <strong id="ov-backtest-total">-</strong>
-                            <small>已完成</small>
-                        </div>
-                        <div>
-                            <strong id="ov-backtest-best">-</strong>
-                            <small>最佳年化</small>
                         </div>
                     </div>
                 </article>
@@ -179,47 +167,6 @@
                     <button class="primary-button" id="btn-start-wizard" type="button">
                         开始创建策略组
                     </button>
-                </div>
-            </section>
-
-            <!-- 最近回测 -->
-            <section class="panel panel-collapsible">
-                <div class="detail-section-header" onclick="togglePanel(this)">
-                    <div>
-                        <p class="section-kicker">最近回测</p>
-                        <h4>回测记录摘要</h4>
-                    </div>
-                    <div class="button-row">
-                        <button class="secondary-button" data-page-target="backtest" onclick="event.stopPropagation()"
-                                type="button">查看全部
-                        </button>
-                        <svg class="panel-collapse-icon" fill="none" stroke="currentColor" stroke-linecap="round"
-                             stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24">
-                            <title>展开或收起最近回测</title>
-                            <polyline points="6 9 12 15 18 9"/>
-                        </svg>
-                    </div>
-                </div>
-                <div class="panel-body">
-                    <div class="table-wrap">
-                        <table class="events-table">
-                            <thead>
-                            <tr>
-                                <th>策略组</th>
-                                <th>时间范围</th>
-                                <th>年化收益</th>
-                                <th>夏普比率</th>
-                                <th>最大回撤</th>
-                                <th>状态</th>
-                            </tr>
-                            </thead>
-                            <tbody id="ov-recent-backtests-body">
-                            <tr>
-                                <td class="empty-row" colspan="6">正在加载…</td>
-                            </tr>
-                            </tbody>
-                        </table>
-                    </div>
                 </div>
             </section>
 
@@ -312,7 +259,6 @@
                 <div class="strategy-filter-tabs">
                     <button class="strategy-tab is-active" data-group-filter="all" type="button">全部</button>
                     <button class="strategy-tab" data-group-filter="trading" type="button">模拟中</button>
-                    <button class="strategy-tab" data-group-filter="backtested" type="button">已回测</button>
                 </div>
                 <div class="strategy-actions">
                     <button class="primary-button" id="btn-create-group" type="button">+ 创建策略组</button>
@@ -321,53 +267,6 @@
 
             <div class="strategy-cards-grid" id="group-cards-grid">
                 <div class="empty-state">正在加载策略组列表…</div>
-            </div>
-        </section>
-
-        <!-- ──────────────────────────────────────────────
-             页面 4：回测中心 (Backtest)
-             ────────────────────────────────────────────── -->
-        <section class="page-view hidden" data-page-name="backtest" id="page-backtest">
-            <div class="page-header">
-                <div>
-                    <p class="section-kicker">回测中心</p>
-                    <h2>回测实验</h2>
-                </div>
-                <p class="section-copy">基于历史行情对策略组进行 bar-by-bar 回测，生成包含深层归因的审计快照。</p>
-            </div>
-
-            <div class="strategy-filter-bar">
-                <div class="strategy-filter-tabs">
-                    <button class="strategy-tab is-active" data-backtest-filter="all" type="button">全部</button>
-                    <button class="strategy-tab" data-backtest-filter="completed" type="button">已完成</button>
-                    <button class="strategy-tab" data-backtest-filter="failed" type="button">失败</button>
-                </div>
-                <div class="strategy-actions">
-                    <button class="primary-button" id="btn-new-backtest" type="button">+ 新建回测</button>
-                </div>
-            </div>
-
-            <!-- 回测列表 -->
-            <div class="table-wrap">
-                <table class="events-table">
-                    <thead>
-                    <tr>
-                        <th>策略组</th>
-                        <th>时间范围</th>
-                        <th>初始资金</th>
-                        <th>年化收益</th>
-                        <th>夏普比率</th>
-                        <th>最大回撤</th>
-                        <th>状态</th>
-                        <th>操作</th>
-                    </tr>
-                    </thead>
-                    <tbody id="backtest-list-body">
-                    <tr>
-                        <td class="empty-row" colspan="8">正在加载回测记录…</td>
-                    </tr>
-                    </tbody>
-                </table>
             </div>
         </section>
 
@@ -448,6 +347,88 @@
                     </tr>
                     </tbody>
                 </table>
+            </div>
+        </section>
+
+        <!-- ──────────────────────────────────────────────
+             页面 5b：多策略组对比 (Comparison)
+             ────────────────────────────────────────────── -->
+        <section class="page-view hidden" data-page-name="comparison" id="page-comparison">
+            <div class="page-header">
+                <div>
+                    <p class="section-kicker">分析</p>
+                    <h2>多策略组对比</h2>
+                </div>
+                <p class="section-copy">勾选 2 个或以上模拟会话，对比相对净值曲线与 KPI 排名。</p>
+            </div>
+
+            <div class="comparison-toolbar">
+                <label class="comparison-toggle">
+                    <input id="comparison-include-closed" type="checkbox"/>
+                    <span>包含已关闭会话</span>
+                </label>
+                <label class="comparison-toggle">
+                    <span>归一化方式：</span>
+                    <select id="comparison-normalize">
+                        <option value="relative">相对净值（默认）</option>
+                        <option value="absolute">绝对净值</option>
+                    </select>
+                </label>
+                <span class="comparison-status" id="comparison-status">未选择会话</span>
+            </div>
+
+            <div class="comparison-warnings" id="comparison-warnings"></div>
+
+            <div class="comparison-layout">
+                <aside class="comparison-checklist-panel" id="comparison-checklist">
+                    <p class="empty-row">正在加载会话列表…</p>
+                </aside>
+
+                <div class="comparison-main">
+                    <section class="panel">
+                        <div class="detail-section-header">
+                            <div>
+                                <p class="section-kicker">净值曲线</p>
+                                <h4 id="comparison-chart-title">归一化净值对比</h4>
+                            </div>
+                            <span class="section-tag" id="comparison-align-window">-</span>
+                        </div>
+                        <div id="comparison-chart" class="comparison-chart"></div>
+                    </section>
+
+                    <section class="panel">
+                        <div class="detail-section-header">
+                            <div>
+                                <p class="section-kicker">KPI 排名</p>
+                                <h4>各会话核心指标</h4>
+                            </div>
+                            <span class="section-tag">点击表头排序</span>
+                        </div>
+                        <div class="table-container">
+                            <table class="events-table comparison-kpi-table">
+                                <thead>
+                                <tr>
+                                    <th data-sort-key="group_name">策略组</th>
+                                    <th data-sort-key="cumulative_return" class="numeric">累计收益</th>
+                                    <th data-sort-key="annualized_return" class="numeric">年化收益</th>
+                                    <th data-sort-key="max_drawdown" class="numeric">最大回撤</th>
+                                    <th data-sort-key="current_drawdown" class="numeric">当前回撤</th>
+                                    <th data-sort-key="sharpe" class="numeric">Sharpe</th>
+                                    <th data-sort-key="win_day_rate" class="numeric">胜日率</th>
+                                    <th data-sort-key="calmar" class="numeric">Calmar</th>
+                                    <th data-sort-key="point_count" class="numeric">天数</th>
+                                    <th>操作</th>
+                                </tr>
+                                </thead>
+                                <tbody id="comparison-kpi-body">
+                                <tr>
+                                    <td class="empty-row" colspan="10">勾选左侧会话以查看对比</td>
+                                </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </section>
+                </div>
             </div>
         </section>
 
@@ -638,75 +619,6 @@
 </aside>
 
 <!-- ═══════════════════════════════════════════════════
-     回测详情 Slide-Over Panel
-     ═══════════════════════════════════════════════════ -->
-<div class="slideout-backdrop" id="bt-slideout-backdrop"></div>
-<aside class="detail-slideout" id="backtest-detail-panel">
-    <div class="slideout-header">
-        <div>
-            <p class="section-kicker" id="bt-detail-kicker">回测详情</p>
-            <h4 id="bt-detail-title">-</h4>
-        </div>
-        <button class="drawer-close-btn" id="bt-detail-close" type="button">&times;</button>
-    </div>
-    <div class="slideout-body">
-        <div class="bt-running-status" id="bt-running-status" style="display:none">
-            <div class="bt-running-header">
-                <span class="status-dot-pulse"></span>
-                <span>回测正在运行中…</span>
-                <span class="mono" id="bt-running-elapsed"></span>
-            </div>
-            <div class="progress-bar">
-                <div class="progress-bar-fill" id="bt-progress-fill"></div>
-            </div>
-            <div class="bt-progress-meta">
-                <span>阶段: <strong id="bt-progress-stage">准备中</strong></span>
-                <span>进度: <strong id="bt-progress-pct">0</strong>%</span>
-                <span>预计剩余: <strong id="bt-progress-eta">计算中…</strong></span>
-            </div>
-        </div>
-        <div class="bt-error-status" id="bt-error-status" style="display:none">
-            <div>⚠️</div>
-            <div><strong>回测执行失败</strong>
-                <p class="bt-error-msg" id="bt-error-message"></p></div>
-        </div>
-        <div class="metric-grid metric-grid--four" id="bt-detail-kpis">
-            <div class="metric-box"><span>年化收益</span><strong id="bt-kpi-annual-return">-</strong><small>-</small>
-            </div>
-            <div class="metric-box"><span>夏普比率</span><strong id="bt-kpi-sharpe">-</strong><small>-</small></div>
-            <div class="metric-box"><span>最大回撤</span><strong id="bt-kpi-max-drawdown">-</strong><small>-</small>
-            </div>
-            <div class="metric-box"><span>胜率</span><strong id="bt-kpi-win-rate">-</strong><small>-</small></div>
-        </div>
-        <div id="bt-equity-chart" style="width:100%;height:320px"></div>
-        <div class="detail-section-header">
-            <div><p class="section-kicker">交易明细</p><h4>逐笔交易记录</h4></div>
-        </div>
-        <div class="table-wrap">
-            <table class="events-table">
-                <thead>
-                <tr>
-                    <th>时间</th>
-                    <th>标的</th>
-                    <th>方向</th>
-                    <th>触发策略</th>
-                    <th>价格</th>
-                    <th>数量</th>
-                    <th>收益</th>
-                    <th>操作</th>
-                </tr>
-                </thead>
-                <tbody id="bt-trades-body">
-                <tr>
-                    <td class="empty-row" colspan="8">点击回测记录查看详情</td>
-                </tr>
-                </tbody>
-            </table>
-        </div>
-    </div>
-</aside>
-
-<!-- ═══════════════════════════════════════════════════
      模拟交易详情 Slide-Over Panel
      ═══════════════════════════════════════════════════ -->
 <div class="slideout-backdrop" id="pt-slideout-backdrop"></div>
@@ -766,9 +678,10 @@
                 <button class="strategy-tab" id="pt-record-tab-orders" type="button" onclick="switchSessionRecordTab('orders')">最近委托</button>
                 <button class="strategy-tab" id="pt-record-tab-open-orders" type="button" onclick="switchSessionRecordTab('open_orders')">未结委托</button>
                 <button class="strategy-tab" id="pt-record-tab-rejected" type="button" onclick="switchSessionRecordTab('rejected')">拒绝记录</button>
+                <button class="strategy-tab" id="pt-record-tab-attribution" type="button" onclick="switchSessionRecordTab('attribution')">策略归因</button>
             </div>
         </div>
-        <div class="table-wrap session-table-wrap session-table-wrap--trades">
+        <div class="table-wrap session-table-wrap session-table-wrap--trades" id="pt-trades-pane">
             <table class="events-table">
                 <thead id="pt-records-head"></thead>
                 <tbody id="pt-trades-body">
@@ -777,6 +690,84 @@
                 </tr>
                 </tbody>
             </table>
+        </div>
+        <!-- 策略归因 pane（任务 #6 - A） -->
+        <div class="attribution-pane" id="pt-attribution-pane" style="display:none">
+            <div class="attribution-toolbar">
+                <span class="section-tag" id="pt-attribution-method-tag">score_weighted</span>
+                <span class="comparison-status" id="pt-attribution-status">加载中…</span>
+            </div>
+            <div class="attribution-warnings" id="pt-attribution-warnings"></div>
+            <div class="panel attribution-chart-panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">每日 PnL 堆叠</p>
+                        <h4>策略 × 交易日 净 PnL 分摊</h4>
+                    </div>
+                </div>
+                <div id="pt-attribution-chart" class="attribution-chart"></div>
+            </div>
+            <div class="panel attribution-kpi-panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">KPI 排名</p>
+                        <h4>策略归因明细</h4>
+                    </div>
+                    <span class="section-tag">点行下钻 trade</span>
+                </div>
+                <div class="table-container">
+                    <table class="events-table attribution-kpi-table">
+                        <thead>
+                        <tr>
+                            <th>策略</th>
+                            <th class="numeric">累计净 PnL</th>
+                            <th class="numeric">累计毛 PnL</th>
+                            <th class="numeric">交易数</th>
+                            <th class="numeric">胜率</th>
+                            <th class="numeric">平均盈利</th>
+                            <th class="numeric">平均亏损</th>
+                            <th class="numeric">最大单笔盈</th>
+                            <th class="numeric">最大单笔亏</th>
+                            <th class="numeric">Sharpe</th>
+                        </tr>
+                        </thead>
+                        <tbody id="pt-attribution-kpi-body">
+                        <tr>
+                            <td class="empty-row" colspan="10">暂无归因数据</td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <!-- 策略下钻 trade 列表 -->
+            <div class="panel attribution-drilldown-panel" id="pt-attribution-drilldown" style="display:none">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">策略下钻</p>
+                        <h4 id="pt-attribution-drilldown-title">-</h4>
+                    </div>
+                    <button class="secondary-button" id="pt-attribution-drilldown-close" type="button">关闭</button>
+                </div>
+                <div class="table-container">
+                    <table class="events-table">
+                        <thead>
+                        <tr>
+                            <th>时间</th>
+                            <th>方向</th>
+                            <th>标的</th>
+                            <th class="numeric">数量</th>
+                            <th class="numeric">价格</th>
+                            <th class="numeric">毛 PnL</th>
+                            <th class="numeric">净 PnL</th>
+                            <th>状态</th>
+                        </tr>
+                        </thead>
+                        <tbody id="pt-attribution-drilldown-body">
+                        <tr><td class="empty-row" colspan="8">点击 KPI 行查看 trade 列表</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
         </div>
     </div>
 </aside>
@@ -874,45 +865,6 @@
         <button class="secondary-button" disabled id="wizard-prev" type="button">上一步</button>
         <button class="primary-button" id="wizard-next" type="button">下一步</button>
         <button class="primary-button" id="wizard-submit" style="display:none" type="button">创建并发布</button>
-    </div>
-</div>
-
-<!-- ═══════════════════════════════════════════════════
-     回测创建对话框
-     ═══════════════════════════════════════════════════ -->
-<div class="dialog-backdrop" id="backtest-dialog-backdrop" style="display:none"></div>
-<div class="dialog-shell backtest-dialog-shell" id="backtest-dialog" style="display:none">
-    <div class="dialog-panel">
-        <div class="dialog-header">
-            <h3>新建回测</h3>
-            <button class="drawer-close-btn" id="backtest-dialog-close" type="button">&times;</button>
-        </div>
-        <div class="dialog-body">
-            <label class="field"><span>策略组 *</span><select id="bt-group-select"></select></label>
-            <label class="field"><span>起始日期 *</span><input id="bt-start-date" type="date"></label>
-            <label class="field"><span>结束日期 *</span><input id="bt-end-date" type="date"></label>
-            <label class="field"><span>初始资金</span><input id="bt-initial-cash" min="10000" step="10000"
-                                                             type="number" value="1000000"></label>
-            <section class="bt-universe-section">
-                <div class="bt-universe-header">
-                    <h4>标的范围</h4>
-                    <small>仅支持 1~5 只沪深主板自选股；回测区间需落在最近 3 个月内且最多 15 个交易日</small>
-                </div>
-                <div class="bt-universe-note">市场范围已固定为沪主板 + 深主板，后端将拒绝 boards / scope 扩大范围。</div>
-                <div class="bt-stock-search">
-                    <input id="bt-stock-search" placeholder="搜索个股代码/名称，如 600519 或 贵州茅台" type="text">
-                    <div class="bt-stock-search-results" id="bt-stock-search-results"></div>
-                </div>
-                <div class="bt-selected-stocks">
-                    <div class="bt-selected-title">已选个股</div>
-                    <div class="bt-selected-list" id="bt-selected-stocks"></div>
-                </div>
-            </section>
-        </div>
-        <div class="dialog-footer">
-            <button class="secondary-button" id="bt-dialog-cancel" type="button">取消</button>
-            <button class="primary-button" id="bt-dialog-submit" type="button">开始回测</button>
-        </div>
     </div>
 </div>
 

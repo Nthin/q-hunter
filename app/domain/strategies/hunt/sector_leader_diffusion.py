@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+from app.domain.factors.rolling import cross_section_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -119,21 +120,53 @@ class SectorLeaderDiffusionStrategy:
             )
 
         # ---- 计算综合评分 ----
-        # 基础分 = 龙头强度（0~1）× 0.4 + 扩散度（0~1）× 0.3
-        score = leader_strength * 0.4 + min(1.0, sector_breadth / 0.5) * 0.3
-
-        # 加分：当前标的有北向/龙虎榜关注但涨幅落后（被动资金跟进）
+        # legacy 公式（fallback 用）
+        legacy_score = leader_strength * 0.4 + min(1.0, sector_breadth / 0.5) * 0.3
         if nb_flow > 0:
-            score += 0.1
+            legacy_score += 0.1
         if dt_strength > 0:
-            score += 0.1
+            legacy_score += 0.1
+        if ret_20 is not None and 0.0 < ret_20 <= max_follower_ret * 0.5:
+            legacy_score += 0.1
+        legacy_score = round(min(1.0, max(0.0, legacy_score)), 4)
 
-        # 加分：涨幅适中（有空间但不是完全无动静）
-        if ret_20 is not None:
-            if 0.0 < ret_20 <= max_follower_ret * 0.5:
-                score += 0.1
+        # 横向分位：板块龙头强度在同日候选池横截面分布中的位置
+        xs_factors = ctx.factor_ctx.extra.get("cross_section_factors") or {}
+        leader_map = (
+            xs_factors.get("leader_strength")
+            if isinstance(xs_factors, dict)
+            else None
+        )
+        # 注意：leader_strength 仅龙头 symbol 有值，当前 symbol 已被排除为非龙头，
+        # 所以横向分位用「板块龙头 leader_symbol」的分位作为板块强度代理
+        leader_pct = (
+            cross_section_percentile(leader_map, leader_symbol, min_samples=30)
+            if leader_symbol
+            else None
+        )
 
-        score = round(min(1.0, max(0.0, score)), 4)
+        if leader_pct is None:
+            score = legacy_score
+            score_method = "legacy_no_cross_section"
+        else:
+            # 基础：板块龙头横向强度 × 0.4 + 扩散度 × 0.3
+            base = leader_pct * 0.4 + min(1.0, sector_breadth / 0.5) * 0.3
+            if nb_flow > 0:
+                base += 0.1
+            if dt_strength > 0:
+                base += 0.1
+            if ret_20 is not None and 0.0 < ret_20 <= max_follower_ret * 0.5:
+                base += 0.1
+            score = round(min(1.0, max(0.0, base)), 4)
+            score_method = "cross_section_pct"
+
+        detail.update(
+            {
+                "score_method": score_method,
+                "leader_pct_xs": leader_pct,
+                "legacy_score": legacy_score,
+            }
+        )
 
         reason_parts = [
             f"板块[{sector_data.get('symbol_sector')}]",

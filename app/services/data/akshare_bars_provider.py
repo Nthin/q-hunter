@@ -1,0 +1,784 @@
+"""AkShare 行情数据 sub-provider：日线 / 分钟线 / 交易日历 / 指数成分变更。
+
+由原 ``AkshareProvider`` 拆出（Phase B-4），所有方法签名 / 返回结构 / 缓存 key 与拆分前完全一致。
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import akshare as ak
+import pandas as pd
+from sqlalchemy import text
+
+from app.db.engine import SessionLocal
+from app.services.data.akshare_provider_base import (
+    BaseAkshareProvider,
+    _CST,
+    _get_gm_provider,
+    logger,
+)
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+
+class BarsProvider(BaseAkshareProvider):
+    """日线 / 分钟线 / 交易日历 / 指数成分股变更。"""
+
+    # ------------------------------------------------------------------
+    # 日线落库 / DataFrame 预处理 / 交易日缺失计算
+    # ------------------------------------------------------------------
+
+    def _persist_daily_bars_to_db(
+        self, symbol: str, df: pd.DataFrame | None
+    ) -> None:
+        prepared = self._prepare_daily_bars_df(df)
+        if prepared.empty:
+            return
+
+        payload: list[dict[str, Any]] = []
+        for _, row in prepared.iterrows():
+            trade_date = str(row.get("__bt_date_key") or row.get("date") or "").strip()[
+                :10
+            ]
+            if not trade_date:
+                continue
+            payload.append(
+                {
+                    "symbol": str(symbol).strip(),
+                    "trade_date": trade_date,
+                    "open": None
+                    if pd.isna(row.get("open"))
+                    else float(row.get("open")),
+                    "high": None
+                    if pd.isna(row.get("high"))
+                    else float(row.get("high")),
+                    "low": None if pd.isna(row.get("low")) else float(row.get("low")),
+                    "close": None
+                    if pd.isna(row.get("close"))
+                    else float(row.get("close")),
+                    "volume": None
+                    if pd.isna(row.get("volume"))
+                    else int(float(row.get("volume"))),
+                    "amount": None
+                    if pd.isna(row.get("amount"))
+                    else float(row.get("amount")),
+                    "turnover_rate": None
+                    if pd.isna(row.get("turnover_rate"))
+                    else float(row.get("turnover_rate")),
+                    "amplitude": None
+                    if pd.isna(row.get("amplitude"))
+                    else float(row.get("amplitude")),
+                    "pct_change": None
+                    if pd.isna(row.get("pct_change"))
+                    else float(row.get("pct_change")),
+                    "change": None
+                    if pd.isna(row.get("change"))
+                    else float(row.get("change")),
+                }
+            )
+
+        if not payload:
+            return
+
+        db = SessionLocal()
+        try:
+            db.execute(
+                text(
+                    """
+                    INSERT INTO daily_bars (
+                        symbol,
+                        trade_date,
+                        open,
+                        high,
+                        low,
+                        close,
+                        volume,
+                        amount,
+                        turnover_rate,
+                        amplitude,
+                        pct_change,
+                        change
+                    ) VALUES (
+                        :symbol,
+                        :trade_date,
+                        :open,
+                        :high,
+                        :low,
+                        :close,
+                        :volume,
+                        :amount,
+                        :turnover_rate,
+                        :amplitude,
+                        :pct_change,
+                        :change
+                    )
+                    ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                        open = EXCLUDED.open,
+                        high = EXCLUDED.high,
+                        low = EXCLUDED.low,
+                        close = EXCLUDED.close,
+                        volume = EXCLUDED.volume,
+                        amount = EXCLUDED.amount,
+                        turnover_rate = EXCLUDED.turnover_rate,
+                        amplitude = EXCLUDED.amplitude,
+                        pct_change = EXCLUDED.pct_change,
+                        change = EXCLUDED.change,
+                        cached_at = NOW()
+                    """
+                ),
+                payload,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            logger.warning("daily_bars 落库失败 | symbol=%s", symbol, exc_info=True)
+        finally:
+            db.close()
+
+    @staticmethod
+    def _prepare_daily_bars_df(df: pd.DataFrame | None) -> pd.DataFrame:
+        if df is None or df.empty:
+            return pd.DataFrame()
+        prepared = df.copy()
+        if "date" in prepared.columns:
+            prepared["date"] = prepared["date"].astype(str).str.slice(0, 10)
+            if "__bt_date_key" in prepared.columns:
+                bt_keys = prepared["__bt_date_key"].astype("string").fillna("")
+                missing_mask = bt_keys.str.strip().eq("")
+                prepared["__bt_date_key"] = bt_keys
+                if missing_mask.any():
+                    prepared.loc[missing_mask, "__bt_date_key"] = prepared.loc[
+                        missing_mask, "date"
+                    ]
+            else:
+                prepared["__bt_date_key"] = prepared["date"]
+        if "__bt_date_key" in prepared.columns:
+            prepared["__bt_date_key"] = (
+                prepared["__bt_date_key"].astype(str).str.slice(0, 10)
+            )
+            prepared = prepared[prepared["__bt_date_key"] != ""].reset_index(drop=True)
+        return prepared
+
+    def _get_expected_trade_dates(
+        self, start_date: str, end_date: str
+    ) -> list[str] | None:
+        calendar_result = self.get_trade_calendar(start_date, end_date)
+        if calendar_result.available and calendar_result.data is not None:
+            return [str(d)[:10] for d in calendar_result.data]
+        return None
+
+    @staticmethod
+    def _build_missing_trade_ranges(
+        expected_dates: list[str],
+        actual_dates: set[str],
+    ) -> list[tuple[str, str]]:
+        missing_ranges: list[tuple[str, str]] = []
+        start: str | None = None
+        previous: str | None = None
+        for trade_date in expected_dates:
+            if trade_date in actual_dates:
+                if start is not None and previous is not None:
+                    missing_ranges.append((start, previous))
+                    start = None
+                    previous = None
+                continue
+            if start is None:
+                start = trade_date
+            previous = trade_date
+        if start is not None and previous is not None:
+            missing_ranges.append((start, previous))
+        return missing_ranges
+
+    # ------------------------------------------------------------------
+    # 日线 fetch helpers
+    # ------------------------------------------------------------------
+
+    def _fetch_daily_bars_sina(
+        self,
+        symbol_6: str,
+        _sd: str,
+        _ed: str,
+        adjust: str,
+        query: dict,
+    ) -> ProviderResult:
+        """通过新浪源获取日线数据。"""
+        try:
+            sina_symbol = self._to_sina_symbol(symbol_6)
+            df_sina = self._call_with_retry(
+                ak.stock_zh_a_daily,
+                symbol=sina_symbol,
+                start_date=_sd,
+                end_date=_ed,
+                adjust=adjust,
+            )
+            if df_sina is None or df_sina.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="新浪源未返回日线数据",
+                )
+            # stock_zh_a_daily 返回列已是英文，但需补齐回测所需列
+            if "turnover" in df_sina.columns and "turnover_rate" not in df_sina.columns:
+                df_sina = df_sina.rename(columns={"turnover": "turnover_rate"})
+            # 新浪源 turnover_rate 为小数比例（0.0013=0.13%），保持该契约不再转百分比数值
+            # 新浪源 date 列为 datetime.date，统一转为字符串 YYYY-MM-DD
+            if "date" in df_sina.columns:
+                df_sina["date"] = df_sina["date"].astype(str)
+            # 补充缺失列为 NaN 以保持接口一致
+            for col in ("amplitude", "pct_change", "change"):
+                if col not in df_sina.columns:
+                    df_sina[col] = None
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df_sina,
+                query_info={**query, "source": "sina"},
+            )
+        except Exception as exc:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=self._build_error_message(
+                    "get_daily_bars(stock_zh_a_daily)", query, exc
+                ),
+            )
+
+    def _fetch_daily_bars_with_fallbacks(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult:
+        """历史日线优先走新浪源，GM 作为 fallback。"""
+        sina_result = self._fetch_daily_bars_sina(
+            symbol_6,
+            start_date.replace("-", ""),
+            end_date.replace("-", ""),
+            adjust,
+            query,
+        )
+        if sina_result.available:
+            return sina_result
+
+        gm_result = _get_gm_provider().get_daily_bars(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+        )
+        if gm_result.available:
+            gm_data = gm_result.data
+            turnover_rate_missing = True
+            if isinstance(gm_data, pd.DataFrame) and not gm_data.empty:
+                turnover_col = gm_data.get("turnover_rate")
+                if turnover_col is not None:
+                    turnover_rate_missing = (
+                        not pd.to_numeric(turnover_col, errors="coerce").notna().any()
+                    )
+            if turnover_rate_missing:
+                degrade_reason = (
+                    "GM fallback 命中，但 turnover_rate 缺失或全空，已按降级返回"
+                )
+                logger.warning(
+                    "%s | query=%s | source=%s",
+                    degrade_reason,
+                    self._format_query(query),
+                    self._safe_repr(gm_result.query_info.get("source")),
+                )
+                return ProviderResult(
+                    status=ProviderStatus.DEGRADED,
+                    data=gm_data,
+                    query_info=gm_result.query_info,
+                    degrade_reason=degrade_reason,
+                )
+            return gm_result
+
+        if sina_result.status == ProviderStatus.MISSING_DATA:
+            return sina_result
+        if gm_result.status == ProviderStatus.MISSING_DATA:
+            return gm_result
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info=query,
+            error_message=(
+                f"{sina_result.error_message or sina_result.degrade_reason or 'sina_failed'}"
+                " | fallback_gm="
+                f"{gm_result.error_message or gm_result.degrade_reason or 'gm_failed'}"
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 日线公共入口
+    # ------------------------------------------------------------------
+
+    def get_daily_bars(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
+    ) -> ProviderResult:
+        """获取历史日线 OHLCV + 换手率。
+
+        查询顺序：内存缓存 → 磁盘缓存 → 新浪源 → GM fallback。
+        API 返回后同时写入磁盘缓存和内存缓存。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "start_date": start_date,
+            "end_date": end_date,
+            "adjust": adjust,
+        }
+        cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            if cached.available and cached.data is not None and not cached.data.empty:
+                self._persist_daily_bars_to_db(symbol_6, cached.data)
+            return cached
+
+        disk_cache = self._get_disk_cache()
+        req_sd = start_date[:10]
+        req_ed = end_date[:10]
+        expected_trade_dates = self._get_expected_trade_dates(start_date, end_date)
+        partial_disk_df = self._prepare_daily_bars_df(
+            disk_cache.get_daily_bars_partial(symbol_6, start_date, end_date, adjust)
+        )
+        actual_cached_dates = set()
+        if not partial_disk_df.empty and "__bt_date_key" in partial_disk_df.columns:
+            actual_cached_dates = set(
+                partial_disk_df["__bt_date_key"].astype(str).tolist()
+            )
+
+        if (
+            not partial_disk_df.empty
+            and expected_trade_dates is not None
+            and set(expected_trade_dates).issubset(actual_cached_dates)
+        ):
+            self._persist_daily_bars_to_db(symbol_6, partial_disk_df)
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=partial_disk_df,
+                query_info={**query, "source": "disk_cache"},
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+
+        cached_range = disk_cache.get_daily_bars_cached_range(symbol_6, adjust)
+        if cached_range is not None or not partial_disk_df.empty:
+            frames: list[pd.DataFrame] = []
+            if not partial_disk_df.empty:
+                frames.append(partial_disk_df)
+
+            missing_ranges: list[tuple[str, str]] = []
+            if expected_trade_dates is not None:
+                missing_ranges = self._build_missing_trade_ranges(
+                    expected_trade_dates, actual_cached_dates
+                )
+            elif cached_range is not None:
+                cached_min, cached_max = cached_range
+                try:
+                    req_sd_date = date.fromisoformat(req_sd)
+                    req_ed_date = date.fromisoformat(req_ed)
+                    cached_min_date = date.fromisoformat(cached_min)
+                    cached_max_date = date.fromisoformat(cached_max)
+                except Exception:
+                    req_sd_date = None
+                    req_ed_date = None
+                    cached_min_date = None
+                    cached_max_date = None
+
+                if (
+                    req_sd_date is not None
+                    and req_ed_date is not None
+                    and cached_min_date is not None
+                    and cached_max_date is not None
+                ):
+                    if req_sd_date < cached_min_date:
+                        left_ed_date = min(
+                            req_ed_date, cached_min_date - timedelta(days=1)
+                        )
+                        if req_sd_date <= left_ed_date:
+                            missing_ranges.append(
+                                (req_sd_date.isoformat(), left_ed_date.isoformat())
+                            )
+                    if req_ed_date > cached_max_date:
+                        right_sd_date = max(
+                            req_sd_date, cached_max_date + timedelta(days=1)
+                        )
+                        if right_sd_date <= req_ed_date:
+                            missing_ranges.append(
+                                (right_sd_date.isoformat(), req_ed_date.isoformat())
+                            )
+
+            for range_start, range_end in missing_ranges:
+                fetch_result = self._fetch_daily_bars_with_fallbacks(
+                    symbol_6,
+                    range_start,
+                    range_end,
+                    adjust,
+                    query,
+                )
+                if fetch_result.status == ProviderStatus.ERROR:
+                    return fetch_result
+                fetched_df = self._prepare_daily_bars_df(fetch_result.data)
+                if not fetched_df.empty:
+                    frames.append(fetched_df)
+
+            if frames:
+                merged_df = self._prepare_daily_bars_df(
+                    pd.concat(frames, ignore_index=True)
+                )
+                if "__bt_date_key" in merged_df.columns:
+                    merged_df = (
+                        merged_df.drop_duplicates(subset=["__bt_date_key"], keep="last")
+                        .sort_values("__bt_date_key")
+                        .reset_index(drop=True)
+                    )
+                if "date" in merged_df.columns:
+                    merged_df = merged_df[
+                        (merged_df["date"] >= req_sd) & (merged_df["date"] <= req_ed)
+                    ].reset_index(drop=True)
+
+                if not merged_df.empty:
+                    final_dates = set(
+                        merged_df.get("__bt_date_key", pd.Series(dtype=str))
+                        .astype(str)
+                        .tolist()
+                    )
+                    status = ProviderStatus.OK
+                    degrade_reason = None
+                    if expected_trade_dates is not None and not set(
+                        expected_trade_dates
+                    ).issubset(final_dates):
+                        status = ProviderStatus.DEGRADED
+                        degrade_reason = "增量拉取后仍存在缺失交易日数据"
+                    result = ProviderResult(
+                        status=status,
+                        data=merged_df,
+                        query_info={
+                            **query,
+                            "source": "disk_cache+akshare_incremental",
+                        },
+                        degrade_reason=degrade_reason,
+                    )
+                    self._persist_daily_bars_to_db(symbol_6, merged_df)
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                    try:
+                        disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
+                    except Exception:
+                        logger.debug(
+                            "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+                        )
+                    return result
+
+        result = self._fetch_daily_bars_with_fallbacks(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust,
+            query,
+        )
+        # 写入磁盘缓存（仅成功或降级时）
+        if result.available and result.data is not None and not result.data.empty:
+            prepared = self._prepare_daily_bars_df(result.data)
+            if not prepared.empty:
+                self._persist_daily_bars_to_db(symbol_6, prepared)
+                final_result = ProviderResult(
+                    status=result.status,
+                    data=prepared,
+                    query_info=result.query_info,
+                    degrade_reason=result.degrade_reason,
+                    error_message=result.error_message,
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=final_result)
+                try:
+                    disk_cache.put_daily_bars(symbol_6, adjust, prepared)
+                except Exception:
+                    logger.debug(
+                        "日线磁盘缓存写入失败 | symbol=%s", symbol_6, exc_info=True
+                    )
+                return final_result
+        return result
+
+    # ------------------------------------------------------------------
+    # 分钟线
+    # ------------------------------------------------------------------
+
+    def get_minute_bars(
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "1min",
+    ) -> ProviderResult:
+        """获取分钟线数据。
+
+        akshare 分钟线接口仅返回最近交易日数据，不支持历史分钟线查询。
+        当 trade_date 为今天时尝试调用；否则返回 MISSING_DATA 并附加说明。
+        """
+        symbol_6 = self._to_symbol_6(symbol)
+        query = {
+            "provider": self.provider_name,
+            "symbol": symbol,
+            "symbol_6": symbol_6,
+            "trade_date": trade_date,
+            "freq": freq,
+        }
+
+        # 判断请求日期是否为今天
+        today_str = datetime.now(_CST).date().isoformat()
+        # 统一 trade_date 格式为 YYYY-MM-DD（兼容 YYYYMMDD）
+        td = trade_date.replace("-", "")
+        today_td = today_str.replace("-", "")
+        if td != today_td:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason=(
+                    "akshare 分钟线接口仅支持最近交易日数据，"
+                    f"请求日期 {trade_date} 非今日，无法查询历史分钟线"
+                ),
+            )
+
+        # 将 freq 映射到 akshare period 参数（"1min" → "1"）
+        freq_map = {
+            "1min": "1",
+            "5min": "5",
+            "15min": "15",
+            "30min": "30",
+            "60min": "60",
+        }
+        period = freq_map.get(freq, "1")
+
+        try:
+            df = self._call_with_retry(
+                ak.stock_zh_a_hist_min_em,
+                symbol=symbol_6,
+                period=period,
+                adjust="",
+            )
+            if df is None or df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 分钟线返回空数据",
+                )
+            # 重命名列
+            col_map = {
+                "时间": "time",
+                "开盘": "open",
+                "收盘": "close",
+                "最高": "high",
+                "最低": "low",
+                "成交量": "volume",
+                "成交额": "amount",
+            }
+            df = df.rename(columns=col_map)
+            # 过滤指定交易日数据（time 列格式 "2024-01-02 09:31:00"）
+            if "time" in df.columns:
+                date_prefix = trade_date[:10]  # 取 YYYY-MM-DD 前缀
+                df = df[df["time"].astype(str).str.startswith(date_prefix)]
+            if df.empty:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"过滤后 {trade_date} 当天无分钟线数据",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_minute_bars(stock_zh_a_hist_min_em)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 交易日历
+    # ------------------------------------------------------------------
+
+    def get_trade_calendar(
+        self,
+        start_date: str,
+        end_date: str,
+        exchange: str = "SSE",
+    ) -> ProviderResult:
+        """获取 A 股交易日历列表（list[str]，格式 YYYY-MM-DD）。
+
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+        """
+        query = {
+            "provider": self.provider_name,
+            "start_date": start_date,
+            "end_date": end_date,
+            "exchange": exchange,
+        }
+        cache_key = ("trade_calendar", start_date, end_date, exchange)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        # GM 前置：优先通过掘金 bridge 获取交易日历
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_trade_calendar(start_date, end_date, exchange)
+            if gm_result.available and gm_result.data:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query, "source": "gm_provider"},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                logger.info(
+                    "get_trade_calendar GM 命中 | count=%d", len(gm_result.data)
+                )
+                return result
+        except Exception as exc:
+            logger.debug("get_trade_calendar GM 前置失败，降级 AkShare | err=%s", exc)
+
+        # 尝试磁盘缓存（全量交易日历，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"trade_calendar_{exchange}"
+        all_dates_cached = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+
+        def _norm(d: str) -> str:
+            d = d.strip()
+            if len(d) == 8 and "-" not in d:
+                return f"{d[:4]}-{d[4:6]}-{d[6:]}"
+            return d[:10]
+
+        if all_dates_cached is not None:
+            sd = _norm(start_date)
+            ed = _norm(end_date)
+            filtered = [d for d in all_dates_cached if sd <= d <= ed]
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=filtered,
+                query_info={**query, "source": "disk_cache"},
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+
+        try:
+            df = self._call_with_retry(ak.tool_trade_date_hist_sina)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="akshare 交易日历返回空数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+            col = df.columns[0]
+            dates = df[col].astype(str).tolist()
+            dates = [_norm(d) for d in dates]
+
+            # 写入磁盘缓存（全量日历）
+            try:
+                disk_cache.put_static(disk_key, dates)
+            except Exception:
+                logger.debug("交易日历磁盘缓存写入失败", exc_info=True)
+
+            sd = _norm(start_date)
+            ed = _norm(end_date)
+            filtered = [d for d in dates if sd <= d <= ed]
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=filtered,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_trade_calendar(tool_trade_date_hist_sina)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )
+
+    # ------------------------------------------------------------------
+    # 指数成分股变更
+    # ------------------------------------------------------------------
+
+    def get_index_constituents_change(
+        self,
+        index_code: str = "000300",
+    ) -> ProviderResult:
+        """获取指数历史成分股变更（调入/调出）。
+
+        调用 ak.index_stock_cons_csindex。
+        """
+        query = {"provider": self.provider_name, "index_code": index_code}
+        cache_key = ("index_cons_change", index_code)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        # GM 前置：优先通过掘金 bridge 获取指数成分股
+        try:
+            gm = _get_gm_provider()
+            gm_result = gm.get_index_constituents(index_code)
+            if (
+                gm_result.available
+                and gm_result.data is not None
+                and not gm_result.data.empty
+            ):
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_result.data,
+                    query_info={**query, "source": "gm_provider"},
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                logger.info(
+                    "get_index_constituents_change GM 命中 | index=%s rows=%d",
+                    index_code,
+                    len(gm_result.data),
+                )
+                return result
+        except Exception as exc:
+            logger.debug(
+                "get_index_constituents_change GM 前置失败，降级 AkShare | err=%s", exc
+            )
+
+        try:
+            df = self._call_with_retry(ak.index_stock_cons_csindex, symbol=index_code)
+            if df is None or df.empty:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason=f"指数 {index_code} 无成分股变更数据",
+                )
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+                return result
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info=query,
+            )
+            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            return result
+        except Exception as e:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    "get_index_constituents_change(index_stock_cons_csindex)",
+                    query,
+                    e,
+                ),
+                query_info=query,
+            )

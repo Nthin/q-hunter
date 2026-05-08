@@ -30,7 +30,6 @@ class TradeDirection(StrEnum):
 
     对应模型字段：
     - ``app.db.models.PaperTrade.direction``
-    - ``app.db.models.BacktestTrade.direction``
     """
 
     BUY = "buy"
@@ -58,17 +57,3 @@ class TradeOrderStatus(StrEnum):
     SUSPENDED = "suspended"
     EXPIRED = "expired"
     PARTIALLY_CANCELLED = "partially_cancelled"
-
-
-class BacktestRunStatus(StrEnum):
-    """回测运行状态。
-
-    对应模型字段：
-    - ``app.db.models.BacktestRun.status``
-    """
-
-    PENDING = "pending"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"

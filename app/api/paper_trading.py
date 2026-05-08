@@ -4,7 +4,7 @@ import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -14,10 +14,12 @@ from app.db.models import (
     PaperPosition,
     DecisionSnapshot,
     PaperTrade,
+    PaperTradeAttribution,
     PaperTradingSession,
     StrategyGroup,
 )
 from app.schemas.paper_trading import (
+    ComparisonResponseDTO,
     PaperDecisionSignalSnapshotDTO,
     PaperDailySnapshotDTO,
     PaperDailySnapshotListResponse,
@@ -34,6 +36,10 @@ from app.schemas.paper_trading import (
     PaperTradingSessionDTO,
     PaperTradingSessionDetailDTO,
     PaperTradingSessionListResponse,
+    StrategyAttributionDailyResponseDTO,
+    StrategyAttributionDailyRowDTO,
+    StrategyAttributionKpiDTO,
+    StrategyAttributionResponseDTO,
 )
 from app.services.decision_snapshot_helper import (
     build_decision_snapshot_payload,
@@ -135,6 +141,93 @@ def _build_session_equity_metrics(
 
 
 # ---------------------------------------------------------------------------
+# 多策略组对比（任务 #6 - B 部分）
+# ---------------------------------------------------------------------------
+
+
+def _parse_int_csv(raw: str | None, *, field_name: str) -> list[int]:
+    """逗号分隔字符串 → list[int]，过滤空白；非法值抛 ValueError。"""
+    if raw is None:
+        return []
+    parts = [p.strip() for p in raw.split(",") if p and p.strip()]
+    if not parts:
+        return []
+    out: list[int] = []
+    for p in parts:
+        try:
+            out.append(int(p))
+        except ValueError as exc:
+            raise ValueError(
+                f"{field_name} 包含非法整数 {p!r}"
+            ) from exc
+    return out
+
+
+@router.get("/comparison/sessions", response_model=ComparisonResponseDTO)
+def compare_sessions(
+    session_ids: str = Query(
+        ..., description="逗号分隔的 session_id 列表，例如 '1,2,3'"
+    ),
+    include_closed: bool = Query(
+        False, description="是否包含 closed session（默认 false）"
+    ),
+    normalize: str = Query(
+        "relative",
+        description="归一化模式：relative（默认，按 baseline_equity 归一化）/ absolute（保持绝对净值）",
+    ),
+    db: Session = Depends(get_db),
+) -> ComparisonResponseDTO:
+    """跨 session 净值对比 + KPI 排名。"""
+    try:
+        ids = _parse_int_csv(session_ids, field_name="session_ids")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not ids:
+        raise HTTPException(status_code=422, detail="session_ids 不能为空")
+    svc = PaperTradingService(db)
+    try:
+        return svc.comparison.compare_sessions(
+            ids,
+            normalize=normalize,
+            include_closed=include_closed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/comparison/groups", response_model=ComparisonResponseDTO)
+def compare_groups(
+    group_ids: str = Query(
+        ..., description="逗号分隔的 group_id 列表，例如 '1,2,3'"
+    ),
+    include_closed: bool = Query(
+        False, description="是否包含 closed session（默认 false）"
+    ),
+    normalize: str = Query(
+        "relative",
+        description="归一化模式：relative（默认）/ absolute",
+    ),
+    db: Session = Depends(get_db),
+) -> ComparisonResponseDTO:
+    """按 group_id 解析为 session 后跨 group 对比。"""
+    try:
+        ids = _parse_int_csv(group_ids, field_name="group_ids")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not ids:
+        raise HTTPException(status_code=422, detail="group_ids 不能为空")
+    svc = PaperTradingService(db)
+    try:
+        return svc.comparison.compare_groups(
+            ids,
+            normalize=normalize,
+            include_closed=include_closed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
 # 会话 CRUD
 # ---------------------------------------------------------------------------
 
@@ -147,7 +240,7 @@ def create_session(
     """创建模拟交易会话。"""
     svc = PaperTradingService(db)
     try:
-        session = svc.create_session(
+        session = svc.lifecycle.create_session(
             group_id=payload.group_id,
             max_loss_budget=payload.max_loss_budget,
         )
@@ -168,7 +261,7 @@ def create_session(
         db.refresh(session)
     else:
         try:
-            svc.execute_daily(session.id, trade_date)
+            svc.daily.execute_daily(session.id, trade_date)
             db.refresh(session)
         except Exception as exc:
             logger.exception(
@@ -231,7 +324,7 @@ def pause_session(
     """暂停会话。"""
     svc = PaperTradingService(db)
     try:
-        session = svc.pause_session(session_id)
+        session = svc.lifecycle.pause_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _session_dto_with_group_name(session, db)
@@ -245,7 +338,7 @@ def resume_session(
     """恢复会话。"""
     svc = PaperTradingService(db)
     try:
-        session = svc.resume_session(session_id)
+        session = svc.lifecycle.resume_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _session_dto_with_group_name(session, db)
@@ -259,7 +352,7 @@ def close_session(
     """关闭会话。"""
     svc = PaperTradingService(db)
     try:
-        session = svc.close_session(session_id)
+        session = svc.lifecycle.close_session(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return _session_dto_with_group_name(session, db)
@@ -279,7 +372,7 @@ def execute_daily(
     """执行单日模拟交易。"""
     svc = PaperTradingService(db)
     try:
-        result = svc.execute_daily(session_id, payload.trade_date)
+        result = svc.daily.execute_daily(session_id, payload.trade_date)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -296,7 +389,7 @@ def execute_intraday(
     """执行一次盘中模拟交易评估。"""
     svc = PaperTradingService(db)
     try:
-        result = svc.execute_intraday(
+        result = svc.daily.execute_intraday(
             session_id, force=payload.force, now_cst=payload.now_cst
         )
     except ValueError as exc:
@@ -354,7 +447,7 @@ def execute_intraday_active_session(
         )
     svc = PaperTradingService(db)
     try:
-        return svc.execute_intraday(
+        return svc.daily.execute_intraday(
             active_sessions[0].id, force=payload.force, now_cst=payload.now_cst
         )
     except ValueError as exc:
@@ -371,7 +464,7 @@ def sync_positions(
     """从 bridge 同步持仓。"""
     svc = PaperTradingService(db)
     try:
-        positions = svc.sync_positions(session_id)
+        positions = svc.reconciler.sync_positions(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"synced": len(positions), "positions": positions}
@@ -385,10 +478,54 @@ def reconcile_orders(
     """对账：更新未终态订单状态。"""
     svc = PaperTradingService(db)
     try:
-        updated = svc.reconcile_orders(session_id)
+        updated = svc.reconciler.reconcile_orders(session_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"updated_count": len(updated), "items": updated}
+
+
+# ---------------------------------------------------------------------------
+# 策略归因（任务 #6 - A）
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/sessions/{session_id}/strategy-attribution",
+    response_model=StrategyAttributionResponseDTO,
+)
+def get_session_strategy_attribution(
+    session_id: int,
+    db: Session = Depends(get_db),
+) -> StrategyAttributionResponseDTO:
+    """返回该 session 下每个 strategy_code 的归因 KPI 排名。"""
+    if db.get(PaperTradingSession, session_id) is None:
+        raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
+    svc = PaperTradingService(db)
+    rows = svc.attribution.compute_session_attribution(session_id)
+    return StrategyAttributionResponseDTO(
+        session_id=session_id,
+        attribution_method="score_weighted",
+        rows=[StrategyAttributionKpiDTO(**row) for row in rows],
+    )
+
+
+@router.get(
+    "/sessions/{session_id}/strategy-attribution/daily",
+    response_model=StrategyAttributionDailyResponseDTO,
+)
+def get_session_strategy_attribution_daily(
+    session_id: int,
+    db: Session = Depends(get_db),
+) -> StrategyAttributionDailyResponseDTO:
+    """返回该 session 的 [trade_date × strategy_code] 矩阵（堆叠柱图数据）。"""
+    if db.get(PaperTradingSession, session_id) is None:
+        raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
+    svc = PaperTradingService(db)
+    rows = svc.attribution.compute_session_daily_attribution(session_id)
+    return StrategyAttributionDailyResponseDTO(
+        session_id=session_id,
+        rows=[StrategyAttributionDailyRowDTO(**row) for row in rows],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -399,15 +536,28 @@ def reconcile_orders(
 @router.get("/sessions/{session_id}/trades", response_model=PaperTradeListResponse)
 def list_trades(
     session_id: int,
+    strategy_code: str | None = Query(
+        None,
+        description="按策略 code 过滤（关联 paper_trade_attribution）。",
+    ),
     db: Session = Depends(get_db),
 ) -> PaperTradeListResponse:
-    """查询会话交易记录。"""
-    rows = (
-        db.query(PaperTrade)
-        .filter(PaperTrade.session_id == session_id)
-        .order_by(PaperTrade.created_at.desc())
-        .all()
-    )
+    """查询会话交易记录。
+
+    可选 `strategy_code` 通过 `paper_trade_attribution` JOIN 过滤；同一 trade
+    可能在多个策略下命中，使用 DISTINCT 避免重复。
+    """
+    query = db.query(PaperTrade).filter(PaperTrade.session_id == session_id)
+    if strategy_code:
+        query = (
+            query.join(
+                PaperTradeAttribution,
+                PaperTradeAttribution.trade_id == PaperTrade.id,
+            )
+            .filter(PaperTradeAttribution.strategy_code == strategy_code)
+            .distinct()
+        )
+    rows = query.order_by(PaperTrade.created_at.desc()).all()
 
     trade_ids = [trade.id for trade in rows]
     decision_map: dict[int, DecisionSnapshot] = {}

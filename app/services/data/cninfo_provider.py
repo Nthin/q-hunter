@@ -80,6 +80,7 @@ class CninfoProvider:
         start_date: str | None = None,
         end_date: str | None = None,
         page_size: int = 30,
+        max_pages: int = 1,
     ) -> ProviderResult:
         """查询巨潮公告列表。
 
@@ -88,6 +89,7 @@ class CninfoProvider:
         symbol : 6 位股票代码，None 则查全市场
         start_date / end_date : YYYY-MM-DD 格式
         page_size : 单页返回数量
+        max_pages : 单 column 最大翻页数（默认 1 保持向后兼容）；>1 时累积分页公告，遇空页或异常即停止
         """
         se_date = ""
         if start_date and end_date:
@@ -113,12 +115,14 @@ class CninfoProvider:
             stock = code6
 
         column_candidates = _resolve_market_columns(code6)
+        max_pages = max(1, int(max_pages))
         cache_key = (
             "cninfo_ann_v2",
             stock or "*",
             se_date,
             page_size,
             tuple(column_candidates),
+            max_pages,
         )
         cached = self._get_cache(cache_key)
         if cached is not None:
@@ -185,30 +189,55 @@ class CninfoProvider:
             return items
 
         def _query_column(column: str) -> dict[str, Any]:
-            payload = {**base_payload, "column": column}
-            try:
-                self._throttle()
-                resp = requests.post(
-                    _API_URL, data=payload, headers=_HEADERS, timeout=15
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                ann_items = _build_announcements(
-                    data.get("announcements") or [], column
-                )
-                return {
-                    "column": column,
-                    "status": "ok" if ann_items else "empty",
-                    "announcements": ann_items,
-                    "count": len(ann_items),
-                }
-            except Exception as exc:
+            ann_total: list[CninfoAnnouncement] = []
+            pages_fetched = 0
+            last_status = "empty"
+            last_error: Exception | None = None
+            for page_num in range(1, max_pages + 1):
+                payload = {**base_payload, "column": column, "pageNum": page_num}
+                try:
+                    self._throttle()
+                    resp = requests.post(
+                        _API_URL, data=payload, headers=_HEADERS, timeout=15
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                    ann_items = _build_announcements(
+                        data.get("announcements") or [], column
+                    )
+                    pages_fetched += 1
+                    has_more = bool(data.get("hasMore"))
+                    if not ann_items:
+                        last_status = "ok" if ann_total else "empty"
+                        break
+                    ann_total.extend(ann_items)
+                    last_status = "ok"
+                    # 巨潮 API 不响应客户端 pageSize（实际固定 ~30 条），故不能用 len < page_size
+                    # 作为终止条件；以接口返回的 hasMore=False 或空页为准
+                    if not has_more:
+                        break
+                except Exception as exc:
+                    last_error = exc
+                    if ann_total:
+                        last_status = "ok"
+                    else:
+                        last_status = "error"
+                    break
+            if last_status == "error":
                 return {
                     "column": column,
                     "status": "error",
-                    "error": exc,
-                    "error_type": type(exc).__name__,
+                    "error": last_error,
+                    "error_type": type(last_error).__name__ if last_error else "Unknown",
+                    "pages_fetched": pages_fetched,
                 }
+            return {
+                "column": column,
+                "status": last_status,
+                "announcements": ann_total,
+                "count": len(ann_total),
+                "pages_fetched": pages_fetched,
+            }
 
         query_order = column_candidates if stock else ["szse", "sse"]
         outcomes = [_query_column(column) for column in query_order]
@@ -217,10 +246,12 @@ class CninfoProvider:
         empty_columns: list[str] = []
         error_columns: list[str] = []
         error_messages: list[str] = []
+        pages_per_column: dict[str, int] = {}
 
         for outcome in outcomes:
             column = str(outcome["column"])
             status = outcome["status"]
+            pages_per_column[column] = int(outcome.get("pages_fetched", 0))
             if status == "ok":
                 announcements.extend(outcome["announcements"])
             elif status == "empty":
@@ -232,12 +263,19 @@ class CninfoProvider:
                 exc = outcome["error"]
                 error_messages.append(f"{column}:{type(exc).__name__}: {exc}")
 
+        pagination_info = {
+            "pages_max": max_pages,
+            "pages_per_column": pages_per_column,
+            "pages_fetched": sum(pages_per_column.values()),
+        }
+
         if not announcements:
             if error_columns and empty_columns:
                 return ProviderResult(
                     status=ProviderStatus.ERROR,
                     query_info={
                         **query_info,
+                        **pagination_info,
                         "failed_columns": failed_columns,
                         "error_columns": error_columns,
                         "empty_columns": empty_columns,
@@ -251,6 +289,7 @@ class CninfoProvider:
                     status=ProviderStatus.ERROR,
                     query_info={
                         **query_info,
+                        **pagination_info,
                         "failed_columns": failed_columns,
                         "error_columns": error_columns,
                     },
@@ -263,6 +302,7 @@ class CninfoProvider:
                 data=[],
                 query_info={
                     **query_info,
+                    **pagination_info,
                     "failed_columns": failed_columns,
                     "empty_columns": empty_columns,
                 },
@@ -281,6 +321,7 @@ class CninfoProvider:
             data=announcements,
             query_info={
                 **query_info,
+                **pagination_info,
                 "count": len(announcements),
                 "failed_columns": failed_columns,
                 "empty_columns": empty_columns,

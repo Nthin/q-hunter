@@ -1,6 +1,7 @@
 """机器震荡收割规避策略：machine_oscillation_harvest。"""
 from __future__ import annotations
 
+from app.domain.factors.rolling import amp_5_series, rolling_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -50,13 +51,40 @@ class MachineOscillationHarvestStrategy:
         triggered = low_amp and high_turnover and (near_vwap or dev_vwap is None)
 
         if triggered:
-            score = min(1.0, (1 - amp / amp_max) * 0.4 + min(1.0, turnover / 0.10) * 0.6)
+            legacy_score = min(
+                1.0, (1 - amp / amp_max) * 0.4 + min(1.0, turnover / 0.10) * 0.6
+            )
+
+            bars = ctx.factor_ctx.daily_bars
+            amp_pct = rolling_percentile(amp_5_series(bars), amp, window=60, min_samples=30)
+            turnover_pct = (
+                rolling_percentile(bars["turnover_rate"], turnover, window=60, min_samples=30)
+                if bars is not None and "turnover_rate" in bars.columns
+                else None
+            )
+
+            if amp_pct is None or turnover_pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_fallback"
+            else:
+                # 振幅越低越好 → (1 - amp_pct)；换手越高越好 → turnover_pct
+                score = round(0.5 * (1 - amp_pct) + 0.5 * turnover_pct, 4)
+                score_method = "rolling_pct_60d"
+
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(score, 4),
+                score=score,
                 reason=f"震荡收割信号：amp={amp:.4f}<={amp_max}，换手={turnover:.4f}>={high_turnover_min}，dev_vwap={dev_vwap}",
-                detail={"amp_5": amp, "turnover_rate": turnover, "dev_vwap": dev_vwap},
+                detail={
+                    "amp_5": amp,
+                    "turnover_rate": turnover,
+                    "dev_vwap": dev_vwap,
+                    "score_method": score_method,
+                    "amp_pct_60d": amp_pct,
+                    "turnover_pct_60d": turnover_pct,
+                    "legacy_score": round(legacy_score, 4),
+                },
             )
         reason_parts = []
         if not low_amp:

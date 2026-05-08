@@ -21,9 +21,6 @@ from app.db.models import (
     StrategyGroup,
     StrategyGroupMember,
     StrategyGroupCandidateSnapshot,
-    BacktestRun,
-    BacktestTrade,
-    BacktestDailySnapshot,
     PaperTradingSession,
     PaperTrade,
     PaperPosition,
@@ -43,22 +40,11 @@ from app.schemas.strategy import (
 )
 from app.services.data.akshare_provider import AkshareProvider
 from app.services.paper_trading_service import build_selection_filter_hash
-from app.services.execution_prefilter import (
-    build_phase_a_execution_candidates,
-)
-from app.services.field_data_contracts import (
-    build_field_contract_runtime_dict,
-    summarize_contract_violation_audit,
-    summarize_contract_violation_audit_matrix,
-    summarize_field_contracts,
-)
 from app.services.strategy_runtime import (
     MAIN_BOARD_ALLOWLIST,
     build_trade_calendar_window_start,
     classify_board,
     extract_stock_entries,
-    filter_coarse_candidates,
-    resolve_selection_filters_with_contracts,
 )
 
 
@@ -95,60 +81,6 @@ def _set_phase_a_cache(
     return value
 
 
-def _load_hs300_candidates(provider: AkshareProvider) -> list[str]:
-    """从沪深300成分股获取候选池。"""
-    result = provider.get_index_constituents_change("000300")
-    if not result.available or result.data is None or result.data.empty:
-        logger.warning("沪深300成分股获取失败，返回空候选池")
-        return []
-    df = result.data
-    # akshare index_stock_cons_csindex 返回列名可能是 '品种代码' 或 'symbol'
-    # gm_provider 返回列名可能是 'symbol' 或 'sec_id'
-    code_col = None
-    for col_name in (
-        "成分券代码",
-        "品种代码",
-        "symbol",
-        "sec_id",
-        "code",
-        "constituent_code",
-    ):
-        if col_name in df.columns:
-            code_col = col_name
-            break
-    if code_col is None:
-        logger.warning("沪深300成分股 DataFrame 无法识别代码列: %s", list(df.columns))
-        return []
-    codes = []
-    for raw in df[code_col].dropna().unique():
-        code = str(raw).strip()
-        # 掘金格式 SHSE.600000 → 600000
-        if "." in code:
-            code = code.split(".")[-1]
-        # 只保留6位数字代码
-        if len(code) == 6 and code.isdigit():
-            codes.append(code)
-    logger.info("沪深300候选池加载完成，共 %d 只", len(codes))
-    return codes
-
-
-class _Hs300SelectionResolution:
-    """沪深300模式下的 selection_resolution 替代对象。"""
-
-    def __init__(self, filters: dict[str, Any] | None) -> None:
-        self.effective_filters = dict(filters or {})
-        self.status = "hs300_index_pool"
-        self.notes = ["候选源：沪深300成分股，跳过主板基础池筛选。"]
-        self.field_contracts: list[dict[str, Any]] = []
-        self.market_cap_coverage_summary: dict[str, Any] = {}
-
-
-def _build_hs300_selection_resolution(
-    selection_filters: dict[str, Any] | None,
-) -> _Hs300SelectionResolution:
-    return _Hs300SelectionResolution(selection_filters)
-
-
 def _build_market_universe_base_snapshot(
     stock_df: Any, trade_date: str | None = None
 ) -> dict[str, Any]:
@@ -167,135 +99,6 @@ def _build_market_universe_base_snapshot(
         "execution_prefilter_status": _MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS,
         "notes": list(_MARKET_UNIVERSE_NOTES),
     }
-
-
-def _build_group_candidate_snapshot(
-    db: Session,
-    stock_df: Any,
-    selection_filters: dict[str, Any] | None,
-    *,
-    selection_filter_status: str | None = None,
-    market_cap_coverage_summary: dict[str, Any] | None = None,
-    selection_filter_notes: list[str] | None = None,
-    field_contracts: list[dict[str, Any]] | None = None,
-    held_symbols: list[str] | None = None,
-    group_id: int,
-    group_name: str,
-    trade_date: str | None = None,
-    active_session_id: int | None = None,
-    active_session_manifest: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    candidate_source = (
-        (selection_filters or {}).get("candidate_source", "").strip().lower()
-    )
-    if not candidate_source:
-        from app.core.config import settings
-
-        candidate_source = (settings.default_candidate_source or "").strip().lower()
-
-    if candidate_source == "hs300":
-        provider = AkshareProvider()
-        base_candidate_symbols = _load_hs300_candidates(provider)
-        execution_candidates = list(base_candidate_symbols)
-        execution_prefilter_status = "hs300_index_pool"
-        execution_prefilter_notes = [
-            "当前候选源为沪深300成分股，已跳过流动性预筛（指数成分股自带流动性保障）。",
-            "如需恢复全市场筛选，移除 selection_filters.candidate_source 或设为空即可。",
-        ]
-    else:
-        base_candidate_symbols = filter_coarse_candidates(
-            stock_df, selection_filters=selection_filters
-        )
-        execution_candidates, execution_prefilter_status, execution_prefilter_notes = (
-            build_phase_a_execution_candidates(
-                db,
-                base_candidate_symbols,
-                group_id=group_id,
-                trade_date=trade_date,
-            )
-        )
-    contracts = list(field_contracts or [])
-    contracts.extend(_build_execution_contracts(execution_prefilter_status))
-    field_contract_summary = summarize_field_contracts(contracts)
-    contract_violation_audit_summary = summarize_contract_violation_audit(contracts)
-    contract_violation_audit_matrix = summarize_contract_violation_audit_matrix(
-        contracts
-    )
-    held = sorted(
-        {str(symbol).strip() for symbol in (held_symbols or []) if str(symbol).strip()}
-    )
-    runtime_symbols = list(dict.fromkeys([*held, *execution_candidates]))
-    notes = list(execution_prefilter_notes)
-    notes.extend(selection_filter_notes or [])
-    snapshot = {
-        "group_id": group_id,
-        "group_name": group_name,
-        "trade_date": trade_date,
-        "candidate_trade_date": None,
-        "used_snapshot_trade_date": None,
-        "stale_snapshot": False,
-        "base_coarse_count": len(base_candidate_symbols),
-        "execution_candidate_count": len(execution_candidates),
-        "runtime_candidate_count": len(runtime_symbols),
-        "active_session_id": active_session_id,
-        "held_symbol_count": len(held),
-        "execution_prefilter_status": execution_prefilter_status,
-        "selection_filter_status": selection_filter_status,
-        "market_cap_coverage_summary": dict(market_cap_coverage_summary or {}),
-        "contract_violation_count": int(field_contract_summary["degraded_count"]),
-        "field_contract_summary": field_contract_summary,
-        "contract_violation_audit_summary": contract_violation_audit_summary,
-        "contract_violation_audit_matrix": contract_violation_audit_matrix,
-        "notes": notes,
-        "field_contracts": contracts,
-        "candidate_symbols": execution_candidates,
-        "held_symbols": held,
-    }
-    manifest = (
-        dict(active_session_manifest)
-        if isinstance(active_session_manifest, dict)
-        else {}
-    )
-    if active_session_id is not None and manifest:
-        for key in (
-            "base_coarse_count",
-            "execution_candidate_count",
-            "runtime_candidate_count",
-            "execution_prefilter_status",
-            "selection_filter_status",
-            "market_cap_coverage_summary",
-            "field_contract_summary",
-            "contract_violation_audit_summary",
-            "contract_violation_audit_matrix",
-            "contract_violation_count",
-        ):
-            if key in manifest:
-                snapshot[key] = manifest[key]
-    snapshot["candidate_trade_date"] = snapshot.get("used_snapshot_trade_date")
-    return snapshot
-
-
-def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str, Any]]:
-    runtime_status = (
-        "ready"
-        if execution_prefilter_status == "phase_a_liquidity_prefilter"
-        else "degraded"
-    )
-    runtime_note = (
-        "daily_bars 已可用于最近10日换手率/成交额执行预筛。"
-        if runtime_status == "ready"
-        else "daily_bars 当前不可用或覆盖不足，已降级为 selection_filters_only。"
-    )
-    items: list[dict[str, Any]] = []
-    for field_key in ("daily_bars.turnover_rate", "daily_bars.amount"):
-        item = build_field_contract_runtime_dict(
-            field_key,
-            runtime_status=runtime_status,
-            runtime_note=runtime_note,
-        )
-        if item:
-            items.append(item)
-    return items
 
 
 def _normalize_snapshot_json(value: Any, factory):
@@ -690,7 +493,7 @@ class StrategyGroupService:
         cached = _get_phase_a_cache("phase_a_stock_list")
         if cached is not None:
             return cached
-        result = self.provider.get_stock_list()
+        result = self.provider.security_master.get_stock_list()
         if not result.available or result.data is None:
             detail = (
                 result.error_message
@@ -748,7 +551,7 @@ class StrategyGroupService:
             ZoneInfo("Asia/Shanghai")
         ).date().isoformat()
         start_date = build_trade_calendar_window_start(end_date, threshold)
-        result = self.provider.get_trade_calendar(start_date, end_date)
+        result = self.provider.bars.get_trade_calendar(start_date, end_date)
         if not result.available or not result.data:
             return None
         return [str(item)[:10] for item in result.data if str(item).strip()]
@@ -784,7 +587,7 @@ class StrategyGroupService:
             return None
         calendar_start = (end_dt - timedelta(days=12)).isoformat()
         try:
-            result = self.provider.get_trade_calendar(calendar_start, trade_date[:10])
+            result = self.provider.bars.get_trade_calendar(calendar_start, trade_date[:10])
         except Exception:
             result = None
         if result is not None and result.available and result.data:
@@ -1155,37 +958,7 @@ class StrategyGroupService:
 
         self._write_audit_log(group_id, "delete")
 
-        # 1) 先删除关联 backtest 运行及其子表
-        backtest_run_ids = [
-            run_id
-            for (run_id,) in self.db.query(BacktestRun.id)
-            .filter(BacktestRun.group_id == group_id)
-            .all()
-        ]
-        if backtest_run_ids:
-            self.db.query(BacktestTrade).filter(
-                BacktestTrade.run_id.in_(backtest_run_ids)
-            ).delete(synchronize_session=False)
-            self.db.query(BacktestDailySnapshot).filter(
-                BacktestDailySnapshot.run_id.in_(backtest_run_ids)
-            ).delete(synchronize_session=False)
-            self.db.query(DecisionSnapshot).filter(
-                DecisionSnapshot.context_type == "backtest",
-                DecisionSnapshot.context_id.in_(backtest_run_ids),
-            ).delete(synchronize_session=False)
-            self.db.query(RunQueryRecord).filter(
-                RunQueryRecord.context_type == "backtest",
-                RunQueryRecord.context_id.in_(backtest_run_ids),
-            ).delete(synchronize_session=False)
-            self.db.query(EventScoreSnapshot).filter(
-                EventScoreSnapshot.context_type == "backtest",
-                EventScoreSnapshot.context_id.in_(backtest_run_ids),
-            ).delete(synchronize_session=False)
-            self.db.query(BacktestRun).filter(
-                BacktestRun.id.in_(backtest_run_ids)
-            ).delete(synchronize_session=False)
-
-        # 2) 再删除关联 paper_trading 会话及其子表
+        # 1) 删除关联 paper_trading 会话及其子表
         paper_session_ids = [
             session_id
             for (session_id,) in self.db.query(PaperTradingSession.id)
@@ -1218,7 +991,7 @@ class StrategyGroupService:
                 PaperTradingSession.id.in_(paper_session_ids)
             ).delete(synchronize_session=False)
 
-        # 3) 删除成员与策略组
+        # 2) 删除成员与策略组
         # 审计日志随策略组删除，兼容未执行 ondelete 迁移的历史库
         self.db.query(StrategyGroupAuditLog).filter(
             StrategyGroupAuditLog.group_id == group_id

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from app.domain.factors.rolling import cross_section_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -71,23 +72,46 @@ class NorthboundFlowStrategy:
 
         # 北向净流入且趋势不弱
         if nb_flow >= flow_threshold_m and trend_ok and money_flow_ok:
-            score = min(1.0, nb_flow / (flow_threshold_m * 10))
+            # legacy 公式
+            legacy_score = min(1.0, nb_flow / (flow_threshold_m * 10))
             if ret20 is not None and ret20 > 0:
-                score = min(1.0, score + 0.1)
+                legacy_score = min(1.0, legacy_score + 0.1)
             if money_flow_confirm_min is not None and money_flow_main is not None:
-                score = min(1.0, score + 0.05)
+                legacy_score = min(1.0, legacy_score + 0.05)
+
+            # 横向分位（同日候选池北向净流入分布）
+            xs_factors = ctx.factor_ctx.extra.get("cross_section_factors") or {}
+            nb_map = xs_factors.get("northbound_flow") if isinstance(xs_factors, dict) else None
+            pct = cross_section_percentile(nb_map, symbol, min_samples=30)
+
+            if pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_no_cross_section"
+            else:
+                # 净流入越高越好 → 直接用横向分位作为基础
+                bonus = 0.0
+                if ret20 is not None and ret20 > 0:
+                    bonus += 0.05
+                if money_flow_confirm_min is not None and money_flow_main is not None:
+                    bonus += 0.05
+                score = round(min(1.0, pct + bonus), 4)
+                score_method = "cross_section_pct"
+
             return StrategyResult(
                 strategy_code=self.meta.code,
                 symbol=symbol,
                 trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(score, 4),
+                score=score,
                 reason=f"北向净流入 {nb_flow:.0f}万 >= {flow_threshold_m}万，趋势配合",
                 detail={
                     "northbound_flow": nb_flow,
                     "ret_20": ret20,
                     "ma_20": ma20,
                     "money_flow_main": money_flow_main,
+                    "score_method": score_method,
+                    "northbound_pct_xs": pct,
+                    "legacy_score": round(legacy_score, 4),
                 },
             )
 

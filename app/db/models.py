@@ -30,7 +30,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.engine import Base
 from app.domain.enums import (  # noqa: F401
-    BacktestRunStatus,
     SessionStatus,
     TradeDirection,
     TradeOrderStatus,
@@ -150,147 +149,6 @@ class StrategyGroupAuditLog(Base):
     snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     changed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now())
-
-
-# ---------------------------------------------------------------------------
-# 回测
-# ---------------------------------------------------------------------------
-
-
-class BacktestRun(Base):
-    """一次完整的回测运行记录。"""
-
-    __tablename__ = "backtest_runs"
-    __table_args__ = (
-        Index("ix_backtest_runs_group_status", "group_id", "status"),
-        Index("ix_backtest_runs_created", "created_at"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    group_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("strategy_groups.id"), nullable=False, index=True
-    )
-    status: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="pending", index=True
-    )
-    stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    progress_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # 运行快照字段（冻结契约）
-    group_snapshot: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-    strategy_fingerprints: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-    provider_manifest: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-    action_policy_snapshot: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-    input_manifest: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-
-    # 时间范围
-    start_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    end_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
-
-    # 汇总指标（T8 填充）
-    total_return: Mapped[float | None] = mapped_column(Float, nullable=True)
-    unrealized_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
-    annualized_return: Mapped[float | None] = mapped_column(Float, nullable=True)
-    max_drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
-    sharpe_ratio: Mapped[float | None] = mapped_column(Float, nullable=True)
-    win_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
-    trade_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    benchmark_code: Mapped[str | None] = mapped_column(
-        String(20), nullable=True, default="000300"
-    )
-    benchmark_metrics: Mapped[dict[str, Any] | None] = mapped_column(
-        JSON, nullable=True
-    )
-
-    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    started_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    finished_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        default=utc_now,
-        onupdate=utc_now,
-    )
-
-
-class BacktestTrade(Base):
-    """回测中产生的单笔交易记录。"""
-
-    __tablename__ = "backtest_trades"
-    __table_args__ = (Index("ix_bt_trade_run_symbol", "run_id", "symbol"),)
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    run_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("backtest_runs.id"), nullable=False, index=True
-    )
-    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    pair_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    direction: Mapped[str] = mapped_column(String(8), nullable=False)  # buy | sell
-    entry_time: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    exit_time: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
-    entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
-    exit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
-    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-    gross_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
-    net_pnl: Mapped[float | None] = mapped_column(Float, nullable=True)
-    commission: Mapped[float | None] = mapped_column(Float, nullable=True)
-    slippage_bps: Mapped[float | None] = mapped_column(Float, nullable=True)
-    trigger_strategy_code: Mapped[str | None] = mapped_column(
-        String(128), nullable=True
-    )
-    extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
-    )
-
-
-class BacktestDailySnapshot(Base):
-    """回测每日净值快照。"""
-
-    __tablename__ = "backtest_daily_snapshots"
-    __table_args__ = (
-        PrimaryKeyConstraint("id", "time"),  # TimescaleDB hypertable 要求主键包含分区列
-        UniqueConstraint("run_id", "trade_date", "time"),
-        Index("ix_bds_run_date", "run_id", "trade_date"),
-    )
-
-    id: Mapped[int] = mapped_column(Integer, autoincrement=True)
-    run_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("backtest_runs.id"), nullable=False, index=True
-    )
-    trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
-    # TimescaleDB hypertable 分区键（兼容原有 trade_date 字符串）
-    time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    portfolio_value: Mapped[float] = mapped_column(Float, nullable=False)
-    cash: Mapped[float] = mapped_column(Float, nullable=False)
-    daily_return: Mapped[float | None] = mapped_column(Float, nullable=True)
-    drawdown: Mapped[float | None] = mapped_column(Float, nullable=True)
-    position_snapshot: Mapped[dict[str, Any]] = mapped_column(
-        JSON, nullable=False, default=dict
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=utc_now
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +390,57 @@ class PaperDailySnapshot(Base):
     )
 
 
+class PaperTradeAttribution(Base):
+    """模拟交易 trade 级策略归因明细（任务 #6 - A：score-weighted）。
+
+    每条 trade 在落库后由 AttributionService 写入若干条本表记录：
+    - 当 trade 关联的 DecisionSnapshot.hunt_signals 中有 ≥1 个 status='ok' 且
+      score>0 的策略：按 score 占比加权，每个策略一行；权重之和 = 1。
+    - 否则单行 strategy_code='unattributed' weight=1.0。
+    成交 PnL 已知后，由 OrderReconcilerService 触发回填
+    `gross_pnl_share` / `net_pnl_share = pnl * weight`。
+
+    `attribution_method` 默认 'score_weighted'，保留字段以便将来切换其他方法
+    （winner_take_all / equal_weight），与计算实现解耦。
+    """
+
+    __tablename__ = "paper_trade_attribution"
+    __table_args__ = (
+        UniqueConstraint("trade_id", "strategy_code", name="uq_pta_trade_strategy"),
+        Index("ix_pta_session_strategy", "session_id", "strategy_code"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("paper_trades_v2.id"),
+        nullable=False,
+        index=True,
+    )
+    session_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("paper_trading_sessions.id"),
+        nullable=False,
+        index=True,
+    )
+    strategy_code: Mapped[str] = mapped_column(String(128), nullable=False)
+    weight: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    gross_pnl_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pnl_share: Mapped[float | None] = mapped_column(Float, nullable=True)
+    attribution_method: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="score_weighted"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 审计 / 决策追溯表
 # ---------------------------------------------------------------------------
@@ -540,8 +449,8 @@ class PaperDailySnapshot(Base):
 class DecisionSnapshot(Base):
     """
     单次策略组评估结果快照（hunt + avoid 综合后的最终决策）。
-    context_type: backtest | paper_trading
-    context_id: BacktestRun.id 或 PaperTradingSession.id
+    context_type: paper_trading
+    context_id: PaperTradingSession.id
     """
 
     __tablename__ = "decision_snapshots"
@@ -554,7 +463,7 @@ class DecisionSnapshot(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     context_type: Mapped[str] = mapped_column(
         String(32), nullable=False, index=True
-    )  # backtest | paper_trading
+    )  # paper_trading
     context_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     decision_time: Mapped[datetime] = mapped_column(

@@ -21,20 +21,71 @@ SELECTION_FILTERS_ONLY_NOTES = [
 
 logger = logging.getLogger("execution_prefilter")
 
-_GROUP_RULES: dict[int, dict[str, float | int]] = {
-    2: {
-        "min_avg_turnover_rate_10d": 0.015,
-        "min_turnover_pass_days_10d": 0,
-    },
-    4: {
-        "min_avg_turnover_rate_10d": 0.018,
-        "min_turnover_pass_days_10d": 0,
-    },
-    5: {
-        "min_avg_turnover_rate_10d": 0.018,
-        "min_turnover_pass_days_10d": 8,
-    },
+# ---------------------------------------------------------------------------
+# Phase B-9：execution_prefilter 规则脱离 group_id 硬编码
+# ---------------------------------------------------------------------------
+# 规则源：策略组 `selection_filters.execution_prefilter`（dict），通过
+# `resolve_execution_prefilter_rules` 解析 + 校验后落到 `build_phase_a_execution_candidates`。
+# 历史 group_id → 阈值表现已下线；老调用方传 `selection_filters=None`
+# 时退化为默认规则（保持与之前 group_id=2 的口径一致）。
+#
+# 当前默认值（旧 group_id=2 的口径）：
+DEFAULT_EXECUTION_PREFILTER_RULES: dict[str, float | int] = {
+    "min_avg_turnover_rate_10d": 0.015,
+    "min_turnover_pass_days_10d": 0,
 }
+
+# selection_filters 中承载 execution_prefilter 规则的子键
+EXECUTION_PREFILTER_RULES_KEY = "execution_prefilter"
+
+
+def resolve_execution_prefilter_rules(
+    selection_filters: dict[str, Any] | None,
+) -> dict[str, float | int]:
+    """从 selection_filters 中解析出 execution_prefilter 规则。
+
+    支持两种写法：
+    - `selection_filters["execution_prefilter"] = {...}`（推荐）
+    - `selection_filters` 顶层直接放阈值键（兼容紧凑写法）
+
+    解析过程：
+    - 不识别的键直接忽略；
+    - 类型不匹配（不能 cast 为 float / int）回退默认值；
+    - 越界值（负数 / 超过 100% 的 turnover_rate / 超过 10 的 pass_days）回退默认值；
+    - 始终返回完整 dict，便于直接喂入 SQL bind。
+    """
+    rules = dict(DEFAULT_EXECUTION_PREFILTER_RULES)
+    if not selection_filters:
+        return rules
+
+    # 优先取子键 `execution_prefilter`，子键不存在或非 dict 时尝试顶层兼容
+    raw = selection_filters.get(EXECUTION_PREFILTER_RULES_KEY)
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw, dict):
+        candidates.append(raw)
+    candidates.append(selection_filters)  # 顶层兼容
+
+    for source in candidates:
+        for key in rules:
+            if key not in source:
+                continue
+            value = source[key]
+            try:
+                if "rate" in key:
+                    parsed: float | int = float(value)
+                else:
+                    parsed = int(value)
+            except (TypeError, ValueError):
+                continue
+            if parsed < 0:
+                continue
+            if "rate" in key and parsed > 1.0:
+                # 超过 100% 的 turnover_rate 视为不合法配置
+                continue
+            if "pass_days" in key and parsed > 10:
+                continue
+            rules[key] = parsed
+    return rules
 
 
 def _to_float(value: Any) -> float | None:
@@ -57,25 +108,39 @@ def build_phase_a_execution_candidates(
     db: Session,
     base_candidate_symbols: list[str],
     *,
-    group_id: int,
+    group_id: int | None = None,
+    selection_filters: dict[str, Any] | None = None,
+    rules: dict[str, float | int] | None = None,
     trade_date: str | None = None,
 ) -> tuple[list[str], str, list[str]]:
+    """Phase A execution prefilter（最近 10 日换手率 / 成交额联合筛选）。
+
+    Phase B-9 起，规则不再走 group_id 硬编码 dict：
+    - 优先使用显式传入的 `rules`（已被 `resolve_execution_prefilter_rules` 标准化）；
+    - 否则从 `selection_filters` 中解析；
+    - 都没有则用 `DEFAULT_EXECUTION_PREFILTER_RULES`（≈ 旧 group_id=2 口径）。
+
+    `group_id` 仅作日志 tagging 用，不参与阈值决策；保留参数为了
+    避免老调用方一次性大改且便于诊断。
+    """
     symbols = [
         str(symbol).strip() for symbol in base_candidate_symbols if str(symbol).strip()
     ]
     if not symbols:
         return [], PHASE_A_EXECUTION_PREFILTER_STATUS, list(PHASE_A_EXECUTION_NOTES)
 
-    rule = _GROUP_RULES.get(group_id)
-    if rule is None:
-        return (
-            list(dict.fromkeys(symbols)),
-            SELECTION_FILTERS_ONLY_STATUS,
-            list(SELECTION_FILTERS_ONLY_NOTES),
+    if rules is None:
+        rules = resolve_execution_prefilter_rules(selection_filters)
+    else:
+        # 即使外部直接传 rules，也走一次 normalize 防止漏键
+        normalized = dict(DEFAULT_EXECUTION_PREFILTER_RULES)
+        normalized.update(
+            {k: v for k, v in rules.items() if k in DEFAULT_EXECUTION_PREFILTER_RULES}
         )
+        rules = normalized
 
-    min_avg_turnover_rate = float(rule["min_avg_turnover_rate_10d"])
-    min_turnover_pass_days = int(rule["min_turnover_pass_days_10d"])
+    min_avg_turnover_rate = float(rules["min_avg_turnover_rate_10d"])
+    min_turnover_pass_days = int(rules["min_turnover_pass_days_10d"])
 
     trade_date_filter_sql = "AND trade_date <= :trade_date" if trade_date else ""
     stmt = text(
@@ -115,7 +180,16 @@ def build_phase_a_execution_candidates(
         ).mappings()
     except SQLAlchemyError as exc:
         message = str(exc).lower()
-        if "daily_bars" in message and "does not exist" in message:
+        # 兼容多种后端的"表缺失"提示：
+        # - PostgreSQL: 'relation "daily_bars" does not exist'
+        # - SQLite: 'no such table: daily_bars'
+        # - MySQL: "table '...' doesn't exist"
+        missing_table = "daily_bars" in message and (
+            "does not exist" in message
+            or "no such table" in message
+            or "doesn't exist" in message
+        )
+        if missing_table:
             db.rollback()
             logger.warning(
                 "daily_bars 不可用，execution_prefilter 回退为 selection_filters_only"

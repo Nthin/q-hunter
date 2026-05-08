@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 2048
     llm_batch_size: int = 20
     llm_timeout: int = 30
+    llm_call_budget_per_run: int = 200
+
+    # ---------- 事件 / 公告 ----------
+    event_market_max_pages: int = 20
 
     # ---------- AkShare ----------
     akshare_cache_to_local: bool = True
@@ -113,15 +117,19 @@ class Settings(BaseSettings):
     pytdx_enabled: bool = False
     pytdx_hosts: str = ""
 
-    # ---------- 候选池数据源 ----------
-    # hs300: 使用沪深300成分股作为候选池（绕过 turnover_rate/security_instruments 筛选）
-    # 空字符串或不设置: 使用原有全市场主板筛选逻辑
-    default_candidate_source: str = "hs300"
-
     # ---------- 缓存增量调度器 ----------
     cache_scheduler_enabled: bool = True
     cache_scheduler_hour: int = 15
     cache_scheduler_minute: int = 35
+
+    # ---------- 决策快照 retention（Phase B-11） ----------
+    # 小于等于 0 表示禁用 retention（不删除）。
+    # 默认保留 90 天的 DecisionSnapshot，避免长期累积撑爆 timescaledb 单分区。
+    decision_snapshot_retention_days: int = 90
+    # 单次 retention 任务最多删除多少行；分批以减少长事务持锁。
+    decision_snapshot_retention_batch_size: int = 5000
+    # 是否保留已 link 到 PaperTrade 的快照（默认保留：归因链路完整性）
+    decision_snapshot_retention_keep_linked: bool = True
 
     @property
     def resolved_database_url(self) -> str:

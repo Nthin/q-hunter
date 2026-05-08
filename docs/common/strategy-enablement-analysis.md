@@ -1,15 +1,15 @@
 # 策略启用与盘中接入差距分析
 
-更新时间：2026-04-30
+更新时间：2026-05-07
 
 > 本文档聚焦两个问题：
 > 1. 策略注册状态（`ENABLED` / `EXPERIMENTAL`）与真实实现是否一致
-> 2. 已经 `ENABLED` 的策略，是否已经进入当前盘中执行白名单并拿到所需数据
+> 2. 已经 `ENABLED` 的策略，是否已经进入当前盘中执行链路并拿到所需数据
 
 > 说明：
-> - **`ENABLED` 不等于“已进入盘中白名单”**。它只表示策略已实现、已注册、可在正式运行链路中使用。
-> - 盘中是否真正执行，还取决于 `paper_trading_intraday.py` 的白名单分组与对应数据注入链路。
-> - 进入盘中白名单也不等于每个 tick 必然执行；`IntradayLoadGuard` 会按本轮负载状态、deadline 剩余和禁用数据层临时移除重数据策略。
+> - **`ENABLED` 不等于“盘中可执行”**。它只表示策略已实现、已注册、可在正式运行链路中使用。
+> - 盘中是否真正执行，由 `StrategyMeta.intraday_executable` + `StrategyMeta.intraday_required_lanes` 决定（Phase B-8 已下沉到 meta；拆分前是 `paper_trading_intraday.py` 中的 6 个硬编码 set）。
+> - `intraday_executable=True` 也不等于每个 tick 必然执行；`IntradayLoadGuard` 会按本轮负载状态、deadline 剩余和禁用数据层临时移除策略，规则为「`disabled_data_lanes` 与策略 `intraday_required_lanes` 有交集 → 剖除」。
 
 ---
 
@@ -51,9 +51,9 @@
 
 ---
 
-## 盘中执行可用性（2026-04-30）
+## 盘中执行可用性（2026-05-07）
 
-下表回答一个更现实的问题：某策略即使已经 `ENABLED`，是否已经在 `paper_trading_intraday.py` 中真正拿到了所需数据。
+下表回答一个更现实的问题：某策略即使已经 `ENABLED`，是否已经在 `StrategyMeta.intraday_executable` 中允许盘中执行，并真正拿到了所需数据。
 
 | 策略 code                        | 状态      | 盘中是否可执行 | 盘中数据来源说明                                                                                                             |
 |--------------------------------|---------|---------|----------------------------------------------------------------------------------------------------------------------|
@@ -68,28 +68,29 @@
 | `northbound_flow`              | ENABLED | ✅       | 北向标的级短 TTL 缓存；若配置 `money_flow_confirm_min`，额外读取 `money_flow_main`（Eastmoney `qt/stock/fflow/kline/get`，仅 live/paper） |
 | `dragon_tiger`                 | ENABLED | ✅       | T-1 龙虎榜缓存；provider 侧有 30 分钟短熔断                                                                                       |
 | `sector_leader_diffusion`      | ENABLED | ✅       | BaoStock 行业映射 + 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助                                                            |
-| `tail_execution_continuation`  | ENABLED | ❌       | 当前未纳入盘中白名单；虽然策略已实现，但 `paper_trading_intraday.py` 不会加载它                                                               |
-| `crowded_momentum_terminal`    | ENABLED | ❌       | 当前未纳入盘中白名单；更偏慢变量规避，仍由日频/主执行链路消费                                                                                      |
+| `tail_execution_continuation`  | ENABLED | ❌       | `meta.intraday_executable=False`：尾盘策略只在收盘阶段有意义，不进入盘中逐 tick 评估；daily 主流程仍照常执行                                                            |
+| `crowded_momentum_terminal`    | ENABLED | ❌       | `meta.intraday_executable=False`：1d 慢变量规避策略，盘中评估意义不大，daily 结盘后运行                                                                          |
 
 ### 盘中链路结论
 
-- **enabled ≠ intraday enabled**：固定有 2 个已启用策略未进入盘中白名单，另有 3 个分钟线策略受 `pytdx` 可用性约束。
+- **enabled ≠ intraday enabled**：固定有 2 个已启用策略 `meta.intraday_executable=False`，另有 3 个分钟线策略 `intraday_required_lanes=("minute_bars",)` 受 `pytdx` 可用性约束（载入期硬检查）。
 - **intraday enabled ≠ every tick enabled**：盘中负载状态为 `half_open` / `open`，或本轮 deadline 剩余不足时，事件、北向、龙虎榜、板块、分钟线等策略会按数据层临时降载；这属于运行时保护，不应回写为策略未启用。
+- 自 Phase B-8 起，新增策略只需在 `StrategyMeta` 中正确填写 `intraday_executable` + `intraday_required_lanes` 即可参与盘中执行；不再需要修改 `paper_trading_intraday.py` 内部的 6 个硬编码 set（已删除）。
 - `northbound_flow` 已不再只是“北向标的级短 TTL 缓存”这一条旧链路；现在还支持可选的 `money_flow_main` 资金流确认，但仅在
   live/paper 运行模式可用，未接入 backtest。
 - `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **BaoStock 主路径**。
 
 ### 盘中负载保护对策略集合的影响
 
-`paper_trading_intraday.py` 先按白名单加载可运行策略，再根据 `IntradayLoadDecision.disabled_data_lanes` 做本轮剔除：
+`paper_trading_intraday.py` 先按 `meta.intraday_executable=True` 加载可运行策略（包含 `pytdx_enabled` 对 `minute_bars` 必需的载入期硬检查），再根据 `IntradayLoadDecision.disabled_data_lanes` 与各策略 `meta.intraday_required_lanes` 求交做本轮剔除：
 
 | 禁用数据层 | 本轮临时移除策略 |
 | --- | --- |
-| `events` | `announcement_event`、`regulatory_risk_suppression` |
+| `events` | `announcement_event`、`regulatory_risk_suppression`、`index_rebalance`（双 lane 必需，新版 Phase B-8 起也按 events 剖除） |
 | `northbound` | `index_rebalance`、`northbound_flow` |
 | `dragon_tiger` | `dragon_tiger` |
 | `sector_data` | `sector_leader_diffusion` |
-| `minute_bars` | `hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`，以及元数据声明依赖 `minute_bars` 的策略 |
+| `minute_bars` | `hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`，以及元数据声明依赖 `minute_bars` 的策略（`required_lanes` 优先，`data_dependencies` 兜底） |
 | `new_entries` | 不移除策略评估，但禁止新增开仓或加仓，只保留退出、减仓、止损和订单保护 |
 
 负载状态为 `open` 时，候选集合主要收敛到当前持仓，且外部重数据层全部关闭；负载状态为 `half_open` 时，使用较小候选预算和缓存优先路径探测恢复。候选数量超过预算只表示 `candidate_budget` 裁剪，不构成策略停用或 overload 触发原因。
@@ -108,21 +109,23 @@
 - 评分结果冻结到 `event_score_snapshots`
 - live / paper / backtest 三条链路均已可消费 `events + event_scores`
 
-### Wave 2：北向资金链路 — `northbound_flow` ✅
+### Wave 2：北向资金链路 — `northbound_flow` ❌（事实不可用）
 
 **当前实现**：
 
-- `akshare_provider.py:get_northbound_stock_statistics()` 提供标的级北向资金数据
+- `akshare_market_flow_provider.py:MarketFlowProvider.get_northbound_holdings_today_rank()`（facade `provider.market_flow.get_northbound_holdings_today_rank()`）调 `stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")` 提供标的级北向资金净买入估算（万元）
 - 因子 `compute_northbound_flow` 已兼容数值 / dict / DataFrame 格式
-- 盘中路径使用 30 分钟短 TTL 缓存（由 `paper_trading_intraday.py` 自管）
-- provider 侧对 `stock_hsgt_stock_statistics_em` 增加了 **30 分钟短熔断**，避免 qh 近期异常或空结果持续打不稳定接口
+- 盘中路径使用进程内 4h 内存缓存，不写磁盘（避免陈旧快照被持久化）
+- provider 侧新增 `northbound_holdings_today_breaker` 短熔断 + 内置 7 天 lag 阈值；snapshot_date 与今日相差 > 7 天直接降级 `MISSING_DATA(snapshot_lag_too_large)`
 - `northbound_flow` 策略新增可选参数 `money_flow_confirm_min`：配置后会额外要求 `money_flow_main` 达标
+
+**当前事实状态**：AkShare 该接口长期返回 2024-08-16 历史快照（lag_days≈600+），provider 7 天阈值始终触发降级，因子在主链上保持 unavailable，相关策略横向分位 fallback 到 legacy_score。后续 plan 评估雪球 / Eastmoney 替代源接入后可启用。
 
 ### Wave 3：事件 + 北向联合 — `index_rebalance` ✅
 
 **当前实现**：
 
-- `akshare_provider.py:get_index_constituents_change()` 提供指数成分股变动
+- `akshare_bars_provider.py:BarsProvider.get_index_constituents_change()`（facade `provider.bars.get_index_constituents_change()`）提供指数成分股变动
 - 事件分类中保留 `index_rebalance` 关键词匹配
 - 盘中路径可复用事件链路与北向缓存
 
@@ -139,7 +142,7 @@
 
 **当前实现**：
 
-- `akshare_provider.py:get_dragon_tiger_standardized()` 输出标准化龙虎榜结构
+- `akshare_market_flow_provider.py:MarketFlowProvider.get_dragon_tiger_standardized()`（facade `provider.market_flow.get_dragon_tiger_standardized()`）输出标准化龙虎榜结构
 - 盘中路径消费 **T-1 龙虎榜缓存**
 - provider 侧已增加 **30 分钟短熔断**，避免 qh 近期异常或空结果反复命中不稳定接口
 
@@ -147,7 +150,7 @@
 
 **当前实现**：
 
-- `akshare_provider.py:get_industry_board_map()` 已收口到 **BaoStock 主路径**
+- `akshare_market_flow_provider.py:MarketFlowProvider.get_industry_board_map()`（facade `provider.market_flow.get_industry_board_map()`）已收口到 **BaoStock 主路径**
 - 东财 `stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除
 - 板块涨跌幅统计已使用 bridge `/quotes/snapshot` + pytdx 路径，不再依赖 `stock_zh_a_spot_em`
 - intraday 侧保留 15 分钟 `_sector_cache`，按 symbol 注入 `sector_data`
@@ -191,9 +194,10 @@
 
 ### 北向资金 / 龙虎榜
 
-- `stock_hsgt_stock_statistics_em` 在 qh 近期不可作为稳定标的级源；`stock_lhb_detail_em(20260424)` 在 qh 可返回 85 行
-- 现状是：**功能保留 + 30 分钟短熔断**，而不是“稳定可高频依赖”
-- 结论：文档里应明确北向“近期贡献不稳定”和龙虎榜“源可用但 T-1 / 低频静态、缺少稳定事实表与覆盖统计”的真实边界，避免误解为稳定主链路或误判为数据源不可用
+- `stock_hsgt_stock_statistics_em` 旧主链已于 2026-05-06 整体下线；新主链 `stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")` 接口可拉，但 snapshot_date 长期滞后（实测 2024-08-16），provider 7 天 lag 阈值始终触发降级
+- `stock_lhb_detail_em(20260424)` 在 qh 可返回 85 行
+- 现状是：北向标的级**事实上不可用**（因子在主链 unavailable），龙虎榜**源可用但 T-1 / 低频静态**
+- 结论：文档里应明确北向"待评估替代源（雪球 / Eastmoney）"和龙虎榜"源可用但 T-1 / 低频静态、缺少稳定事实表与覆盖统计"的真实边界，避免误解为稳定主链路或误判为数据源不可用
 
 ### 个股资金流向辅助确认
 
@@ -211,11 +215,12 @@
 **决策**：巨潮资讯网原生 HTTP API 首选 + AkShare 降级 + 关键词规则分类 + LLM 评分。  
 **实现**：`cninfo_provider.py` + `event_provider.py`
 
-### D2 — 北向资金数据粒度选择 ✅ 已落地
+### D2 — 北向资金数据粒度选择 ⚠️ 接口事实不可用
 
 **决策**：标的级北向资金为主，接受其非高频稳定源属性；盘中仅做短 TTL + 短熔断使用。  
 **补充**：`northbound_flow` 已支持可选 `money_flow_main` 作为当前日辅助确认。  
-**实现**：`akshare_provider.get_northbound_stock_statistics()` + `northbound_flow.py`
+**实现**：`akshare_market_flow_provider.MarketFlowProvider.get_northbound_holdings_today_rank()`（facade `provider.market_flow.get_northbound_holdings_today_rank()`） + `northbound_flow.py`  
+**当前状态**：旧 `stock_hsgt_stock_statistics_em` 主链 2026-05-06 已整体下线；新主链 `stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")` 接入并加 7 天 lag 阈值，但实测 AkShare 长期返回 2024-08-16 历史快照，因子在主链上保持 unavailable。后续 plan 评估雪球 / Eastmoney 替代源接入后可启用全链。
 
 ### D3 — 分钟线数据源选择 ✅ 已落地
 
@@ -225,12 +230,12 @@
 ### D4 — 龙虎榜数据消费方式 ✅ 已落地
 
 **决策**：按市场事件聚合，允许无分钟线时降级；盘中取 T-1 静态数据。  
-**实现**：`akshare_provider.get_dragon_tiger_standardized()`
+**实现**：`akshare_market_flow_provider.MarketFlowProvider.get_dragon_tiger_standardized()`（facade `provider.market_flow.get_dragon_tiger_standardized()`）
 
 ### D5 — 板块龙头扩散策略 ✅ 已落地
 
 **决策**：完整实现（行业板块映射接入 + 策略逻辑 + intraday 注入）。  
-**实现**：`akshare_provider.get_industry_board_map()` + `sector_leader_diffusion.py` + `leader_strength` /
+**实现**：`akshare_market_flow_provider.MarketFlowProvider.get_industry_board_map()`（facade `provider.market_flow.get_industry_board_map()`） + `sector_leader_diffusion.py` + `leader_strength` /
 `sector_breadth`
 
 ### D6 — 逐笔数据（tick_data）基础设施选型

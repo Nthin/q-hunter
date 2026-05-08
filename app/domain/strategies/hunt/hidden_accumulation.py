@@ -1,6 +1,7 @@
 """隐蔽吸筹策略：hidden_accumulation。"""
 from __future__ import annotations
 
+from app.domain.factors.rolling import amp_5_series, rolling_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -59,19 +60,44 @@ class HiddenAccumulationStrategy:
         high_turnover = turnover >= turnover_min
 
         if low_amp and high_turnover and trend_ok:
-            # 振幅越低越好，换手越高越好，2x 最低门槛满分
-            amp_score = 1 - amp / amp_max
-            vol_score = min(1.0, turnover / (turnover_min * 2))
-            # 基础分 0.4 + 量价因子 0.4 + 趋势加分 0.2
-            base = 0.4 + 0.4 * (amp_score * 0.5 + vol_score * 0.5)
-            trend_bonus = 0.2 if trend_ok else 0.0
-            score = min(1.0, base + trend_bonus)
+            # legacy 公式（fallback 用）
+            amp_score_legacy = 1 - amp / amp_max
+            vol_score_legacy = min(1.0, turnover / (turnover_min * 2))
+            base_legacy = 0.4 + 0.4 * (amp_score_legacy * 0.5 + vol_score_legacy * 0.5)
+            legacy_score = min(1.0, base_legacy + (0.2 if trend_ok else 0.0))
+
+            # 滚动分位（amp_5 自派生序列；turnover_rate daily_bars 已含列）
+            bars = ctx.factor_ctx.daily_bars
+            amp_pct = rolling_percentile(amp_5_series(bars), amp, window=60, min_samples=30)
+            turnover_pct = (
+                rolling_percentile(bars["turnover_rate"], turnover, window=60, min_samples=30)
+                if bars is not None and "turnover_rate" in bars.columns
+                else None
+            )
+
+            if amp_pct is None or turnover_pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_fallback"
+            else:
+                # 振幅越低越好 → (1 - amp_pct)；换手越高越好 → turnover_pct
+                score = round(0.5 * (1 - amp_pct) + 0.5 * turnover_pct, 4)
+                score_method = "rolling_pct_60d"
+
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(score, 4),
+                score=score,
                 reason=f"低振幅 amp={amp:.4f}<={amp_max}，高换手 {turnover:.4f}>={turnover_min}，趋势健康",
-                detail={"amp_5": amp, "turnover_rate": turnover, "ma_20": ma20, "dev_vwap": dev_vwap},
+                detail={
+                    "amp_5": amp,
+                    "turnover_rate": turnover,
+                    "ma_20": ma20,
+                    "dev_vwap": dev_vwap,
+                    "score_method": score_method,
+                    "amp_pct_60d": amp_pct,
+                    "turnover_pct_60d": turnover_pct,
+                    "legacy_score": round(legacy_score, 4),
+                },
             )
         reason_parts = []
         if not low_amp:

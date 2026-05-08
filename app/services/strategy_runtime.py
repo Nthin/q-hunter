@@ -746,6 +746,87 @@ def resolve_strategy_data_requirements(
     )
 
 
+def intraday_strategies_need_lane(
+    registry: StrategyRegistry,
+    strategy_codes: Iterable[str],
+    lane: str,
+) -> bool:
+    """是否存在已加载的盘中策略，其 `intraday_required_lanes` 包含给定 lane。
+
+    用于盘中数据加载（events / northbound / dragon_tiger / sector_data 等 lane）的
+    “是否需要拉取本 lane” 判定，替换掉 `paper_trading_intraday.py` 中针对每个 lane
+    硬编码的 `_*_INTRADAY_STRATEGIES` 子集 & 求交判定。
+
+    Args:
+        registry: 策略注册表。
+        strategy_codes: 当前会话已加载的策略 code 集合（一般是 `strategies.keys()`）。
+        lane: 数据 lane 名称，与 `IntradayLoadGuard.disabled_data_lanes` 对齐：
+            "minute_bars" | "events" | "northbound" | "dragon_tiger" | "sector_data".
+    """
+    for code in strategy_codes:
+        meta = registry.get_meta(code)
+        if meta is None:
+            continue
+        if lane in meta.intraday_required_lanes:
+            return True
+    return False
+
+
+def filter_intraday_executable_strategy_codes(
+    registry: StrategyRegistry,
+    strategy_codes: Iterable[str],
+    *,
+    available_lanes: Iterable[str] | None = None,
+) -> list[str]:
+    """过滤出在盘中可执行（且其 required_lanes 已满足 `available_lanes`）的策略 code。
+
+    Args:
+        registry: 策略注册表。
+        strategy_codes: 候选策略 code 集合。
+        available_lanes: 当前盘中“硬可用”的 lane 集合；若为 None 则不施加 lane
+            可用性约束（仅根据 `meta.intraday_executable` 过滤）。
+
+    Returns:
+        通过过滤的 code 列表，保持入参顺序。
+    """
+    available = None if available_lanes is None else set(available_lanes)
+    result: list[str] = []
+    for code in strategy_codes:
+        meta = registry.get_meta(code)
+        if meta is None or not meta.intraday_executable:
+            continue
+        if available is not None and not set(meta.intraday_required_lanes).issubset(
+            available
+        ):
+            continue
+        result.append(code)
+    return result
+
+
+def collect_intraday_strategies_blocked_by_disabled_lanes(
+    registry: StrategyRegistry,
+    strategy_codes: Iterable[str],
+    disabled_data_lanes: Iterable[str],
+) -> set[str]:
+    """根据 `disabled_data_lanes` 计算应被剖除的盘中策略 code 集合。
+
+    任一 `intraday_required_lanes` 与 `disabled_data_lanes` 有交集的策略都会被剖除。
+    用于替换 `paper_trading_intraday._drop_strategies_for_disabled_lanes` 内的
+    多个硬编码 if 分支。
+    """
+    disabled = set(disabled_data_lanes)
+    if not disabled:
+        return set()
+    blocked: set[str] = set()
+    for code in strategy_codes:
+        meta = registry.get_meta(code)
+        if meta is None:
+            continue
+        if disabled & set(meta.intraday_required_lanes):
+            blocked.add(code)
+    return blocked
+
+
 def evaluate_symbol_strategies(
     *,
     symbol: str,

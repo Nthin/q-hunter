@@ -1,0 +1,270 @@
+"""模拟交易决策快照 sub-service。
+
+负责：
+- `create_daily_snapshot`：每日收盘后从 bridge 拉账户快照（不可用则用本地持仓 close_price 估算），
+  生成 `PaperDailySnapshot`（含 cash / 总市值 / daily_return / drawdown / 持仓快照）。
+- `link_decision_snapshot_to_trade`：将新生成的 PaperTrade 回填到当日同标的的 DecisionSnapshot。
+- `purge_expired_decision_snapshots`：按 retention_days 批次清理过期 DecisionSnapshot
+  （Phase B-11：避免 timescaledb 单分区无界增长）。
+
+跨域调用：
+- `create_daily_snapshot` 调 `service.reconciler.load_local_positions(...)` +
+  `service.orders.get_close_price(...)`（bridge 不可用时的本地估算分支）。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import and_, select
+
+from app.core.config import settings
+from app.db.models import (
+    DecisionSnapshot,
+    PaperDailySnapshot,
+    PaperTrade,
+    PaperTradingSession,
+)
+from app.services.decision_snapshot_helper import trade_datetime_cst
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_base import BasePaperSubService
+
+logger = logging.getLogger(__name__)
+
+
+class DecisionSnapshotService(BasePaperSubService):
+    """决策快照 sub-service。"""
+
+    def create_daily_snapshot(
+        self,
+        session: PaperTradingSession,
+        trade_date: str,
+    ) -> dict[str, Any]:
+        """创建日快照。"""
+        # 从 bridge 获取最新状态
+        bridge_snap = self._service.bridge.get_account_snapshot()
+
+        cash = session.current_cash
+        positions_value = 0.0
+        portfolio_value = 0.0
+        pos_snapshot: dict[str, Any] = {}
+
+        if bridge_snap is not None:
+            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
+            cash = float(normalized_account.get("available_cash", cash))
+            positions_value = float(
+                normalized_account.get("holding_market_value", positions_value)
+            )
+            portfolio_value = float(
+                normalized_account.get("total_assets", cash + positions_value)
+            )
+            for bp in normalized_account.get("positions", []):
+                sym = str(bp.get("symbol", "")).strip()
+                if sym:
+                    pos_snapshot[sym] = {
+                        "qty": int(bp.get("quantity") or 0),
+                        "avg_cost": bp.get("avg_cost"),
+                    }
+        else:
+            # bridge 不可用，从本地持仓估算
+            local_pos = self._service.reconciler.load_local_positions(session.id)
+            for sym, p in local_pos.items():
+                close_px = self._service.orders.get_close_price(sym, trade_date)
+                mv = p.quantity * (close_px or p.avg_cost or 0)
+                positions_value += mv
+                pos_snapshot[sym] = {
+                    "qty": p.quantity,
+                    "avg_cost": p.avg_cost,
+                }
+            portfolio_value = cash + positions_value
+
+        # 计算日收益率
+        prev_snap = (
+            self.db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .order_by(PaperDailySnapshot.trade_date.desc())
+            .first()
+        )
+        prev_value = prev_snap.portfolio_value if prev_snap else session.baseline_equity
+        daily_return = (
+            (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
+        )
+
+        history_values = [
+            float(v)
+            for (v,) in self.db.query(PaperDailySnapshot.portfolio_value)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .all()
+        ]
+        if session.baseline_equity is not None:
+            history_values.append(float(session.baseline_equity))
+        history_values.append(float(portfolio_value))
+        peak = max(history_values) if history_values else 0.0
+        drawdown = (peak - portfolio_value) / peak if peak > 0 else 0.0
+
+        snap = PaperDailySnapshot(
+            session_id=session.id,
+            time=trade_datetime_cst(trade_date, 0, 0, 0),
+            trade_date=trade_date,
+            portfolio_value=portfolio_value,
+            cash=cash,
+            daily_return=daily_return,
+            drawdown=drawdown,
+            position_snapshot=pos_snapshot,
+        )
+        self.db.add(snap)
+        self.db.commit()
+
+        return {
+            "trade_date": trade_date,
+            "portfolio_value": portfolio_value,
+            "cash": cash,
+            "daily_return": daily_return,
+        }
+
+    def link_decision_snapshot_to_trade(
+        self,
+        session_id: int,
+        trade: PaperTrade,
+        trade_date: str,
+    ) -> None:
+        """将新生成交易记录回填到同标的当日决策快照 linked_trade_id。"""
+        day_start = trade_datetime_cst(trade_date, 0, 0, 0)
+        day_end = day_start + timedelta(days=1)
+        decision = (
+            self.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.symbol == trade.symbol,
+                DecisionSnapshot.decision_time >= day_start,
+                DecisionSnapshot.decision_time < day_end,
+                DecisionSnapshot.linked_trade_id.is_(None),
+            )
+            .order_by(DecisionSnapshot.decision_time.desc())
+            .first()
+        )
+        if decision is not None:
+            decision.linked_trade_id = trade.id
+            self.db.commit()
+
+    def purge_expired_decision_snapshots(
+        self,
+        *,
+        retention_days: int | None = None,
+        batch_size: int | None = None,
+        keep_linked: bool | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """按 retention_days 批量清理过期的 DecisionSnapshot。
+
+        参数：
+        - `retention_days`：保留天数（默认读 `settings.decision_snapshot_retention_days`）；
+          ≤ 0 表示禁用，直接返回 `{"status": "disabled", ...}`。
+        - `batch_size`：单批最大删除行数（默认读 settings；防止长事务持锁）。
+        - `keep_linked`：是否保留已 link 到 PaperTrade 的快照（默认读 settings）。
+        - `now`：基准时间（用于测试）；默认 `datetime.now(UTC)`。
+
+        返回：
+        - `{"status": "disabled" | "ok" | "error", "deleted": int,
+            "cutoff_iso": str, "batches": int, "retention_days": int,
+            "keep_linked": bool, "error": str | None}`
+
+        语义：
+        - 删除条件：`decision_time < cutoff` 且（如 keep_linked=True）`linked_trade_id IS NULL`；
+        - 单批最多 `batch_size` 行；分批迭代直到没有更多匹配；
+        - 单批失败 → rollback + 返回 partial 结果，下次再跑可继续。
+        """
+        retention = (
+            settings.decision_snapshot_retention_days
+            if retention_days is None
+            else retention_days
+        )
+        batch = (
+            settings.decision_snapshot_retention_batch_size
+            if batch_size is None
+            else batch_size
+        )
+        keep_linked_flag = (
+            settings.decision_snapshot_retention_keep_linked
+            if keep_linked is None
+            else keep_linked
+        )
+
+        report: dict[str, Any] = {
+            "status": "disabled",
+            "deleted": 0,
+            "cutoff_iso": "",
+            "batches": 0,
+            "retention_days": int(retention),
+            "keep_linked": bool(keep_linked_flag),
+            "error": None,
+        }
+
+        if retention is None or int(retention) <= 0:
+            return report
+        if batch is None or int(batch) <= 0:
+            batch = 5000
+
+        anchor = now or datetime.now(timezone.utc)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+        cutoff = anchor - timedelta(days=int(retention))
+        report["cutoff_iso"] = cutoff.isoformat()
+        report["status"] = "ok"
+
+        total_deleted = 0
+        batches = 0
+        try:
+            while True:
+                # 用子查询取最多 batch 行 id，再按 id 删除：避免大表 ORDER BY
+                # decision_time 全表扫描；DecisionSnapshot 已对 decision_time 建索引。
+                conditions = [DecisionSnapshot.decision_time < cutoff]
+                if keep_linked_flag:
+                    conditions.append(DecisionSnapshot.linked_trade_id.is_(None))
+                stmt = (
+                    select(DecisionSnapshot.id)
+                    .where(and_(*conditions))
+                    .order_by(DecisionSnapshot.decision_time.asc())
+                    .limit(int(batch))
+                )
+                ids = [row[0] for row in self.db.execute(stmt).all()]
+                if not ids:
+                    break
+                batches += 1
+                deleted_in_batch = (
+                    self.db.query(DecisionSnapshot)
+                    .filter(DecisionSnapshot.id.in_(ids))
+                    .delete(synchronize_session=False)
+                )
+                total_deleted += int(deleted_in_batch or 0)
+                self.db.commit()
+                # 严防死循环：返回 0 行立刻退出
+                if not deleted_in_batch:
+                    break
+            report["deleted"] = total_deleted
+            report["batches"] = batches
+        except Exception as exc:
+            self.db.rollback()
+            report["status"] = "error"
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            report["deleted"] = total_deleted
+            report["batches"] = batches
+            logger.exception(
+                "DecisionSnapshot retention 清理失败 | cutoff=%s deleted=%d batches=%d",
+                cutoff.isoformat(),
+                total_deleted,
+                batches,
+            )
+        else:
+            logger.info(
+                "DecisionSnapshot retention 完成 | cutoff=%s deleted=%d batches=%d retention_days=%d keep_linked=%s",
+                cutoff.isoformat(),
+                total_deleted,
+                batches,
+                int(retention),
+                bool(keep_linked_flag),
+            )
+        return report

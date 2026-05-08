@@ -1,6 +1,6 @@
 /**
  * Q Hunter v3.0 — Frontend Application
- * Modern Fin-SaaS SPA: Strategy Groups, Backtests, Paper Trading
+ * Modern Fin-SaaS SPA: Strategy Groups, Paper Trading
  */
 
 // ═══════════════════════════════════════════════════════════
@@ -12,7 +12,6 @@ const state = {
 	strategyGroups: [],
 	strategyGroupCandidateSummary: [],
 	marketUniverseBaseSnapshot: null,
-	backtests: [],
 	sessions: [],
 	systemConfig: null,
 	// Wizard state
@@ -27,10 +26,7 @@ const state = {
 		groupParams: {},
 	},
 	// Detail panels
-	activeBacktestId: null,
 	activeSessionId: null,
-	backtestPollTimer: null,
-	backtestRunStartedAt: null,
 	sessionPollTimer: null,
 	strategyGroupPollTimer: null,
 	sessionMetricSnapshot: {},
@@ -45,10 +41,14 @@ const state = {
 	decisionDrawerOpen: false,
 	decisionDrawerLastFocus: null,
 	snapshotDrawerTemplate: "",
-	// Backtest universe
-	backtestUniverseCatalog: [],
-	backtestUniverseLoaded: false,
-	backtestSelectedStocks: [],
+	// Comparison page (任务 #6 - B)
+	comparisonSelectedSessionIds: [],
+	comparisonIncludeClosed: false,
+	comparisonNormalize: "relative",
+	comparisonLastResponse: null,
+	comparisonFetchTimer: null,
+	comparisonSortKey: "cumulative_return",
+	comparisonSortAsc: false,
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -58,13 +58,11 @@ const UI_STATE_KEY = "qh_ui_state_v1";
 const FILTER_ATTRS = [
 	"data-filter",
 	"data-group-filter",
-	"data-backtest-filter",
 	"data-session-filter",
 ];
 const DETAIL_PANEL_IDS = new Set([
 	"strategy-detail-panel",
 	"group-detail-panel",
-	"backtest-detail-panel",
 	"session-detail-panel",
 ]);
 
@@ -164,56 +162,9 @@ function fmtDateTime(value) {
 	return d.toLocaleString("zh-CN");
 }
 
-function getLocalDateInputValue(value = new Date()) {
-	const d = new Date(value.getTime() - value.getTimezoneOffset() * 60000);
-	return d.toISOString().split("T")[0];
-}
-
 function fmtNumber(value, digits = 2) {
 	if (value == null) return "-";
 	return Number(value).toFixed(digits);
-}
-
-function countWeekdaysInclusive(startDate, endDate) {
-	const start = new Date(`${startDate}T00:00:00`);
-	const end = new Date(`${endDate}T00:00:00`);
-	if (
-		Number.isNaN(start.getTime()) ||
-		Number.isNaN(end.getTime()) ||
-		start > end
-	) {
-		return 0;
-	}
-	let count = 0;
-	const cursor = new Date(start);
-	while (cursor <= end) {
-		const day = cursor.getDay();
-		if (day !== 0 && day !== 6) count += 1;
-		cursor.setDate(cursor.getDate() + 1);
-	}
-	return count;
-}
-
-function getBacktestWindowStart(endDate) {
-	const end = new Date(`${endDate}T00:00:00`);
-	if (Number.isNaN(end.getTime())) return null;
-	const year = end.getFullYear();
-	const month = end.getMonth();
-	const day = end.getDate();
-	const targetMonthIndex = month - 3;
-	const targetMonthStart = new Date(year, targetMonthIndex, 1);
-	const targetYear = targetMonthStart.getFullYear();
-	const normalizedMonth = targetMonthStart.getMonth();
-	const lastDayOfTargetMonth = new Date(
-		targetYear,
-		normalizedMonth + 1,
-		0,
-	).getDate();
-	return new Date(
-		targetYear,
-		normalizedMonth,
-		Math.min(day, lastDayOfTargetMonth),
-	);
 }
 
 function getGroupCandidateSummary(groupId) {
@@ -460,7 +411,7 @@ let _stockNameLoaded = false;
 async function ensureStockNameCache() {
 	if (_stockNameLoaded) return;
 	try {
-		const data = await API.get("/backtests/universe/options");
+		const data = await API.get("/universe/stock-names");
 		const items = data.items || [];
 		items.forEach((item) => {
 			_stockNameCache[item.code] = item.name || "";
@@ -736,13 +687,6 @@ function showToast(msg, type = "info") {
 	setTimeout(() => t.remove(), 4000);
 }
 
-function clearBacktestPollTimer() {
-	if (state.backtestPollTimer) {
-		clearInterval(state.backtestPollTimer);
-		state.backtestPollTimer = null;
-	}
-}
-
 function clearSessionPollTimer() {
 	if (state.sessionPollTimer) {
 		clearInterval(state.sessionPollTimer);
@@ -808,9 +752,6 @@ function togglePanel(headerEl) {
 // Navigation
 // ═══════════════════════════════════════════════════════════
 function navigateTo(page) {
-	if (page !== "backtest") {
-		clearBacktestPollTimer();
-	}
 	if (page !== "paper-trading") {
 		clearSessionPollTimer();
 	}
@@ -835,10 +776,10 @@ function navigateTo(page) {
 			return loadStrategies();
 		case "strategy-groups":
 			return loadStrategyGroups();
-		case "backtest":
-			return loadBacktests();
 		case "paper-trading":
 			return Promise.all([loadSessions(), loadBridgeStatus()]);
+		case "comparison":
+			return loadComparisonPage();
 		case "settings":
 			return loadSettings();
 	}
@@ -850,13 +791,11 @@ function navigateTo(page) {
 // ═══════════════════════════════════════════════════════════
 async function loadOverview() {
 	try {
-		const [groups, backtests, sessions] = await Promise.all([
+		const [groups, sessions] = await Promise.all([
 			API.get("/strategy-groups").catch(() => ({ items: [], total: 0 })),
-			API.get("/backtests").catch(() => ({ items: [], total: 0 })),
 			API.get("/paper-trading/sessions").catch(() => ({ items: [], total: 0 })),
 		]);
 		state.strategyGroups = groups.items || [];
-		state.backtests = backtests.items || [];
 		state.sessions = sessions.items || [];
 		// overview 不加载 candidateSummary/baseSnapshot；切到 paper-trading 页时由
 		// loadSessions() 完整刷新模拟交易页所需的数据。
@@ -865,16 +804,6 @@ async function loadOverview() {
 			state.strategyGroups.length;
 		document.getElementById("ov-group-active").textContent =
 			state.sessions.filter((s) => s.status === "active").length;
-		document.getElementById("ov-backtest-total").textContent =
-			state.backtests.filter((b) => b.status === "completed").length;
-
-		const completed = state.backtests.filter((b) => b.status === "completed");
-		const best = completed.reduce(
-			(max, b) => Math.max(max, b.annualized_return || 0),
-			-Infinity,
-		);
-		document.getElementById("ov-backtest-best").textContent =
-			best > -Infinity ? fmtPct(best) : "-";
 
 		const activeSessions = state.sessions.filter((s) => s.status === "active");
 		document.getElementById("ov-paper-active").textContent =
@@ -890,35 +819,12 @@ async function loadOverview() {
 
 		// Health
 		try {
-			const health = await API.get("/system/config");
+			await API.get("/system/config");
 			document.getElementById("ov-health-status").textContent = "正常";
 			document.getElementById("ov-last-sync").textContent =
 				new Date().toLocaleTimeString("zh-CN");
 		} catch {
 			document.getElementById("ov-health-status").textContent = "异常";
-		}
-
-		// Recent backtests table
-		const recentBody = document.getElementById("ov-recent-backtests-body");
-		const recent = state.backtests.slice(0, 5);
-		if (recent.length === 0) {
-			recentBody.innerHTML =
-				'<tr><td colspan="6" class="empty-row">暂无回测记录</td></tr>';
-		} else {
-			recentBody.innerHTML = recent
-				.map(
-					(b) => `
-        <tr>
-          <td>${fmt(b.group_name || `Group #${b.group_id}`)}</td>
-          <td>${fmtDate(b.start_date)} ~ ${fmtDate(b.end_date)}</td>
-	          <td data-tone="${(b.annualized_return || 0) >= 0 ? "positive" : "negative"}">${fmtPct(b.annualized_return)}</td>
-          <td>${fmtNumber(b.sharpe_ratio)}</td>
-          <td data-tone="negative">${fmtPct(b.max_drawdown)}</td>
-          <td><span class="badge badge--${b.status === "completed" ? "completed" : b.status === "failed" ? "failed" : "running"}">${fmt(b.status)}</span></td>
-        </tr>
-      `,
-				)
-				.join("");
 		}
 
 		// Active sessions table
@@ -949,6 +855,428 @@ async function loadOverview() {
 	} catch (err) {
 		console.error("Overview load error:", err);
 	}
+}
+
+// ═══════════════════════════════════════════════════════════
+// Comparison Page (任务 #6 - B 多策略组对比)
+// ═══════════════════════════════════════════════════════════
+const COMPARISON_CHART_PALETTE = [
+	"#3b82f6",
+	"#ef4444",
+	"#10b981",
+	"#f59e0b",
+	"#8b5cf6",
+	"#06b6d4",
+	"#ec4899",
+	"#84cc16",
+	"#f97316",
+	"#6366f1",
+];
+const COMPARISON_FETCH_DEBOUNCE_MS = 200;
+let _comparisonInitialized = false;
+
+async function loadComparisonPage() {
+	// 一次性初始化（保持监听器只注册一次）
+	if (!_comparisonInitialized) {
+		const includeClosedEl = document.getElementById(
+			"comparison-include-closed",
+		);
+		const normalizeEl = document.getElementById("comparison-normalize");
+		// 恢复已持久化的勾选 / toggle 状态
+		const ui = loadUIState();
+		const persisted = ui.comparison || {};
+		state.comparisonSelectedSessionIds = Array.isArray(persisted.session_ids)
+			? persisted.session_ids
+			: [];
+		state.comparisonIncludeClosed = !!persisted.include_closed;
+		state.comparisonNormalize = persisted.normalize || "relative";
+		if (includeClosedEl)
+			includeClosedEl.checked = state.comparisonIncludeClosed;
+		if (normalizeEl) normalizeEl.value = state.comparisonNormalize;
+
+		includeClosedEl?.addEventListener("change", (ev) => {
+			state.comparisonIncludeClosed = ev.target.checked;
+			persistComparisonState();
+			// closed flag 变更需要重新渲染 checklist 才能放出 closed 项
+			renderComparisonChecklist(state.sessions);
+			scheduleComparisonFetch();
+		});
+		normalizeEl?.addEventListener("change", (ev) => {
+			state.comparisonNormalize = ev.target.value || "relative";
+			persistComparisonState();
+			scheduleComparisonFetch();
+		});
+
+		// KPI 表头排序
+		document
+			.querySelectorAll(".comparison-kpi-table thead th[data-sort-key]")
+			.forEach((th) => {
+				th.addEventListener("click", () => {
+					const key = th.dataset.sortKey;
+					if (state.comparisonSortKey === key) {
+						state.comparisonSortAsc = !state.comparisonSortAsc;
+					} else {
+						state.comparisonSortKey = key;
+						state.comparisonSortAsc = key === "group_name";
+					}
+					if (state.comparisonLastResponse) {
+						renderComparisonKpiTable(state.comparisonLastResponse);
+					}
+				});
+			});
+
+		_comparisonInitialized = true;
+	}
+
+	try {
+		const data = await API.get("/paper-trading/sessions");
+		state.sessions = data.items || [];
+		renderComparisonChecklist(state.sessions);
+		scheduleComparisonFetch();
+	} catch (err) {
+		console.error("Comparison load error:", err);
+		document.getElementById("comparison-checklist").innerHTML =
+			'<p class="empty-row">会话列表加载失败</p>';
+	}
+}
+
+function persistComparisonState() {
+	saveUIState({
+		comparison: {
+			session_ids: state.comparisonSelectedSessionIds,
+			include_closed: state.comparisonIncludeClosed,
+			normalize: state.comparisonNormalize,
+		},
+	});
+}
+
+function renderComparisonChecklist(sessions) {
+	const container = document.getElementById("comparison-checklist");
+	if (!container) return;
+	const filtered = state.comparisonIncludeClosed
+		? sessions
+		: sessions.filter((s) => s.status !== "closed");
+	if (filtered.length === 0) {
+		container.innerHTML = '<p class="empty-row">暂无可对比的会话</p>';
+		state.comparisonSelectedSessionIds = [];
+		persistComparisonState();
+		return;
+	}
+
+	// 清理已不存在的 session_id
+	const validIds = new Set(filtered.map((s) => s.id));
+	state.comparisonSelectedSessionIds = state.comparisonSelectedSessionIds.filter(
+		(sid) => validIds.has(sid),
+	);
+
+	// 按 group_name 分组
+	const groups = new Map();
+	for (const s of filtered) {
+		const key = s.group_name || `Group #${s.group_id}`;
+		if (!groups.has(key)) groups.set(key, []);
+		groups.get(key).push(s);
+	}
+	const groupKeys = Array.from(groups.keys()).sort((a, b) =>
+		a.localeCompare(b, "zh-CN"),
+	);
+
+	const blocks = groupKeys.map((gk) => {
+		const items = groups.get(gk);
+		const lis = items
+			.map((s) => {
+				const checked = state.comparisonSelectedSessionIds.includes(s.id)
+					? "checked"
+					: "";
+				const statusBadge = `<span class="badge badge--${s.status}">${s.status}</span>`;
+				const ret =
+					s.baseline_equity > 0 && s.current_equity != null
+						? (s.current_equity - s.baseline_equity) / s.baseline_equity
+						: null;
+				const retLabel =
+					ret == null
+						? ""
+						: `<span class="comparison-checklist-pnl ${ret >= 0 ? "tone-positive" : "tone-negative"}">${fmtPct(ret)}</span>`;
+				return `
+					<li class="comparison-checklist-item">
+						<label>
+							<input type="checkbox" data-session-id="${s.id}" ${checked}/>
+							<span class="comparison-checklist-id">#${s.id}</span>
+							${statusBadge}
+							${retLabel}
+							<span class="comparison-checklist-date">${fmtDate(s.started_at) || fmtDate(s.created_at)}</span>
+						</label>
+					</li>`;
+			})
+			.join("");
+		return `
+			<div class="comparison-checklist-group">
+				<h5 class="comparison-checklist-group-title">${fmt(gk)}</h5>
+				<ul class="comparison-checklist-list">${lis}</ul>
+			</div>`;
+	});
+
+	container.innerHTML = blocks.join("");
+	container
+		.querySelectorAll('input[type="checkbox"][data-session-id]')
+		.forEach((cb) => {
+			cb.addEventListener("change", () => {
+				const sid = parseInt(cb.dataset.sessionId, 10);
+				if (cb.checked) {
+					if (!state.comparisonSelectedSessionIds.includes(sid)) {
+						state.comparisonSelectedSessionIds.push(sid);
+					}
+				} else {
+					state.comparisonSelectedSessionIds =
+						state.comparisonSelectedSessionIds.filter((x) => x !== sid);
+				}
+				persistComparisonState();
+				updateComparisonStatus();
+				scheduleComparisonFetch();
+			});
+		});
+	updateComparisonStatus();
+}
+
+function updateComparisonStatus() {
+	const el = document.getElementById("comparison-status");
+	if (!el) return;
+	const n = state.comparisonSelectedSessionIds.length;
+	el.textContent = n === 0 ? "未选择会话" : `已选择 ${n} 个会话`;
+}
+
+function scheduleComparisonFetch() {
+	if (state.comparisonFetchTimer) {
+		clearTimeout(state.comparisonFetchTimer);
+	}
+	state.comparisonFetchTimer = setTimeout(
+		() => fetchComparison(),
+		COMPARISON_FETCH_DEBOUNCE_MS,
+	);
+}
+
+async function fetchComparison() {
+	state.comparisonFetchTimer = null;
+	const ids = state.comparisonSelectedSessionIds;
+	const warningsEl = document.getElementById("comparison-warnings");
+	if (warningsEl) warningsEl.innerHTML = "";
+	if (ids.length === 0) {
+		state.comparisonLastResponse = null;
+		clearComparisonChart();
+		document.getElementById("comparison-kpi-body").innerHTML =
+			'<tr><td class="empty-row" colspan="10">勾选左侧会话以查看对比</td></tr>';
+		document.getElementById("comparison-align-window").textContent = "-";
+		return;
+	}
+	try {
+		const params = new URLSearchParams({
+			session_ids: ids.join(","),
+			include_closed: state.comparisonIncludeClosed ? "true" : "false",
+			normalize: state.comparisonNormalize,
+		});
+		const resp = await API.get(`/paper-trading/comparison/sessions?${params}`);
+		state.comparisonLastResponse = resp;
+		renderComparisonWarnings(resp.warnings || []);
+		renderComparisonChart(resp);
+		renderComparisonKpiTable(resp);
+		const alignWindow =
+			resp.align_start && resp.align_end
+				? `${resp.align_start} → ${resp.align_end}`
+				: "对齐窗口为空";
+		document.getElementById("comparison-align-window").textContent =
+			alignWindow;
+	} catch (err) {
+		console.error("Comparison fetch error:", err);
+		if (warningsEl) {
+			warningsEl.innerHTML = `<div class="comparison-warning-item">对比请求失败：${fmt(String(err.message || err))}</div>`;
+		}
+	}
+}
+
+function renderComparisonWarnings(warnings) {
+	const el = document.getElementById("comparison-warnings");
+	if (!el) return;
+	if (!warnings.length) {
+		el.innerHTML = "";
+		return;
+	}
+	el.innerHTML = warnings
+		.map((w) => `<div class="comparison-warning-item">⚠ ${fmt(w)}</div>`)
+		.join("");
+}
+
+function clearComparisonChart() {
+	const container = document.getElementById("comparison-chart");
+	if (!container || !window.echarts) return;
+	const chart = echarts.getInstanceByDom(container);
+	if (chart) chart.clear();
+}
+
+function renderComparisonChart(resp) {
+	const container = document.getElementById("comparison-chart");
+	if (!container || !window.echarts) return;
+	const chart = echarts.getInstanceByDom(container) || echarts.init(container);
+
+	// 收集 X 轴所有唯一日期
+	const allDateSet = new Set();
+	for (const s of resp.series || []) {
+		for (const p of s.points || []) allDateSet.add(p.trade_date);
+	}
+	const allDates = Array.from(allDateSet).sort();
+
+	const series = (resp.series || []).map((s, idx) => {
+		const valueByDate = new Map();
+		for (const p of s.points) valueByDate.set(p.trade_date, p.normalized_value);
+		const data = allDates.map((d) =>
+			valueByDate.has(d) ? valueByDate.get(d) : null,
+		);
+		const label = `${s.group_name || "Group #" + s.group_id} · #${s.session_id}`;
+		return {
+			name: label,
+			type: "line",
+			data,
+			smooth: true,
+			connectNulls: false,
+			lineStyle: {
+				color: COMPARISON_CHART_PALETTE[idx % COMPARISON_CHART_PALETTE.length],
+				width: 2,
+			},
+			itemStyle: {
+				color: COMPARISON_CHART_PALETTE[idx % COMPARISON_CHART_PALETTE.length],
+			},
+			showSymbol: false,
+		};
+	});
+
+	const isRelative = resp.normalize !== "absolute";
+	chart.setOption(
+		{
+			tooltip: {
+				trigger: "axis",
+				formatter(params) {
+					if (!params || !params.length) return "-";
+					const lines = [params[0].axisValue];
+					for (const p of params) {
+						const v =
+							p.value == null
+								? "-"
+								: isRelative
+									? `${(p.value * 100).toFixed(2)}%`
+									: Number(p.value).toLocaleString("zh-CN", {
+											maximumFractionDigits: 2,
+										});
+						lines.push(`${p.marker}${p.seriesName}: ${v}`);
+					}
+					return lines.join("<br/>");
+				},
+			},
+			legend: {
+				type: "scroll",
+				top: 0,
+				textStyle: { fontSize: 11 },
+			},
+			grid: { left: 60, right: 30, top: 40, bottom: 30 },
+			xAxis: {
+				type: "category",
+				data: allDates,
+				axisLabel: { fontSize: 11 },
+			},
+			yAxis: {
+				type: "value",
+				scale: true,
+				axisLabel: {
+					fontSize: 11,
+					formatter(value) {
+						return isRelative
+							? Number(value).toFixed(3)
+							: Number(value).toLocaleString("zh-CN");
+					},
+				},
+			},
+			series,
+		},
+		true,
+	);
+	requestAnimationFrame(() => chart.resize());
+}
+
+function renderComparisonKpiTable(resp) {
+	const tbody = document.getElementById("comparison-kpi-body");
+	if (!tbody) return;
+	const rows = (resp.kpis || []).slice();
+	if (rows.length === 0) {
+		tbody.innerHTML =
+			'<tr><td class="empty-row" colspan="10">暂无 KPI 数据</td></tr>';
+		return;
+	}
+	const sortKey = state.comparisonSortKey;
+	const ascending = state.comparisonSortAsc;
+	rows.sort((a, b) => {
+		const va = a[sortKey];
+		const vb = b[sortKey];
+		if (va == null && vb == null) return 0;
+		if (va == null) return 1;
+		if (vb == null) return -1;
+		if (typeof va === "string") {
+			return ascending ? va.localeCompare(vb) : vb.localeCompare(va);
+		}
+		return ascending ? va - vb : vb - va;
+	});
+	tbody.innerHTML = rows
+		.map((kpi) => {
+			const groupLabel = fmt(kpi.group_name || `Group #${kpi.group_id}`);
+			return `
+			<tr>
+				<td>
+					<div class="comparison-kpi-group">${groupLabel}</div>
+					<div class="comparison-kpi-sub">Session #${kpi.session_id}</div>
+				</td>
+				<td class="numeric ${toneClass(kpi.cumulative_return)}">${fmtPctOrDash(kpi.cumulative_return)}</td>
+				<td class="numeric ${toneClass(kpi.annualized_return)}">${fmtPctOrDash(kpi.annualized_return)}</td>
+				<td class="numeric tone-negative">${fmtPctOrDash(kpi.max_drawdown, true)}</td>
+				<td class="numeric tone-negative">${fmtPctOrDash(kpi.current_drawdown, true)}</td>
+				<td class="numeric">${fmtNumberOrDash(kpi.sharpe, 2)}</td>
+				<td class="numeric">${fmtPctOrDash(kpi.win_day_rate)}</td>
+				<td class="numeric">${fmtNumberOrDash(kpi.calmar, 2)}</td>
+				<td class="numeric">${kpi.point_count}</td>
+				<td><button class="secondary-button comparison-jump-btn" data-session-id="${kpi.session_id}" type="button">跳详情</button></td>
+			</tr>`;
+		})
+		.join("");
+	tbody.querySelectorAll(".comparison-jump-btn").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			const sid = parseInt(btn.dataset.sessionId, 10);
+			navigateTo("paper-trading").then(() => {
+				if (typeof showSessionDetail === "function") {
+					// 等待 detail 加载完成后切换到 attribution tab，闭环 B → A 下钻流程。
+					Promise.resolve(showSessionDetail(sid)).then(() => {
+						if (typeof switchSessionRecordTab === "function") {
+							switchSessionRecordTab("attribution");
+						}
+					});
+				}
+			});
+		});
+	});
+}
+
+function fmtPctOrDash(value, asNegative = false) {
+	if (value == null || Number.isNaN(value)) return "-";
+	// asNegative: 用于已经表达「损失幅度（正数）」的字段（如 max_drawdown），
+	// 在表格中显示时附带负号语义（数值仍按原样格式化为百分比）。
+	const formatted = `${(value * 100).toFixed(2)}%`;
+	return asNegative && value > 0 ? `-${formatted}` : formatted;
+}
+
+function fmtNumberOrDash(value, digits = 2) {
+	if (value == null || Number.isNaN(value)) return "-";
+	return Number(value).toFixed(digits);
+}
+
+function toneClass(value) {
+	if (value == null || Number.isNaN(value)) return "";
+	if (value > 0) return "tone-positive";
+	if (value < 0) return "tone-negative";
+	return "";
 }
 
 async function loadStrategies() {
@@ -1068,63 +1396,12 @@ function renderGroupCards(groups) {
         <span>创建: ${fmtDate(g.created_at)}</span>
       </div>
       <div class="button-row" onclick="event.stopPropagation()">
-        <button class="secondary-button" onclick="openBacktestDialog(${g.id})">回测</button>
         <button class="secondary-button" onclick="openSessionDialog(${g.id})">模拟</button>
         <button class="secondary-button" onclick="deleteGroup(${g.id})" style="color:var(--error)">删除</button>
       </div>
     </div>
   `;
 		})
-		.join("");
-}
-
-async function loadBacktests() {
-	try {
-		const data = await API.get("/backtests");
-		state.backtests = data.items || [];
-		renderBacktestList(state.backtests);
-	} catch (err) {
-		console.error("Backtests load error:", err);
-		document.getElementById("backtest-list-body").innerHTML =
-			'<tr><td colspan="8" class="empty-row">加载失败</td></tr>';
-	}
-}
-
-async function deleteBacktestRun(runId) {
-	if (!confirm("确认删除此回测记录？删除后不可恢复。")) return;
-	try {
-		await API.delete(`/backtests/${runId}`);
-		await loadBacktests();
-	} catch (err) {
-		alert("删除失败: " + err.message);
-	}
-}
-
-function renderBacktestList(backtests) {
-	const body = document.getElementById("backtest-list-body");
-	if (backtests.length === 0) {
-		body.innerHTML =
-			'<tr><td colspan="8" class="empty-row">暂无回测记录</td></tr>';
-		return;
-	}
-	body.innerHTML = backtests
-		.map(
-			(b) => `
-    <tr data-status="${fmt(b.status, "unknown")}">
-      <td>${fmt(b.group_name || `Group #${b.group_id}`)}</td>
-      <td>${fmtDate(b.start_date)} ~ ${fmtDate(b.end_date)}</td>
-	      <td>${b.initial_cash != null ? fmtCurrency(b.initial_cash) : "-"}</td>
-	      <td data-tone="${(b.annualized_return || 0) >= 0 ? "positive" : "negative"}">${fmtPct(b.annualized_return)}</td>
-      <td>${fmtNumber(b.sharpe_ratio)}</td>
-      <td data-tone="negative">${fmtPct(b.max_drawdown)}</td>
-      <td><span class="badge badge--${b.status === "completed" ? "completed" : b.status === "failed" ? "failed" : "running"}">${fmt(b.status)}</span></td>
-      <td>
-        <button class="secondary-button" onclick="showBacktestDetail(${b.id})">${b.status === "running" ? "查看进度" : "详情"}</button>
-        <button class="secondary-button" onclick="deleteBacktestRun(${b.id})" style="color:var(--error)">删除</button>
-      </td>
-    </tr>
-  `,
-		)
 		.join("");
 }
 
@@ -1440,207 +1717,6 @@ async function triggerIntradayExecution() {
 		await Promise.all([loadSettings(), loadSessions(), loadBridgeStatus()]);
 	} catch (err) {
 		showToast(`执行失败: ${err.message}`, "error");
-	}
-}
-
-// ═══════════════════════════════════════════════════════════
-// Backtest Detail
-// ═══════════════════════════════════════════════════════════
-function estimateTotalDays(startDate, endDate, fallback = 0) {
-	const s = startDate ? new Date(startDate) : null;
-	const e = endDate ? new Date(endDate) : null;
-	if (!s || !e || isNaN(s.getTime()) || isNaN(e.getTime()) || e < s)
-		return Math.max(1, fallback || 0);
-	const days = Math.floor((e - s) / (24 * 60 * 60 * 1000)) + 1;
-	return Math.max(1, Math.max(days, fallback || 0));
-}
-
-function renderBacktestTrades(trades, runId) {
-	const tradesBody = document.getElementById("bt-trades-body");
-	if (trades.length === 0) {
-		tradesBody.innerHTML =
-			'<tr><td colspan="8" class="empty-row">暂无交易记录</td></tr>';
-		return;
-	}
-	tradesBody.innerHTML = trades
-		.map(
-			(t) => `
-    <tr>
-	      <td>${fmtDateTime(t.exit_time || t.entry_time || t.created_at)}</td>
-      <td>${fmt(t.symbol)}</td>
-	      <td>${fmt(t.direction)}</td>
-	      <td>${getTradeTriggerDisplay(t.trigger_strategy_code, t.trigger_strategy_name)}</td>
-	      <td>${fmtNumber(t.exit_price ?? t.entry_price, 2)}</td>
-      <td>${fmt(t.quantity)}</td>
-	      <td data-tone="${(t.net_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(t.net_pnl)}</td>
-      <td><button class="secondary-button" onclick="openSnapshotDrawer(${t.id}, 'backtest', ${runId})">决策</button></td>
-    </tr>
-  `,
-		)
-		.join("");
-}
-
-function updateBacktestStatusPanel(detail, snapshotsCount) {
-	const runningPanel = document.getElementById("bt-running-status");
-	const errorPanel = document.getElementById("bt-error-status");
-	const kpiGrid = document.getElementById("bt-detail-kpis");
-	const chart = document.getElementById("bt-equity-chart");
-	const tradesBody = document.getElementById("bt-trades-body");
-
-	const stageLabels = {
-		pending: "排队中",
-		loading_calendar: "加载交易日历",
-		loading_market_data: "加载行情数据",
-		evaluating: "策略评估",
-		summarizing: "汇总指标",
-		completed: "已完成",
-		failed: "失败",
-	};
-
-	const status = detail.status;
-	if (status === "running") {
-		runningPanel.style.display = "";
-		errorPanel.style.display = "none";
-		kpiGrid.style.display = "none";
-		chart.style.display = "none";
-		tradesBody.innerHTML =
-			'<tr><td colspan="8" class="empty-row">回测运行中，完成后可查看交易明细</td></tr>';
-
-		const startAt =
-			detail.started_at ||
-			detail.created_at ||
-			state.backtestRunStartedAt ||
-			new Date().toISOString();
-		if (!state.backtestRunStartedAt) {
-			state.backtestRunStartedAt = startAt;
-		}
-		const startedAtRaw = state.backtestRunStartedAt;
-		let startedAtForDate = startedAtRaw;
-		if (typeof startedAtRaw === "string") {
-			const startedAtNormalized = startedAtRaw.trim().replace(" ", "T");
-			const startedAtHasTimezone = /([zZ]|[+-]\d{2}:?\d{2})$/.test(
-				startedAtNormalized,
-			);
-			startedAtForDate = startedAtHasTimezone
-				? startedAtNormalized
-				: `${startedAtNormalized}Z`;
-		}
-		const startedAtMs = new Date(startedAtForDate).getTime();
-		const elapsedSec = Number.isFinite(startedAtMs)
-			? Math.max(0, (new Date().getTime() - startedAtMs) / 1000)
-			: 0;
-
-		// 使用后端返回的 progress_pct 和 stage 展示进度
-		const progress = Math.min(100, Math.max(0, detail.progress_pct || 0));
-		const stageName = stageLabels[detail.stage] || detail.stage || "准备中";
-		const etaSec =
-			progress > 0
-				? Math.max(0, elapsedSec / (progress / 100) - elapsedSec)
-				: null;
-
-		document.getElementById("bt-running-elapsed").textContent =
-			`已运行 ${fmtDuration(elapsedSec)}`;
-		document.getElementById("bt-progress-fill").style.width =
-			`${progress.toFixed(1)}%`;
-		document.getElementById("bt-progress-stage").textContent = stageName;
-		document.getElementById("bt-progress-pct").textContent =
-			progress.toFixed(1);
-		document.getElementById("bt-progress-eta").textContent =
-			etaSec == null ? "计算中…" : fmtDuration(etaSec);
-		return;
-	}
-
-	state.backtestRunStartedAt = null;
-	runningPanel.style.display = "none";
-
-	if (status === "failed") {
-		errorPanel.style.display = "";
-		kpiGrid.style.display = "none";
-		chart.style.display = "none";
-		document.getElementById("bt-error-message").textContent = fmt(
-			detail.error_message || detail.message || "未返回错误详情",
-		);
-		tradesBody.innerHTML =
-			'<tr><td colspan="7" class="empty-row">回测失败，暂无交易明细</td></tr>';
-		return;
-	}
-
-	errorPanel.style.display = "none";
-	kpiGrid.style.display = "";
-	chart.style.display = "";
-}
-
-async function showBacktestDetail(runId) {
-	if (state.activeBacktestId !== runId) {
-		clearBacktestPollTimer();
-	}
-	state.activeBacktestId = runId;
-	openSlideout("backtest-detail-panel", "bt-slideout-backdrop");
-	saveUIState({ slideout: { type: "backtest", id: runId } });
-
-	// Highlight selected row
-	document.querySelectorAll("#backtest-list-body tr").forEach((tr) => {
-		tr.classList.remove("is-selected-row");
-	});
-	const rows = document.querySelectorAll("#backtest-list-body tr");
-	rows.forEach((tr) => {
-		const btn = tr.querySelector(
-			`button[onclick*="showBacktestDetail(${runId})"]`,
-		);
-		if (btn) tr.classList.add("is-selected-row");
-	});
-
-	try {
-		const [detail, tradesRes, snapshotsRes] = await Promise.all([
-			API.get(`/backtests/${runId}`),
-			API.get(`/backtests/${runId}/trades`).catch(() => ({ items: [] })),
-			API.get(`/backtests/${runId}/snapshots`).catch(() => ({ items: [] })),
-		]);
-		const trades = Array.isArray(tradesRes) ? tradesRes : tradesRes.items || [];
-		const snapshots = snapshotsRes.items || [];
-
-		document.getElementById("bt-detail-title").textContent =
-			`${detail.group_name || `Group #${detail.group_id}`} 回测报告`;
-		updateBacktestStatusPanel(detail, snapshots.length);
-
-		if (detail.status === "completed") {
-			document.getElementById("bt-kpi-annual-return").textContent = fmtPct(
-				detail.annualized_return,
-			);
-			document.getElementById("bt-kpi-annual-return").dataset.tone =
-				(detail.annualized_return || 0) >= 0 ? "positive" : "negative";
-			document.getElementById("bt-kpi-sharpe").textContent = fmtNumber(
-				detail.sharpe_ratio,
-			);
-			document.getElementById("bt-kpi-max-drawdown").textContent = fmtPct(
-				detail.max_drawdown,
-			);
-			document.getElementById("bt-kpi-win-rate").textContent =
-				detail.win_rate != null ? fmtPct(detail.win_rate) : "-";
-			renderEquityChart("bt-equity-chart", snapshots);
-			renderBacktestTrades(trades, runId);
-		}
-
-		if (detail.status === "running" && !state.backtestPollTimer) {
-			state.backtestPollTimer = setInterval(async () => {
-				if (
-					state.currentPage !== "backtest" ||
-					state.activeBacktestId !== runId
-				) {
-					clearBacktestPollTimer();
-					return;
-				}
-				await showBacktestDetail(runId);
-				await loadBacktests();
-			}, 2000);
-		} else if (detail.status !== "running") {
-			clearBacktestPollTimer();
-			await loadBacktests();
-			await loadOverview();
-		}
-	} catch (err) {
-		clearBacktestPollTimer();
-		console.error("Backtest detail error:", err);
 	}
 }
 
@@ -2308,20 +2384,244 @@ function formatTradeQuantityDisplay(item) {
 }
 
 function updateSessionRecordTabButtons() {
-	["fills", "orders", "open_orders", "rejected"].forEach((tab) => {
-		const button = document.getElementById(
-			`pt-record-tab-${tab.replaceAll("_", "-")}`,
-		);
-		if (button) {
-			button.classList.toggle("is-active", state.sessionRecordTab === tab);
-		}
-	});
+	["fills", "orders", "open_orders", "rejected", "attribution"].forEach(
+		(tab) => {
+			const button = document.getElementById(
+				`pt-record-tab-${tab.replaceAll("_", "-")}`,
+			);
+			if (button) {
+				button.classList.toggle("is-active", state.sessionRecordTab === tab);
+			}
+		},
+	);
+}
+
+function _toggleAttributionPaneVisibility() {
+	const tradesPane = document.getElementById("pt-trades-pane");
+	const attributionPane = document.getElementById("pt-attribution-pane");
+	const isAttribution = state.sessionRecordTab === "attribution";
+	if (tradesPane) tradesPane.style.display = isAttribution ? "none" : "";
+	if (attributionPane)
+		attributionPane.style.display = isAttribution ? "" : "none";
 }
 
 function switchSessionRecordTab(tab) {
 	state.sessionRecordTab = tab;
 	updateSessionRecordTabButtons();
-	renderSessionTradeRecords(state.activeSessionTrades || []);
+	_toggleAttributionPaneVisibility();
+	if (tab === "attribution") {
+		if (state.activeSessionId != null) {
+			loadSessionAttribution(state.activeSessionId);
+		}
+	} else {
+		renderSessionTradeRecords(state.activeSessionTrades || []);
+	}
+}
+
+// ═══════════════════════════════════════════════════════════
+// Session 详情 - 策略归因 Tab（任务 #6 - A）
+// ═══════════════════════════════════════════════════════════
+
+const ATTRIBUTION_CHART_PALETTE = [
+	"#3b82f6",
+	"#10b981",
+	"#f59e0b",
+	"#8b5cf6",
+	"#ef4444",
+	"#06b6d4",
+	"#ec4899",
+	"#84cc16",
+	"#f97316",
+	"#6366f1",
+	"#94a3b8", // unattributed
+];
+
+async function loadSessionAttribution(sessionId) {
+	const statusEl = document.getElementById("pt-attribution-status");
+	const warningsEl = document.getElementById("pt-attribution-warnings");
+	if (statusEl) statusEl.textContent = "加载中…";
+	if (warningsEl) warningsEl.innerHTML = "";
+	try {
+		const [kpi, daily] = await Promise.all([
+			API.get(`/paper-trading/sessions/${sessionId}/strategy-attribution`),
+			API.get(
+				`/paper-trading/sessions/${sessionId}/strategy-attribution/daily`,
+			),
+		]);
+		renderAttributionKpiTable(sessionId, kpi.rows || []);
+		renderAttributionStackedBar(daily.rows || []);
+		if (statusEl) {
+			const n = (kpi.rows || []).length;
+			statusEl.textContent =
+				n === 0 ? "暂无归因数据" : `${n} 个策略 · 方法 ${kpi.attribution_method}`;
+		}
+	} catch (err) {
+		console.error("Attribution load error:", err);
+		if (warningsEl) {
+			warningsEl.innerHTML = `<div class="comparison-warning-item">归因数据加载失败：${fmt(String(err.message || err))}</div>`;
+		}
+		if (statusEl) statusEl.textContent = "加载失败";
+	}
+	// 关闭按钮
+	const closeBtn = document.getElementById("pt-attribution-drilldown-close");
+	if (closeBtn && !closeBtn._bound) {
+		closeBtn._bound = true;
+		closeBtn.addEventListener("click", () => {
+			document.getElementById("pt-attribution-drilldown").style.display = "none";
+		});
+	}
+}
+
+function renderAttributionKpiTable(sessionId, rows) {
+	const tbody = document.getElementById("pt-attribution-kpi-body");
+	if (!tbody) return;
+	if (!rows || rows.length === 0) {
+		tbody.innerHTML =
+			'<tr><td class="empty-row" colspan="10">暂无归因数据</td></tr>';
+		return;
+	}
+	tbody.innerHTML = rows
+		.map((r) => {
+			const codeLabel = r.strategy_name
+				? `<div class="comparison-kpi-group">${fmt(r.strategy_name)}</div>
+				   <div class="comparison-kpi-sub">${fmt(r.strategy_code)}</div>`
+				: `<div class="comparison-kpi-group">${fmt(r.strategy_code)}</div>`;
+			return `
+			<tr class="attribution-kpi-row" data-strategy-code="${fmt(r.strategy_code)}">
+				<td>${codeLabel}</td>
+				<td class="numeric ${toneClass(r.cumulative_net_pnl)}">${fmtCurrency(r.cumulative_net_pnl)}</td>
+				<td class="numeric ${toneClass(r.cumulative_gross_pnl)}">${fmtCurrency(r.cumulative_gross_pnl)}</td>
+				<td class="numeric">${fmt(r.trade_count)}</td>
+				<td class="numeric">${fmtPctOrDash(r.win_rate)}</td>
+				<td class="numeric tone-positive">${fmtCurrency(r.avg_profit)}</td>
+				<td class="numeric tone-negative">${fmtCurrency(r.avg_loss)}</td>
+				<td class="numeric tone-positive">${fmtCurrency(r.max_single_gain)}</td>
+				<td class="numeric tone-negative">${fmtCurrency(r.max_single_loss)}</td>
+				<td class="numeric">${fmtNumberOrDash(r.sharpe, 2)}</td>
+			</tr>`;
+		})
+		.join("");
+	tbody.querySelectorAll(".attribution-kpi-row").forEach((tr) => {
+		tr.addEventListener("click", () => {
+			const code = tr.dataset.strategyCode;
+			loadAttributionDrilldown(sessionId, code);
+		});
+	});
+}
+
+function renderAttributionStackedBar(daily) {
+	const container = document.getElementById("pt-attribution-chart");
+	if (!container || !window.echarts) return;
+	if (!daily || daily.length === 0) {
+		const chart = echarts.getInstanceByDom(container);
+		if (chart) chart.clear();
+		return;
+	}
+	const chart = echarts.getInstanceByDom(container) || echarts.init(container);
+
+	// 收集所有日期 + 策略
+	const dates = Array.from(new Set(daily.map((d) => d.trade_date))).sort();
+	const codes = Array.from(new Set(daily.map((d) => d.strategy_code))).sort();
+	const map = new Map();
+	for (const r of daily) map.set(`${r.trade_date}::${r.strategy_code}`, r.net_pnl);
+
+	const series = codes.map((code, idx) => ({
+		name: code,
+		type: "bar",
+		stack: "pnl",
+		data: dates.map((d) => map.get(`${d}::${code}`) ?? 0),
+		itemStyle: {
+			color:
+				code === "unattributed"
+					? "#94a3b8"
+					: ATTRIBUTION_CHART_PALETTE[idx % ATTRIBUTION_CHART_PALETTE.length],
+		},
+	}));
+
+	chart.setOption(
+		{
+			tooltip: {
+				trigger: "axis",
+				axisPointer: { type: "shadow" },
+				formatter(params) {
+					if (!params || !params.length) return "-";
+					const lines = [params[0].axisValue];
+					let total = 0;
+					for (const p of params) {
+						if (p.value === 0) continue;
+						lines.push(
+							`${p.marker}${p.seriesName}: ${fmtCurrency(p.value)}`,
+						);
+						total += Number(p.value || 0);
+					}
+					lines.push(`<b>合计</b>: ${fmtCurrency(total)}`);
+					return lines.join("<br/>");
+				},
+			},
+			legend: { type: "scroll", top: 0, textStyle: { fontSize: 11 } },
+			grid: { left: 60, right: 30, top: 40, bottom: 30 },
+			xAxis: { type: "category", data: dates, axisLabel: { fontSize: 11 } },
+			yAxis: {
+				type: "value",
+				axisLabel: {
+					fontSize: 11,
+					formatter(value) {
+						return Number(value).toLocaleString("zh-CN");
+					},
+				},
+			},
+			series,
+		},
+		true,
+	);
+	requestAnimationFrame(() => chart.resize());
+}
+
+async function loadAttributionDrilldown(sessionId, strategyCode) {
+	const panel = document.getElementById("pt-attribution-drilldown");
+	const titleEl = document.getElementById("pt-attribution-drilldown-title");
+	const tbody = document.getElementById("pt-attribution-drilldown-body");
+	if (!panel || !tbody) return;
+	panel.style.display = "";
+	titleEl.textContent = `策略 ${strategyCode} 的 trade 列表`;
+	tbody.innerHTML =
+		'<tr><td class="empty-row" colspan="8">加载中…</td></tr>';
+	try {
+		const params = new URLSearchParams({ strategy_code: strategyCode });
+		const data = await API.get(
+			`/paper-trading/sessions/${sessionId}/trades?${params}`,
+		);
+		const rows = data.items || [];
+		if (rows.length === 0) {
+			tbody.innerHTML =
+				'<tr><td class="empty-row" colspan="8">该策略下暂无 trade</td></tr>';
+			return;
+		}
+		tbody.innerHTML = rows
+			.map((trade) => {
+				const dirLabel =
+					trade.direction === "buy"
+						? "买入"
+						: trade.direction === "sell"
+							? "卖出"
+							: fmt(trade.direction);
+				return `
+				<tr>
+					<td>${fmtDateTime(trade.filled_at || trade.created_at)}</td>
+					<td>${dirLabel}</td>
+					<td>${fmt(trade.symbol)}</td>
+					<td class="numeric">${fmt(trade.filled_quantity || trade.quantity)}</td>
+					<td class="numeric">${fmtNumber(trade.filled_price ?? trade.submitted_price, 2)}</td>
+					<td class="numeric ${toneClass(trade.gross_pnl)}">${fmtCurrency(trade.gross_pnl)}</td>
+					<td class="numeric ${toneClass(trade.net_pnl)}">${fmtCurrency(trade.net_pnl)}</td>
+					<td>${getOrderStatusDisplay(trade.order_status)}</td>
+				</tr>`;
+			})
+			.join("");
+	} catch (err) {
+		console.error("Drilldown error:", err);
+		tbody.innerHTML = `<tr><td class="empty-row" colspan="8">加载失败：${fmt(String(err.message || err))}</td></tr>`;
+	}
 }
 
 function renderSessionTradeRecords(trades) {
@@ -2923,12 +3223,7 @@ async function openSnapshotDrawer(tradeId, sourceType, sourceId) {
 	await ensureStockNameCache();
 
 	// 调用真实决策快照 API
-	let apiPath;
-	if (sourceType === "paper") {
-		apiPath = `/paper-trading/sessions/${sourceId}/trades/${tradeId}/decision-snapshot`;
-	} else {
-		apiPath = `/backtests/${sourceId}/trades/${tradeId}/decision-snapshot`;
-	}
+	const apiPath = `/paper-trading/sessions/${sourceId}/trades/${tradeId}/decision-snapshot`;
 
 	try {
 		const snapshot = await API.get(apiPath);
@@ -3509,225 +3804,6 @@ async function wizardSubmit() {
 }
 
 // ═══════════════════════════════════════════════════════════
-// Backtest Dialog
-// ═══════════════════════════════════════════════════════════
-const BOARD_LABELS = {
-	sh_main: "沪主板",
-	sz_main: "深主板",
-	chinext: "创业板",
-	star: "科创板",
-	bse: "北交所",
-};
-
-function getBacktestUniverseMode() {
-	return "custom";
-}
-
-function getSelectedBoardValues() {
-	return Array.from(document.querySelectorAll("[data-bt-board]:checked")).map(
-		(el) => el.value,
-	);
-}
-
-function renderBacktestSelectedStocks() {
-	const container = document.getElementById("bt-selected-stocks");
-	if (!container) return;
-	if (!state.backtestSelectedStocks.length) {
-		container.innerHTML =
-			'<span style="font-size:12px;color:var(--text-muted)">未选择个股</span>';
-		return;
-	}
-	container.innerHTML = state.backtestSelectedStocks
-		.map(
-			(item) => `
-    <span class="bt-stock-chip">${item.code} ${item.name || ""}
-      <button type="button" data-remove-stock="${item.code}">×</button>
-    </span>
-  `,
-		)
-		.join("");
-}
-
-function renderBacktestStockSearchResults() {
-	const resultBox = document.getElementById("bt-stock-search-results");
-	const searchInput = document.getElementById("bt-stock-search");
-	if (!resultBox || !searchInput) return;
-
-	const keyword = (searchInput.value || "").trim().toLowerCase();
-	if (!keyword) {
-		resultBox.innerHTML = "";
-		return;
-	}
-
-	const selectedCodeSet = new Set(
-		state.backtestSelectedStocks.map((item) => item.code),
-	);
-	const rows = state.backtestUniverseCatalog
-		.filter(
-			(item) =>
-				item.code.includes(keyword) ||
-				String(item.name || "")
-					.toLowerCase()
-					.includes(keyword),
-		)
-		.slice(0, 30)
-		.map((item) => {
-			const disabled = selectedCodeSet.has(item.code);
-			return `
-        <button type="button" class="bt-stock-row" data-add-stock="${item.code}" ${disabled ? "disabled" : ""}>
-          <strong>${item.name || "-"}</strong>
-          <span class="mono">${item.code} · ${BOARD_LABELS[item.board] || item.board}</span>
-        </button>
-      `;
-		});
-
-	resultBox.innerHTML = rows.length
-		? rows.join("")
-		: '<div class="bt-stock-row">未找到匹配个股</div>';
-}
-
-function syncBacktestUniverseModeUI() {
-	// no-op: universe custom panel is always visible
-}
-
-async function ensureBacktestUniverseCatalog() {
-	if (state.backtestUniverseLoaded) return;
-	try {
-		const data = await API.get("/backtests/universe/options");
-		state.backtestUniverseCatalog = data.items || [];
-		state.backtestUniverseLoaded = true;
-	} catch (err) {
-		state.backtestUniverseCatalog = [];
-		showToast("标的范围目录加载失败，将仅保留默认范围", "error");
-	}
-}
-
-function resetBacktestUniverseUI() {
-	document.querySelectorAll("[data-bt-board]").forEach((el) => {
-		el.checked = el.value === "sh_main" || el.value === "sz_main";
-	});
-	const searchInput = document.getElementById("bt-stock-search");
-	const searchResults = document.getElementById("bt-stock-search-results");
-	if (searchInput) searchInput.value = "";
-	if (searchResults) searchResults.innerHTML = "";
-	state.backtestSelectedStocks = [];
-	renderBacktestSelectedStocks();
-}
-
-function buildBacktestUniversePayload() {
-	const stocks = state.backtestSelectedStocks.map((item) => item.code);
-	if (!stocks.length) {
-		alert("回测仅支持自选 1~5 只沪深主板股票");
-		return null;
-	}
-	if (stocks.length > 5) {
-		alert("回测最多只能选择 5 只股票");
-		return null;
-	}
-	return { scope: "custom", boards: [], stocks };
-}
-
-function openBacktestDialog(groupId) {
-	const select = document.getElementById("bt-group-select");
-	select.innerHTML = state.strategyGroups
-		.map(
-			(g) =>
-				`<option value="${g.id}" ${g.id === groupId ? "selected" : ""}>${g.name}</option>`,
-		)
-		.join("");
-	// Set default dates
-	const today = new Date();
-	const defaultStart = new Date(today);
-	defaultStart.setDate(defaultStart.getDate() - 14);
-	document.getElementById("bt-start-date").value =
-		getLocalDateInputValue(defaultStart);
-	document.getElementById("bt-end-date").value = getLocalDateInputValue(today);
-	resetBacktestUniverseUI();
-	document.getElementById("backtest-dialog").style.display = "";
-	document.getElementById("backtest-dialog-backdrop").style.display = "";
-	void ensureBacktestUniverseCatalog().finally(() => {
-		renderBacktestStockSearchResults();
-	});
-}
-
-function closeBacktestDialog() {
-	document.getElementById("backtest-dialog").style.display = "none";
-	document.getElementById("backtest-dialog-backdrop").style.display = "none";
-}
-
-async function submitBacktest() {
-	const submitBtn = document.getElementById("bt-dialog-submit");
-	const groupId = document.getElementById("bt-group-select").value;
-	const startDate = document.getElementById("bt-start-date").value;
-	const endDate = document.getElementById("bt-end-date").value;
-	const initialCash =
-		parseFloat(document.getElementById("bt-initial-cash").value) || 1000000;
-	const universe = buildBacktestUniversePayload();
-
-	if (!groupId || !startDate || !endDate) {
-		alert("请填写完整信息");
-		return;
-	}
-
-	if (!universe) {
-		return;
-	}
-
-	const windowStart = getBacktestWindowStart(endDate);
-	const start = new Date(`${startDate}T00:00:00`);
-	const end = new Date(`${endDate}T00:00:00`);
-	const today = new Date();
-	if (
-		Number.isNaN(start.getTime()) ||
-		Number.isNaN(end.getTime()) ||
-		start > end
-	) {
-		showToast("回测日期不合法", "error");
-		return;
-	}
-	if (windowStart && start < windowStart) {
-		showToast("回测区间必须完整落在最近 3 个月内", "error");
-		return;
-	}
-	if (end > today) {
-		showToast("回测结束日期不能晚于今天", "error");
-		return;
-	}
-	if (countWeekdaysInclusive(startDate, endDate) > 15) {
-		showToast("回测区间最多允许 15 个交易日（前端预校验）", "error");
-		return;
-	}
-
-	if (submitBtn) {
-		submitBtn.classList.add("is-loading");
-		submitBtn.disabled = true;
-	}
-
-	try {
-		const payload = {
-			group_id: Number(groupId),
-			start_date: startDate,
-			end_date: endDate,
-			initial_cash: Number(initialCash),
-			universe,
-		};
-		await API.post("/backtests", payload);
-		showToast("回测任务已提交", "success");
-		closeBacktestDialog();
-		navigateTo("backtest");
-		loadBacktests();
-		loadOverview();
-	} catch (err) {
-		showToast("回测创建失败: " + err.message, "error");
-	} finally {
-		if (submitBtn) {
-			submitBtn.classList.remove("is-loading");
-			submitBtn.disabled = false;
-		}
-	}
-}
-
-// ═══════════════════════════════════════════════════════════
 // Session Dialog
 // ═══════════════════════════════════════════════════════════
 function openSessionDialog(groupId) {
@@ -4238,29 +4314,7 @@ function setupFilters() {
 						(s) => s.group_id === g.id && s.status === "active",
 					),
 				);
-			else if (filter === "backtested")
-				filtered = state.strategyGroups.filter((g) =>
-					state.backtests.some((b) => b.group_id === g.id),
-				);
 			renderGroupCards(filtered);
-		});
-	});
-
-	// Backtest filters
-	document.querySelectorAll("[data-backtest-filter]").forEach((btn) => {
-		btn.addEventListener("click", () => {
-			document.querySelectorAll("[data-backtest-filter]").forEach((b) => {
-				b.classList.remove("is-active");
-			});
-			btn.classList.add("is-active");
-			const filter = btn.dataset.backtestFilter;
-			persistFilter("data-backtest-filter", filter);
-			let filtered = state.backtests;
-			if (filter === "completed")
-				filtered = state.backtests.filter((b) => b.status === "completed");
-			else if (filter === "failed")
-				filtered = state.backtests.filter((b) => b.status === "failed");
-			renderBacktestList(filtered);
 		});
 	});
 
@@ -4344,82 +4398,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 		.getElementById("strategy-slideout-backdrop")
 		?.addEventListener("click", () => {
 			closeSlideout("strategy-detail-panel", "strategy-slideout-backdrop");
-		});
-
-	// Backtest buttons
-	document
-		.getElementById("btn-new-backtest")
-		?.addEventListener("click", () => openBacktestDialog());
-	document
-		.getElementById("backtest-dialog-close")
-		?.addEventListener("click", closeBacktestDialog);
-	document
-		.getElementById("backtest-dialog-backdrop")
-		?.addEventListener("click", closeBacktestDialog);
-	document
-		.getElementById("bt-dialog-cancel")
-		?.addEventListener("click", closeBacktestDialog);
-	document
-		.getElementById("bt-dialog-submit")
-		?.addEventListener("click", submitBacktest);
-	document
-		.getElementById("bt-stock-search")
-		?.addEventListener("input", renderBacktestStockSearchResults);
-	document
-		.getElementById("bt-stock-search-results")
-		?.addEventListener("click", (event) => {
-			const target = event.target.closest("[data-add-stock]");
-			if (!target) return;
-			const code = target.dataset.addStock;
-			if (!code) return;
-			const found = state.backtestUniverseCatalog.find(
-				(item) => item.code === code,
-			);
-			if (
-				!found ||
-				state.backtestSelectedStocks.some((item) => item.code === code)
-			)
-				return;
-			if (state.backtestSelectedStocks.length >= 5) {
-				showToast("回测最多只能选择 5 只股票", "error");
-				return;
-			}
-			state.backtestSelectedStocks.push({
-				code: found.code,
-				name: found.name || "",
-			});
-			renderBacktestSelectedStocks();
-			renderBacktestStockSearchResults();
-		});
-	document
-		.getElementById("bt-selected-stocks")
-		?.addEventListener("click", (event) => {
-			const target = event.target.closest("[data-remove-stock]");
-			if (!target) return;
-			const code = target.dataset.removeStock;
-			state.backtestSelectedStocks = state.backtestSelectedStocks.filter(
-				(item) => item.code !== code,
-			);
-			renderBacktestSelectedStocks();
-			renderBacktestStockSearchResults();
-		});
-	document.getElementById("bt-detail-close")?.addEventListener("click", () => {
-		clearBacktestPollTimer();
-		state.activeBacktestId = null;
-		closeSlideout("backtest-detail-panel", "bt-slideout-backdrop");
-		document.querySelectorAll("#backtest-list-body tr").forEach((tr) => {
-			tr.classList.remove("is-selected-row");
-		});
-	});
-	document
-		.getElementById("bt-slideout-backdrop")
-		?.addEventListener("click", () => {
-			clearBacktestPollTimer();
-			state.activeBacktestId = null;
-			closeSlideout("backtest-detail-panel", "bt-slideout-backdrop");
-			document.querySelectorAll("#backtest-list-body tr").forEach((tr) => {
-				tr.classList.remove("is-selected-row");
-			});
 		});
 
 	// Session buttons
@@ -4516,9 +4494,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 					break;
 				case "group":
 					await showGroupDetail(slideout.id);
-					break;
-				case "backtest":
-					await showBacktestDetail(slideout.id);
 					break;
 				case "session":
 					await showSessionDetail(slideout.id);

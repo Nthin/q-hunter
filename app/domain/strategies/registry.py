@@ -47,6 +47,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="intraday",
         default_params={"tail_vol_threshold": 0.35, "dev_vwap_min": 0.005},
+        # 尾盘策略：仅在收盘阶段有意义，不进入盘中逐 tick 评估。
+        intraday_executable=False,
     ),
     StrategyMeta(
         code="opening_auction_continuation",
@@ -58,6 +60,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars"],
         holding_period="intraday",
         default_params={"gap_min": 0.02, "gap_max": 0.09},
+        # 基础盘中策略：仅需 daily_bars + 快照价，无扩展 lane 依赖。
+        intraday_executable=True,
     ),
     StrategyMeta(
         code="hidden_accumulation",
@@ -69,6 +73,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="2-3d",
         default_params={"amp_max": 0.03, "turnover_min": 0.02},
+        # 扩展盘中策略：依赖 minute_bars（无 pytdx 时不加载，启用后 minute_bars lane 被熔断则剖除）。
+        intraday_executable=True,
+        intraday_required_lanes=("minute_bars",),
     ),
     StrategyMeta(
         code="index_rebalance",
@@ -80,6 +87,14 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "events"],
         holding_period="5-10d",
         default_params={"rebalance_score_min": 0.5},
+        # 双 lane 依赖：events 用于计算 index_rebalance_score（核心评分）；
+        # northbound 用于增强评分（rb_score+0.1）。任一 lane 被熔断时
+        # 评分都会显著退化，按合并语义直接剖除。
+        # 与拆分前 _NORTHBOUND_INTRADAY_STRATEGIES（仅按 northbound drop）相比，
+        # 新版增加了「events 被熔断时也 drop」的严格性；功能上等价于
+        # 旧逻辑中策略被加载但拿不到 events 数据 → 评分=0 → NOT_TRIGGERED。
+        intraday_executable=True,
+        intraday_required_lanes=("northbound", "events"),
     ),
     StrategyMeta(
         code="announcement_event",
@@ -91,6 +106,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "events"],
         holding_period="1d",
         default_params={"event_score_min": 0.6, "risk_flag_block": True},
+        # 依赖 events lane（事件拉取 + 评分）。
+        intraday_executable=True,
+        intraday_required_lanes=("events",),
     ),
     StrategyMeta(
         code="northbound_flow",
@@ -102,6 +120,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "northbound"],
         holding_period="2-3d",
         default_params={"flow_threshold_m": 500},
+        # 直接依赖 northbound lane。
+        intraday_executable=True,
+        intraday_required_lanes=("northbound",),
     ),
     StrategyMeta(
         code="dragon_tiger",
@@ -113,6 +134,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "dragon_tiger"],
         holding_period="1d",
         default_params={"min_net_buy_m": 3000},
+        # 依赖 dragon_tiger lane（T-1 龙虎榜快照）；minute_bars 不可用时允许降级运行，不作为 required_lane。
+        intraday_executable=True,
+        intraday_required_lanes=("dragon_tiger",),
     ),
     # -----------------------------------------------------------------------
     # Avoid 策略（规避）
@@ -127,6 +151,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars"],
         holding_period="intraday",
         default_params={"hhv_break_ratio": 1.005, "rsi_overbought": 80},
+        # 基础盘中策略：仅需 daily_bars + 快照价，无扩展 lane 依赖。
+        intraday_executable=True,
     ),
     StrategyMeta(
         code="high_distribution_divergence",
@@ -138,6 +164,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="intraday",
         default_params={"ret_20_min": 0.3},
+        # 扩展盘中策略：依赖 minute_bars。
+        intraday_executable=True,
+        intraday_required_lanes=("minute_bars",),
     ),
     StrategyMeta(
         code="crowded_momentum_terminal",
@@ -149,6 +178,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars"],
         holding_period="1d",
         default_params={"crowding_score_max": 0.8, "rsi_overbought": 75},
+        # holding_period=1d 纯日线策略，盘中评估意义不大，daily 结盘后运行。
+        intraday_executable=False,
     ),
     StrategyMeta(
         code="machine_oscillation_harvest",
@@ -160,6 +191,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["daily_bars", "minute_bars"],
         holding_period="intraday",
         default_params={"amp_max": 0.025, "high_turnover_min": 0.05},
+        # 扩展盘中策略：依赖 minute_bars。
+        intraday_executable=True,
+        intraday_required_lanes=("minute_bars",),
     ),
     StrategyMeta(
         code="regulatory_risk_suppression",
@@ -171,6 +205,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         data_dependencies=["events"],
         holding_period="5-10d",
         default_params={"risk_flag_block": True, "event_score_max": -0.4},
+        # 依赖 events lane。
+        intraday_executable=True,
+        intraday_required_lanes=("events",),
     ),
     # -----------------------------------------------------------------------
     # Experimental 策略（12 个）
@@ -228,6 +265,12 @@ _BUILTIN_METAS: list[StrategyMeta] = [
             "min_leader_strength": 0.15,
             "max_follower_ret": 0.06,
         },
+        # 依赖 sector_data lane（板块统计 = industry_map + ths_sector_map）。
+        # 说明：northbound / dragon_tiger 以 “如果可用会补足信号强度” 的软依赖驱动，
+        # 以及 minute_bars 仅作为 daily_bars 不足时的降级补充，都不作为 required_lane；
+        # 这与拆分前仅出现于 _SECTOR_INTRADAY_STRATEGIES 的行为完全一致。
+        intraday_executable=True,
+        intraday_required_lanes=("sector_data",),
     ),
     StrategyMeta(
         code="liquidity_toxicity_alert",

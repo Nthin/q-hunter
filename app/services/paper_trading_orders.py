@@ -1,0 +1,548 @@
+"""模拟交易下单 sub-service。
+
+负责：
+- `place_buy_order` / `place_sell_order` 通过 bridge 下单并落库 PaperTrade。
+- 卖出价格兜底链 `get_sell_fallback_price`（avg_cost → prev_close → bridge mv → 最近一日 close）。
+- 收盘价 / 前收价工具 `get_close_price` / `get_prev_close`。
+- bridge 响应原始 extra 抽取。
+
+跨域调用：
+- 卖单走 `service.reconciler.find_same_day_blocking_sell_trade(...)` 阻塞同日重试。
+- 卖单成交后调 `service.reconciler.apply_trade_pnl_if_possible(...)` 回填 PnL。
+
+调用方迁移路径（zero-shim）：
+- `service.orders.place_buy_order(...)`
+- `service.orders.place_sell_order(...)`
+- `service.orders.get_close_price(...)` / `service.orders.get_prev_close(...)`
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date as date_type, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.db.models import PaperPosition, PaperTrade, PaperTradingSession
+from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_helpers import (
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
+    RAW_EXECUTION_EXTRA_KEYS,
+    RETRY_ATTEMPT_KEY,
+    RETRY_LAST_ATTEMPT_AT_KEY,
+    RETRY_PARENT_TRADE_ID_KEY,
+    RETRY_ROOT_TRADE_ID_KEY,
+    RETRY_TRIGGER_REASON_KEY,
+    _coerce_positive_int,
+    _resolve_retry_trigger_reason,
+    _utc_now,
+    _validate_price_limit,
+    classify_trade_submission_result,
+    make_retry_idempotency_key,
+    make_trade_idempotency_prefix,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class OrderPlacementService(BasePaperSubService):
+    """下单 sub-service。"""
+
+    # ---- 价格 helper --------------------------------------------------------
+
+    def get_close_price(self, symbol: str, trade_date: str) -> float | None:
+        result = self._service.provider.bars.get_daily_bars(symbol, trade_date, trade_date)
+        if not result.available or result.data is None:
+            return None
+        df = result.data
+        if df.empty or "close" not in df.columns:
+            return None
+        try:
+            return float(df["close"].iloc[-1])
+        except (IndexError, ValueError):
+            return None
+
+    def get_prev_close(self, symbol: str, trade_date: str) -> float | None:
+        """获取前一交易日收盘价，用于涨跌停预校验。"""
+        td = date_type.fromisoformat(trade_date)
+        lookback = (td - timedelta(days=10)).isoformat()
+        result = self._service.provider.bars.get_daily_bars(symbol, lookback, trade_date)
+        if not result.available or result.data is None:
+            return None
+        df = result.data
+        if df.empty or "close" not in df.columns or len(df) < 2:
+            return None
+        try:
+            return float(df["close"].iloc[-2])
+        except (IndexError, ValueError):
+            return None
+
+    def get_sell_fallback_price(
+        self,
+        session_id: int,
+        symbol: str,
+        prev_close: float | None,
+        trade_date: str | None = None,
+    ) -> float | None:
+        """卖出价格兜底链：本地持仓 avg_cost → prev_close → bridge 持仓市价 → 最近一日收盘价。"""
+        # 1. 本地持仓 avg_cost
+        pos = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == session_id,
+                PaperPosition.symbol == symbol,
+            )
+            .first()
+        )
+        if pos is not None and pos.avg_cost is not None and pos.avg_cost > 0:
+            return float(pos.avg_cost)
+        # 2. 前收盘价
+        if prev_close is not None and prev_close > 0:
+            return float(prev_close)
+        # 3. bridge 持仓推导市价
+        if pos is not None and pos.market_value and pos.quantity and pos.quantity > 0:
+            derived = pos.market_value / pos.quantity
+            if derived > 0:
+                return float(derived)
+
+        # 4. 最近一日收盘价
+        try:
+            end_date = trade_date
+            if end_date is None:
+                end_date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            parsed_end_date = date_type.fromisoformat(end_date)
+            lookback_start = (parsed_end_date - timedelta(days=30)).isoformat()
+            daily_result = self._service.provider.bars.get_daily_bars(
+                symbol, lookback_start, end_date
+            )
+            if daily_result.available and daily_result.data is not None:
+                daily_bars = daily_result.data
+                if not daily_bars.empty and "close" in daily_bars.columns:
+                    close_price = float(daily_bars["close"].iloc[-1])
+                    if close_price > 0:
+                        return close_price
+        except Exception:
+            logger.debug(
+                "sell fallback failed when reading daily close: session_id=%s symbol=%s",
+                session_id,
+                symbol,
+                exc_info=True,
+            )
+
+        logger.warning(
+            "sell order skipped NEEDS_MANUAL_REVIEW: session_id=%s symbol=%s 无法获取任何可用卖出价格",
+            session_id,
+            symbol,
+        )
+        return None
+
+    # ---- bridge 响应抽取 ----------------------------------------------------
+
+    @staticmethod
+    def _extract_bridge_raw_extra(resp: dict[str, Any]) -> dict[str, Any]:
+        source_key_map = {"raw_error_message": "error"}
+        return {
+            key: resp.get(source_key_map.get(key, key))
+            for key in sorted(RAW_EXECUTION_EXTRA_KEYS)
+        }
+
+    @staticmethod
+    def _build_retry_extra_patch(
+        parent_trade: PaperTrade | None,
+        retry_attempt: int,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """构造 retry trade extra 的元数据 patch（首单返回空 dict）。"""
+        if retry_attempt <= 0 or parent_trade is None:
+            return {}
+        parent_extra = (
+            parent_trade.extra if isinstance(parent_trade.extra, dict) else {}
+        )
+        root_id = _coerce_positive_int(
+            parent_extra.get(RETRY_ROOT_TRADE_ID_KEY)
+        ) or _coerce_positive_int(parent_trade.id)
+        trigger_reason = _resolve_retry_trigger_reason(parent_trade) or ""
+        return {
+            RETRY_ATTEMPT_KEY: int(retry_attempt),
+            RETRY_PARENT_TRADE_ID_KEY: int(parent_trade.id),
+            RETRY_ROOT_TRADE_ID_KEY: int(root_id) if root_id else None,
+            RETRY_LAST_ATTEMPT_AT_KEY: now.isoformat(),
+            RETRY_TRIGGER_REASON_KEY: trigger_reason,
+        }
+
+    # ---- 买单 ---------------------------------------------------------------
+
+    def place_buy_order(
+        self,
+        session: PaperTradingSession,
+        symbol: str,
+        quantity: int,
+        price: float,
+        trade_date: str,
+        trigger_code: str,
+        prev_close: float | None = None,
+        slot_label: str | None = None,
+        *,
+        retry_attempt: int = 0,
+        parent_trade: PaperTrade | None = None,
+    ) -> PaperTrade | None:
+        """通过 bridge 下买单并记录本地 PaperTrade。
+
+        retry 模式（``retry_attempt > 0`` 且 ``parent_trade`` 不为空）下：
+        - idempotency_key 走 ``parent.idempotency_key + _retry{N}``，绕过原 key 防重；
+        - extra 中追加 retry 元数据（attempt / parent / root / last_attempt_at / trigger）。
+        """
+        if retry_attempt > 0 and parent_trade is not None and parent_trade.idempotency_key:
+            idempotency_key = make_retry_idempotency_key(
+                parent_trade.idempotency_key, retry_attempt
+            )
+        else:
+            slot_label = slot_label or trigger_code
+            idempotency_key = (
+                f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_buy"
+            )
+            if slot_label:
+                idempotency_key += f"_{slot_label}"
+        existing_trade = (
+            self.db.query(PaperTrade)
+            .filter(PaperTrade.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing_trade is not None:
+            return existing_trade
+        retry_extra_patch = self._build_retry_extra_patch(
+            parent_trade, retry_attempt, _utc_now()
+        )
+
+        # 涨跌停预校验
+        valid, reason = _validate_price_limit(symbol, price, prev_close)
+        if not valid:
+            logger.warning(
+                "buy order price_rejected: symbol=%s price=%.2f reason=%s",
+                symbol,
+                price,
+                reason,
+            )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                None,
+                price_rejected=True,
+            )
+            trade = PaperTrade(
+                session_id=session.id,
+                symbol=symbol,
+                direction="buy",
+                idempotency_key=idempotency_key,
+                quantity=quantity,
+                submitted_price=price,
+                trigger_strategy_code=trigger_code,
+                submitted_at=_utc_now(),
+                order_status="price_rejected",
+                extra={
+                    "rejection_reason": reason,
+                    "prev_close": prev_close,
+                    "rejection_category": rejection_category,
+                    "recommended_action": recommended_action,
+                    **retry_extra_patch,
+                },
+            )
+            self.db.add(trade)
+            self.db.commit()
+            return trade
+
+        resp = self._service.bridge.place_order(
+            idempotency_key=idempotency_key,
+            symbol=symbol,
+            side="BUY",
+            quantity=quantity,
+            price_mode="LIMIT",
+            limit_price=price,
+        )
+
+        bridge_raw_extra = self._extract_bridge_raw_extra(resp)
+        rejection_category, recommended_action = classify_trade_submission_result(
+            resp,
+            price_rejected=False,
+        )
+
+        trade = PaperTrade(
+            session_id=session.id,
+            symbol=symbol,
+            direction="buy",
+            idempotency_key=idempotency_key,
+            quantity=quantity,
+            submitted_price=price,
+            trigger_strategy_code=trigger_code,
+            submitted_at=_utc_now(),
+            extra={
+                **bridge_raw_extra,
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                **retry_extra_patch,
+            },
+        )
+
+        submission = resp.get("submission_status")
+        if submission == "accepted":
+            trade.order_status = str(resp.get("order_status") or "submitted")
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.filled_quantity = int(resp.get("filled_quantity", 0))
+            if resp.get("avg_fill_price"):
+                trade.filled_price = float(resp["avg_fill_price"])
+        elif submission == "broker_rejected":
+            trade.order_status = "rejected"
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **bridge_raw_extra,
+                "submission_status": "broker_rejected",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                "rejection_reason": (
+                    resp.get("error")
+                    or resp.get("ord_rej_reason_detail")
+                    or resp.get("ord_rej_reason")
+                ),
+                **retry_extra_patch,
+            }
+        elif submission == "unknown":
+            trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **bridge_raw_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": "unknown",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                **retry_extra_patch,
+            }
+        else:
+            trade.order_status = "bridge_error"
+            trade.extra = {
+                **bridge_raw_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": resp.get("submission_status", "rejected"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                **retry_extra_patch,
+            }
+
+        self.db.add(trade)
+        self.db.commit()
+        # 任务 #6 - A：成交 trade 落库后写策略归因明细。失败仅 warning，
+        # 不能阻塞主交易链路（attribution service 已自带 try/except）。
+        self._service.attribution.upsert_trade_attribution(trade.id)
+        return trade
+
+    # ---- 卖单 ---------------------------------------------------------------
+
+    def place_sell_order(
+        self,
+        session: PaperTradingSession,
+        symbol: str,
+        quantity: int,
+        trade_date: str,
+        trigger_code: str,
+        prev_close: float | None = None,
+        price: float | None = None,
+        slot_label: str | None = None,
+        *,
+        retry_attempt: int = 0,
+        parent_trade: PaperTrade | None = None,
+    ) -> PaperTrade | None:
+        """通过 bridge 下卖单并记录本地 PaperTrade。
+
+        retry 模式（``retry_attempt > 0`` 且 ``parent_trade`` 不为空）下：
+        - idempotency_key 走 ``parent.idempotency_key + _retry{N}``；
+        - 跳过 ``find_same_day_blocking_sell_trade`` 检查（父 trade 的"在途"语义已转移给 child）；
+        - extra 中追加 retry 元数据。
+        """
+        if price is None or price <= 0:
+            price = self.get_close_price(symbol, trade_date)
+        if price is None or price <= 0:
+            price = self.get_sell_fallback_price(
+                session.id,
+                symbol,
+                prev_close,
+                trade_date=trade_date,
+            )
+        if price is None or price <= 0:
+            return None
+
+        cost_basis_at_fill: float | None = None
+        position = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == session.id,
+                PaperPosition.symbol == symbol,
+            )
+            .first()
+        )
+        if (
+            position is not None
+            and position.avg_cost is not None
+            and position.avg_cost > 0
+        ):
+            cost_basis_at_fill = float(position.avg_cost)
+
+        trade_extra: dict[str, Any] = {}
+        if cost_basis_at_fill is not None:
+            trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
+
+        is_retry = retry_attempt > 0 and parent_trade is not None
+        if is_retry and parent_trade.idempotency_key:
+            idempotency_key = make_retry_idempotency_key(
+                parent_trade.idempotency_key, retry_attempt
+            )
+        else:
+            slot_label = slot_label or trigger_code
+            idempotency_key = (
+                f"{make_trade_idempotency_prefix(session.id, trade_date, symbol)}_sell"
+            )
+            if slot_label:
+                idempotency_key += f"_{slot_label}"
+        existing_trade = (
+            self.db.query(PaperTrade)
+            .filter(PaperTrade.idempotency_key == idempotency_key)
+            .first()
+        )
+        if existing_trade is not None:
+            return existing_trade
+        # retry 模式不走 same-day blocking 检查：被接管的父 trade 已在
+        # _should_block_same_day_sell_retry 中通过 retry_terminated_by_child_trade_id
+        # 跳过；retry child 自己代表唯一的"在途"卖单。
+        if not is_retry:
+            blocking_trade = self._service.reconciler.find_same_day_blocking_sell_trade(
+                session.id, symbol, trade_date
+            )
+            if blocking_trade is not None:
+                logger.warning(
+                    "sell order blocked by same-day uncertain/rejected trade: session=%s symbol=%s blocking_trade_id=%s blocking_status=%s",
+                    session.id,
+                    symbol,
+                    blocking_trade.id,
+                    blocking_trade.order_status,
+                )
+                return blocking_trade
+
+        retry_extra_patch = self._build_retry_extra_patch(
+            parent_trade, retry_attempt, _utc_now()
+        )
+        if retry_extra_patch:
+            trade_extra.update(retry_extra_patch)
+
+        # 涨跌停预校验
+        valid, reason = _validate_price_limit(symbol, price, prev_close)
+        if not valid:
+            logger.warning(
+                "sell order price_rejected: symbol=%s price=%.2f reason=%s",
+                symbol,
+                price,
+                reason,
+            )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                None,
+                price_rejected=True,
+            )
+            trade = PaperTrade(
+                session_id=session.id,
+                symbol=symbol,
+                direction="sell",
+                idempotency_key=idempotency_key,
+                quantity=quantity,
+                submitted_price=price,
+                trigger_strategy_code=trigger_code,
+                submitted_at=_utc_now(),
+                order_status="price_rejected",
+                extra={
+                    **trade_extra,
+                    "rejection_reason": reason,
+                    "prev_close": prev_close,
+                    "rejection_category": rejection_category,
+                    "recommended_action": recommended_action,
+                },
+            )
+            self.db.add(trade)
+            self.db.commit()
+            return trade
+
+        resp = self._service.bridge.place_order(
+            idempotency_key=idempotency_key,
+            symbol=symbol,
+            side="SELL",
+            quantity=quantity,
+            price_mode="LIMIT",
+            limit_price=price,
+        )
+
+        bridge_raw_extra = self._extract_bridge_raw_extra(resp)
+        rejection_category, recommended_action = classify_trade_submission_result(
+            resp,
+            price_rejected=False,
+        )
+        trade_extra = {**trade_extra, **bridge_raw_extra}
+        trade_extra["rejection_category"] = rejection_category
+        trade_extra["recommended_action"] = recommended_action
+
+        trade = PaperTrade(
+            session_id=session.id,
+            symbol=symbol,
+            direction="sell",
+            idempotency_key=idempotency_key,
+            quantity=quantity,
+            submitted_price=price,
+            trigger_strategy_code=trigger_code,
+            submitted_at=_utc_now(),
+            extra=trade_extra,
+        )
+
+        submission = resp.get("submission_status")
+        if submission == "accepted":
+            trade.order_status = str(resp.get("order_status") or "submitted")
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.filled_quantity = int(resp.get("filled_quantity", 0))
+            if resp.get("avg_fill_price"):
+                trade.filled_price = float(resp["avg_fill_price"])
+        elif submission == "broker_rejected":
+            trade.order_status = "rejected"
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **trade_extra,
+                "submission_status": "broker_rejected",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+                "rejection_reason": (
+                    resp.get("error")
+                    or resp.get("ord_rej_reason_detail")
+                    or resp.get("ord_rej_reason")
+                ),
+            }
+        elif submission == "unknown":
+            trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
+            trade.bridge_order_id = str(resp.get("provider_order_id", ""))
+            trade.extra = {
+                **trade_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": "unknown",
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+            }
+        else:
+            trade.order_status = "bridge_error"
+            trade.extra = {
+                **trade_extra,
+                "client_order_id": idempotency_key,
+                "submission_error": resp.get("error"),
+                "submission_status": resp.get("submission_status", "rejected"),
+                "rejection_category": rejection_category,
+                "recommended_action": recommended_action,
+            }
+
+        self._service.reconciler.apply_trade_pnl_if_possible(trade)
+
+        self.db.add(trade)
+        self.db.commit()
+        # 任务 #6 - A：成交 trade 落库后写策略归因明细 + PnL 分摊。
+        self._service.attribution.upsert_trade_attribution(trade.id)
+        return trade

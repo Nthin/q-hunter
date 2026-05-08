@@ -1,6 +1,7 @@
 """高位出货背离规避策略：high_distribution_divergence。"""
 from __future__ import annotations
 
+from app.domain.factors.rolling import ret_20_series, rolling_percentile
 from app.domain.strategies.base import (
     StrategyContext,
     StrategyMeta,
@@ -57,13 +58,44 @@ class HighDistributionDivergenceStrategy:
             weak_dev = abs(dev_vwap)
 
         if triggered:
-            score = min(1.0, (ret20 / ret_20_min) * 0.4 + min(1.0, turnover / 0.10) * 0.3 + weak_dev / 0.05 * 0.3)
+            legacy_score = min(
+                1.0,
+                (ret20 / ret_20_min) * 0.4
+                + min(1.0, turnover / 0.10) * 0.3
+                + weak_dev / 0.05 * 0.3,
+            )
+
+            # 滚动分位：ret_20 + turnover_rate（dev_vwap 无 60d 序列，走 legacy 影响 1/3 权重）
+            bars = ctx.factor_ctx.daily_bars
+            ret_pct = rolling_percentile(ret_20_series(bars), ret20, window=60, min_samples=30)
+            turnover_pct = (
+                rolling_percentile(bars["turnover_rate"], turnover, window=60, min_samples=30)
+                if bars is not None and "turnover_rate" in bars.columns
+                else None
+            )
+
+            if ret_pct is None or turnover_pct is None:
+                score = round(legacy_score, 4)
+                score_method = "legacy_fallback"
+            else:
+                # ret_20 越高越危险（高位）→ ret_pct 直接；换手越高越危险 → turnover_pct 直接
+                score = round(0.5 * ret_pct + 0.5 * turnover_pct, 4)
+                score_method = "rolling_pct_60d"
+
             return StrategyResult(
                 strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
-                score=round(min(1.0, score), 4),
+                score=score,
                 reason=f"高位出货信号：ret20={ret20:.3f}，换手={turnover:.4f}，dev_vwap={dev_vwap:.4f}",
-                detail={"ret_20": ret20, "turnover_rate": turnover, "dev_vwap": dev_vwap},
+                detail={
+                    "ret_20": ret20,
+                    "turnover_rate": turnover,
+                    "dev_vwap": dev_vwap,
+                    "score_method": score_method,
+                    "ret_20_pct_60d": ret_pct,
+                    "turnover_pct_60d": turnover_pct,
+                    "legacy_score": round(legacy_score, 4),
+                },
             )
         reason_parts = []
         if not high_position:

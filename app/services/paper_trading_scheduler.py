@@ -44,6 +44,7 @@ class PaperTradingScheduler:
         self._intraday_runtime_enabled = True
         self._last_recovery_date: str = ""
         self._last_candidate_snapshot_warmup_date: str = ""
+        self._last_decision_snapshot_retention_date: str = ""
         self._tick_in_progress = False
         self._tick_started_at: datetime | None = None
         self._tick_completed_at: datetime | None = None
@@ -129,6 +130,13 @@ class PaperTradingScheduler:
                     if self._warmup_group_candidate_snapshots(trade_date):
                         self._last_candidate_snapshot_warmup_date = trade_date
 
+            # 每个交易日盘前一次性 retention（与 candidate warmup 同窗口，避免占用盘中 IO）
+            if self._last_decision_snapshot_retention_date != trade_date:
+                current_minutes = now_cst.hour * 60 + now_cst.minute
+                if current_minutes < 9 * 60 + 20:
+                    if self._run_decision_snapshot_retention(trade_date):
+                        self._last_decision_snapshot_retention_date = trade_date
+
             # 每日运行一次恢复检查（补执行历史缺失交易日）
             if self._last_recovery_date != today_str:
                 self._last_recovery_date = today_str
@@ -195,7 +203,7 @@ class PaperTradingScheduler:
                 svc = PaperTradingService(db)
                 for td in missed:
                     try:
-                        result = svc.execute_daily(session.id, td)
+                        result = svc.daily.execute_daily(session.id, td)
                         logger.info(
                             "会话 %d 补执行 %s 完成: %s",
                             session.id,
@@ -302,9 +310,11 @@ class PaperTradingScheduler:
                     continue
 
                 try:
-                    result = svc.execute_daily(session.id, trade_date)
+                    result = svc.daily.execute_daily(session.id, trade_date)
                     try:
-                        svc.predownload_minute_bars_for_session(session.id, trade_date)
+                        svc.daily.predownload_minute_bars_for_session(
+                            session.id, trade_date
+                        )
                     except Exception:
                         logger.exception(
                             "会话 %d 预下载 %s 分钟线失败", session.id, trade_date
@@ -370,7 +380,7 @@ class PaperTradingScheduler:
                 if key in self._intraday_executed:
                     continue
                 try:
-                    svc.execute_intraday(session.id, now_cst=now_cst)
+                    svc.daily.execute_intraday(session.id, now_cst=now_cst)
                     self._intraday_executed.add(key)
                 except ValueError as exc:
                     db.rollback()
@@ -397,7 +407,7 @@ class PaperTradingScheduler:
     def _warmup_group_candidate_snapshots(self, trade_date: str) -> bool:
         db = SessionLocal()
         try:
-            summary = PaperTradingService(db).warmup_enabled_group_candidate_snapshots(
+            summary = PaperTradingService(db).candidates.warmup_enabled_group_candidate_snapshots(
                 trade_date
             )
             logger.info(
@@ -411,6 +421,53 @@ class PaperTradingScheduler:
         except Exception:
             db.rollback()
             logger.exception("策略组候选快照盘前预热失败 | trade_date=%s", trade_date)
+            return False
+        finally:
+            db.close()
+
+    def _run_decision_snapshot_retention(self, trade_date: str) -> bool:
+        """每个交易日盘前调用一次 DecisionSnapshot retention。
+
+        返回 True：本次执行完成（disabled 或 ok 都视为完成）；
+        返回 False：执行抛异常或 status==error，下次 tick 再尝试。
+        """
+        db = SessionLocal()
+        try:
+            report = (
+                PaperTradingService(db)
+                .snapshot.purge_expired_decision_snapshots()
+            )
+            status = report.get("status")
+            if status == "disabled":
+                logger.info(
+                    "DecisionSnapshot retention 已禁用 | trade_date=%s retention_days=%s",
+                    trade_date,
+                    report.get("retention_days"),
+                )
+                return True
+            if status == "ok":
+                logger.info(
+                    "DecisionSnapshot retention 完成 | trade_date=%s deleted=%s batches=%s cutoff=%s",
+                    trade_date,
+                    report.get("deleted"),
+                    report.get("batches"),
+                    report.get("cutoff_iso"),
+                )
+                return True
+            logger.warning(
+                "DecisionSnapshot retention 部分失败 | trade_date=%s deleted=%s batches=%s error=%s",
+                trade_date,
+                report.get("deleted"),
+                report.get("batches"),
+                report.get("error"),
+            )
+            return False
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "DecisionSnapshot retention 调度入口异常 | trade_date=%s",
+                trade_date,
+            )
             return False
         finally:
             db.close()
@@ -480,7 +537,7 @@ class PaperTradingScheduler:
         # 重新加载（覆盖所有需要的年份）
         cal_start = f"{min(years)}-01-01"
         cal_end = f"{max(years)}-12-31"
-        result = self._provider.get_trade_calendar(cal_start, cal_end)
+        result = self._provider.bars.get_trade_calendar(cal_start, cal_end)
         if result.available and result.data:
             self._trade_calendar_cache = result.data
             self._calendar_cache_date = today_str

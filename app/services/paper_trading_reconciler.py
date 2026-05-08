@@ -1,0 +1,795 @@
+"""模拟交易委托对账与持仓同步 sub-service。
+
+负责：
+- `sync_positions`：从 bridge 同步持仓 → 本地 PaperPosition + session.metrics_json。
+- `reconcile_orders`：未终态订单状态轮询、bridge_order_id 反查、自动平单、stale buy 撤单。
+- 单笔交易 PnL 回填（`apply_trade_pnl_if_possible`）。
+- 同日卖单阻塞判定（`find_same_day_blocking_sell_trade`）。
+- 公开 open buy / open sell 列表与 map（被 intraday 直接使用）。
+- 本地持仓加载（`load_local_positions`）。
+
+跨域调用：
+- `_place_buy_order` / `_place_sell_order` 在落库前会调
+  `service.reconciler.apply_trade_pnl_if_possible(...)`。
+- daily / intraday 会用 `get_open_buy_trade_map` / `get_open_sell_trade_map`
+  / `find_same_day_blocking_sell_trade` / `load_local_positions`
+  / `find_same_day_blocking_sell_trade`。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from app.db.models import PaperPosition, PaperTrade
+from app.services.bridge_adapter import _TERMINAL_STATUSES
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_helpers import (
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
+    RETRY_FINAL_FAILED_AT_KEY,
+    RETRY_FINAL_FAILED_KEY,
+    RETRY_MAX_ATTEMPTS,
+    RETRY_TERMINATED_AT_KEY,
+    RETRY_TERMINATED_BY_CHILD_KEY,
+    RETRY_TRIGGER_REASON_KEY,
+    _OPEN_BUY_CANCEL_ERROR_CODE_KEY,
+    _OPEN_BUY_CANCEL_ERROR_KEY,
+    _OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY,
+    _OPEN_BUY_CANCEL_MIN_AGE,
+    _OPEN_BUY_CANCEL_REASON_KEY,
+    _OPEN_BUY_CANCEL_REQUESTED_AT_KEY,
+    _OPEN_BUY_CANCEL_RETRY_COOLDOWN,
+    _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY,
+    _OPEN_BUY_ORDER_STATUSES,
+    _OPEN_SELL_ORDER_STATUSES,
+    _RECONCILABLE_ORDER_STATUSES,
+    _RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY,
+    _RECONCILE_MISSING_ORDER_COUNT_KEY,
+    _RECONCILE_MISSING_ORDER_LAST_AT_KEY,
+    _RECONCILE_MISSING_ORDER_MIN_AGE,
+    _RECONCILE_MISSING_ORDER_REASON_KEY,
+    _RECONCILE_MISSING_ORDER_THRESHOLD,
+    _RECONCILE_PENDING_CANCEL_AUTO_CLOSED_AT_KEY,
+    _RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY,
+    _RECONCILE_PENDING_CANCEL_LAST_AT_KEY,
+    _RECONCILE_PENDING_CANCEL_MIN_AGE,
+    _RECONCILE_PENDING_CANCEL_REASON_KEY,
+    _coerce_positive_int,
+    _is_open_buy_order_status,
+    _is_open_sell_order_status,
+    _is_retry_backoff_satisfied,
+    _is_submission_uncertain_trade,
+    _parse_optional_datetime,
+    _resolve_retry_attempt_count,
+    _resolve_retry_root_trade_id,
+    _resolve_retry_trigger_reason,
+    _should_auto_close_missing_uncertain_trade,
+    _to_normalized_text,
+    _utc_now,
+    classify_trade_submission_result,
+    derive_trade_pnl_from_snapshot,
+    make_trade_idempotency_prefix,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class OrderReconcilerService(BasePaperSubService):
+    """委托对账与持仓同步 sub-service。"""
+
+    # ---- open buy/sell 列表与 map -------------------------------------------
+
+    def get_open_buy_trades(
+        self, session_id: int, symbol: str | None = None
+    ) -> list[PaperTrade]:
+        query = self.db.query(PaperTrade).filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.direction == "buy",
+            PaperTrade.order_status.in_(sorted(_OPEN_BUY_ORDER_STATUSES)),
+        )
+        if symbol is not None:
+            query = query.filter(PaperTrade.symbol == symbol)
+        return query.order_by(PaperTrade.created_at.asc()).all()
+
+    def get_open_buy_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
+        trade_map: dict[str, list[PaperTrade]] = {}
+        for trade in self.get_open_buy_trades(session_id):
+            trade_map.setdefault(trade.symbol, []).append(trade)
+        return trade_map
+
+    def get_open_sell_trades(
+        self, session_id: int, symbol: str | None = None
+    ) -> list[PaperTrade]:
+        query = self.db.query(PaperTrade).filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.direction == "sell",
+            PaperTrade.order_status.in_(sorted(_OPEN_SELL_ORDER_STATUSES)),
+        )
+        if symbol is not None:
+            query = query.filter(PaperTrade.symbol == symbol)
+        return query.order_by(PaperTrade.created_at.asc()).all()
+
+    def get_open_sell_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
+        trade_map: dict[str, list[PaperTrade]] = {}
+        for trade in self.get_open_sell_trades(session_id):
+            trade_map.setdefault(trade.symbol, []).append(trade)
+        return trade_map
+
+    def find_same_day_blocking_sell_trade(
+        self, session_id: int, symbol: str, trade_date: str
+    ) -> PaperTrade | None:
+        idempotency_prefix = make_trade_idempotency_prefix(
+            session_id, trade_date, symbol
+        )
+        trades = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.symbol == symbol,
+                PaperTrade.direction == "sell",
+                PaperTrade.idempotency_key.like(f"{idempotency_prefix}_%"),
+            )
+            .order_by(PaperTrade.created_at.desc())
+            .all()
+        )
+        from app.services.paper_trading_helpers import _should_block_same_day_sell_retry
+
+        for trade in trades:
+            if _should_block_same_day_sell_retry(trade):
+                return trade
+        return None
+
+    # ---- 本地持仓加载 -------------------------------------------------------
+
+    def load_local_positions(self, session_id: int) -> dict[str, PaperPosition]:
+        """加载本地持仓。"""
+        rows = (
+            self.db.query(PaperPosition)
+            .filter(
+                PaperPosition.session_id == session_id,
+                PaperPosition.quantity > 0,
+            )
+            .all()
+        )
+        return {r.symbol: r for r in rows}
+
+    # ---- 持仓同步 -----------------------------------------------------------
+
+    def sync_positions(self, session_id: int) -> list[dict[str, Any]]:
+        """从 bridge 同步持仓状态到本地 PaperPosition。"""
+        session = self._service.lifecycle.get_session(session_id)
+        bridge_snap = self._service.bridge.get_account_snapshot()
+
+        result = []
+
+        if bridge_snap is not None:
+            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
+            session.current_cash = float(
+                normalized_account.get("available_cash", session.current_cash)
+            )
+            session.metrics_json = {
+                **(session.metrics_json or {}),
+                "terminal_account": {
+                    "total_assets": normalized_account.get("total_assets"),
+                    "available_cash": normalized_account.get("available_cash"),
+                    "holding_market_value": normalized_account.get(
+                        "holding_market_value"
+                    ),
+                    "floating_pnl": normalized_account.get("floating_pnl"),
+                    "position_count": normalized_account.get("position_count"),
+                    "synced_at": _utc_now().isoformat(),
+                },
+            }
+
+            bridge_positions = normalized_account.get("positions", [])
+            seen_symbols: set[str] = set()
+
+            for bp in bridge_positions:
+                symbol = str(bp.get("symbol", "")).strip()
+                if not symbol:
+                    continue
+                seen_symbols.add(symbol)
+
+                qty = int(float(bp.get("quantity") or 0))
+                avg_cost = float(bp.get("avg_cost") or 0.0)
+                market_value = float(bp.get("market_value") or 0.0)
+                unrealized_pnl = float(bp.get("unrealized_pnl") or 0.0)
+
+                pos = (
+                    self.db.query(PaperPosition)
+                    .filter(
+                        PaperPosition.session_id == session_id,
+                        PaperPosition.symbol == symbol,
+                    )
+                    .first()
+                )
+                if pos is None:
+                    pos = PaperPosition(
+                        session_id=session_id,
+                        symbol=symbol,
+                        quantity=qty,
+                        avg_cost=avg_cost,
+                        market_value=market_value,
+                        unrealized_pnl=unrealized_pnl,
+                    )
+                    self.db.add(pos)
+                else:
+                    pos.quantity = qty
+                    pos.avg_cost = avg_cost
+                    pos.market_value = market_value
+                    pos.unrealized_pnl = unrealized_pnl
+
+                result.append(
+                    {
+                        "symbol": symbol,
+                        "quantity": qty,
+                        "avg_cost": avg_cost,
+                        "market_value": market_value,
+                    }
+                )
+
+            # 清零 bridge 不再持有的本地持仓
+            local_all = (
+                self.db.query(PaperPosition)
+                .filter(PaperPosition.session_id == session_id)
+                .all()
+            )
+            for lp in local_all:
+                if lp.symbol not in seen_symbols and lp.quantity > 0:
+                    lp.quantity = 0
+                    lp.market_value = 0.0
+                    lp.unrealized_pnl = 0.0
+
+        self.db.commit()
+        self.db.refresh(session)
+        return result
+
+    # ---- 订单对账 -----------------------------------------------------------
+
+    def reconcile_orders(self, session_id: int) -> list[dict[str, Any]]:
+        """检查未终态订单，从 bridge 查询最新状态并更新。"""
+        self._service.lifecycle.get_session(session_id)  # 校验存在
+
+        pending_trades = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.order_status.in_(sorted(_RECONCILABLE_ORDER_STATUSES)),
+            )
+            .all()
+        )
+
+        bridge = self._service.bridge
+        updated = []
+        recovered_trade_ids: set[int] = set()
+        for trade in pending_trades:
+            order_info = None
+            if trade.bridge_order_id:
+                order_info = bridge.get_order(trade.bridge_order_id)
+            else:
+                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+                client_order_id = str(
+                    extra.get("client_order_id") or trade.idempotency_key or ""
+                ).strip()
+                if client_order_id:
+                    order_info = bridge.get_order_by_client_order_id(client_order_id)
+                    if order_info is not None:
+                        provider_order_id = str(
+                            order_info.get("provider_order_id") or ""
+                        ).strip()
+                        if provider_order_id:
+                            trade.bridge_order_id = provider_order_id
+                            recovered_trade_ids.add(trade.id)
+                            updated.append(
+                                {
+                                    "trade_id": trade.id,
+                                    "bridge_order_id": provider_order_id,
+                                    "old_status": trade.order_status,
+                                    "new_status": trade.order_status,
+                                    "filled_quantity": int(trade.filled_quantity or 0),
+                                }
+                            )
+            if order_info is None:
+                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+                miss_count = (
+                    _coerce_positive_int(extra.get(_RECONCILE_MISSING_ORDER_COUNT_KEY))
+                    + 1
+                )
+                now = _utc_now()
+                extra[_RECONCILE_MISSING_ORDER_COUNT_KEY] = miss_count
+                extra[_RECONCILE_MISSING_ORDER_LAST_AT_KEY] = now.isoformat()
+
+                submitted_at = trade.submitted_at or trade.created_at or now
+                order_age = now - submitted_at
+                filled_qty = int(trade.filled_quantity or 0)
+                can_auto_close = (
+                    miss_count >= _RECONCILE_MISSING_ORDER_THRESHOLD
+                    and order_age >= _RECONCILE_MISSING_ORDER_MIN_AGE
+                ) or _should_auto_close_missing_uncertain_trade(
+                    trade, miss_count, order_age
+                )
+                if can_auto_close:
+                    old_status = trade.order_status
+                    if filled_qty > 0:
+                        trade.order_status = "partially_cancelled"
+                    else:
+                        trade.order_status = "cancelled"
+                    if filled_qty > 0 and trade.filled_at is None:
+                        trade.filled_at = now
+                    extra[_RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY] = now.isoformat()
+                    extra[_RECONCILE_MISSING_ORDER_REASON_KEY] = (
+                        f"bridge order missing after {miss_count} reconciles"
+                    )
+                    logger.warning(
+                        "auto-closing stale missing bridge order: trade_id=%s bridge_order_id=%s status=%s miss_count=%s age_seconds=%s",
+                        trade.id,
+                        trade.bridge_order_id,
+                        trade.order_status,
+                        miss_count,
+                        round(order_age.total_seconds(), 1),
+                    )
+                    updated.append(
+                        {
+                            "trade_id": trade.id,
+                            "bridge_order_id": trade.bridge_order_id,
+                            "old_status": old_status,
+                            "new_status": trade.order_status,
+                            "filled_quantity": filled_qty,
+                        }
+                    )
+                elif _is_submission_uncertain_trade(trade):
+                    extra["reconcile_submission_unknown_last_at"] = now.isoformat()
+                trade.extra = extra
+                continue
+
+            extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+            if any(
+                key in extra
+                for key in (
+                    _RECONCILE_MISSING_ORDER_COUNT_KEY,
+                    _RECONCILE_MISSING_ORDER_LAST_AT_KEY,
+                )
+            ):
+                extra.pop(_RECONCILE_MISSING_ORDER_COUNT_KEY, None)
+                extra.pop(_RECONCILE_MISSING_ORDER_LAST_AT_KEY, None)
+                trade.extra = extra
+
+            new_status = str(order_info.get("order_status", trade.order_status))
+            filled_qty = int(order_info.get("filled_quantity", trade.filled_quantity))
+            avg_price = order_info.get("avg_fill_price")
+            now = _utc_now()
+            submitted_at = trade.submitted_at or trade.created_at or now
+            order_age = now - submitted_at
+
+            old_status = trade.order_status
+            changed = False
+            if new_status == "pending_cancel":
+                pending_cancel_first_seen_at = _parse_optional_datetime(
+                    extra.get(_RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY)
+                )
+                if (
+                    pending_cancel_first_seen_at is not None
+                    and now.tzinfo is None
+                    and pending_cancel_first_seen_at.tzinfo is not None
+                ):
+                    pending_cancel_first_seen_at = pending_cancel_first_seen_at.replace(
+                        tzinfo=None
+                    )
+                if (
+                    old_status != "pending_cancel"
+                    or pending_cancel_first_seen_at is None
+                ):
+                    pending_cancel_first_seen_at = now
+                extra[_RECONCILE_PENDING_CANCEL_FIRST_SEEN_AT_KEY] = (
+                    pending_cancel_first_seen_at.isoformat()
+                )
+                extra[_RECONCILE_PENDING_CANCEL_LAST_AT_KEY] = now.isoformat()
+                pending_cancel_age = now - pending_cancel_first_seen_at
+                if pending_cancel_age >= _RECONCILE_PENDING_CANCEL_MIN_AGE:
+                    if filled_qty > 0:
+                        trade.order_status = "partially_cancelled"
+                    else:
+                        trade.order_status = "cancelled"
+                    extra[_RECONCILE_PENDING_CANCEL_AUTO_CLOSED_AT_KEY] = (
+                        now.isoformat()
+                    )
+                    extra[_RECONCILE_PENDING_CANCEL_REASON_KEY] = (
+                        f"bridge pending_cancel stale for {round(pending_cancel_age.total_seconds(), 1)}s"
+                    )
+                    new_status = trade.order_status
+                    changed = True
+            if new_status != trade.order_status:
+                trade.order_status = new_status
+                changed = True
+            if filled_qty != trade.filled_quantity:
+                trade.filled_quantity = filled_qty
+                changed = True
+            if avg_price is not None and avg_price != trade.filled_price:
+                trade.filled_price = float(avg_price)
+                changed = True
+            reconciled_extra = {
+                **extra,
+                "error_code": order_info.get("error_code"),
+                "ord_rej_reason": order_info.get("ord_rej_reason"),
+                "ord_rej_reason_detail": order_info.get("ord_rej_reason_detail"),
+                "order_status": new_status,
+                "raw_error_message": order_info.get("error") or order_info.get("note"),
+            }
+            if new_status == "rejected":
+                reconciled_extra["submission_status"] = "broker_rejected"
+                reconciled_extra["rejection_reason"] = (
+                    order_info.get("error")
+                    or order_info.get("ord_rej_reason_detail")
+                    or order_info.get("ord_rej_reason")
+                    or order_info.get("note")
+                )
+            rejection_category, recommended_action = classify_trade_submission_result(
+                reconciled_extra,
+                price_rejected=False,
+            )
+            reconciled_extra["rejection_category"] = rejection_category
+            reconciled_extra["recommended_action"] = recommended_action
+            if reconciled_extra != extra:
+                trade.extra = reconciled_extra
+                changed = True
+            if self._maybe_cancel_stale_open_buy(trade):
+                new_status = trade.order_status
+                changed = True
+            if new_status in _TERMINAL_STATUSES and trade.filled_at is None:
+                trade.filled_at = _utc_now()
+                changed = True
+
+            prev_gross_pnl = trade.gross_pnl
+            prev_net_pnl = trade.net_pnl
+            self.apply_trade_pnl_if_possible(trade)
+            if trade.gross_pnl != prev_gross_pnl or trade.net_pnl != prev_net_pnl:
+                changed = True
+
+            if changed:
+                if trade.id in recovered_trade_ids:
+                    updated = [
+                        item for item in updated if item.get("trade_id") != trade.id
+                    ]
+                updated.append(
+                    {
+                        "trade_id": trade.id,
+                        "bridge_order_id": trade.bridge_order_id,
+                        "old_status": old_status,
+                        "new_status": new_status,
+                        "filled_quantity": filled_qty,
+                    }
+                )
+
+        self.db.commit()
+        return updated
+
+    # ---- 单笔交易 PnL 回填（被 orders / reconciler 共用） -------------------
+
+    def apply_trade_pnl_if_possible(self, trade: PaperTrade) -> None:
+        gross_pnl, net_pnl = derive_trade_pnl_from_snapshot(trade)
+        trade.gross_pnl = gross_pnl
+        trade.net_pnl = net_pnl
+        # 任务 #6 - A：PnL 已知后回填归因明细的 gross/net pnl share（幂等）。
+        # service 内部自带 try/except，失败仅 warning，不影响主链路。
+        if trade.id is not None:
+            self._service.attribution.apply_trade_pnl_attribution(trade)
+
+    # ---- stale buy 撤单 -----------------------------------------------------
+
+    def _maybe_cancel_stale_open_buy(self, trade: PaperTrade) -> bool:
+        if (
+            trade.direction != "buy"
+            or not trade.bridge_order_id
+            or not _is_open_buy_order_status(trade.order_status)
+        ):
+            return False
+
+        remaining_qty = max(
+            0, int(trade.quantity or 0) - int(trade.filled_quantity or 0)
+        )
+        if remaining_qty <= 0:
+            return False
+
+        now = _utc_now()
+        submitted_at = trade.submitted_at or trade.created_at or now
+        order_age = now - submitted_at
+        if order_age < _OPEN_BUY_CANCEL_MIN_AGE:
+            return False
+
+        old_status = trade.order_status
+        old_extra = trade.extra if isinstance(trade.extra, dict) else {}
+        extra = old_extra.copy()
+        last_attempt_at = _parse_optional_datetime(
+            extra.get(_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY)
+        )
+        if (
+            last_attempt_at is not None
+            and now - last_attempt_at < _OPEN_BUY_CANCEL_RETRY_COOLDOWN
+        ):
+            return False
+
+        cancel_resp = self._service.bridge.cancel_order(trade.bridge_order_id)
+        cancel_submission_status = _to_normalized_text(
+            cancel_resp.get("submission_status")
+        )
+        extra[_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY] = now.isoformat()
+        extra[_OPEN_BUY_CANCEL_REASON_KEY] = "stale_open_buy_order"
+        extra[_OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY] = (
+            cancel_submission_status or "unknown"
+        )
+        extra[_OPEN_BUY_CANCEL_ERROR_KEY] = cancel_resp.get("error") or cancel_resp.get(
+            "message"
+        )
+        extra[_OPEN_BUY_CANCEL_ERROR_CODE_KEY] = cancel_resp.get("error_code")
+
+        if cancel_submission_status == "accepted":
+            trade.order_status = str(
+                cancel_resp.get("order_status") or "pending_cancel"
+            )
+            extra[_OPEN_BUY_CANCEL_REQUESTED_AT_KEY] = now.isoformat()
+            logger.warning(
+                "requested cancel for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s remaining_qty=%s status=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+                remaining_qty,
+                trade.order_status,
+            )
+        elif cancel_submission_status == "unsupported":
+            logger.warning(
+                "bridge cancel unsupported for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+            )
+        else:
+            logger.warning(
+                "bridge cancel failed for stale open buy order: trade_id=%s bridge_order_id=%s symbol=%s age_seconds=%s submission_status=%s error=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                round(order_age.total_seconds(), 1),
+                cancel_submission_status or "unknown",
+                cancel_resp.get("error") or cancel_resp.get("message"),
+            )
+
+        if extra.get("order_status") != trade.order_status:
+            extra["order_status"] = trade.order_status
+        if extra != old_extra:
+            trade.extra = extra
+        return trade.order_status != old_status or extra != old_extra
+
+    # ---- 拒单自动重试（phases.md 任务 7） -----------------------------------
+
+    def retry_rejected_orders(
+        self,
+        session_id: int,
+        trade_date: str | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """扫描会话内可重试的拒单 / 未确认 trade，按指数退避节奏触发新一轮重试。
+
+        触发条件（任一即可）：
+          1. ``recommended_action == retry_later``（rate_limited / network_error
+             类瞬时失败，由 :func:`classify_trade_submission_result` 标记）。
+          2. ``order_status == submission_unknown`` 且已经过 :meth:`reconcile_orders`
+             至少一次确认 broker 端无对应订单（依据
+             ``extra['reconcile_submission_unknown_last_at']``）。
+
+        退避：第 1 / 2 / 3 次重试相对上一笔失败时间分别延迟 60 / 180 / 540 秒
+        （:data:`RETRY_BACKOFF_SECONDS`），未到时间窗口的 trade 当轮跳过。
+
+        上限：同一根 trade 链路总重试次数不超过 :data:`RETRY_MAX_ATTEMPTS`，
+        达到上限后通过 ``extra[RETRY_FINAL_FAILED_KEY]`` 终态标记，下次扫描跳过。
+
+        重试 trade 的 idempotency_key 形如 ``parent_idempotency_key + _retry{N}``；
+        实际下单走 :class:`OrderPlacementService`，并由其 ``retry_attempt`` /
+        ``parent_trade`` 关键字参数注入 retry 元数据；卖单 retry 自动 bypass
+        ``find_same_day_blocking_sell_trade``（父 trade 通过
+        ``retry_terminated_by_child_trade_id`` 标记不再阻塞）。
+
+        本方法**只在 intraday tick 主循环内被 :func:`_execute_intraday_impl` 调用**，
+        必须紧跟在 ``reconcile_orders`` + ``sync_positions`` 之后，确保候选状态最新。
+
+        参数：
+            session_id: 会话主键。
+            trade_date: 交易日（``YYYY-MM-DD``），缺省取 CST 当日。
+            now: 测试注入用，覆盖"当前时间"基准。
+
+        返回：每笔成功 retry 的元数据列表，包含 ``parent_trade_id`` /
+        ``child_trade_id`` / ``attempt`` / ``direction`` / ``symbol`` /
+        ``trigger_reason`` / ``child_status``。
+        """
+        self._service.lifecycle.get_session(session_id)  # 校验存在
+
+        if now is None:
+            now = _utc_now()
+        if trade_date is None:
+            trade_date = now.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+        eligible_statuses = {
+            "rejected",
+            "bridge_error",
+            ORDER_STATUS_SUBMISSION_UNKNOWN,
+        }
+        candidates = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.order_status.in_(sorted(eligible_statuses)),
+            )
+            .order_by(PaperTrade.id.asc())
+            .all()
+        )
+
+        results: list[dict[str, Any]] = []
+        any_state_changed = False
+        for trade in candidates:
+            trigger_reason = _resolve_retry_trigger_reason(trade)
+            if trigger_reason is None:
+                continue
+
+            current_attempt = _resolve_retry_attempt_count(trade)
+            next_attempt = current_attempt + 1
+            if next_attempt > RETRY_MAX_ATTEMPTS:
+                if self._mark_retry_final_failed(trade, now):
+                    any_state_changed = True
+                continue
+
+            if not _is_retry_backoff_satisfied(trade, now, next_attempt):
+                continue
+
+            root_id = _resolve_retry_root_trade_id(trade)
+            if root_id is None or root_id <= 0:
+                logger.warning(
+                    "retry_rejected_orders: trade_id=%s missing root id, skipping",
+                    trade.id,
+                )
+                continue
+            root_trade = self.db.get(PaperTrade, root_id) or trade
+
+            try:
+                child_trade = self._dispatch_retry_for_trade(
+                    trade, root_trade, next_attempt, trade_date
+                )
+            except Exception:
+                logger.warning(
+                    "retry order dispatch failed: trade_id=%s symbol=%s direction=%s",
+                    trade.id,
+                    trade.symbol,
+                    trade.direction,
+                    exc_info=True,
+                )
+                continue
+
+            if child_trade is None or child_trade.id == trade.id:
+                # 没有发出 retry（idempotency 短路 / 价格无法获取等），下一轮再试
+                continue
+
+            self._mark_parent_terminated_by_retry(
+                trade, child_trade, now, trigger_reason
+            )
+            any_state_changed = True
+            results.append(
+                {
+                    "parent_trade_id": trade.id,
+                    "child_trade_id": child_trade.id,
+                    "attempt": next_attempt,
+                    "direction": trade.direction,
+                    "symbol": trade.symbol,
+                    "trigger_reason": trigger_reason,
+                    "child_status": child_trade.order_status,
+                }
+            )
+
+        if any_state_changed:
+            self.db.commit()
+        return results
+
+    def _dispatch_retry_for_trade(
+        self,
+        trade: PaperTrade,
+        root_trade: PaperTrade,
+        attempt: int,
+        trade_date: str,
+    ) -> PaperTrade | None:
+        """根据 trade 方向调用 :class:`OrderPlacementService`，并把失败的父 trade 透传。
+
+        注意 ``parent_trade`` 始终传入**直接父**（即 trade 自己），而不是 root；
+        子 trade 通过 :meth:`_resolve_retry_root_trade_id` 自行回溯到 root。
+        """
+        session = self._service.lifecycle.get_session(trade.session_id)
+        symbol = trade.symbol
+        quantity = int(trade.quantity or 0)
+        if quantity <= 0:
+            return None
+        trigger_code = trade.trigger_strategy_code or root_trade.trigger_strategy_code or "retry"
+
+        prev_close = self._service.orders.get_prev_close(symbol, trade_date)
+
+        if trade.direction == "buy":
+            price = trade.submitted_price
+            if price is None or price <= 0:
+                return None
+            return self._service.orders.place_buy_order(
+                session=session,
+                symbol=symbol,
+                quantity=quantity,
+                price=float(price),
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+                retry_attempt=attempt,
+                parent_trade=trade,
+            )
+        if trade.direction == "sell":
+            price = (
+                float(trade.submitted_price)
+                if trade.submitted_price and trade.submitted_price > 0
+                else None
+            )
+            return self._service.orders.place_sell_order(
+                session=session,
+                symbol=symbol,
+                quantity=quantity,
+                trade_date=trade_date,
+                trigger_code=trigger_code,
+                prev_close=prev_close,
+                price=price,
+                retry_attempt=attempt,
+                parent_trade=trade,
+            )
+        return None
+
+    @staticmethod
+    def _mark_parent_terminated_by_retry(
+        trade: PaperTrade,
+        child_trade: PaperTrade,
+        now: datetime,
+        trigger_reason: str,
+    ) -> None:
+        """父 trade 标记为"被 child 接管"，从 effective order / blocking sell 中排除。"""
+        extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+        extra[RETRY_TERMINATED_BY_CHILD_KEY] = int(child_trade.id)
+        extra[RETRY_TERMINATED_AT_KEY] = now.isoformat()
+        extra[RETRY_TRIGGER_REASON_KEY] = trigger_reason
+        trade.extra = extra
+        logger.info(
+            "retry order placed: parent_trade=%s child_trade=%s symbol=%s direction=%s "
+            "attempt=%s reason=%s child_status=%s",
+            trade.id,
+            child_trade.id,
+            trade.symbol,
+            trade.direction,
+            _resolve_retry_attempt_count(child_trade),
+            trigger_reason,
+            child_trade.order_status,
+        )
+
+    @staticmethod
+    def _mark_retry_final_failed(trade: PaperTrade, now: datetime) -> bool:
+        """达到 RETRY_MAX_ATTEMPTS 上限的 trade 标记 final_failed，避免下轮再扫到。
+
+        返回 True 表示本次确实写入了标记（trade.extra 已变更，需要 commit）；
+        False 表示已经标记过，无需 commit。
+        """
+        extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+        if extra.get(RETRY_FINAL_FAILED_KEY):
+            return False
+        extra[RETRY_FINAL_FAILED_KEY] = True
+        extra[RETRY_FINAL_FAILED_AT_KEY] = now.isoformat()
+        trade.extra = extra
+        logger.warning(
+            "retry exhausted: trade_id=%s symbol=%s direction=%s attempt=%s",
+            trade.id,
+            trade.symbol,
+            trade.direction,
+            _resolve_retry_attempt_count(trade),
+        )
+        return True
