@@ -1272,3 +1272,8 @@ experimental** 的方案。
 | 累计收益计算依赖 bridge 快照 | `close_session` 时从最新 `PaperDailySnapshot` 计算 total_return，bridge 不可用时可能缺失 | 会话关闭时可能得到不准确的总收益率 | 中   |
 | 无风险调整指标            | 模拟盘仅有 total_return 和 max_drawdown，无 Sharpe、Sortino、胜率等                    | 收益质量无法量化          | 中   |
 | 无与基准的对比            | 无沪深 300 / 中证 500 等基准收益对照                                                  | 无法判断策略组是否跑赢市场     | 低   |
+
+
+### 历史 ops 操作记录
+1. 历史快照清理记录（candidate_snapshot v1→v2 删 25 行）—— 4-5 行精简版即可，保留日期 + SQL + 行数 + 不变量。
+2. hs300 候选源已移除原因 —— 3-4 行 ADR 注释，列出已清理符号 + 升级 fingerprint v1→v2 的动因。
