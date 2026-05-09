@@ -53,10 +53,13 @@ from app.services.field_data_contracts import (
     summarize_contract_violation_audit_matrix,
     summarize_field_contracts,
 )
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L0_FOUNDATION,
+    BasePaperSubService,
+)
 from app.services.paper_trading_helpers import (
-    _DEFAULT_COARSE_CANDIDATE_LIMIT,
     _PAPER_TRADING_FULL_UNIVERSE_LIMIT,
+    _XUEQIU_SCORE_FETCH_DEFAULT,
 )
 from app.services.strategy_runtime import (
     build_trade_calendar_window_start,
@@ -146,7 +149,14 @@ def _build_execution_contracts(execution_prefilter_status: str) -> list[dict[str
 
 
 class CandidatePoolService(BasePaperSubService):
-    """候选池 sub-service。"""
+    """候选池 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L0 foundation。只读 facade 共享资源
+    （db / provider / bridge / registry），不调用任何其它 sub-service。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L0_FOUNDATION
+    ALLOWED_CROSS_CALLS = frozenset()
 
     # ---- frozen group / members 物化 ----------------------------------------
 
@@ -202,15 +212,23 @@ class CandidatePoolService(BasePaperSubService):
     def _resolve_candidate_limit(
         selection_filters: dict[str, Any] | None = None,
     ) -> int:
+        """解析雪球 screener 拉取 size 的参考基数。
+
+        注意：该值**不再用于候选池硬截断**（主链粗筛 default_limit
+        已经是 ``_PAPER_TRADING_FULL_UNIVERSE_LIMIT=10000``），
+        仅用于决定 ``_get_xueqiu_candidate_scores`` 向雪球请求多少条
+        screener 记录。历史语义保留以便 selection_filters 显式传入
+        ``candidate_limit`` / ``limit`` 时同步放大抓取规模。
+        """
         filters = dict(selection_filters or {})
         raw_limit = filters.get("candidate_limit", filters.get("limit"))
         if raw_limit is None:
-            return _DEFAULT_COARSE_CANDIDATE_LIMIT
+            return _XUEQIU_SCORE_FETCH_DEFAULT
         try:
             parsed = int(raw_limit)
         except (TypeError, ValueError):
-            return _DEFAULT_COARSE_CANDIDATE_LIMIT
-        return parsed if parsed > 0 else _DEFAULT_COARSE_CANDIDATE_LIMIT
+            return _XUEQIU_SCORE_FETCH_DEFAULT
+        return parsed if parsed > 0 else _XUEQIU_SCORE_FETCH_DEFAULT
 
     def load_xueqiu_hot_stock(self) -> ProviderResult:
         try:

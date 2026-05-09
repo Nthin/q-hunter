@@ -29,13 +29,23 @@ from app.db.models import (
 )
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L1_ATOMIC,
+    BasePaperSubService,
+)
 
 logger = logging.getLogger(__name__)
 
 
 class DecisionSnapshotService(BasePaperSubService):
-    """决策快照 sub-service。"""
+    """决策快照 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L1 atomic。同层 peer 允许
+    ``reconciler`` + ``orders``（bridge 不可用时本地估算：加载持仓 + 取收盘价）。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L1_ATOMIC
+    ALLOWED_CROSS_CALLS = frozenset({"reconciler", "orders"})
 
     def create_daily_snapshot(
         self,

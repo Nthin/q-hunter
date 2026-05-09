@@ -18,6 +18,9 @@ from app.services.data.akshare_provider_base import (
     logger,
     northbound_holdings_today_breaker,
 )
+from app.services.data.northbound_chain_health import (
+    _record_northbound_chain_observation,
+)
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 
@@ -86,45 +89,235 @@ class MarketFlowProvider(BaseAkshareProvider):
             )
 
     # ------------------------------------------------------------------
-    # 北向标的级今日排行
+    # 北向标的级今日排行（provider chain：xueqiu → akshare → eastmoney）
     # ------------------------------------------------------------------
 
-    def get_northbound_holdings_today_rank(self) -> ProviderResult:
-        """获取北向资金标的级今日排行（净买入估算，单位万元）。
+    # 合法的 chain 源名单（与 settings.northbound_provider_chain 取值集合一致）
+    _NORTHBOUND_CHAIN_SOURCES: tuple[str, ...] = ("xueqiu", "akshare", "eastmoney")
 
-        调用 ak.stock_hsgt_hold_stock_em(market='北向', indicator='今日排行')。
+    def get_northbound_holdings_today_rank(self) -> ProviderResult:
+        """按 provider chain 获取北向资金标的级今日排行。
+
+        契约（与拆分前单源版本完全一致）：
+
+        - ``data = dict[6位代码, float(净买入万元)]``；
+        - ``query_info`` 必须包含 ``snapshot_date / lag_days / row_count /
+          value_unit="10000_cny" / value_semantics="today_net_buy_estimate"``，
+          失败分支必含 ``degrade_stage``；
+        - snapshot_date 与今日相差 > 7 天的源不会被采纳为 OK（各 sub-provider
+          内部判定；chain 层只做顺序尝试与审计）。
+
+        chain 顺序由 ``settings.northbound_provider_chain`` 配置（默认
+        ``"xueqiu,akshare"``）。任一节点返回 OK 立即返回；全部失败时最终
+        返回 MISSING_DATA，``query_info.provider_chain_attempted`` 为本次
+        实际尝试的源列表审计。
+        """
+        from app.core.config import settings
+
+        raw_chain = (settings.northbound_provider_chain or "").strip()
+        chain: list[str] = []
+        for token in raw_chain.split(","):
+            name = token.strip().lower()
+            if not name:
+                continue
+            if name in self._NORTHBOUND_CHAIN_SOURCES and name not in chain:
+                chain.append(name)
+        if not chain:
+            chain = ["xueqiu", "akshare"]
+
+        cache_key = ("northbound_holdings_today_rank",)
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
+
+        chain_query = {
+            "provider": self.provider_name,
+            "operation": "northbound_holdings_today_rank",
+            "value_unit": "10000_cny",
+            "value_semantics": "today_net_buy_estimate",
+            "provider_chain": list(chain),
+        }
+
+        attempts: list[dict[str, Any]] = []
+        last_result: ProviderResult | None = None
+
+        for source in chain:
+            if source == "xueqiu":
+                candidate = self._get_northbound_from_xueqiu()
+            elif source == "akshare":
+                candidate = self._get_northbound_from_akshare()
+            elif source == "eastmoney":
+                candidate = self._get_northbound_from_eastmoney()
+            else:  # pragma: no cover - 已由前置过滤保证
+                continue
+
+            attempts.append(
+                {
+                    "source": source,
+                    "status": candidate.status.value,
+                    "degrade_stage": candidate.query_info.get("degrade_stage")
+                    if isinstance(candidate.query_info, dict)
+                    else None,
+                    "degrade_reason": candidate.degrade_reason,
+                    "snapshot_date": candidate.query_info.get("snapshot_date")
+                    if isinstance(candidate.query_info, dict)
+                    else None,
+                    "lag_days": candidate.query_info.get("lag_days")
+                    if isinstance(candidate.query_info, dict)
+                    else None,
+                    "stock_count": candidate.query_info.get("stock_count")
+                    if isinstance(candidate.query_info, dict)
+                    else None,
+                }
+            )
+            last_result = candidate
+
+            if candidate.status == ProviderStatus.OK:
+                merged_query: dict[str, Any] = {}
+                if isinstance(candidate.query_info, dict):
+                    merged_query.update(candidate.query_info)
+                merged_query.update(
+                    {
+                        **chain_query,
+                        "provider_chain_attempted": attempts,
+                        "provider_chain_selected": source,
+                    }
+                )
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=candidate.data,
+                    query_info=merged_query,
+                )
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+                _record_northbound_chain_observation(result)
+                return result
+
+        final_query = {
+            **chain_query,
+            "provider_chain_attempted": attempts,
+            "degrade_stage": "all_sources_missing",
+        }
+        last_reason = last_result.degrade_reason if last_result else None
+        last_stage = (
+            last_result.query_info.get("degrade_stage")
+            if last_result and isinstance(last_result.query_info, dict)
+            else None
+        )
+        last_source = attempts[-1]["source"] if attempts else None
+        degrade_reason = (
+            "北向 provider chain 全部源失败 | "
+            f"chain={chain} | "
+            f"last_source={last_source} | "
+            f"last_stage={last_stage} | "
+            f"last_reason={last_reason}"
+        )
+        final = ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info=final_query,
+            degrade_reason=degrade_reason,
+        )
+        self._set_cache(cache_key, ttl_seconds=15 * 60, result=final)
+        _record_northbound_chain_observation(final)
+        return final
+
+    # ------------------------------------------------------------------
+    # 北向 chain：雪球源（P0 §2.1 a 整改）
+    # ------------------------------------------------------------------
+
+    def _get_northbound_from_xueqiu(self) -> ProviderResult:
+        """调用 XueqiuProvider.get_northbound_holdings_today_rank。
+
+        MarketFlowProvider 不持有 XueqiuProvider 实例，按需懒加载（与
+        ``akshare_security_master_provider.py`` 已有模式保持一致）；失败
+        统一包裹为 MISSING_DATA 并带 ``degrade_stage``，不抛异常以避免
+        阻断 chain 后续源的尝试。
+        """
+        xueqiu = getattr(self, "_xueqiu_provider", None)
+        if xueqiu is None:
+            try:
+                from app.services.data.xueqiu_provider import XueqiuProvider
+
+                xueqiu = XueqiuProvider()
+                self._xueqiu_provider = xueqiu
+            except Exception as exc:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={
+                        "source": "xueqiu",
+                        "degrade_stage": "provider_init_failed",
+                        "exception_type": type(exc).__name__,
+                    },
+                    degrade_reason=(
+                        f"XueqiuProvider 初始化失败 | "
+                        f"{type(exc).__name__}: {exc}"
+                    ),
+                )
+
+        try:
+            return xueqiu.get_northbound_holdings_today_rank()
+        except Exception as exc:  # XueqiuProvider 内部已 try/except，外层再兜底
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={
+                    "source": "xueqiu",
+                    "degrade_stage": "api_exception",
+                    "exception_type": type(exc).__name__,
+                },
+                degrade_reason=(
+                    f"XueqiuProvider.get_northbound_holdings_today_rank 抛异常 | "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # 北向 chain：东财源（暂留空以避免过度工程；雪球验真失败后再启动接入）
+    # ------------------------------------------------------------------
+
+    def _get_northbound_from_eastmoney(self) -> ProviderResult:
+        """Eastmoney 北向源占位。
+
+        当前不接入（雪球优先，AkShare 兜底已覆盖主要路径）。若 qh 实测雪球
+        连续 3 天仍不可用，再补 ``eastmoney_northbound_provider.py``（抓包后
+        实现 push2.eastmoney.com / datacenter-web.eastmoney.com 两条候选路径）。
+        """
+        return ProviderResult(
+            status=ProviderStatus.UNAVAILABLE,
+            query_info={
+                "source": "eastmoney",
+                "degrade_stage": "source_not_implemented",
+            },
+            degrade_reason=(
+                "Eastmoney 北向源尚未接入（雪球失败后再启动；见 P0 §2.1 a）"
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # 北向 chain：AkShare 源（原主链，保留完整代码路径）
+    # ------------------------------------------------------------------
+
+    def _get_northbound_from_akshare(self) -> ProviderResult:
+        """调用 ak.stock_hsgt_hold_stock_em(market='北向', indicator='今日排行')。
+
         AkShare 返回 16 列 × ~2700 行，本方法只抽取关键字段：
         - 代码（6 位 zfill）
         - 日期
         - 今日增持估计-市值（万元；正数=北向净买入估算，负数=净卖出）
 
-        返回：
-            ProviderResult(
-                status=OK,
-                data={code: 净买入万元, ...},
-                query_info={..., "snapshot_date": "YYYY-MM-DD",
-                            "row_count": 2700, "value_unit": "10000_cny",
-                            "value_semantics": "today_net_buy_estimate"}
-            )
-
         AkShare 该接口返回的 "日期" 长期滞后于真实 trade_date（实测固定返回历史快照）；
         本方法在 provider 内部判定 snapshot_date 与今日相差 > 7 天即降级为 MISSING_DATA，
         避免陈旧数据进入 northbound_flow 因子。
-        缓存策略：仅内存 4h，不写磁盘（避免 lag 数据被永久持久化）。
+        注：本方法不再承担 4h 成功缓存职责（已由上层 chain 的 cache_key 统一缓存），
+        仅保留失败分支的内部判定逻辑。
         """
         query = {
             "provider": self.provider_name,
+            "source": "akshare",
             "akshare_func": "stock_hsgt_hold_stock_em",
             "akshare_market": "北向",
             "akshare_indicator": "今日排行",
             "value_unit": "10000_cny",
             "value_semantics": "today_net_buy_estimate",
         }
-        cache_key = ("northbound_holdings_today_rank",)
-
-        cached = self._get_cache(cache_key)
-        if cached is not None:
-            return cached
 
         def _missing_result(
             *,
@@ -132,7 +325,7 @@ class MarketFlowProvider(BaseAkshareProvider):
             stage: str,
             extra_query_info: dict[str, Any] | None = None,
         ) -> ProviderResult:
-            r = ProviderResult(
+            return ProviderResult(
                 status=ProviderStatus.MISSING_DATA,
                 query_info={
                     **query,
@@ -141,8 +334,6 @@ class MarketFlowProvider(BaseAkshareProvider):
                 },
                 degrade_reason=degrade_reason,
             )
-            self._set_cache(cache_key, ttl_seconds=15 * 60, result=r)
-            return r
 
         if northbound_holdings_today_breaker.is_open:
             return _missing_result(
@@ -260,7 +451,7 @@ class MarketFlowProvider(BaseAkshareProvider):
                 },
             )
 
-        result = ProviderResult(
+        return ProviderResult(
             status=ProviderStatus.OK,
             data=result_data,
             query_info={
@@ -274,8 +465,6 @@ class MarketFlowProvider(BaseAkshareProvider):
                 "parsed_rows": parsed_rows,
             },
         )
-        self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
-        return result
 
     # ------------------------------------------------------------------
     # 龙虎榜

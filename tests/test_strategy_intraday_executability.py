@@ -43,6 +43,10 @@ _LEGACY_EXTENDED = {
     "hidden_accumulation",
     "high_distribution_divergence",
     "machine_oscillation_harvest",
+    # Phase B-12（2026-05-08）：tail_execution_continuation 升级为盘中策略，
+    # intraday_executable=True + intraday_required_lanes=("minute_bars",)，
+    # 加入 EXTENDED 集合（minute_bars lane 被禁用时一并剖除）。
+    "tail_execution_continuation",
 }
 _LEGACY_EVENT = {"announcement_event", "regulatory_risk_suppression"}
 _LEGACY_NORTHBOUND = {"index_rebalance", "northbound_flow"}
@@ -58,10 +62,22 @@ _LEGACY_INTRADAY_UNION = (
     | _LEGACY_SECTOR
 )
 
+# 2026-05-08 整改：northbound_flow / index_rebalance 因数据源长期不可用，
+# status 由 ENABLED 降级为 EXPERIMENTAL（详见 app/domain/strategies/registry.py 顶部 docstring）。
+# 这两个策略仍保留 intraday_executable=True / intraday_required_lanes 注解，便于恢复时一行回滚；
+# 但当前 enabled 集合需要从 _LEGACY_INTRADAY_UNION 中减去 _LEGACY_NORTHBOUND。
+_DATA_SOURCE_UNAVAILABLE_INTRADAY = _LEGACY_NORTHBOUND
+_CURRENT_ENABLED_INTRADAY_UNION = _LEGACY_INTRADAY_UNION - _DATA_SOURCE_UNAVAILABLE_INTRADAY
+
 
 def test_intraday_executable_set_matches_legacy_union():
     """所有拆分前出现在任一 set 中的策略，新版 meta 必须 intraday_executable=True；
-    其余 enabled 策略必须 intraday_executable=False（否则会引入新的盘中执行行为）。"""
+    其余 enabled 策略必须 intraday_executable=False（否则会引入新的盘中执行行为）。
+
+    2026-05-08 整改后：northbound_flow / index_rebalance 已降级为 experimental，
+    因此 enabled_intraday 集合 = _CURRENT_ENABLED_INTRADAY_UNION（= _LEGACY_INTRADAY_UNION - _DATA_SOURCE_UNAVAILABLE_INTRADAY），
+    而 experimental_intraday 应等于 _DATA_SOURCE_UNAVAILABLE_INTRADAY（保留 intraday_executable=True 便于恢复）。
+    """
     reg = get_registry()
     enabled_intraday: set[str] = set()
     enabled_not_intraday: set[str] = set()
@@ -75,18 +91,46 @@ def test_intraday_executable_set_matches_legacy_union():
         elif not is_enabled and meta.intraday_executable:
             experimental_intraday.add(meta.code)
 
-    assert enabled_intraday == _LEGACY_INTRADAY_UNION, (
-        f"intraday_executable 集合与拆分前并集不一致：\n"
-        f"  仅在新集合中: {sorted(enabled_intraday - _LEGACY_INTRADAY_UNION)}\n"
-        f"  仅在旧集合中: {sorted(_LEGACY_INTRADAY_UNION - enabled_intraday)}"
+    assert enabled_intraday == _CURRENT_ENABLED_INTRADAY_UNION, (
+        f"intraday_executable enabled 集合与当前预期不一致：\n"
+        f"  仅在实际中: {sorted(enabled_intraday - _CURRENT_ENABLED_INTRADAY_UNION)}\n"
+        f"  仅在预期中: {sorted(_CURRENT_ENABLED_INTRADAY_UNION - enabled_intraday)}"
     )
-    # 拆分前明确不参与盘中的 enabled 策略（尾盘 + 1d 纯日线规避）必须保持不变。
+    # 拆分前明确不参与盘中的 enabled 策略（现仅剩 crowded_momentum_terminal：1d 纯日线规避）。
+    # tail_execution_continuation 从 2026-05-08 Phase B-12 起升级为盘中策略（intraday_executable=True）。
     assert enabled_not_intraday == {
-        "tail_execution_continuation",
         "crowded_momentum_terminal",
     }
-    # experimental 一律不允许默认 intraday_executable=True，避免误启用。
-    assert experimental_intraday == set()
+    # experimental_intraday 仅允许 _DATA_SOURCE_UNAVAILABLE_INTRADAY（2026-05-08 整改保留 intraday_executable）；
+    # 其他 tick/L2 类 experimental 默认 intraday_executable=False，避免误启用。
+    assert experimental_intraday == _DATA_SOURCE_UNAVAILABLE_INTRADAY, (
+        f"experimental_intraday 应等于 _DATA_SOURCE_UNAVAILABLE_INTRADAY，但实际：{sorted(experimental_intraday)}"
+    )
+
+
+def test_data_source_unavailable_strategies_are_experimental():
+    """2026-05-08 整改回归测试：northbound_flow / index_rebalance 必须保持 EXPERIMENTAL 状态，
+    避免误改回 ENABLED 重新引入"以 ENABLED 形态占用策略组合权重"的回归。
+
+    若主链恢复或替代源接入并且决定恢复 ENABLED：
+    1. 在 app/domain/strategies/registry.py 中将 status 改回 ENABLED；
+    2. 同步更新 docs/common/architecture.md 顶部止血公告 2 / 13.2 节 / 6.1 节；
+    3. 更新 docs/common/group-recommendations.md 三组 JSON 入参；
+    4. 更新 docs/datasource/data-source-registry.md 顶部 banner 与第二节表格；
+    5. 删除/更新本测试与 _DATA_SOURCE_UNAVAILABLE_INTRADAY 常量。
+    """
+    reg = get_registry()
+    for code in _DATA_SOURCE_UNAVAILABLE_INTRADAY:
+        meta = reg.get_meta(code)
+        assert meta is not None, f"{code} 必须在注册表中"
+        assert meta.status == StrategyStatus.EXPERIMENTAL, (
+            f"{code} 必须保持 EXPERIMENTAL 状态（2026-05-08 整改：data_source_unavailable）；"
+            f"恢复 ENABLED 前请按本测试 docstring 的 5 步同步全部上下游文档。"
+        )
+        # description 必须明确标记 data_source_unavailable，避免被静默改回。
+        assert "data_source_unavailable" in meta.description.lower(), (
+            f"{code} description 必须包含 'data_source_unavailable' 字样以标注下架原因。"
+        )
 
 
 def test_required_lane_annotation_matches_legacy_drop_semantics():
@@ -258,9 +302,11 @@ def test_filter_intraday_executable_strategy_codes():
     reg = get_registry()
     all_enabled = [m.code for m in reg.list_all() if m.status == StrategyStatus.ENABLED]
 
-    # 不施加 lane 约束：等价于过滤 intraday_executable=True
+    # 不施加 lane 约束：等价于过滤 intraday_executable=True。
+    # 2026-05-08 整改后 all_enabled 已不含 northbound_flow / index_rebalance（status=EXPERIMENTAL），
+    # 因此结果等于 _CURRENT_ENABLED_INTRADAY_UNION。
     result = filter_intraday_executable_strategy_codes(reg, all_enabled)
-    assert set(result) == _LEGACY_INTRADAY_UNION
+    assert set(result) == _CURRENT_ENABLED_INTRADAY_UNION
 
     # available_lanes={} 时只允许 BASE（无 required lane 的策略）
     result = filter_intraday_executable_strategy_codes(
@@ -274,7 +320,7 @@ def test_filter_intraday_executable_strategy_codes():
     )
     assert set(result) == _LEGACY_BASE | _LEGACY_EXTENDED
 
-    # 全部 lane 可用：等价于 intraday_executable=True
+    # 全部 lane 可用：等价于 intraday_executable=True；同样按 _CURRENT_ENABLED_INTRADAY_UNION 期望。
     result = filter_intraday_executable_strategy_codes(
         reg,
         all_enabled,
@@ -286,13 +332,19 @@ def test_filter_intraday_executable_strategy_codes():
             "sector_data",
         ],
     )
-    assert set(result) == _LEGACY_INTRADAY_UNION
+    assert set(result) == _CURRENT_ENABLED_INTRADAY_UNION
 
     # 保留入参顺序
+    # tail_execution_continuation 自 Phase B-12 起 intraday_executable=True + required_lanes=("minute_bars",)；
+    # 未指定 available_lanes 时应通过过滤；保留入参顺序。
     ordered = filter_intraday_executable_strategy_codes(
         reg, ["false_breakout_trap", "tail_execution_continuation", "opening_auction_continuation"]
     )
-    assert ordered == ["false_breakout_trap", "opening_auction_continuation"]
+    assert ordered == [
+        "false_breakout_trap",
+        "tail_execution_continuation",
+        "opening_auction_continuation",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -320,55 +372,101 @@ def _make_service(*, pytdx_enabled: bool = True):
 
 
 def test_load_intraday_strategies_pytdx_enabled():
-    """pytdx_enabled=True：所有 11 个 intraday-executable 策略均允许加载。"""
+    """pytdx_enabled=True：所有 enabled 且 intraday-executable 的策略均允许加载。
+
+    2026-05-08 整改后：传入 _LEGACY_INTRADAY_UNION（11 个，含 2 个被降级的策略）作为 members，
+    `_load_intraday_strategies` 内通过 `meta.status == StrategyStatus.ENABLED` 自动剔除
+    northbound_flow / index_rebalance，最终 strategies 为 _CURRENT_ENABLED_INTRADAY_UNION（9 个）。
+    """
     service = _make_service(pytdx_enabled=True)
     members = [_make_member(c) for c in _LEGACY_INTRADAY_UNION]
     strategies, weights, params = _load_intraday_strategies(service, members)
-    assert set(strategies.keys()) == _LEGACY_INTRADAY_UNION
-    assert set(weights.keys()) == _LEGACY_INTRADAY_UNION
-    assert set(params.keys()) == _LEGACY_INTRADAY_UNION
+    assert set(strategies.keys()) == _CURRENT_ENABLED_INTRADAY_UNION
+    assert set(weights.keys()) == _CURRENT_ENABLED_INTRADAY_UNION
+    assert set(params.keys()) == _CURRENT_ENABLED_INTRADAY_UNION
+    # 显式校验两个 data_source_unavailable 策略未被加载（即使在 members 中）。
+    assert _DATA_SOURCE_UNAVAILABLE_INTRADAY.isdisjoint(strategies.keys())
 
 
 def test_load_intraday_strategies_pytdx_disabled():
-    """pytdx_enabled=False：3 个 EXTENDED 策略（minute_bars required）被排除。"""
+    """pytdx_enabled=False：4 个 EXTENDED 策略（minute_bars required）被排除。
+
+    2026-05-08 整改后：northbound_flow / index_rebalance 也因 status=EXPERIMENTAL 被剔除；
+    Phase B-12 起 tail_execution_continuation 加入 EXTENDED 集合（intraday_required_lanes=("minute_bars",)）；
+    因此 expected = _CURRENT_ENABLED_INTRADAY_UNION - _LEGACY_EXTENDED（4 个）。
+    """
     service = _make_service(pytdx_enabled=False)
     members = [_make_member(c) for c in _LEGACY_INTRADAY_UNION]
     strategies, _, _ = _load_intraday_strategies(service, members)
-    expected = _LEGACY_INTRADAY_UNION - _LEGACY_EXTENDED
+    expected = _CURRENT_ENABLED_INTRADAY_UNION - _LEGACY_EXTENDED
     assert set(strategies.keys()) == expected
 
 
 def test_load_intraday_strategies_excludes_non_intraday_and_disabled_members():
-    """非 intraday_executable 策略（如 tail_execution）以及 enabled=False 的 member 都应被排除。"""
+    """非 intraday_executable 策略（如 crowded_momentum_terminal）以及 enabled=False 的 member 都应被排除。
+
+    注：Phase B-12 起 tail_execution_continuation 已升级为盘中策略（intraday_executable=True）。
+    """
     service = _make_service(pytdx_enabled=True)
     members = [
         _make_member("opening_auction_continuation", enabled=True),
-        _make_member("tail_execution_continuation", enabled=True),  # intraday=False
-        _make_member("crowded_momentum_terminal", enabled=True),  # intraday=False
+        _make_member("tail_execution_continuation", enabled=True),  # Phase B-12 后盘中可执行
+        _make_member("crowded_momentum_terminal", enabled=True),  # intraday=False（1d 纯日线）
         _make_member("false_breakout_trap", enabled=False),  # member.enabled=False
         _make_member("impact_sweep_recovery", enabled=True),  # status!=ENABLED
         _make_member("__unknown__", enabled=True),
     ]
     strategies, _, _ = _load_intraday_strategies(service, members)
-    assert set(strategies.keys()) == {"opening_auction_continuation"}
+    assert set(strategies.keys()) == {
+        "opening_auction_continuation",
+        "tail_execution_continuation",
+    }
 
 
 def test_load_intraday_strategies_preserves_member_metadata():
+    """member 元数据（weight / params_override）应在加载后保持原值。
+
+    2026-05-08 整改前用 northbound_flow 演示；整改后 northbound_flow 已变 EXPERIMENTAL
+    会被自动剔除，因此改用仍为 ENABLED 的 dragon_tiger。
+    """
     service = _make_service(pytdx_enabled=True)
     member = SimpleNamespace(
-        strategy_code="northbound_flow",
+        strategy_code="dragon_tiger",
         enabled=True,
         weight=0.42,
-        params_override={"flow_threshold_m": 1234},
+        params_override={"min_net_buy_m": 1234},
     )
     strategies, weights, params = _load_intraday_strategies(service, [member])
-    assert "northbound_flow" in strategies
-    assert weights["northbound_flow"] == pytest.approx(0.42)
-    assert params["northbound_flow"] == {"flow_threshold_m": 1234}
+    assert "dragon_tiger" in strategies
+    assert weights["dragon_tiger"] == pytest.approx(0.42)
+    assert params["dragon_tiger"] == {"min_net_buy_m": 1234}
+
+
+def test_load_intraday_strategies_skips_data_source_unavailable():
+    """2026-05-08 整改回归：member 中含 data_source_unavailable 策略时，加载时应被自动跳过。
+
+    与 `test_data_source_unavailable_strategies_are_experimental` 配对：前者守 meta，
+    本测试守 paper_trading_intraday._load_intraday_strategies 的 status 过滤行为。
+    """
+    service = _make_service(pytdx_enabled=True)
+    members = [
+        _make_member("opening_auction_continuation", enabled=True, weight=1.0),
+        _make_member("northbound_flow", enabled=True, weight=2.0),  # status=EXPERIMENTAL，应被跳过
+        _make_member("index_rebalance", enabled=True, weight=3.0),  # status=EXPERIMENTAL，应被跳过
+    ]
+    strategies, weights, params = _load_intraday_strategies(service, members)
+    assert set(strategies.keys()) == {"opening_auction_continuation"}
+    assert "northbound_flow" not in weights
+    assert "index_rebalance" not in weights
 
 
 def _bootstrap_loaded(*, pytdx_enabled: bool = True):
-    """一次性把 11 个 intraday-executable 策略都加载好，作为 drop 测试的输入。"""
+    """一次性把所有 enabled & intraday-executable 策略都加载好，作为 drop 测试的输入。
+
+    2026-05-08 整改后：northbound_flow / index_rebalance 在 _load_intraday_strategies 内
+    被自动剔除（status=EXPERIMENTAL）；Phase B-12 起 tail_execution_continuation 加入
+    enabled intraday 集合，最终 strategies 数量 = _CURRENT_ENABLED_INTRADAY_UNION（10 个）。
+    """
     service = _make_service(pytdx_enabled=pytdx_enabled)
     members = [_make_member(c) for c in _LEGACY_INTRADAY_UNION]
     strategies, weights, params = _load_intraday_strategies(service, members)
@@ -390,22 +488,24 @@ def test_drop_strategies_for_disabled_lanes_events():
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("events",)
     )
-    # events 剖除 = announcement_event + regulatory_risk_suppression + index_rebalance（双 lane 必需）
+    # events 剖除 = announcement_event + regulatory_risk_suppression。
+    # 2026-05-08 整改前还包含 index_rebalance（双 lane 必需），但其已 EXPERIMENTAL 不会进入 strategies。
     assert removed == {
         "announcement_event",
         "regulatory_risk_suppression",
-        "index_rebalance",
     }
     for code in removed:
         assert code not in strategies and code not in weights and code not in params
 
 
 def test_drop_strategies_for_disabled_lanes_northbound():
+    """2026-05-08 整改后：northbound_flow / index_rebalance 都已 EXPERIMENTAL，不会被加载到 strategies；
+    因此 northbound lane 被禁后 removed 为空集（无可剖除策略）。"""
     service, strategies, weights, params = _bootstrap_loaded()
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("northbound",)
     )
-    assert removed == {"northbound_flow", "index_rebalance"}
+    assert removed == set()
 
 
 def test_drop_strategies_for_disabled_lanes_dragon_tiger():
@@ -426,8 +526,8 @@ def test_drop_strategies_for_disabled_lanes_sector_data():
 
 def test_drop_strategies_for_disabled_lanes_minute_bars():
     """minute_bars 剖除涵盖 EXTENDED 策略 + 任何 data_dependencies 包含 minute_bars 的策略。
-    在当前注册表中，3 个 EXTENDED 策略的 data_dependencies 都包含 minute_bars，
-    最终结果与 EXTENDED 集合一致。"""
+    在当前注册表中，EXTENDED 集合（含 Phase B-12 加入的 tail_execution_continuation）
+    的 data_dependencies 都包含 minute_bars，最终结果与 EXTENDED 集合一致。"""
     service, strategies, weights, params = _bootstrap_loaded(pytdx_enabled=True)
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("minute_bars",)
@@ -436,6 +536,8 @@ def test_drop_strategies_for_disabled_lanes_minute_bars():
 
 
 def test_drop_strategies_for_disabled_lanes_multiple_lanes_union():
+    """events + dragon_tiger 双 lane 被禁。2026-05-08 整改后 index_rebalance 不在 strategies，
+    因此 union 中只剩 events 类的 announcement_event / regulatory_risk_suppression + dragon_tiger 自身。"""
     service, strategies, weights, params = _bootstrap_loaded()
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("events", "dragon_tiger")
@@ -443,21 +545,24 @@ def test_drop_strategies_for_disabled_lanes_multiple_lanes_union():
     assert removed == {
         "announcement_event",
         "regulatory_risk_suppression",
-        "index_rebalance",
         "dragon_tiger",
     }
 
 
 def test_drop_strategies_for_disabled_lanes_idempotent():
-    """同一组 disabled lanes 二次调用应安全返回空集（已被剖除的策略不会再次出现）。"""
+    """同一组 disabled lanes 二次调用应安全返回空集（已被剖除的策略不会再次出现）。
+
+    2026-05-08 整改后 northbound lane 已无可剖除策略（两个策略都 EXPERIMENTAL，不在 strategies），
+    本测试改用 events lane 演示幂等性（剖除 announcement_event + regulatory_risk_suppression）。
+    """
     service, strategies, weights, params = _bootstrap_loaded()
     first = _drop_strategies_for_disabled_lanes(
-        service, strategies, weights, params, ("northbound",)
+        service, strategies, weights, params, ("events",)
     )
     second = _drop_strategies_for_disabled_lanes(
-        service, strategies, weights, params, ("northbound",)
+        service, strategies, weights, params, ("events",)
     )
-    assert first == {"northbound_flow", "index_rebalance"}
+    assert first == {"announcement_event", "regulatory_risk_suppression"}
     assert second == set()
 
 

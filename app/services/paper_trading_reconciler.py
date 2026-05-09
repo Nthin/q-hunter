@@ -26,7 +26,10 @@ from zoneinfo import ZoneInfo
 from app.db.models import PaperPosition, PaperTrade
 from app.services.bridge_adapter import _TERMINAL_STATUSES
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L1_ATOMIC,
+    BasePaperSubService,
+)
 from app.services.paper_trading_helpers import (
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     RETRY_FINAL_FAILED_AT_KEY,
@@ -78,7 +81,14 @@ logger = logging.getLogger(__name__)
 
 
 class OrderReconcilerService(BasePaperSubService):
-    """委托对账与持仓同步 sub-service。"""
+    """委托对账与持仓同步 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L1 atomic。可调 L0
+    (``lifecycle``) 做会话校验；同层 peer 仅允许 ``orders`` / ``attribution``。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L1_ATOMIC
+    ALLOWED_CROSS_CALLS = frozenset({"lifecycle", "orders", "attribution"})
 
     # ---- open buy/sell 列表与 map -------------------------------------------
 
@@ -564,7 +574,7 @@ class OrderReconcilerService(BasePaperSubService):
             trade.extra = extra
         return trade.order_status != old_status or extra != old_extra
 
-    # ---- 拒单自动重试（phases.md 任务 7） -----------------------------------
+    # ---- 拒单自动重试 -----------------------------------
 
     def retry_rejected_orders(
         self,

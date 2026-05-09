@@ -1,5 +1,13 @@
 ## 统一记号
 
+> ⚠️ **非权威 PRD 灵感稿 / GPT / 2026-04**
+>
+> 本 md 是 GPT 对"14 策略（8 income + 6 avoid）+ 系统三层拆分 + 3 阶段开发路线"的研究稿，**不是运行架构 contract**。
+> 运行架构权威视图：`docs/common/architecture.md`（§6 内置策略清单 / §13 Phase 1 Enable Matrix）。
+> PRD 概念 → registry code → 实现状态统一对照：[`docs/q_hunter/README.md`](./README.md) 表 1。
+>
+> 速览：本 md 系统层建议（三层拆分 Hard Avoid / Hunt 打分 / Execution Engine；先做 4 个；3 阶段开发路线）**已落地到 2026-04 起的 `signal_aggregator.aggregate_signals` + `strategy_runtime` + `paper_trading_daily/intraday`**。策略级：#1 竞价承接 / #3 尾盘残留 / #5 多日吸筹 / #6 公告惊喜 / #8 板块龙头扩散 / #9 假突破 / #10 高位派发 / #11 拥挤末端 / #12 震荡收割日 / #13 监管压制 = ✅ 已实现；#2 盘中未完成执行跟随 / #4 流动性踩踏恢复 / #14 流动性毒性 = ❌ 未实现（依赖 L2）；#7 指数调仓流 = ⚠️ 已实现但数据源不足降级 EXPERIMENTAL。
+
 ### 行情字段
 
 * `O,H,L,C,V,Amt`：当前周期的开高低收、成交量、成交额

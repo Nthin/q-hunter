@@ -123,18 +123,34 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
     """
     龙虎榜强度因子（0~1）：基于净买入/总额或简单 presence score。
     兼容 list[dict] / dict / 数值 结构。
+
+    2026-05-09 改造（差距报告 §2.1 b）：在每个分支的 meta 中追加 ``sample_trade_date``
+    + ``source_size``（当日原始数据条目数）诊断字段，便于下游审计冷启动 / 覆盖率。
+    公共契约字段（name / status / value / reason）与既有调用方完全兼容。
     """
     if ctx.dragon_tiger is None:
         return missing("dragon_tiger_strength", "dragon_tiger 数据未加载")
     try:
         dt = ctx.dragon_tiger
         symbol = ctx.symbol
+        sample_trade_date = getattr(ctx, "trade_date", "") or ""
+
+        # 公共 meta 注入 helper
+        def _with_coverage(meta: dict[str, Any], source_size: int) -> dict[str, Any]:
+            base = dict(meta or {})
+            base.setdefault("sample_trade_date", sample_trade_date)
+            base.setdefault("source_size", source_size)
+            return base
+
         # 数值直接归一化（万元）：以 5000 万为满分
         if isinstance(dt, (int, float)):
             value = min(1.0, max(0.0, float(dt) / 50000000))
-            return ok_result("dragon_tiger_strength", value)
+            return ok_result(
+                "dragon_tiger_strength", value, _with_coverage({}, 1)
+            )
         # dict 兼容：{'net_buy': ..., symbol: ...}
         if isinstance(dt, dict):
+            source_size = len(dt)
             if symbol in dt:
                 val = dt[symbol]
                 if isinstance(val, dict):
@@ -142,19 +158,32 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
                 else:
                     net = float(val)
                 value = min(1.0, max(0.0, float(net) / 50000000))
-                return ok_result("dragon_tiger_strength", value, {"net_buy": net})
+                return ok_result(
+                    "dragon_tiger_strength",
+                    value,
+                    _with_coverage({"net_buy": net}, source_size),
+                )
             for key in ("net_buy", "net_buy_amount", "strength"):
                 if key in dt:
                     value = min(1.0, max(0.0, float(dt[key]) / 50000000))
-                    return ok_result("dragon_tiger_strength", value)
+                    return ok_result(
+                        "dragon_tiger_strength",
+                        value,
+                        _with_coverage({}, source_size),
+                    )
             return ok_result(
-                "dragon_tiger_strength", 0.0, {"note": "上榜但无净买入数据"}
+                "dragon_tiger_strength",
+                0.0,
+                _with_coverage({"note": "上榜但无净买入数据"}, source_size),
             )
         # list[dict] 兼容：筛选当前 symbol 的条目
         if isinstance(dt, list):
-            if len(dt) == 0:
+            source_size = len(dt)
+            if source_size == 0:
                 return ok_result(
-                    "dragon_tiger_strength", 0.0, {"note": "龙虎榜列表为空"}
+                    "dragon_tiger_strength",
+                    0.0,
+                    _with_coverage({"note": "龙虎榜列表为空"}, source_size),
                 )
             entries = [
                 e
@@ -163,13 +192,19 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
             ]
             if not entries:
                 # 没有该标的条目但 list 非空，表示未上榜
-                return ok_result("dragon_tiger_strength", 0.0, {"note": "未上榜"})
+                return ok_result(
+                    "dragon_tiger_strength",
+                    0.0,
+                    _with_coverage({"note": "未上榜"}, source_size),
+                )
             net_total = sum(
                 float(e.get("net_buy", e.get("net_buy_amount", 0))) for e in entries
             )
             value = min(1.0, max(0.0, net_total / 50000000))
             return ok_result(
-                "dragon_tiger_strength", value, {"net_buy_total": net_total}
+                "dragon_tiger_strength",
+                value,
+                _with_coverage({"net_buy_total": net_total}, source_size),
             )
         return missing("dragon_tiger_strength", f"dragon_tiger 类型不识别：{type(dt)}")
     except Exception as e:

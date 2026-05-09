@@ -33,14 +33,19 @@ from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.domain.trading_constants import _LOT_SIZE
 from app.services.decision_snapshot_helper import trade_datetime_cst
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L2_WORKFLOW,
+    BasePaperSubService,
+)
 from app.services.paper_trading_candidates import build_selection_filter_hash
 from app.services.paper_trading_helpers import (
     _counts_as_effective_order,
     _get_execution_guard,
     _is_open_buy_order_status,
     _utc_now,
+    _coerce_initial_size_fraction,
     analyze_sellable_quantity_from_trade_log,
+    compute_buy_quantity,
     estimate_sellable_quantity_from_trade_log,
 )
 from app.services.strategy_runtime import (
@@ -54,7 +59,18 @@ logger = logging.getLogger(__name__)
 
 
 class DailyRunService(BasePaperSubService):
-    """每日 / 盘中执行 sub-service。"""
+    """每日 / 盘中执行 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L2 workflow orchestrator。可调所有
+    L0 + L1 sub-service（``lifecycle`` / ``candidates`` / ``reconciler`` /
+    ``orders`` / ``snapshot``）；不调 L3 只读层（``comparison`` 是用户查询入口）
+    也不调 ``attribution``（归因由 ``orders`` 在落库时触发，daily 流程无需直接感知）。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L2_WORKFLOW
+    ALLOWED_CROSS_CALLS = frozenset(
+        {"lifecycle", "candidates", "reconciler", "orders", "snapshot"}
+    )
 
     # ---- 公共入口 -----------------------------------------------------------
 
@@ -325,6 +341,10 @@ class DailyRunService(BasePaperSubService):
     ) -> tuple[dict[str, Any], dict[str, float], dict[str, dict[str, Any]]]:
         strategies: dict[str, Any] = {}
         registry = self._service.registry
+        # Phase B-12：execute_in_daily_flow=False 的策略（当前仅 tail_execution_continuation）
+        # 被排除在 daily 流程之外，避免 intraday 已触发后 daily 再触发同一策略导致重复下单。
+        # 这些策略只在 intraday tick 的专属时间窗内评估。
+        skipped_intraday_only: list[str] = []
         for member in members:
             instance = registry.get_instance(member.strategy_code)
             meta = registry.get_meta(member.strategy_code)
@@ -333,7 +353,16 @@ class DailyRunService(BasePaperSubService):
                 and meta is not None
                 and meta.status == StrategyStatus.ENABLED
             ):
+                if not getattr(meta, "execute_in_daily_flow", True):
+                    skipped_intraday_only.append(member.strategy_code)
+                    continue
                 strategies[member.strategy_code] = instance
+        if skipped_intraday_only:
+            logger.info(
+                "paper daily skip intraday-only strategies: group=%s codes=%s",
+                group_id,
+                skipped_intraday_only,
+            )
         if not strategies:
             raise RuntimeError(
                 f"策略组 {group_id} 当前没有可执行的正式模拟盘策略"
@@ -445,7 +474,7 @@ class DailyRunService(BasePaperSubService):
         try:
             market_events_result = ep.fetch_market_events(
                 trade_date,
-                page_size=50,
+                page_size=30,
                 target_symbols=target_symbols,
             )
             if market_events_result.available and market_events_result.data:
@@ -793,7 +822,13 @@ class DailyRunService(BasePaperSubService):
     ) -> dict[str, int]:
         time_stop_holding_days: dict[str, int] = {}
         time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
-        if time_stop_days > 0:
+        # Phase B-15（差距报告 2.6）：即使组级 time_stop_days=0，若有任一策略 meta
+        # 声明了 time_stop_days>0，也需要 detect_time_stop_exits 来按策略级阈值检查。
+        has_any_strategy_override = any(
+            (getattr(m, "time_stop_days", 0) or 0) > 0
+            for m in self._service.registry.list_all()
+        )
+        if time_stop_days > 0 or has_any_strategy_override:
             time_stop_exits = self.detect_time_stop_exits(
                 session.id, local_positions, trade_date, time_stop_days
             )
@@ -922,6 +957,12 @@ class DailyRunService(BasePaperSubService):
             available_cash = float(bridge_snap.get("available_cash", available_cash))
         active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
         open_buy_trade_map = self._service.reconciler.get_open_buy_trade_map(session.id)
+        # Phase B-15（差距报告 2.5 "分批入场"止血）：从 action_policy 读取
+        # initial_size_fraction，默认 1.0（保持历史行为）；仅在首次 OPEN 时生效，
+        # ADD 仍按 max_position_pct 上限补足到满仓。
+        initial_size_fraction = _coerce_initial_size_fraction(
+            (group.action_policy or {}).get("initial_size_fraction")
+        )
 
         def _calc_buy_qty(symbol: str, price: float) -> int:
             portfolio_value = available_cash + sum(
@@ -929,16 +970,21 @@ class DailyRunService(BasePaperSubService):
                 for p in local_positions.values()
                 if p.quantity > 0
             )
-            max_invest = group.max_position_pct * portfolio_value
             reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
             current_position_value = 0.0
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 current_position_value = local_positions[symbol].quantity * price
-            remaining_invest = max(0.0, max_invest - current_position_value)
-            max_by_pct = int(remaining_invest / price / _LOT_SIZE) * _LOT_SIZE
-            spendable_cash = max(0.0, available_cash - reserved_cash)
-            max_by_cash = int(spendable_cash / price / _LOT_SIZE) * _LOT_SIZE
-            return min(max_by_pct, max_by_cash)
+            result = compute_buy_quantity(
+                price=price,
+                portfolio_value=portfolio_value,
+                available_cash=available_cash,
+                max_position_pct=group.max_position_pct,
+                reserved_cash=reserved_cash,
+                current_position_value=current_position_value,
+                initial_size_fraction=initial_size_fraction,
+                lot_size=_LOT_SIZE,
+            )
+            return int(result["qty"])
 
         for symbol, _hunt_score, trigger_code in add_signals:
             if symbol not in local_positions or local_positions[symbol].quantity <= 0:
@@ -1052,8 +1098,25 @@ class DailyRunService(BasePaperSubService):
         trade_date: str,
         time_stop_days: int,
     ) -> dict[str, int]:
-        """检测持仓超过 time_stop_days 天的标的，返回 symbol -> holding_days。"""
-        if not local_positions or time_stop_days <= 0:
+        """检测持仓超过 time_stop_days 天的标的，返回 symbol -> holding_days。
+
+        Phase B-15（差距报告 2.6）：支持策略级 time_stop_days 覆盖：
+        - 对每个持仓，回放 FIFO 得到最早剩余 buy lot 的 ``trigger_strategy_code``；
+        - 若该策略 meta 的 ``time_stop_days > 0`` 则以其为阈值，否则沿用入参 ``time_stop_days``；
+        - ``trigger_strategy_code`` 缺失或未注册时也沿用入参 ``time_stop_days``（向后兼容）。
+
+        ``time_stop_days <= 0`` 时沿用旧行为：仅当任一策略 meta 的 ``time_stop_days > 0`` 才评估
+        对应持仓，其它持仓直接跳过（不会被误判为超时）。
+        """
+        if not local_positions:
+            return {}
+        # 是否有任何 enabled 策略声明了 time_stop_days > 0；若组级 & 策略级都为 0，直接跳过。
+        registry = self._service.registry
+        has_any_strategy_override = any(
+            (getattr(m, "time_stop_days", 0) or 0) > 0
+            for m in registry.list_all()
+        )
+        if time_stop_days <= 0 and not has_any_strategy_override:
             return {}
 
         td = date_type.fromisoformat(trade_date)
@@ -1083,21 +1146,36 @@ class DailyRunService(BasePaperSubService):
         result: dict[str, int] = {}
         cst = ZoneInfo("Asia/Shanghai")
         from app.services.paper_trading_helpers import (
-            resolve_remaining_position_entry_time,
+            resolve_remaining_position_entry_info,
         )
 
         for symbol in symbols:
             position = local_positions.get(symbol)
             if position is None or position.quantity <= 0:
                 continue
-            entry_time = resolve_remaining_position_entry_time(
+            info = resolve_remaining_position_entry_info(
                 trades_by_symbol.get(symbol, []), int(position.quantity or 0)
             )
-            if entry_time is None:
+            if info is None:
+                continue
+            entry_time, trigger_code = info
+            # Phase B-15：按策略级 meta.time_stop_days 覆盖；缺失则沿用组级。
+            strategy_stop_days = 0
+            if trigger_code:
+                meta = registry.get_meta(trigger_code)
+                if meta is not None:
+                    strategy_stop_days = int(
+                        getattr(meta, "time_stop_days", 0) or 0
+                    )
+            effective_stop_days = (
+                strategy_stop_days if strategy_stop_days > 0 else time_stop_days
+            )
+            if effective_stop_days <= 0:
+                # 组级 0 且策略级 0：明示不做 time_stop，跳过。
                 continue
             buy_date = entry_time.astimezone(cst).date()
             holding_days = max(0, (td - buy_date).days)
-            if holding_days >= time_stop_days:
+            if holding_days >= effective_stop_days:
                 result[symbol] = holding_days
         return result
 

@@ -36,7 +36,10 @@ from app.schemas.paper_trading import (
     ComparisonSessionPointDTO,
     ComparisonSessionSeriesDTO,
 )
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L3_READONLY,
+    BasePaperSubService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +175,14 @@ def compute_calmar(
 
 
 class ComparisonService(BasePaperSubService):
-    """多 session / 多 group 净值与 KPI 对比 sub-service。"""
+    """多 session / 多 group 净值与 KPI 对比 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L3 readonly reporting。只读 DB，不
+    调用任何其它 sub-service，也不写入任何表。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L3_READONLY
+    ALLOWED_CROSS_CALLS = frozenset()
 
     # ------------------------------------------------------------------
     # 公共入口

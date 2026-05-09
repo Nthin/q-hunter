@@ -1,6 +1,19 @@
 """策略注册表：17 个内置策略的完整元数据目录。
 
-状态冻结：13 个 enabled，4 个 experimental。
+状态冻结：11 个 enabled，6 个 experimental。
+
+2026-05-08 整改（data_source_unavailable）：
+- ``northbound_flow`` 与 ``index_rebalance`` 因数据源长期不可用降级为 ``EXPERIMENTAL``：
+  * northbound_flow：AkShare ``stock_hsgt_hold_stock_em`` 长期返回 2024-08-16 历史快照，
+    provider 7 天 lag 阈值始终触发降级 → 因子链 100% MISSING_DATA；
+  * index_rebalance：缺稳定指数调仓事件源（仅有当前成分快照，无 diff 事件） → 100% NOT_TRIGGERED 0 分。
+- 这两个策略仍保留在 ``_ENABLED_STRATEGY_FACTORIES`` 中（实现类完整、可即时复用），
+  但 ``meta.status`` 由 ``ENABLED`` 改为 ``EXPERIMENTAL``，因此：
+  * ``paper_trading_daily._step_load_strategies`` / ``paper_trading_intraday._load_intraday_strategies``
+    通过 ``meta.status == StrategyStatus.ENABLED`` 自动跳过加载；
+  * 即使在策略组 ``members`` 中残留也不再占用组合权重；
+  * ``signal_aggregator`` 不会接收到这两个策略的结果。
+- 恢复条件：见 ``docs/common/architecture.md`` 13.3.2 节。
 """
 
 from __future__ import annotations
@@ -42,13 +55,30 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         name="尾盘量价延续",
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
-        description="识别尾盘量价异动延续信号，基于尾盘量比和 VWAP 偏离度。",
+        description=(
+            "识别尾盘量价异动延续信号，PRD 14:50~14:55 自动限价挂单（基于尾盘量比 + VWAP 偏离）。"
+            "仅在盘中 14:50~14:55 窗口内触发下单，daily 收盘流程不再评估本策略以避免重复建仓。"
+        ),
         factor_dependencies=["tail_volume_ratio", "dev_vwap", "gap"],
         data_dependencies=["daily_bars", "minute_bars"],
-        holding_period="intraday",
+        # 2026-05-08 整改：holding_period 由 "intraday" 改为 "2-5d"，与 PRD"T+1~T+5 延续"语义对齐。
+        # 当前 time_stop_days 仍由 group 级统一配置（差距报告 P2 项：按 meta.holding_period 个性化 time_stop 待做）。
+        holding_period="2-5d",
         default_params={"tail_vol_threshold": 0.35, "dev_vwap_min": 0.005},
-        # 尾盘策略：仅在收盘阶段有意义，不进入盘中逐 tick 评估。
-        intraday_executable=False,
+        # 2026-05-08 整改：由 intraday_executable=False 改为 True + 限定 14:50~14:55 窗口。
+        # 依赖 minute_bars lane（_load_intraday_strategies 会在 settings.pytdx_enabled=False 时
+        # 自动跳过本策略，以保证 minute_bars 物理可用性）。
+        intraday_executable=True,
+        intraday_required_lanes=("minute_bars",),
+        intraday_windows=(("14:50", "14:55"),),
+        # daily 流程不再评估本策略：避免 intraday 已触发后 daily 再下一次单。
+        # 次日延续建仓由其它策略（如 opening_auction_continuation）或后续 tick 的 ADD 信号承接。
+        execute_in_daily_flow=False,
+        # Phase B-15：PRD 描述"持有 2~5 天"，个性化 time_stop_days=5。
+        time_stop_days=5,
+        # Phase B-16（差距报告 3.5）：尾盘策略无 60 日滚动分位（minute_bars 未持久化），
+        # score 由 tail_volume_ratio × dev_vwap 规则公式产出，detail.score_method=legacy_no_history。
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="opening_auction_continuation",
@@ -62,6 +92,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         default_params={"gap_min": 0.02, "gap_max": 0.09},
         # 基础盘中策略：仅需 daily_bars + 快照价，无扩展 lane 依赖。
         intraday_executable=True,
+        # Phase B-15：竞价承接 holding_period=intraday → T+1 必退（持仓 >=1 个自然日即退）。
+        time_stop_days=1,
     ),
     StrategyMeta(
         code="hidden_accumulation",
@@ -76,13 +108,22 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         # 扩展盘中策略：依赖 minute_bars（无 pytdx 时不加载，启用后 minute_bars lane 被熔断则剖除）。
         intraday_executable=True,
         intraday_required_lanes=("minute_bars",),
+        # Phase B-15：meta holding_period=2-3d 但 PRD 定位"5~20 日中线吸筹"（"回踩 MA5/10 分批建仓"），
+        # 给足承接窗口，time_stop_days=10。
+        time_stop_days=10,
     ),
     StrategyMeta(
         code="index_rebalance",
         name="指数调仓流入",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.ENABLED,
-        description="在指数成分股调整窗口期捕获被动资金流入预期。",
+        # 2026-05-08 整改：data_source_unavailable，从 ENABLED 降级为 EXPERIMENTAL。
+        # 原因：缺稳定的指数调仓事件源（仅有当前成分快照，无 diff 事件） → 100% NOT_TRIGGERED 0 分。
+        # 恢复条件：见 docs/common/architecture.md 13.3.2 节。
+        status=StrategyStatus.EXPERIMENTAL,
+        description=(
+            "[data_source_unavailable @ 2026-05-08] 在指数成分股调整窗口期捕获被动资金流入预期。"
+            "当前缺稳定调仓事件源，已从 ENABLED 降级为 EXPERIMENTAL，不参与策略组加载。"
+        ),
         factor_dependencies=["index_rebalance_score", "northbound_flow", "ret_20"],
         data_dependencies=["daily_bars", "events"],
         holding_period="5-10d",
@@ -93,8 +134,16 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         # 与拆分前 _NORTHBOUND_INTRADAY_STRATEGIES（仅按 northbound drop）相比，
         # 新版增加了「events 被熔断时也 drop」的严格性；功能上等价于
         # 旧逻辑中策略被加载但拿不到 events 数据 → 评分=0 → NOT_TRIGGERED。
+        # 注：status=EXPERIMENTAL 时 _load_intraday_strategies 已会先剖除该策略，
+        # intraday_required_lanes 仅在恢复 ENABLED 后才会重新生效。
         intraday_executable=True,
         intraday_required_lanes=("northbound", "events"),
+        # Phase B-15：holding_period=5-10d，指数调仓生效日前后窗口，time_stop_days=10。
+        time_stop_days=10,
+        # Phase B-16（差距报告 3.5）：index_rebalance_score 本身就是事件 provider 产出的
+        # [0,1] 规则评分（包含调仓确定度 + 时间接近度），叠加 northbound / ret_20 的固定 bonus；
+        # 不走 rolling percentile；detail.score_method=rebalance_score_0_1。
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="announcement_event",
@@ -109,34 +158,57 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         # 依赖 events lane（事件拉取 + 评分）。
         intraday_executable=True,
         intraday_required_lanes=("events",),
+        # Phase B-15：PRD "事件型仓位 3~5 天时间止盈"，time_stop_days=5。
+        time_stop_days=5,
+        # Phase B-16（差距报告 3.5）：event_score 本身就是 LLM/关键词产出的 [0,1] 规则分数，
+        # 不走 rolling/cross-section percentile；detail.score_method=event_score_0_1。
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="northbound_flow",
         name="北向资金跟踪",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.ENABLED,
-        description="跟踪北向资金标的级持股变动，识别持续净流入标的。",
+        # 2026-05-08 整改：data_source_unavailable，从 ENABLED 降级为 EXPERIMENTAL。
+        # 原因：AkShare stock_hsgt_hold_stock_em 长期返回 2024-08-16 历史快照，
+        # provider 7 天 lag 阈值始终触发降级 → 因子链 100% MISSING_DATA。
+        # 恢复条件：见 docs/common/architecture.md 13.3.2 节。
+        status=StrategyStatus.EXPERIMENTAL,
+        description=(
+            "[data_source_unavailable @ 2026-05-08] 跟踪北向资金标的级持股变动，识别持续净流入标的。"
+            "当前 AkShare 北向主链长期 stale，已从 ENABLED 降级为 EXPERIMENTAL，不参与策略组加载。"
+        ),
         factor_dependencies=["northbound_flow", "ret_20", "ma_20"],
         data_dependencies=["daily_bars", "northbound"],
         holding_period="2-3d",
         default_params={"flow_threshold_m": 500},
         # 直接依赖 northbound lane。
+        # 注：status=EXPERIMENTAL 时 _load_intraday_strategies 已会先剖除该策略，
+        # intraday_required_lanes 仅在恢复 ENABLED 后才会重新生效。
         intraday_executable=True,
         intraday_required_lanes=("northbound",),
+        # Phase B-15：holding_period=2-3d，北向资金跟踪短周期，time_stop_days=3。
+        time_stop_days=3,
     ),
     StrategyMeta(
         code="dragon_tiger",
         name="龙虎榜强势跟踪",
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
-        description="龙虎榜上榜后识别机构净买入强度，允许无分钟线时降级运行。",
+        description=(
+            "龙虎榜上榜后识别机构净买入强度，允许无分钟线时降级运行。"
+            "2026-05-09 改造（差距报告 §2.1 b 止血）：TRIGGERED 判定由横向分位 "
+            "`min_cross_section_pct` 主导（默认 0.85，即当日候选池龙虎榜净买入前 15%），"
+            "冷启动（xs 样本 < 30）回退绝对阈值 `min_net_buy_m`。"
+        ),
         factor_dependencies=["dragon_tiger_strength", "turnover_rate", "dev_vwap"],
         data_dependencies=["daily_bars", "dragon_tiger"],
         holding_period="1d",
-        default_params={"min_net_buy_m": 3000},
+        default_params={"min_net_buy_m": 3000, "min_cross_section_pct": 0.85},
         # 依赖 dragon_tiger lane（T-1 龙虎榜快照）；minute_bars 不可用时允许降级运行，不作为 required_lane。
         intraday_executable=True,
         intraday_required_lanes=("dragon_tiger",),
+        # Phase B-15：PRD 龙虎榜 3~10 日中线跟踪，取中位 time_stop_days=5。
+        time_stop_days=5,
     ),
     # -----------------------------------------------------------------------
     # Avoid 策略（规避）
@@ -208,9 +280,22 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         # 依赖 events lane。
         intraday_executable=True,
         intraday_required_lanes=("events",),
+        # Phase B-14：监管风险属 PRD "hard avoid 第一闸"，命中即立刻全清已持仓（无视 group avoid_policy）。
+        # 与其它 4 个 block_only 的 avoid 形成分级：
+        #   - hard_exit：立即 EXIT（监管/处罚，硬风控第一档）；
+        #   - block_only：仅阻断新开仓 / 加仓（价格结构/震荡收割类，软风控第二档）。
+        avoid_severity="hard_exit",
+        # Phase B-16（差距报告 3.5）：risk_flag + event_score 走 LLM/关键词 [0,1] 规则评分；
+        # detail.score_method=rule_based_0_1。
+        score_normalization="rule_based_0_1",
     ),
     # -----------------------------------------------------------------------
-    # Experimental 策略（12 个）
+    # Experimental 策略 + sector_leader_diffusion（历史位置）
+    # 当前 experimental 4 个：impact_sweep_recovery / liquidity_crash_recovery
+    #   / intraday_execution_follow / liquidity_toxicity_alert（依赖 tick/L2 数据）。
+    # 注：sector_leader_diffusion 实际为 ENABLED，仅历史位置在此区；勿误改 status。
+    # 注：northbound_flow / index_rebalance 也是 EXPERIMENTAL（2026-05-08 整改 data_source_unavailable），
+    #   但保留在 Hunt 主区原位置以方便恢复时改回 ENABLED。
     # -----------------------------------------------------------------------
     StrategyMeta(
         code="impact_sweep_recovery",
@@ -271,6 +356,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         # 这与拆分前仅出现于 _SECTOR_INTRADAY_STRATEGIES 的行为完全一致。
         intraday_executable=True,
         intraday_required_lanes=("sector_data",),
+        # Phase B-15：holding_period=2-3d，板块补涨短周期，time_stop_days=3。
+        time_stop_days=3,
     ),
     StrategyMeta(
         code="liquidity_toxicity_alert",

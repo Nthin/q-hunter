@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -173,6 +174,52 @@ class StrategyGroupCandidateSummaryResponse(BaseModel):
 class StrategyGroupCandidatePreviewDTO(StrategyGroupCandidateSummaryDTO):
     candidate_symbols: list[str] = Field(default_factory=list)
     held_symbols: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 策略组 coverage-audit（差距报告 3.11 P2 止血）
+# ---------------------------------------------------------------------------
+
+
+class SelectionFilterCoverageItemDTO(BaseModel):
+    """单条 selection_filter 的运行态与覆盖率审计项。
+
+    - ``filter_key``：selection_filters 中的原始字段名（exclude_new_listing_days_lt /
+      min_market_cap / min_turnover_rate / boards / exclude_st 等）。
+    - ``configured_value``：策略组配置中的原值（None 表示未配置）。
+    - ``status``：ready / degraded / not_configured / unsupported。
+    - ``reason``：degraded 时的人类可读说明；ready / not_configured 可为 None。
+    - ``coverage_ratio``：对于依赖动态派生的过滤（如 min_market_cap），报告"可派生
+      / 候选总数"的比例；其他过滤不适用时为 None。
+    - ``scope_total``：当前过滤的候选总数（主板 ∩ exclude_st ∩ 其他已 ready 的硬过滤后规模）。
+    - ``covered_count``：在 scope_total 中有有效派生数据的标的数。
+    - ``strict_mode``：仅 min_market_cap 有效；True 表示本次查询采用严格模式（即派生
+      链路 ready 但单标的缺数据会被剔除而非放宽）。
+    """
+
+    filter_key: str
+    configured_value: Any | None = None
+    status: str
+    reason: str | None = None
+    coverage_ratio: float | None = None
+    scope_total: int | None = None
+    covered_count: int | None = None
+    strict_mode: bool | None = None
+
+
+class StrategyGroupCoverageAuditDTO(BaseModel):
+    """``GET /strategy-groups/{id}/coverage-audit`` 返回体。"""
+
+    group_id: int
+    group_name: str
+    trade_date: str | None = None
+    asof_trade_date: str | None = None
+    selection_filter_status: str
+    filters: list[SelectionFilterCoverageItemDTO] = Field(default_factory=list)
+    market_cap_coverage_summary: MarketCapCoverageSummaryDTO = Field(
+        default_factory=MarketCapCoverageSummaryDTO
+    )
+    notes: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

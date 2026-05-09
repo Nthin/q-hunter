@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
@@ -103,6 +104,12 @@ class FactorContext:
     sector_stats: dict[str, dict[str, Any]] | None = None
     sector_data: dict[str, Any] | None = None  # 板块扩散策略所需
     extra: dict[str, Any] = field(default_factory=dict)
+    # 当前挂钟时间（CST），用于策略内部基于时间窗的自 gate
+    # （如 tail_execution_continuation 仅在 14:50~14:55 触发挂单）。
+    # - daily 评估路径：由 paper_trading_daily 填 15:00 CST；
+    # - intraday 评估路径：由 paper_trading_intraday 填 now_cst；
+    # - 其他离线/测试路径：None 即可，策略内应把 None 视为"未提供"而非"窗口外"。
+    now: datetime | None = None
 
 
 @dataclass(frozen=True)

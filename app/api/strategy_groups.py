@@ -22,6 +22,7 @@ from app.schemas.strategy import (
     StrategyGroupCandidatePreviewDTO,
     StrategyGroupCandidateSummaryDTO,
     StrategyGroupCandidateSummaryResponse,
+    StrategyGroupCoverageAuditDTO,
     StrategyGroupListResponse,
     StrategyGroupDetailDTO,
     StrategyGroupMemberDTO,
@@ -104,6 +105,35 @@ def get_strategy_group_candidate_preview(
             raise HTTPException(status_code=404, detail=detail) from exc
         raise HTTPException(status_code=400, detail=detail) from exc
     return StrategyGroupCandidatePreviewDTO.model_validate(payload)
+
+
+@router.get(
+    "/{group_id}/coverage-audit",
+    response_model=StrategyGroupCoverageAuditDTO,
+)
+def get_strategy_group_coverage_audit(
+    group_id: int,
+    trade_date: str | None = None,
+    db: Session = Depends(get_db),
+) -> StrategyGroupCoverageAuditDTO:
+    """Phase B-18（差距报告 3.11 止血）：逐条 selection_filter 的运行态与覆盖率审计。
+
+    - ``selection_filter_status``：整体 ready / degraded 口径，与候选摘要 /
+      preview 一致；
+    - ``filters[]``：逐条 filter 的 ready / degraded / not_configured /
+      unsupported 状态，含可视化的覆盖率与严格模式旗标；
+    - 前端可在创建/编辑组前调用此接口，预览不同 ``min_market_cap_hard_filter_strict``
+      组合下的真实筛选效果。
+    """
+    svc = StrategyGroupService(db)
+    try:
+        payload = svc.get_group_coverage_audit(group_id, trade_date=trade_date)
+    except ValueError as exc:
+        detail = str(exc)
+        if "不存在" in detail:
+            raise HTTPException(status_code=404, detail=detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
+    return StrategyGroupCoverageAuditDTO.model_validate(payload)
 
 
 market_universe_router = APIRouter(prefix="/market-universe", tags=["market-universe"])

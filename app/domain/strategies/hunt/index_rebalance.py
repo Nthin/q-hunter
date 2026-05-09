@@ -57,5 +57,13 @@ class IndexRebalanceStrategy:
             status=StrategyResultStatus.TRIGGERED,
             score=round(score, 4),
             reason=f"调仓评分 {rb_score:.3f} >= {rebalance_score_min}，北向/动量增强 +{boost:.1f}",
-            detail={"index_rebalance_score": rb_score, "northbound_flow": nb_flow, "ret_20": ret20},
+            # Phase B-16（差距报告 3.5）：index_rebalance_score 来自事件 provider，本身是 [0,1]
+            # 规则评分；与 meta.score_normalization="rule_based_0_1" 对齐。
+            detail={
+                "index_rebalance_score": rb_score,
+                "northbound_flow": nb_flow,
+                "ret_20": ret20,
+                "score_method": "rebalance_score_0_1",
+                "rebalance_boost": round(boost, 4),
+            },
         )

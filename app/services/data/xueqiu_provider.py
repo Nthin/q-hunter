@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import date
 from typing import Any, Mapping
 
 import requests
@@ -14,6 +15,13 @@ _XUEQIU_REFERER = "https://xueqiu.com/hq"
 _XUEQIU_WARMUP_URL = "https://xueqiu.com/hq"
 _XUEQIU_HOT_STOCK_URL = "https://stock.xueqiu.com/v5/stock/hot_stock/list.json"
 _XUEQIU_SCREENER_URL = "https://stock.xueqiu.com/v5/stock/screener/quote/list.json"
+# 北向标的级候选接口（qh 实测前为待验证集合）：
+# - /hsgt/top_list.json 为沪深港通标的持股列表（按 market 聚合），主候选；
+# - /hsgt/sbjy_list.json 为沪/深股通每日统计总量，仅兜底补全 snapshot_date。
+# 雪球接口非官方无 SLA，本 provider 只取标的级数据并严格按 stock_hsgt_hold_stock_em
+# 契约产出（代码 → 净买入万元，value_unit="10000_cny"），schema 漂移 / 单位漂移
+# 时立即返回 MISSING_DATA(schema_drift)，不做隐式单位换算。
+_XUEQIU_HSGT_TOP_LIST_URL = "https://stock.xueqiu.com/v5/stock/hsgt/top_list.json"
 _SCREENER_SHARE_FIELDS = (
     "total_shares",
     "float_shares",
@@ -494,4 +502,271 @@ class XueqiuProvider:
                 "source": self.provider_name,
             },
             query_info=query,
+        )
+
+    # ------------------------------------------------------------------
+    # 北向标的级今日排行（P0 §2.1 a 整改，2026-05-09 新增）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_hsgt_top_items(payload: Any) -> list[Mapping[str, Any]]:
+        """从雪球 /hsgt/top_list.json 响应里抽取 item 列表。
+
+        雪球该接口文档化程度低，observed 多种嵌套写法（``data.items`` /
+        ``data.list`` / ``data.*_market.items``）。为最大兼容性，递归遍历
+        ``data`` 节点，收集所有包含 ``symbol``（或 ``stock_symbol``）字段的
+        mapping。实际 qh 实测后若 schema 稳定，可再精简。
+        """
+
+        def _walk(node: Any, acc: list[Mapping[str, Any]]) -> None:
+            if isinstance(node, list):
+                for child in node:
+                    _walk(child, acc)
+                return
+            if isinstance(node, Mapping):
+                if any(
+                    isinstance(node.get(key), (str, int)) and node.get(key)
+                    for key in ("symbol", "stock_symbol")
+                ):
+                    acc.append(node)
+                    return
+                for value in node.values():
+                    _walk(value, acc)
+
+        data = payload.get("data") if isinstance(payload, Mapping) else None
+        collected: list[Mapping[str, Any]] = []
+        _walk(data, collected)
+        return collected
+
+    @staticmethod
+    def _extract_hsgt_net_buy_wan(item: Mapping[str, Any]) -> float | None:
+        """从单条 hsgt top_list 记录里抽取 "今日净买入（万元）"。
+
+        雪球实际字段名在 top_list 上下文里常见为：
+        - ``net_amount``、``net_buy``、``net_inflow``（元 → 需换算万元）；
+        - ``amount``（元 → 需换算万元）；
+        - ``hold_value``（持仓市值，不是净买入，必须排除）。
+
+        本方法仅取显式 "净" 字段；单位按雪球常用的 "元" 口径默认换算为万元
+        （÷10000），qh 实测如发现单位已是万元则在 MarketFlowProvider 的 chain
+        层通过 ``schema_drift`` 校验兜底，不在此处尝试自动嗅探单位。
+        """
+        for key in ("net_amount", "net_buy", "net_inflow"):
+            if key not in item:
+                continue
+            raw = item.get(key)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return None
+            # 雪球 hsgt 接口净额惯例单位为元；换算为 AkShare stock_hsgt_hold_stock_em
+            # 的 "10000_cny"（万元）契约。
+            return value / 10000.0
+        return None
+
+    @staticmethod
+    def _extract_hsgt_snapshot_date(
+        payload: Any, items: list[Mapping[str, Any]]
+    ) -> str | None:
+        """抽取接口声明的 snapshot_date（ISO YYYY-MM-DD）。
+
+        尝试顺序：``data.timestamp`` / ``data.date`` → 首条 item 的 ``date``
+        / ``timestamp`` / ``trade_date`` 字段。失败返回 None，由上层按 lag 判定
+        处理为 MISSING_DATA(snapshot_lag_too_large)。
+        """
+
+        def _to_iso(raw: Any) -> str | None:
+            if raw is None:
+                return None
+            if isinstance(raw, (int, float)):
+                try:
+                    ts = float(raw)
+                except (TypeError, ValueError):
+                    return None
+                # 判定毫秒 / 秒时间戳
+                if ts > 1e12:
+                    ts = ts / 1000.0
+                try:
+                    return date.fromtimestamp(ts).isoformat()
+                except (OverflowError, OSError, ValueError):
+                    return None
+            text = str(raw).strip()
+            if not text:
+                return None
+            if len(text) >= 10:
+                head = text[:10].replace("/", "-")
+                try:
+                    return date.fromisoformat(head).isoformat()
+                except ValueError:
+                    pass
+            digits = "".join(ch for ch in text if ch.isdigit())
+            if len(digits) == 8:
+                try:
+                    return date(
+                        int(digits[:4]), int(digits[4:6]), int(digits[6:8])
+                    ).isoformat()
+                except ValueError:
+                    return None
+            return None
+
+        if isinstance(payload, Mapping):
+            data = payload.get("data")
+            if isinstance(data, Mapping):
+                for key in ("timestamp", "date", "trade_date"):
+                    candidate = _to_iso(data.get(key))
+                    if candidate:
+                        return candidate
+        for item in items:
+            for key in ("date", "trade_date", "timestamp"):
+                candidate = _to_iso(item.get(key))
+                if candidate:
+                    return candidate
+        return None
+
+    def get_northbound_holdings_today_rank(
+        self,
+        *,
+        max_lag_days: int = 7,
+    ) -> ProviderResult:
+        """获取北向资金标的级今日净买入（万元）。
+
+        与 :meth:`MarketFlowProvider.get_northbound_holdings_today_rank` 契约
+        完全一致：返回 ``data = dict[6位代码, float(净买入万元)]`` +
+        ``query_info`` 含 ``snapshot_date / lag_days / row_count / value_unit`` /
+        ``value_semantics``。
+
+        失败分支与降级语义：
+        - ``degrade_stage=circuit_breaker_open``：短熔断中，跳过本次请求；
+        - ``degrade_stage=api_exception``：网络 / 401 / 400016 / JSON 解析失败；
+        - ``degrade_stage=empty_response``：接口返回空响应体；
+        - ``degrade_stage=schema_drift``：响应 shape 不符合预期（无 items / 字段
+          全缺）；
+        - ``degrade_stage=parsed_zero_rows``：items 存在但逐行解析后 0 行有效；
+        - ``degrade_stage=snapshot_lag_too_large``：snapshot_date 与今日相差
+          超过 ``max_lag_days``；未能解析 snapshot_date 亦按此处理（无法证明
+          是今日数据，保守降级）。
+        """
+        query: dict[str, Any] = {
+            "provider": self.provider_name,
+            "endpoint": "hsgt_top_list",
+            "value_unit": "10000_cny",
+            "value_semantics": "today_net_buy_estimate",
+            "max_lag_days": max_lag_days,
+        }
+
+        def _missing(
+            *,
+            stage: str,
+            reason: str,
+            extra: dict[str, Any] | None = None,
+        ) -> ProviderResult:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={**query, "degrade_stage": stage, **(extra or {})},
+                degrade_reason=reason,
+            )
+
+        if not self._can_attempt_request():
+            return _missing(
+                stage="circuit_breaker_open",
+                reason="雪球 provider 短熔断中，跳过北向今日排行请求",
+            )
+
+        try:
+            payload = self._get_json(
+                _XUEQIU_HSGT_TOP_LIST_URL,
+                params={"market": "北向", "type": "north", "size": 3000},
+            )
+        except Exception as exc:
+            return _missing(
+                stage="api_exception",
+                reason=(
+                    f"雪球北向 top_list 请求失败 | "
+                    f"{type(exc).__name__}: {exc}"
+                ),
+                extra={
+                    "exception_type": type(exc).__name__,
+                    "exception_message": str(exc),
+                },
+            )
+
+        if not isinstance(payload, Mapping) or not payload:
+            return _missing(
+                stage="empty_response",
+                reason="雪球北向 top_list 返回空 / 非 JSON object",
+            )
+
+        items = self._extract_hsgt_top_items(payload)
+        if not items:
+            return _missing(
+                stage="schema_drift",
+                reason="雪球北向 top_list 响应无 items 节点 / 字段缺失",
+                extra={
+                    "payload_keys": sorted(
+                        [str(k) for k in payload.keys()]
+                    ),
+                },
+            )
+
+        result_data: dict[str, float] = {}
+        parsed_rows = 0
+        for item in items:
+            raw_code = item.get("symbol") or item.get("stock_symbol")
+            code = self._normalize_symbol(raw_code)
+            if len(code) != 6 or not code.isdigit():
+                continue
+            wan = self._extract_hsgt_net_buy_wan(item)
+            if wan is None:
+                continue
+            parsed_rows += 1
+            result_data[code] = float(wan)
+
+        if not result_data:
+            return _missing(
+                stage="parsed_zero_rows",
+                reason="雪球北向 top_list 解析 0 行有效记录",
+                extra={
+                    "item_count": len(items),
+                    "parsed_rows": parsed_rows,
+                },
+            )
+
+        snapshot_date = self._extract_hsgt_snapshot_date(payload, items)
+        lag_days: int | None = None
+        if snapshot_date:
+            try:
+                lag_days = (
+                    date.today() - date.fromisoformat(snapshot_date)
+                ).days
+            except ValueError:
+                lag_days = None
+        if lag_days is None or lag_days > max_lag_days:
+            return _missing(
+                stage="snapshot_lag_too_large",
+                reason=(
+                    f"雪球北向 top_list snapshot_date={snapshot_date} "
+                    f"lag_days={lag_days} 超过 {max_lag_days} 天"
+                ),
+                extra={
+                    "snapshot_date": snapshot_date,
+                    "lag_days": lag_days,
+                    "row_count": len(items),
+                    "stock_count": len(result_data),
+                    "parsed_rows": parsed_rows,
+                },
+            )
+
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=result_data,
+            query_info={
+                **query,
+                "snapshot_date": snapshot_date,
+                "lag_days": lag_days,
+                "row_count": len(items),
+                "stock_count": len(result_data),
+                "parsed_rows": parsed_rows,
+            },
         )

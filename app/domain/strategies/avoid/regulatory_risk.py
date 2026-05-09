@@ -7,6 +7,9 @@ from app.domain.strategies.base import (
     StrategyResult,
     StrategyResultStatus,
 )
+from app.domain.strategies.hunt.announcement_event import (
+    _resolve_event_score_method,
+)
 
 
 class RegulatoryRiskSuppressionStrategy:
@@ -51,12 +54,28 @@ class RegulatoryRiskSuppressionStrategy:
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(risk_score, 4),
                 reason="；".join(reasons),
-                detail={"risk_flag": risk_flag, "event_score": event_score},
+                # Phase B-16（差距报告 3.5）：risk_flag + event_score 为 [0,1] 规则评分，
+                # 不涉及 rolling/cross-section percentile；与 meta.score_normalization="rule_based_0_1" 对齐。
+                # Phase c（差距报告 §2.1 c）：score_method 从 event_provider 动态透传，
+                # 便于审计 LLM 链路健康度；无快照时 fallback 到 "rule_based_0_1"。
+                detail={
+                    "risk_flag": risk_flag,
+                    "event_score": event_score,
+                    "score_method": _resolve_event_score_method(
+                        ctx, symbol, fallback="rule_based_0_1"
+                    ),
+                },
             )
         return StrategyResult(
             strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
             status=StrategyResultStatus.NOT_TRIGGERED,
             score=0.0,
             reason=f"无监管风险：risk_flag={risk_flag}，event_score={event_score:.3f}",
-            detail={"risk_flag": risk_flag, "event_score": event_score},
+            detail={
+                "risk_flag": risk_flag,
+                "event_score": event_score,
+                "score_method": _resolve_event_score_method(
+                    ctx, symbol, fallback="rule_based_0_1"
+                ),
+            },
         )

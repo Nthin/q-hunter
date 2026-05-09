@@ -24,7 +24,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.db.models import PaperPosition, PaperTrade, PaperTradingSession
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L1_ATOMIC,
+    BasePaperSubService,
+)
 from app.services.paper_trading_helpers import (
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     RAW_EXECUTION_EXTRA_KEYS,
@@ -46,7 +49,15 @@ logger = logging.getLogger(__name__)
 
 
 class OrderPlacementService(BasePaperSubService):
-    """下单 sub-service。"""
+    """下单 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L1 atomic。同层 peer 仅允许
+    ``reconciler``（卖单阻塞 + PnL 回填）与 ``attribution``（归因写入）。
+    不持有 L0 依赖（会话由调用方传入）。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L1_ATOMIC
+    ALLOWED_CROSS_CALLS = frozenset({"reconciler", "attribution"})
 
     # ---- 价格 helper --------------------------------------------------------
 

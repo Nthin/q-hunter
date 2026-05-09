@@ -9,6 +9,55 @@ from app.domain.strategies.base import (
 )
 
 
+# Phase c（差距报告 §2.1 c）：事件评分链路 score_method 优先级。
+# 顺序反映健康度："llm" 最真实 > budget/call failure > keyword_neutral > llm_disabled。
+# 聚合多条事件时取"最能代表本次链路健康度"的一个：有 llm 命中时必 llm，
+# 其余按列表顺序从前向后取首个出现；全部为空则 fallback 到策略原写死值。
+_EVENT_SCORE_METHOD_PRIORITY = (
+    "llm",
+    "llm_call_failed_keyword",
+    "llm_budget_exceeded_keyword",
+    "llm_disabled_keyword",
+    "keyword_neutral",
+)
+
+
+def _resolve_event_score_method(
+    ctx: StrategyContext, symbol: str, fallback: str
+) -> str:
+    """从 ``ctx.factor_ctx.event_scores`` 归档本次 symbol 的 LLM 链路健康度。
+
+    ``event_scores`` 的 value 是 ``EventScoreResult`` 实例（或兼容字典），
+    其 ``llm_response["score_method"]`` 由 ``event_provider.score_events`` 写入；
+    旧快照 / 降级路径可能无此字段，这种情况下退回 ``fallback``（策略原写死值）。
+    """
+    event_scores = getattr(ctx.factor_ctx, "event_scores", None) or {}
+    if not event_scores:
+        return fallback
+
+    methods: list[str] = []
+    for score in event_scores.values():
+        # 只统计当前 symbol 的事件（市场级事件 symbol="MARKET" 忽略）
+        score_symbol = getattr(score, "symbol", None)
+        if score_symbol is not None and score_symbol != symbol:
+            continue
+        llm_response = getattr(score, "llm_response", None)
+        if not isinstance(llm_response, dict):
+            continue
+        method = llm_response.get("score_method")
+        if isinstance(method, str) and method:
+            methods.append(method)
+
+    if not methods:
+        return fallback
+
+    # 按优先级表取首个命中；未知值作为兜底排最后。
+    for candidate in _EVENT_SCORE_METHOD_PRIORITY:
+        if candidate in methods:
+            return candidate
+    return methods[0]
+
+
 class AnnouncementEventStrategy:
     """通过 LLM 对公告/新闻情感评分，识别重大正面催化剂。"""
 
@@ -44,7 +93,14 @@ class AnnouncementEventStrategy:
                 status=StrategyResultStatus.NOT_TRIGGERED,
                 score=0.0,
                 reason="风险标记触发，策略阻断",
-                detail={"event_score": event_score, "risk_flag": risk_flag, "gap": gap_val},
+                detail={
+                    "event_score": event_score,
+                    "risk_flag": risk_flag,
+                    "gap": gap_val,
+                    "score_method": _resolve_event_score_method(
+                        ctx, symbol, fallback="event_score_0_1"
+                    ),
+                },
             )
 
         if event_score >= event_score_min:
@@ -54,12 +110,30 @@ class AnnouncementEventStrategy:
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(score, 4),
                 reason=f"正面事件评分 {event_score:.3f} >= {event_score_min}，无风险标记",
-                detail={"event_score": event_score, "risk_flag": risk_flag, "gap": gap_val},
+                # Phase B-16（差距报告 3.5）：event_score 直接用作 [0,1] 规则评分，
+                # 不涉及 rolling/cross-section percentile，与 meta.score_normalization="rule_based_0_1" 对齐。
+                # Phase c（差距报告 §2.1 c）：score_method 从 event_provider 动态透传，
+                # 反映真实 LLM 链路健康度；无快照时 fallback 到 "event_score_0_1"。
+                detail={
+                    "event_score": event_score,
+                    "risk_flag": risk_flag,
+                    "gap": gap_val,
+                    "score_method": _resolve_event_score_method(
+                        ctx, symbol, fallback="event_score_0_1"
+                    ),
+                },
             )
         return StrategyResult(
             strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
             status=StrategyResultStatus.NOT_TRIGGERED,
             score=max(0.0, event_score),
             reason=f"事件评分 {event_score:.3f} 低于阈值 {event_score_min}",
-            detail={"event_score": event_score, "risk_flag": risk_flag, "gap": gap_val},
+            detail={
+                "event_score": event_score,
+                "risk_flag": risk_flag,
+                "gap": gap_val,
+                "score_method": _resolve_event_score_method(
+                    ctx, symbol, fallback="event_score_0_1"
+                ),
+            },
         )

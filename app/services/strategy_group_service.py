@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.domain.strategies.registry import get_registry
 from app.domain.strategies.base import StrategyStatus
+from app.domain.strategies.signal_aggregator import SUPPORTED_MISSING_DATA_POLICIES
 from app.schemas.strategy import (
     StrategyGroupCreatePayload,
     StrategyGroupUpdatePayload,
@@ -42,15 +43,18 @@ from app.services.data.akshare_provider import AkshareProvider
 from app.services.paper_trading_service import build_selection_filter_hash
 from app.services.strategy_runtime import (
     MAIN_BOARD_ALLOWLIST,
+    MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY,
     build_trade_calendar_window_start,
     classify_board,
     extract_stock_entries,
+    resolve_selection_filters_with_contracts,
 )
 
 
 logger = logging.getLogger("strategy_group_service")
 
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
+_SUPPORTED_MISSING_DATA_POLICIES = SUPPORTED_MISSING_DATA_POLICIES
 _PHASE_A_CACHE_TTL_SECONDS = 300
 _MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
 _MARKET_UNIVERSE_NOTES = [
@@ -416,6 +420,32 @@ def _validate_weight_mode(weight_mode: str) -> None:
         )
 
 
+def _validate_selection_filters(selection_filters: Any | None) -> None:
+    """Phase B-18（差距报告 3.11 止血）：校验 selection_filters 新增字段。
+
+    当前仅校验 ``min_market_cap_hard_filter_strict``：必须为 bool 或 None；
+    int/float/字符串一律拒绝落库，避免 runtime helper 吞错。
+    其余字段沿用 ``SelectionFilters(extra='allow')`` 透传。
+    """
+    if selection_filters is None:
+        return
+    if isinstance(selection_filters, BaseModel):
+        data = selection_filters.model_dump(mode="python", exclude_none=False)
+    elif isinstance(selection_filters, dict):
+        data = selection_filters
+    else:
+        return
+
+    if MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY in data:
+        raw = data[MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY]
+        if raw is None:
+            return
+        if not isinstance(raw, bool):
+            raise ValueError(
+                "selection_filters.min_market_cap_hard_filter_strict 必须为布尔值"
+            )
+
+
 def _validate_action_policy(
     action_policy: dict | None,
     signal_threshold: float,
@@ -465,6 +495,51 @@ def _validate_action_policy(
         raise ValueError("action_policy.exit_threshold 不得大于 reduce_threshold")
     if reduce_fraction is not None and not 0.0 < float(reduce_fraction) < 1.0:
         raise ValueError("action_policy.reduce_fraction 必须在 0~1 之间（不含端点）")
+
+    # Phase B-15（差距报告 2.5 "分批入场"止血）：initial_size_fraction 必须在 (0, 1]。
+    # 未配置 / None → 视为默认 1.0 不生效。
+    if "initial_size_fraction" in policy:
+        raw_frac = policy["initial_size_fraction"]
+        if raw_frac is not None:
+            try:
+                frac = float(raw_frac)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "action_policy.initial_size_fraction 必须为数字"
+                ) from exc
+            if not (0.0 < frac <= 1.0):
+                raise ValueError(
+                    "action_policy.initial_size_fraction 必须在 (0, 1] 区间（含 1.0 表示一次性满仓）"
+                )
+
+    # Phase B-13：最小触发数门槛（差距报告 2.3 "单 hunt 触发陷阱"）。
+    # 仅做类型和下界校验；默认 1 保持向后兼容，>=2 强制多信号共振。
+    for name in ("min_triggered_hunts_for_open", "min_triggered_hunts_for_add"):
+        if name not in policy:
+            continue
+        raw = policy[name]
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"action_policy.{name} 必须为整数") from exc
+        if value < 1:
+            raise ValueError(f"action_policy.{name} 必须 >= 1")
+
+    # Phase B-17：MISSING_DATA 处理策略（差距报告 3.6 "aggregator 的 MISSING_DATA 行为单一"止血）。
+    # None / 缺省 → aggregator 默认 "tolerant"，此处不强制写入 policy 字典，
+    # 让底层 ``_coerce_missing_data_policy`` 统一解释（行为保持向后兼容）。
+    if "missing_data_policy" in policy:
+        raw_policy = policy["missing_data_policy"]
+        if raw_policy is not None:
+            if not isinstance(raw_policy, str):
+                raise ValueError(
+                    "action_policy.missing_data_policy 必须为字符串"
+                )
+            if raw_policy not in _SUPPORTED_MISSING_DATA_POLICIES:
+                raise ValueError(
+                    "action_policy.missing_data_policy 仅支持: "
+                    + ", ".join(sorted(_SUPPORTED_MISSING_DATA_POLICIES))
+                )
 
 
 class StrategyGroupService:
@@ -605,6 +680,194 @@ class StrategyGroupService:
     ) -> dict[str, Any]:
         stock_df = self._load_stock_df()
         return _build_market_universe_base_snapshot(stock_df, trade_date=trade_date)
+
+    def get_group_coverage_audit(
+        self,
+        group_id: int,
+        *,
+        trade_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Phase B-18（差距报告 3.11 P2 止血）：每策略组 selection_filter 级的 ready/degraded + 覆盖率审计。
+
+        - 重新调用 ``resolve_selection_filters_with_contracts``，以当前 stock 列表 + daily_bars
+          动态计算每条 filter 的运行态；
+        - 按 ``selection_filters`` 中实际配置的 key 生成审计项（未配置的硬过滤不列出，
+          未支持的配置值以 ``unsupported`` 透出）；
+        - ``market_cap_coverage_summary`` 与 ``filter=min_market_cap`` 的覆盖率共享同一来源，
+          确保前端在创建/编辑组前能看到"严格 / best-effort 两种模式下的真实效果"。
+        """
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+
+        target_trade_date = _normalize_trade_date(trade_date)
+        selection_filters: dict[str, Any] = dict(group.selection_filters or {})
+
+        stock_df = self._load_stock_df()
+        selection_trade_dates = self._load_selection_trade_dates(
+            selection_filters,
+            trade_date=target_trade_date,
+        )
+        resolution = resolve_selection_filters_with_contracts(
+            stock_df,
+            selection_filters,
+            db=self.db,
+            trade_dates=selection_trade_dates,
+            trade_date=target_trade_date,
+        )
+
+        effective_filters = dict(resolution.effective_filters)
+        notes = list(resolution.notes)
+        coverage_summary = dict(resolution.market_cap_coverage_summary)
+
+        filters: list[dict[str, Any]] = []
+
+        # 1. boards（硬约束；始终 ready）——若显式配置则透出，否则透出 default main-board
+        raw_boards = selection_filters.get("boards")
+        if raw_boards is not None:
+            filters.append(
+                {
+                    "filter_key": "boards",
+                    "configured_value": raw_boards,
+                    "status": "ready",
+                    "reason": None,
+                    "coverage_ratio": None,
+                    "scope_total": None,
+                    "covered_count": None,
+                    "strict_mode": None,
+                }
+            )
+
+        # 2. exclude_st
+        if "exclude_st" in selection_filters:
+            filters.append(
+                {
+                    "filter_key": "exclude_st",
+                    "configured_value": selection_filters.get("exclude_st"),
+                    "status": "ready",
+                    "reason": None,
+                    "coverage_ratio": None,
+                    "scope_total": None,
+                    "covered_count": None,
+                    "strict_mode": None,
+                }
+            )
+
+        # 3. exclude_new_listing_days_lt
+        listing_threshold_raw = selection_filters.get("exclude_new_listing_days_lt")
+        if listing_threshold_raw not in (None, "", False):
+            listed_cutoff = str(
+                effective_filters.get("__new_listing_cutoff_trade_date") or ""
+            ).strip()
+            if listed_cutoff:
+                listing_status = "ready"
+                listing_reason = (
+                    f"已按交易日口径执行上市天数过滤（cutoff_trade_date={listed_cutoff}）。"
+                )
+            else:
+                listing_status = "degraded"
+                listing_reason = (
+                    "交易日历或 listed_date 覆盖不足，已按字段契约降级跳过上市天数过滤。"
+                )
+            filters.append(
+                {
+                    "filter_key": "exclude_new_listing_days_lt",
+                    "configured_value": listing_threshold_raw,
+                    "status": listing_status,
+                    "reason": listing_reason,
+                    "coverage_ratio": None,
+                    "scope_total": None,
+                    "covered_count": None,
+                    "strict_mode": None,
+                }
+            )
+
+        # 4. min_market_cap + 严格模式旗标
+        min_mc_raw = selection_filters.get("min_market_cap")
+        if min_mc_raw not in (None, "", False):
+            try:
+                min_mc_value = float(min_mc_raw)
+            except (TypeError, ValueError):
+                min_mc_value = 0.0
+            mc_status = (
+                "ready"
+                if coverage_summary.get("status") == "ready"
+                else "degraded"
+            )
+            scope_total = coverage_summary.get("candidate_total")
+            covered_count = coverage_summary.get("derived_count")
+            coverage_ratio = coverage_summary.get("coverage_ratio")
+            strict_mode = bool(
+                selection_filters.get(MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY, False)
+            )
+            if mc_status == "ready":
+                reason_parts = [
+                    (
+                        f"已按亿元口径执行硬过滤，派生来源 daily_bars.close × "
+                        f"security_instruments.total_shares（截至 "
+                        f"{coverage_summary.get('asof_trade_date') or target_trade_date}）。"
+                    )
+                ]
+                if covered_count is not None and scope_total is not None:
+                    reason_parts.append(
+                        f"市值派生覆盖 {covered_count}/{scope_total}"
+                    )
+                if scope_total and covered_count is not None and covered_count < scope_total:
+                    if strict_mode:
+                        reason_parts.append(
+                            "；严格模式下未派生出市值的标的会被剔除，口径不会被动放宽。"
+                        )
+                    else:
+                        reason_parts.append(
+                            "；best-effort 模式下未派生标的跳过市值比较，实际筛选口径可能放宽。"
+                        )
+                mc_reason = "".join(reason_parts)
+            else:
+                mc_reason = (
+                    "市值派生链路不可用（daily_bars 或 security_instruments 缺失），"
+                    "已按字段契约降级跳过 min_market_cap 硬过滤。"
+                )
+            filters.append(
+                {
+                    "filter_key": "min_market_cap",
+                    "configured_value": min_mc_value,
+                    "status": mc_status,
+                    "reason": mc_reason,
+                    "coverage_ratio": coverage_ratio,
+                    "scope_total": scope_total,
+                    "covered_count": covered_count,
+                    "strict_mode": strict_mode,
+                }
+            )
+
+        # 5. min_turnover_rate —— 当前属 "配置保留项"，始终降级
+        if selection_filters.get("min_turnover_rate") not in (None, "", False):
+            filters.append(
+                {
+                    "filter_key": "min_turnover_rate",
+                    "configured_value": selection_filters.get("min_turnover_rate"),
+                    "status": "degraded",
+                    "reason": (
+                        "selection_filters.min_turnover_rate 当前未实现硬过滤，已降级跳过；"
+                        "换手率筛选仅由 Phase A execution_prefilter 按其内置阈值独立生效。"
+                    ),
+                    "coverage_ratio": None,
+                    "scope_total": None,
+                    "covered_count": None,
+                    "strict_mode": None,
+                }
+            )
+
+        return {
+            "group_id": group.id,
+            "group_name": group.name,
+            "trade_date": target_trade_date,
+            "asof_trade_date": coverage_summary.get("asof_trade_date"),
+            "selection_filter_status": resolution.status,
+            "filters": filters,
+            "market_cap_coverage_summary": coverage_summary,
+            "notes": notes,
+        }
 
     def list_group_candidate_summaries(
         self,
@@ -833,6 +1096,7 @@ class StrategyGroupService:
 
         _validate_weight_mode(payload.weight_mode)
         _validate_action_policy(payload.action_policy, payload.signal_threshold)
+        _validate_selection_filters(payload.selection_filters)
 
         # 校验所有成员策略均为 enabled
         for member_input in payload.members:
@@ -925,6 +1189,8 @@ class StrategyGroupService:
         )
         _validate_weight_mode(effective_weight_mode)
         _validate_action_policy(effective_action_policy, effective_signal_threshold)
+        if "selection_filters" in update_fields:
+            _validate_selection_filters(update_fields["selection_filters"])
 
         # 如果更新 name，校验唯一性
         if "name" in update_fields and update_fields["name"] != group.name:

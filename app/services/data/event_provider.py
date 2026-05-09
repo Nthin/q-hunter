@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
@@ -62,7 +64,16 @@ class EventScoreResult:
 
 @dataclass
 class ScoreFreezeManifest:
-    """一次查询涉及的评分冻结信息。"""
+    """一次查询涉及的评分冻结信息。
+
+    字段说明
+    --------
+    ``llm_budget`` / ``llm_truncated`` 的语义为 **事件条数**，不是 batch 数；
+    单次 ``score_events`` 调用进入 LLM 批量评分的 LLM-worthy 事件不超过 ``llm_budget``，
+    超出部分会按 ``_LLM_PRIORITY_ORDER`` 排序后截断（hard-block 类 ``regulatory`` 优先保住），
+    超出数量记入 ``llm_truncated``；``llm_truncated_by_type`` 按 event_type 归档被截断的条数，
+    便于在 qh 预算告警时定位是哪一类被挤出 LLM 窗口。
+    """
 
     requested: int = 0
     from_cache: int = 0
@@ -70,11 +81,25 @@ class ScoreFreezeManifest:
     skipped: int = 0
     llm_budget: int | None = None
     llm_truncated: int = 0
+    llm_truncated_by_type: dict[str, int] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
 # 关键词分类规则
 # ---------------------------------------------------------------------------
+#
+# 字典分两层：
+#
+# - v2（``event_keywords.json``，Phase c 落地）：词 → {score, risk_flag?, sub_category}，
+#   同类内多档分级；例如 regulatory 下"立案调查" score=-0.95，"问询函" score=-0.4，
+#   避免粗分到同一个 -0.7 档。由 ``_load_keywords_v2`` 在模块 import 时加载，
+#   加载失败（文件缺失 / JSON 解析失败）自动降级到下面的 v1 列表并打 WARN。
+#
+# - v1（下列硬编码列表）：保留作为 v2 加载失败的兜底；``_classify_event_v2``
+#   在 v2 无命中或 v2 加载失败时回退到 ``_classify_event`` (v1)。
+#
+# docstring "v2 已通过 event_keywords.json 接管"：这些列表不再是主要的命中路径，
+# 但仍负责冷启动 / JSON 损坏场景的行为可预测性。
 
 _REGULATORY_KEYWORDS = [
     "处罚",
@@ -134,8 +159,246 @@ _INDEX_REBALANCE_KEYWORDS = [
 ]
 
 
+# ---------------------------------------------------------------------------
+# score_method 枚举（Phase c：event 评分链路 score_method 审计）
+# ---------------------------------------------------------------------------
+#
+# 写入 ``EventScoreResult.llm_response["score_method"]``；下游 `announcement_event` /
+# `regulatory_risk_suppression` 策略从 ctx.event_scores 取出后透传到
+# `StrategyResult.detail.score_method`，让 B-16 aggregator 审计字段
+# `score_method_legacy_fallback_ratio` 能真实反映 LLM 链路健康度。
+SCORE_METHOD_LLM = "llm"
+SCORE_METHOD_LLM_DISABLED_KEYWORD = "llm_disabled_keyword"
+SCORE_METHOD_LLM_BUDGET_EXCEEDED_KEYWORD = "llm_budget_exceeded_keyword"
+SCORE_METHOD_LLM_CALL_FAILED_KEYWORD = "llm_call_failed_keyword"
+SCORE_METHOD_KEYWORD_NEUTRAL = "keyword_neutral"
+
+
+# ---------------------------------------------------------------------------
+# v2 关键词字典加载（Phase c）
+# ---------------------------------------------------------------------------
+
+_EVENT_KEYWORDS_JSON_PATH = Path(__file__).resolve().parent / "event_keywords.json"
+
+
+def _load_keywords_v2(
+    path: Path | None = None,
+) -> dict[str, dict[str, dict[str, Any]]] | None:
+    """从 JSON 载入 v2 关键词字典；失败时返回 None（由上层 fallback 到 v1）。
+
+    结构：``{category: {keyword: {"score": float, "risk_flag": bool?, "sub_category": str?}}}``
+    category 合法值：regulatory | announcement_positive | announcement_negative | index_rebalance。
+
+    本函数故意不抛异常：JSON 文件缺失、格式错误都只 WARN 日志 + 返回 None，
+    以保证 ``EventDataProvider`` 在任何 JSON 损坏场景下都能启动（v1 兜底）。
+    """
+    target = path or _EVENT_KEYWORDS_JSON_PATH
+    try:
+        with target.open("r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except FileNotFoundError:
+        logger.warning(
+            "event_keywords.json 不存在，关键词分类降级为 v1 硬编码列表 | path=%s",
+            target,
+        )
+        return None
+    except Exception:
+        logger.warning(
+            "event_keywords.json 加载失败，关键词分类降级为 v1 硬编码列表 | path=%s",
+            target,
+            exc_info=True,
+        )
+        return None
+
+    if not isinstance(raw, dict):
+        logger.warning(
+            "event_keywords.json 结构非法（root 不是 dict），降级 v1 | path=%s",
+            target,
+        )
+        return None
+
+    normalized: dict[str, dict[str, dict[str, Any]]] = {}
+    for category in (
+        "regulatory",
+        "announcement_positive",
+        "announcement_negative",
+        "index_rebalance",
+    ):
+        bucket = raw.get(category)
+        if not isinstance(bucket, dict):
+            continue
+        clean_bucket: dict[str, dict[str, Any]] = {}
+        for keyword, meta in bucket.items():
+            if not isinstance(keyword, str) or not keyword:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            score = meta.get("score")
+            if not isinstance(score, (int, float)):
+                continue
+            entry: dict[str, Any] = {"score": float(score)}
+            if "risk_flag" in meta:
+                entry["risk_flag"] = bool(meta.get("risk_flag"))
+            if "sub_category" in meta and isinstance(meta.get("sub_category"), str):
+                entry["sub_category"] = meta["sub_category"]
+            clean_bucket[keyword] = entry
+        if clean_bucket:
+            normalized[category] = clean_bucket
+
+    if not normalized:
+        logger.warning(
+            "event_keywords.json 加载后无合法词，降级 v1 | path=%s", target
+        )
+        return None
+
+    logger.info(
+        "event_keywords.json v2 载入成功 | path=%s counts=%s",
+        target,
+        {cat: len(bucket) for cat, bucket in normalized.items()},
+    )
+    return normalized
+
+
+_KEYWORDS_V2: dict[str, dict[str, dict[str, Any]]] | None = _load_keywords_v2()
+
+
+def _classify_event_v2(
+    title: str,
+) -> tuple[str, float, bool, str | None] | None:
+    """v2 词典分类：返回 (event_type, score, risk_flag, sub_category) 或 None（无命中）。
+
+    同类内按词表顺序取首个命中项；优先级 regulatory > index_rebalance >
+    announcement_positive/negative（与 v1 行为保持一致）。title 为空 / v2 未加载
+    都返回 None，交由 v1 ``_classify_event`` 兜底。
+    """
+    if not _KEYWORDS_V2 or not title:
+        return None
+
+    # regulatory 最高优先
+    regulatory = _KEYWORDS_V2.get("regulatory") or {}
+    for kw, meta in regulatory.items():
+        if kw in title:
+            return (
+                "regulatory",
+                float(meta.get("score", -0.7)),
+                bool(meta.get("risk_flag", True)),
+                meta.get("sub_category"),
+            )
+
+    # 指数调仓
+    index_rebal = _KEYWORDS_V2.get("index_rebalance") or {}
+    for kw, meta in index_rebal.items():
+        if kw in title:
+            score = float(meta.get("score", 0.6))
+            # 指数调仓下出现负向词（如 "剔除指数"）自然给出负 score；event_type 仍归 index_rebalance。
+            return (
+                "index_rebalance",
+                score,
+                bool(meta.get("risk_flag", False)),
+                meta.get("sub_category"),
+            )
+
+    # 正向 / 负向：同时跨类扫描命中，取"最长命中词"决定方向——
+    # 这避免"终止收购"同时命中正向"收购"而被粗分到正向（更长的词更具体）。
+    positive = _KEYWORDS_V2.get("announcement_positive") or {}
+    negative = _KEYWORDS_V2.get("announcement_negative") or {}
+
+    pos_hits: list[tuple[str, dict[str, Any]]] = [
+        (kw, meta) for kw, meta in positive.items() if kw in title
+    ]
+    neg_hits: list[tuple[str, dict[str, Any]]] = [
+        (kw, meta) for kw, meta in negative.items() if kw in title
+    ]
+
+    if not pos_hits and not neg_hits:
+        return None
+
+    # 最长命中词胜出（跨类）：若负向命中中存在"终止收购"等长词，优先定方向为负；
+    # 同长度则比 |score|（强度优先），再同则按字典插入顺序稳定选取。
+    longest_pos_len = max((len(kw) for kw, _ in pos_hits), default=0)
+    longest_neg_len = max((len(kw) for kw, _ in neg_hits), default=0)
+
+    if longest_neg_len > longest_pos_len and neg_hits:
+        chosen_side = "negative"
+    elif longest_pos_len > longest_neg_len and pos_hits:
+        chosen_side = "positive"
+    else:
+        # 同长：按单词强度（|score| 大者胜）
+        pos_top_score = max(
+            (float(meta.get("score", 0.0)) for _, meta in pos_hits), default=0.0
+        )
+        neg_top_score = min(
+            (float(meta.get("score", 0.0)) for _, meta in neg_hits), default=0.0
+        )
+        if pos_top_score >= abs(neg_top_score) and pos_hits:
+            chosen_side = "positive"
+        elif neg_hits:
+            chosen_side = "negative"
+        else:
+            chosen_side = "positive"
+
+    if chosen_side == "positive":
+        kw, meta = max(pos_hits, key=lambda item: float(item[1].get("score", 0.0)))
+        # 多词叠加小幅增益：每多一个正向命中 + 0.05，封顶 0.9。
+        boost = 0.05 * max(0, len(pos_hits) - 1)
+        score = min(0.9, float(meta.get("score", 0.5)) + boost)
+        return (
+            "announcement_positive",
+            score,
+            bool(meta.get("risk_flag", False)),
+            meta.get("sub_category"),
+        )
+
+    # negative
+    kw, meta = min(neg_hits, key=lambda item: float(item[1].get("score", 0.0)))
+    boost = -0.05 * max(0, len(neg_hits) - 1)
+    score = max(-0.95, float(meta.get("score", -0.5)) + boost)
+    return (
+        "announcement_negative",
+        score,
+        bool(meta.get("risk_flag", len(neg_hits) >= 2)),
+        meta.get("sub_category"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# LLM 预算优先级（差距报告 3.10 止血 / Phase B-18）
+# ---------------------------------------------------------------------------
+# 当 ``score_events`` 的 LLM-worthy 候选超过 ``llm_call_budget_per_run`` 时，按下列顺序
+# 保留候选，保住硬阻断 / 风控语义最强的 regulatory 优先进入 LLM：
+#   1. regulatory                —— `regulatory_risk_suppression` 的第一闸，绝不能被挤出
+#   2. announcement_negative     —— 潜在 avoid 语义，影响 exit 判断
+#   3. announcement_positive     —— hunt 语义
+#   4. index_rebalance           —— 当前 experimental（降级）；最低优先
+# 未知 event_type 视为 4 级，向后新增类型时在此表追加即可。
+_LLM_PRIORITY_ORDER: tuple[str, ...] = (
+    "regulatory",
+    "announcement_negative",
+    "announcement_positive",
+    "index_rebalance",
+)
+
+
+def _llm_priority_rank(event_type: str) -> int:
+    """返回 event_type 在 LLM 预算分配中的优先级序号（越小越优先）。"""
+    try:
+        return _LLM_PRIORITY_ORDER.index(event_type)
+    except ValueError:
+        return len(_LLM_PRIORITY_ORDER)
+
+
 def _classify_event(title: str) -> tuple[str, float, bool]:
-    """基于关键词分类事件，返回 (event_type, score, risk_flag)。"""
+    """基于关键词分类事件，返回 (event_type, score, risk_flag)。
+
+    优先走 v2 字典（``event_keywords.json``）；v2 无加载 / 无命中时回落到本函数
+    的 v1 硬编码列表，保证 JSON 损坏或词未覆盖时仍有兜底。v2 返回 4 元组
+    （含 sub_category）时这里只取前三元以兼容调用方。"""
+    v2_hit = _classify_event_v2(title)
+    if v2_hit is not None:
+        event_type, score, risk_flag, _sub = v2_hit
+        return event_type, score, risk_flag
+
+    # v1 兜底：以下硬编码路径保留以应对 v2 加载失败的极端场景。
     # 优先检查监管风险
     for kw in _REGULATORY_KEYWORDS:
         if kw in title:
@@ -618,15 +881,22 @@ class EventDataProvider:
     def fetch_market_events(
         self,
         trade_date: str,
-        page_size: int = 50,
+        page_size: int = 30,
         max_pages: int | None = None,
         target_symbols: set[str] | None = None,
     ) -> ProviderResult:
         """抓取全市场当日公告事件（不限定标的）。
 
+        ``page_size`` 默认 30 —— 巨潮服务端 **无视客户端 pageSize**，固定每页 ~30 条
+        （qh 实测：传 50 也只返回 30；差距报告 3.10 已确认）。保留参数仅为向后兼容 /
+        未来接口升级，不要依赖它对请求量作精确控制。
+
         ``max_pages`` 控制单 column 翻页上限；None 时取 settings.event_market_max_pages。
-        ``target_symbols`` 非空时在 RawEventItem 转换前按 6 位代码过滤，避免后续 score_events
-        浪费 LLM 调用在不参与 evaluate 的标的上。
+        巨潮 POST API 在 ``totalRecordNum=15381`` 级别的大 seDate 下会在第 24~62 页前后
+        返回非 JSON / 5xx（qh 实测），``_query_column`` 遇到异常即停止并保留已得结果。
+
+        ``target_symbols`` 非空时在 RawEventItem 转换前按 6 位代码过滤，避免后续
+        score_events 浪费 LLM 调用在不参与 evaluate 的标的上。
         """
         from app.core.config import settings
 
@@ -791,9 +1061,19 @@ class EventDataProvider:
         """对事件列表评分，带冻结机制。
 
         链路：冻结缓存 → 关键词粗分 → LLM 精判（仅非 neutral 事件）→ 批量持久化冻结。
-        ``llm_call_budget`` 限制本次 score_events 调用进入 LLM 批量评分的事件数；
-        None 时使用 ``settings.llm_call_budget_per_run``，传 ``0`` 等同禁用 LLM。
-        超出预算的 LLM-worthy 事件回落到 keyword 评分（已有 fallback 路径）。
+
+        ``llm_call_budget`` 语义 **以事件条数计**，不是 batch 数：
+        单次 ``score_events`` 调用进入 LLM 批量评分的 LLM-worthy 事件不超过 ``llm_call_budget``。
+        ``None`` 时使用 ``settings.llm_call_budget_per_run``，传 ``0`` 等同禁用 LLM。
+
+        超出预算的 LLM-worthy 事件按 ``_LLM_PRIORITY_ORDER``
+        （``regulatory > announcement_negative > announcement_positive > index_rebalance``）
+        稳定排序截断：低优先级先被挤出 LLM 窗口并回落到 keyword 评分，保证硬阻断语义
+        （``regulatory_risk_suppression`` 的第一闸）在低预算下仍进入 LLM 精判。
+        ``ScoreFreezeManifest.llm_truncated`` / ``llm_truncated_by_type`` 记录截断审计信息。
+
+        注：``settings.llm_batch_size`` 仅决定 HTTP 批量分片大小，**不会** 放大本预算；
+        差距报告 3.10 中"200 batch × 20 = 4000"的换算是基于 batch 语义的误读。
         """
         if not events:
             return {}
@@ -838,6 +1118,9 @@ class EventDataProvider:
         llm_batch_results: dict[int, dict[str, Any]] = {}
         business_context_cache: dict[str, str] = {}
         scoring_text_map: dict[str, str] = {}
+        # Phase c（差距报告 §2.1 c）：追踪每条事件的 LLM 路径，写入 llm_response.score_method。
+        truncated_indices: set[int] = set()
+        llm_attempted_indices: set[int] = set()
 
         for event in events_to_score:
             if use_business_context:
@@ -866,8 +1149,25 @@ class EventDataProvider:
                 llm_candidates.append((idx, event))
 
             if len(llm_candidates) > effective_budget:
-                manifest.llm_truncated = len(llm_candidates) - effective_budget
+                # 差距报告 3.10 止血 / Phase B-18：按 _LLM_PRIORITY_ORDER 稳定排序，
+                # 超预算时保住硬阻断类（regulatory）优先进入 LLM；
+                # 同优先级保持原有 idx 顺序（稳定排序 + 原位保持决定性）。
+                llm_candidates.sort(
+                    key=lambda item: (
+                        _llm_priority_rank(item[1].event_type),
+                        item[0],
+                    )
+                )
+                truncated = llm_candidates[effective_budget:]
+                truncated_indices = {idx for idx, _ in truncated}
+                manifest.llm_truncated = len(truncated)
+                by_type: dict[str, int] = {}
+                for _, ev in truncated:
+                    by_type[ev.event_type] = by_type.get(ev.event_type, 0) + 1
+                manifest.llm_truncated_by_type = by_type
                 llm_candidates = llm_candidates[:effective_budget]
+
+            llm_attempted_indices = {idx for idx, _ in llm_candidates}
 
             if llm_candidates:
                 llm_batch_size = max(1, settings.llm_batch_size)
@@ -921,6 +1221,27 @@ class EventDataProvider:
             llm_model = "keyword_rule_v1"
             llm_response: dict[str, Any] = {"method": "keyword_classification"}
 
+            # Phase c（差距报告 §2.1 c）：确定 score_method。
+            # 语义：
+            # - "llm"                           : LLM 调用成功。
+            # - "llm_disabled_keyword"          : settings.llm_enabled=False 或 budget=0 导致全局退化。
+            # - "llm_budget_exceeded_keyword"   : LLM 启用但本条被 _LLM_PRIORITY_ORDER 截断。
+            # - "llm_call_failed_keyword"       : LLM 启用且被纳入 batch，但 batch 失败 / 未返回结果。
+            # - "keyword_neutral"               : neutral 事件（正确的无信号），天然不走 LLM。
+            if event.event_type not in _LLM_WORTHY_TYPES:
+                score_method = SCORE_METHOD_KEYWORD_NEUTRAL
+            elif not llm_enabled or scorer is None or effective_budget <= 0:
+                score_method = SCORE_METHOD_LLM_DISABLED_KEYWORD
+            elif idx in truncated_indices:
+                score_method = SCORE_METHOD_LLM_BUDGET_EXCEEDED_KEYWORD
+            elif idx in llm_attempted_indices and idx not in llm_batch_results:
+                score_method = SCORE_METHOD_LLM_CALL_FAILED_KEYWORD
+            elif idx in llm_batch_results:
+                score_method = SCORE_METHOD_LLM
+            else:
+                # 理论不会到这里（LLM 启用但既没进候选也没进 batch），兜底走 neutral 类。
+                score_method = SCORE_METHOD_KEYWORD_NEUTRAL
+
             # LLM 精判：仅对非 neutral 事件调用
             if (
                 llm_enabled
@@ -940,6 +1261,8 @@ class EventDataProvider:
                     }
                 else:
                     llm_response["llm_fallback"] = True
+
+            llm_response["score_method"] = score_method
 
             manifest.newly_scored += 1
 
@@ -968,12 +1291,13 @@ class EventDataProvider:
                 scores[fp].frozen = True
 
         logger.debug(
-            "事件评分完成 | requested=%d from_cache=%d newly_scored=%d llm_budget=%s llm_truncated=%d",
+            "事件评分完成 | requested=%d from_cache=%d newly_scored=%d llm_budget=%s llm_truncated=%d llm_truncated_by_type=%s",
             manifest.requested,
             manifest.from_cache,
             manifest.newly_scored,
             manifest.llm_budget,
             manifest.llm_truncated,
+            manifest.llm_truncated_by_type,
         )
         return scores
 

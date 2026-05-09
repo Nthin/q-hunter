@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     app_name: str = "Q Hunter"
     app_version: str = "2.0.0"
 
+    # ---------- 运行环境 ----------
+    # 影响启动时的强校验（如 prod 下强制 LLM），不影响默认的数据源/调度器开关。
+    # 合法取值：dev | staging | prod。其它值视为 dev。
+    env: str = "dev"
+
     # ---------- 数据库 ----------
     database_url: str | None = None
     database_host: str = "127.0.0.1"
@@ -81,6 +86,14 @@ class Settings(BaseSettings):
 
     # ---------- AkShare ----------
     akshare_cache_to_local: bool = True
+
+    # ---------- 北向资金 provider chain（P0 §2.1 a 整改，2026-05-09） ----------
+    # 主链失败或 lag 超阈值时，按 chain 顺序回落。支持的源：xueqiu / akshare / eastmoney。
+    # 默认 "xueqiu,akshare"：雪球优先（snapshot_date 紧跟交易日），akshare 作为
+    # 兜底节点（AkShare 上游 stock_hsgt_hold_stock_em 未来恢复时仍可切回主源）。
+    # 实测 `value_unit="10000_cny" / value_semantics="today_net_buy_estimate"` 契约
+    # 必须严格一致，否则在 MarketFlowProvider 层会被视为 schema_drift 跳过。
+    northbound_provider_chain: str = "xueqiu,akshare"
 
     # ---------- 巨潮公告 ----------
     cninfo_request_interval: float = 0.5
@@ -151,6 +164,17 @@ class Settings(BaseSettings):
     @property
     def llm_enabled(self) -> bool:
         return self.llm_provider_type == "openai" and bool(self.llm_api_key)
+
+    @property
+    def require_llm_in_prod(self) -> bool:
+        """prod 环境要求 LLM 必须配置；dev/staging 允许缺省。
+
+        Phase（差距报告 §2.1 c 止血）：事件评分链路在 ``llm_enabled=False`` 时会
+        静默退化为关键词粗分，导致 ``announcement_event`` / ``regulatory_risk_suppression``
+        两个策略事实贡献 ≈ 0。生产环境漏配 LLM 是"静默失真"的主要源头，
+        因此在 ``env=prod`` 下启动阶段强校验，直接阻断启动避免误上线。
+        """
+        return str(self.env or "").strip().lower() == "prod"
 
     @property
     def database_backend(self) -> str:

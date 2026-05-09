@@ -1,6 +1,6 @@
 # 策略启用与盘中接入差距分析
 
-更新时间：2026-05-07
+更新时间：2026-05-08（在 2026-05-07 基线上追加 Phase B-12：`tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略；其它条目未动）
 
 > 本文档聚焦两个问题：
 > 1. 策略注册状态（`ENABLED` / `EXPERIMENTAL`）与真实实现是否一致
@@ -9,6 +9,8 @@
 > 说明：
 > - **`ENABLED` 不等于“盘中可执行”**。它只表示策略已实现、已注册、可在正式运行链路中使用。
 > - 盘中是否真正执行，由 `StrategyMeta.intraday_executable` + `StrategyMeta.intraday_required_lanes` 决定（Phase B-8 已下沉到 meta；拆分前是 `paper_trading_intraday.py` 中的 6 个硬编码 set）。
+> - 盘中 OPEN/ADD 派发还受 `StrategyMeta.intraday_windows` 约束（Phase B-12 新增）：非空时覆盖组级 `execution_constraints.entry_time_window`，仅允许在策略专属窗口内派发开仓；EXIT/REDUCE 不受约束。
+> - daily 流程还受 `StrategyMeta.execute_in_daily_flow` 约束（Phase B-12 新增）：`False` 时 daily 不评估该策略，避免与 intraday 重复下单。
 > - `intraday_executable=True` 也不等于每个 tick 必然执行；`IntradayLoadGuard` 会按本轮负载状态、deadline 剩余和禁用数据层临时移除策略，规则为「`disabled_data_lanes` 与策略 `intraday_required_lanes` 有交集 → 剖除」。
 
 ---
@@ -26,7 +28,7 @@
 | 5  | `northbound_flow`              | 北向资金跟踪   | ✅ ENABLED    | 已实现   | ✅     | 北向标的级；可选叠加 `money_flow_main` 确认 |
 | 6  | `dragon_tiger`                 | 龙虎榜强势跟踪  | ✅ ENABLED    | 已实现   | ✅     | T-1 龙虎榜缓存                       |
 | 7  | `sector_leader_diffusion`      | 板块龙头扩散   | ✅ ENABLED    | 已实现   | ✅     | BaoStock 行业映射 + 板块统计            |
-| 8  | `tail_execution_continuation`  | 尾盘量价延续   | ✅ ENABLED    | 已实现   | ❌     | 策略已实现，但当前未纳入盘中白名单               |
+| 8  | `tail_execution_continuation`  | 尾盘量价延续   | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；2026-05-08 Phase B-12 升级为盘中 14:50~14:55 专属窗口策略（`intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`），仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载 |
 | 9  | `false_breakout_trap`          | 假突破陷阱规避  | ✅ ENABLED    | 已实现   | ✅     | 日线 + 实时快照                       |
 | 10 | `high_distribution_divergence` | 高位出货背离规避 | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；仅在 `pytdx` 可用时进入盘中白名单 |
 | 11 | `crowded_momentum_terminal`    | 拥挤动量末端规避 | ✅ ENABLED    | 已实现   | ❌     | 慢变量规避策略，当前未纳入盘中白名单              |
@@ -40,12 +42,11 @@
 ### 当前结论
 
 1. **13 个 ENABLED 策略均已实现并注册。**
-2. **盘中白名单固定覆盖 8 个 ENABLED 策略；当 `pytdx` 可用时，额外加载 3 个分钟线策略，总计 11 个**：
+2. **盘中白名单固定覆盖 8 个 ENABLED 策略；当 `pytdx` 可用时，额外加载 4 个分钟线策略（含 `tail_execution_continuation`），总计 12 个**：
     - 固定加载：`opening_auction_continuation`、`false_breakout_trap`、`announcement_event`、`regulatory_risk_suppression`、`index_rebalance`、`northbound_flow`、`dragon_tiger`、`sector_leader_diffusion`
-    - 条件加载（需 `pytdx` 可用）：`hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`
-3. **固定未纳入盘中白名单的 ENABLED 策略有 2 个**：
-    - `tail_execution_continuation`
-    - `crowded_momentum_terminal`
+    - 条件加载（需 `pytdx` 可用）：`hidden_accumulation`、`high_distribution_divergence`、`machine_oscillation_harvest`、`tail_execution_continuation`（Phase B-12 升级，仅 14:50~14:55 窗口内 OPEN/ADD 派发生效）
+3. **固定未纳入盘中白名单的 ENABLED 策略有 1 个**：
+    - `crowded_momentum_terminal`（1d 慢变量规避策略，盘中评估意义不大）
 4. **4 个 EXPERIMENTAL 策略仍然都卡在 tick_data / abr 因子依赖上。**
 5. **盘中动态降载只改变本轮运行集合，不改变策略注册状态或策略组成员配置。**
 
@@ -68,16 +69,17 @@
 | `northbound_flow`              | ENABLED | ✅       | 北向标的级短 TTL 缓存；若配置 `money_flow_confirm_min`，额外读取 `money_flow_main`（Eastmoney `qt/stock/fflow/kline/get`，仅 live/paper） |
 | `dragon_tiger`                 | ENABLED | ✅       | T-1 龙虎榜缓存；provider 侧有 30 分钟短熔断                                                                                       |
 | `sector_leader_diffusion`      | ENABLED | ✅       | BaoStock 行业映射 + 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助                                                            |
-| `tail_execution_continuation`  | ENABLED | ❌       | `meta.intraday_executable=False`：尾盘策略只在收盘阶段有意义，不进入盘中逐 tick 评估；daily 主流程仍照常执行                                                            |
+| `tail_execution_continuation`  | ENABLED | 条件性 ✅ | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）；2026-05-08 Phase B-12 升级：`meta.intraday_executable=True` + `intraday_required_lanes=("minute_bars",)` + `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`；仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载；OPEN/ADD 派发由 `_is_strategy_open_dispatch_allowed` 校验落在 14:50~14:55 内，EXIT/REDUCE 不受约束；daily 流程不再评估本策略 |
 | `crowded_momentum_terminal`    | ENABLED | ❌       | `meta.intraday_executable=False`：1d 慢变量规避策略，盘中评估意义不大，daily 结盘后运行                                                                          |
 
 ### 盘中链路结论
 
-- **enabled ≠ intraday enabled**：固定有 2 个已启用策略 `meta.intraday_executable=False`，另有 3 个分钟线策略 `intraday_required_lanes=("minute_bars",)` 受 `pytdx` 可用性约束（载入期硬检查）。
+- **enabled ≠ intraday enabled**：固定有 1 个已启用策略 `meta.intraday_executable=False`（`crowded_momentum_terminal`），另有 4 个分钟线策略 `intraday_required_lanes=("minute_bars",)` 受 `pytdx` 可用性约束（载入期硬检查），其中 `tail_execution_continuation` 还叠加 `intraday_windows=(("14:50","14:55"),)` 专属窗口约束。
 - **intraday enabled ≠ every tick enabled**：盘中负载状态为 `half_open` / `open`，或本轮 deadline 剩余不足时，事件、北向、龙虎榜、板块、分钟线等策略会按数据层临时降载；这属于运行时保护，不应回写为策略未启用。
+- **intraday enabled ≠ every tick 可派发 OPEN/ADD**：`StrategyMeta.intraday_windows` 非空的策略（Phase B-12 起仅 `tail_execution_continuation`），OPEN/ADD 派发受专属窗口约束，EXIT/REDUCE 不受约束。其它策略仍遵循组级 `execution_constraints.entry_time_window`。
 - 自 Phase B-8 起，新增策略只需在 `StrategyMeta` 中正确填写 `intraday_executable` + `intraday_required_lanes` 即可参与盘中执行；不再需要修改 `paper_trading_intraday.py` 内部的 6 个硬编码 set（已删除）。
 - `northbound_flow` 已不再只是“北向标的级短 TTL 缓存”这一条旧链路；现在还支持可选的 `money_flow_main` 资金流确认，但仅在
-  live/paper 运行模式可用，未接入 backtest。
+  live / paper 运行模式可用。
 - `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **BaoStock 主路径**。
 
 ### 盘中负载保护对策略集合的影响
@@ -107,7 +109,7 @@
 - `event_provider.py`：巨潮 API 首选 + AkShare `stock_notice_report` 降级备选
 - 先做关键词粗分，再对非 neutral 事件做 LLM 批量精判
 - 评分结果冻结到 `event_score_snapshots`
-- live / paper / backtest 三条链路均已可消费 `events + event_scores`
+- live / paper 链路均已可消费 `events + event_scores`
 
 ### Wave 2：北向资金链路 — `northbound_flow` ❌（事实不可用）
 
@@ -145,6 +147,7 @@
 - `akshare_market_flow_provider.py:MarketFlowProvider.get_dragon_tiger_standardized()`（facade `provider.market_flow.get_dragon_tiger_standardized()`）输出标准化龙虎榜结构
 - 盘中路径消费 **T-1 龙虎榜缓存**
 - provider 侧已增加 **30 分钟短熔断**，避免 qh 近期异常或空结果反复命中不稳定接口
+- 2026-05-09 阈值改造为横向分位为主：`default_params={"min_net_buy_m":3000, "min_cross_section_pct":0.85}`，TRIGGERED 判定由同日横向分位 `min_cross_section_pct` 主导（只保留当日候选池龙虎榜净买入前 15%）；冷启动（xs 样本 < 30 或 symbol 未在候选池）回退绝对阈值 `min_net_buy_m`。`detail.score_method ∈ {cross_section_pct, legacy_no_cross_section}`，`detail.coverage_insufficient` 标记冷启动路径，与 B-16 `_SCORE_METHOD_CLASS_MAP` 契约一致。
 
 ### Wave 6：行业板块成分 + 策略实现 — `sector_leader_diffusion` ✅
 
@@ -203,7 +206,7 @@
 
 - `northbound_flow` 当前已支持可选 `money_flow_confirm_min`
 - 背后数据源是 Eastmoney `qt/stock/fflow/kline/get`
-- 运行边界：**仅 live / paper，未接入 backtest**
+- 运行边界：**仅 live / paper**
 - 结论：这是辅助因子，不是新的主交易链路
 
 ---

@@ -1,12 +1,40 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-04-10
+更新时间：2026-05-08（在 2026-04-10 基线上追加：① `northbound_flow` / `index_rebalance` 已降级为 experimental，本文档三组 JSON 入参中两策略 member 已置 `enabled: false`；② `tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略，Phase B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 最小触发数门槛，激进组默认 `2`、保守组默认 `3`，止血差距报告 2.3 "单 hunt 触发陷阱"）
+
+> ⚠️ **【止血公告 2：`tail_execution_continuation` 已升级为盘中 14:50~14:55 专属窗口策略】（2026-05-08 Phase B-12）**
+>
+> 该策略在 `StrategyMeta` 中注解 `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`，实现 PRD "14:50~14:55 自动限价挂单" 语义；daily 流程不再评估，避免 intraday 已触发后 daily 再下一次单。
+>
+> **对本文档三组 JSON 入参的影响（无需手工改配置）**：
+>
+> - 组级 `execution_constraints.entry_time_window` 不再对 `tail_execution_continuation` 生效。派发器 `paper_trading_intraday._is_strategy_open_dispatch_allowed` 优先读 meta.intraday_windows 覆盖 group entry_time_window。其它 hunt 策略仍按组级窗口。
+> - 保守组 `entry_time_window=09:45-14:40` 不再阻止尾盘挂单：14:50 tick 派发 tail_execution OPEN 时直接读 meta 的 14:50~14:55 窗口。
+> - 激进组 `entry_time_window=09:35-14:55` 天然覆盖尾盘窗口，不受影响；下列 `params_override` 里的 `tail_vol_threshold` / `dev_vwap_min` 差异保留。
+> - EXIT / REDUCE 不受 intraday_windows 约束，三组 `exit_time_window` 继续生效。
+>
+> **前提**：`tail_execution_continuation` 的 `intraday_required_lanes=("minute_bars",)`，需要 `settings.pytdx_enabled=True` 或 GM Provider 分钟线可用；否则 `_load_intraday_strategies` 自动跳过本策略（与其它依赖 minute_bars 的策略行为一致）。
+>
+> 详见 `docs/common/architecture.md` 顶部"止血公告 3"。
+
+> ⚠️ **【止血公告：`northbound_flow` / `index_rebalance` 已降级为 experimental】（2026-05-08 整改）**
+>
+> 这两个 hunt 策略已在 `app/domain/strategies/registry.py` 中将 `status` 由 `ENABLED` 改为 `EXPERIMENTAL`，原因：
+>
+> - `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，因子 100% `MISSING_DATA`；
+> - `index_rebalance`：缺稳定的指数调仓事件源，策略 100% `not_triggered` 0 分。
+>
+> 本文档下方的"激进 / 均衡 / 保守"三组 JSON 入参中，两策略对应 member 仍登记但已置 `enabled: false`、`weight: 0`，并保留注释 `// data_source_unavailable @ 2026-05-08`。即使复制下面 JSON 直接 POST 创建策略组，这两个 member 也不会进入加载列表（`paper_trading_daily._step_load_strategies` / `paper_trading_intraday._load_intraday_strategies` 通过 `meta.status == StrategyStatus.ENABLED` 自动跳过）。
+>
+> 文档中"权重模型 / 激进组配置"等关于这两个策略的讨论保留为历史背景，**实际生效的 enabled hunt 集合已收敛至**：`tail_execution_continuation` / `opening_auction_continuation` / `hidden_accumulation` / `announcement_event` / `dragon_tiger` / `sector_leader_diffusion`（共 6 个）。
+>
+> 详见 `docs/common/architecture.md` 顶部"止血公告 2"。恢复条件见同文件 13.3.2 节。
 
 > 本文档基于 `docs/q_hunter/q_hunter.md`、当前策略注册表 `app/domain/strategies/registry.py`、聚合器
-`app/domain/strategies/signal_aggregator.py`、以及现有“均衡型主策略组”配置，给出两套可直接落地的推荐方案：**相对激进** 与 *
+`app/domain/strategies/signal_aggregator.py`、以及现有"均衡型主策略组"配置，给出两套可直接落地的推荐方案：**相对激进** 与 *
 *相对保守**。
 >
-> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 13 个策略**范围内，给出更偏进攻或更偏防守的组装方式，并提供调用
+> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 11 个策略**范围内（2026-05-08 整改前为 13 个），给出更偏进攻或更偏防守的组装方式，并提供调用
 `POST /strategy-groups` 创建策略组时可直接使用的请求体 JSON。
 
 ---
@@ -15,20 +43,23 @@
 
 ### 1. 仅使用当前库中可用的 enabled 策略
 
-当前可加入策略组的 enabled 策略共 13 个。
+当前可加入策略组的 enabled 策略共 **11 个**（2026-05-08 整改后从 13 → 11）。
 
-#### Hunt
+#### Hunt（6 个 enabled）
 
 - `tail_execution_continuation`：尾盘量价延续
 - `opening_auction_continuation`：竞价延续
 - `hidden_accumulation`：隐蔽吸筹
-- `index_rebalance`：指数调仓流入
 - `announcement_event`：公告事件驱动
-- `northbound_flow`：北向资金跟踪（可选叠加 `money_flow_main` 做当前日资金确认；仅 live/paper 模式有效）
 - `dragon_tiger`：龙虎榜强势跟踪
 - `sector_leader_diffusion`：板块龙头扩散
 
-#### Avoid
+#### Hunt（已降级为 experimental，2026-05-08 整改）
+
+- ~~`index_rebalance`：指数调仓流入~~ → **experimental（data_source_unavailable）**，不进入推荐组
+- ~~`northbound_flow`：北向资金跟踪~~ → **experimental（data_source_unavailable）**，不进入推荐组
+
+#### Avoid（5 个 enabled）
 
 - `false_breakout_trap`：假突破陷阱规避
 - `high_distribution_divergence`：高位出货背离规避
@@ -40,10 +71,12 @@
 
 以下策略虽然在文档中有相近思想，但当前不应进入推荐组的创建配置：
 
-- `impact_sweep_recovery`
-- `liquidity_crash_recovery`
-- `intraday_execution_follow`
-- `liquidity_toxicity_alert`
+- `impact_sweep_recovery`（依赖 tick）
+- `liquidity_crash_recovery`（依赖 tick）
+- `intraday_execution_follow`（依赖 tick）
+- `liquidity_toxicity_alert`（依赖 L2）
+- `northbound_flow`（**2026-05-08 降级，data_source_unavailable**）
+- `index_rebalance`（**2026-05-08 降级，data_source_unavailable**）
 
 同时，文档中提到但当前库里尚未作为 enabled 能力正式落地的高频报撤、VPIN、冲击扫单、流动性踩踏恢复、盘中执行跟随等，只能作为后续补强方向，不能写入当前创建入参。
 
@@ -206,7 +239,7 @@
 类似地：
 
 - 激进组会放宽 `northbound_flow.flow_threshold_m`
-- 若需要当前日资金确认，可额外配置 `northbound_flow.money_flow_confirm_min`（仅 live/paper 有效，backtest 不生效）
+- 若需要当前日资金确认，可额外配置 `northbound_flow.money_flow_confirm_min`（仅 live/paper 有效）
 - 保守组会提高 `announcement_event.event_score_min`
 - 激进组会放宽部分 Avoid 触发条件
 - 保守组会让 Avoid 更早拦截风险
@@ -270,6 +303,14 @@
 - 单票仓位不超过 `0.10`
 - `avoid_policy = "block_only"`
 
+#### 5. 最小触发数门槛收紧至 2（Phase B-13，止血 2.3 "单 hunt 触发陷阱"）
+
+激进组使用 `triggered_relative` + 低 `open_threshold=0.52`，在只做分母归一化的口径下，单一 hunt 触发（原始 `score ≥ 0.52`）就可直接越过开仓线。为避免噪声突破直接驱动决策，激进组将 `action_policy.min_triggered_hunts_for_open=2`、`min_triggered_hunts_for_add=2`：
+
+- 效果：`norm_score` 仍按既有公式计算，但 `triggered_hunt_count < 2` 时动作从 OPEN / ADD 降级为 HOLD。
+- 不受影响：REDUCE / EXIT / 无 hunt 触发的弱信号退出路径不受门槛约束，风控动作仍可正常触发。
+- 保守组同理，但进一步收紧至 `3`（匹配"多信号强确认"风格）。
+
 ### 创建接口
 
 - 路径：`POST /strategy-groups`
@@ -314,7 +355,9 @@
     "add_threshold": 0.68,
     "reduce_threshold": 0.32,
     "exit_threshold": 0.18,
-    "reduce_fraction": 0.5
+    "reduce_fraction": 0.5,
+    "min_triggered_hunts_for_open": 2,
+    "min_triggered_hunts_for_add": 2
   },
   "members": [
     {
@@ -325,7 +368,7 @@
         "tail_vol_threshold": 0.33
       },
       "role": "hunt_core",
-      "notes": "激进型：提高核心地位，略放宽尾盘量比门槛，更早捕捉强尾盘残留。",
+      "notes": "激进型：提高核心地位，略放宽尾盘量比门槛，更早捕捉强尾盘残留。2026-05-08 Phase B-12：策略升级为盘中 14:50~14:55 专属窗口触发，meta.intraday_windows 覆盖本组 entry_time_window（09:35-14:55 天然包含 14:50~14:55）；execute_in_daily_flow=False，daily 流程不再评估。",
       "display_order": 10,
       "enabled": true
     },
@@ -354,15 +397,15 @@
     },
     {
       "strategy_code": "northbound_flow",
-      "weight": 1.3,
+      "weight": 0,
       "params_override": {
         "flow_threshold_m": 600,
         "money_flow_confirm_min": 5000000
       },
       "role": "hunt_core",
-      "notes": "激进型：北向门槛低于均衡组，并要求当前日主力净流入做辅助确认（仅 live/paper 有效）。",
+      "notes": "[data_source_unavailable @ 2026-05-08] 激进型原计划：北向门槛低于均衡组，并要求当前日主力净流入做辅助确认；当前 AkShare 北向主链长期 stale，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.3。",
       "display_order": 40,
-      "enabled": true
+      "enabled": false
     },
     {
       "strategy_code": "opening_auction_continuation",
@@ -403,14 +446,14 @@
     },
     {
       "strategy_code": "index_rebalance",
-      "weight": 0.7,
+      "weight": 0,
       "params_override": {
         "rebalance_score_min": 0.48
       },
       "role": "hunt_support",
-      "notes": "激进型：保留指数调仓事件，但不作为主要驱动。",
+      "notes": "[data_source_unavailable @ 2026-05-08] 激进型原计划：保留指数调仓事件，但不作为主要驱动；当前缺稳定调仓事件源，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=0.7。",
       "display_order": 80,
-      "enabled": true
+      "enabled": false
     },
     {
       "strategy_code": "false_breakout_trap",
@@ -535,6 +578,14 @@
 
 从而实现“宁可少做，也尽量少犯错”。
 
+#### 5. 最小触发数门槛收紧至 3（Phase B-13）
+
+保守组在 `absolute_contribution` 分母下本来就不易被单 hunt 分数推过 `open_threshold`；但为了匹配"多信号强确认"风格，进一步将 `action_policy.min_triggered_hunts_for_open=3`、`min_triggered_hunts_for_add=3`：
+
+- 即使分母稀释后 `norm_score` 达到 0.64，也要求至少 3 个 hunt 同时 triggered 才允许 OPEN / ADD；
+- 不影响 REDUCE / EXIT；
+- 配合 `avoid_policy="force_exit"`，形成"难开仓、易退仓"的保守结构。
+
 ### 创建接口
 
 - 路径：`POST /strategy-groups`
@@ -579,7 +630,9 @@
     "add_threshold": 0.78,
     "reduce_threshold": 0.32,
     "exit_threshold": 0.16,
-    "reduce_fraction": 0.4
+    "reduce_fraction": 0.4,
+    "min_triggered_hunts_for_open": 3,
+    "min_triggered_hunts_for_add": 3
   },
   "members": [
     {
@@ -596,15 +649,15 @@
     },
     {
       "strategy_code": "northbound_flow",
-      "weight": 1.4,
+      "weight": 0,
       "params_override": {
         "flow_threshold_m": 900,
         "money_flow_confirm_min": 8000000
       },
       "role": "hunt_core",
-      "notes": "保守型：提高北向流入门槛，并叠加更高的当前日主力净流入确认（仅 live/paper 有效）。",
+      "notes": "[data_source_unavailable @ 2026-05-08] 保守型原计划：提高北向流入门槛并叠加当前日主力净流入确认；当前 AkShare 北向主链长期 stale，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.4。",
       "display_order": 20,
-      "enabled": true
+      "enabled": false
     },
     {
       "strategy_code": "hidden_accumulation",
@@ -620,14 +673,14 @@
     },
     {
       "strategy_code": "index_rebalance",
-      "weight": 1.1,
+      "weight": 0,
       "params_override": {
         "rebalance_score_min": 0.60
       },
       "role": "hunt_support",
-      "notes": "保守型：被动调仓类信号确定性相对更高。",
+      "notes": "[data_source_unavailable @ 2026-05-08] 保守型原计划：被动调仓类信号确定性相对更高；当前缺稳定调仓事件源，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.1。",
       "display_order": 40,
-      "enabled": true
+      "enabled": false
     },
     {
       "strategy_code": "tail_execution_continuation",
@@ -637,7 +690,7 @@
         "tail_vol_threshold": 0.40
       },
       "role": "hunt_support",
-      "notes": "保守型：只保留更强的尾盘执行残留，不抢弱尾盘。",
+      "notes": "保守型：只保留更强的尾盘执行残留，不抢弱尾盘。2026-05-08 Phase B-12：策略升级为盘中 14:50~14:55 专属窗口触发，meta.intraday_windows 覆盖本组 entry_time_window（09:45-14:40 外的 14:50~14:55 仍能对本策略派发 OPEN/ADD）；execute_in_daily_flow=False，daily 流程不再评估。",
       "display_order": 50,
       "enabled": true
     },
@@ -767,6 +820,7 @@
 - `reduce_threshold < open_threshold`
 - `exit_threshold <= reduce_threshold`
 - `reduce_fraction` 必须在 `0~1` 开区间内
+- `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 必须为 `>= 1` 的整数（Phase B-13；默认 1 保持历史行为，>= 2 强制多信号共振后才允许 OPEN / ADD，是差距报告 2.3 "单 hunt 触发陷阱"的止血点；门槛不影响 REDUCE / EXIT）
 
 #### 成员策略必须满足
 

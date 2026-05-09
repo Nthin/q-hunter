@@ -36,8 +36,16 @@ logger = logging.getLogger(__name__)
 # 候选池规模阈值（candidates / daily 共享）
 # ---------------------------------------------------------------------------
 
-_DEFAULT_COARSE_CANDIDATE_LIMIT = 300
+# 主链粗筛默认上限：默认放宽到 10000（即全主板 ~3000 只不截断）。
+# 仅当 selection_filters 显式传入 `candidate_limit` / `limit` 时才会覆盖该默认值。
+# 历史上曾经叫 `_DEFAULT_COARSE_CANDIDATE_LIMIT=300`，
+# 现已统一使用 `_PAPER_TRADING_FULL_UNIVERSE_LIMIT`。
 _PAPER_TRADING_FULL_UNIVERSE_LIMIT = 10000
+
+# 雪球 screener 拉取默认 size（仅用于派生 xueqiu candidate_scores 的抓取规模，
+# 不参与真实候选池截断）。历史命名 `_DEFAULT_COARSE_CANDIDATE_LIMIT=300` 只有
+# 这一处消费者，重命名以消除“候选池硬截断 300”的语义误导。
+_XUEQIU_SCORE_FETCH_DEFAULT = 300
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +123,7 @@ _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY = "open_buy_cancel_submission_status"
 
 
 # ---------------------------------------------------------------------------
-# 拒单自动重试常量（phases.md 任务 7）
+# 拒单自动重试常量
 # ---------------------------------------------------------------------------
 # 同一根 trade 链路允许的最大重试次数（首单 + 至多 3 次 retry = 至多 4 笔 trade）。
 RETRY_MAX_ATTEMPTS = 3
@@ -556,7 +564,7 @@ def _should_auto_close_missing_uncertain_trade(
 
 
 # ---------------------------------------------------------------------------
-# 拒单自动重试判定（phases.md 任务 7）
+# 拒单自动重试判定
 # ---------------------------------------------------------------------------
 
 
@@ -722,6 +730,24 @@ def resolve_remaining_position_entry_time(
     trades: list[Any], current_qty: int
 ) -> datetime | None:
     """基于买卖流水回放当前剩余仓位，对应最早剩余买入时间。"""
+    info = resolve_remaining_position_entry_info(trades, current_qty)
+    return info[0] if info is not None else None
+
+
+def resolve_remaining_position_entry_info(
+    trades: list[Any], current_qty: int
+) -> tuple[datetime, str | None] | None:
+    """Phase B-15：基于买卖流水回放当前剩余仓位，返回最早剩余买入批次的
+    (entry_time, trigger_strategy_code) 二元组。
+
+    与 ``resolve_remaining_position_entry_time`` 共享 FIFO 回放逻辑；多出一个
+    ``trigger_strategy_code`` 字段，用于按策略级 ``StrategyMeta.time_stop_days``
+    个性化决定 time_stop 阈值（差距报告 2.6 止血）。
+
+    - 当前仓位 ``current_qty <= 0`` 或无合格 buy lot 时返回 ``None``；
+    - ``trigger_strategy_code`` 可能为 ``None``（历史 trade 未填写 / retry 补单），
+      调用方应按 "None 视为未知 → 沿用组级 time_stop_days" 处理。
+    """
     if current_qty <= 0:
         return None
 
@@ -731,7 +757,7 @@ def resolve_remaining_position_entry_time(
         )
         return (trade_time, _coerce_positive_int(getattr(trade, "id", 0)))
 
-    lots: list[list[Any]] = []
+    lots: list[list[Any]] = []  # [qty, entry_time, trigger_code]
     for trade in sorted(trades, key=_sort_key):
         quantity = _filled_trade_quantity(trade)
         if quantity <= 0:
@@ -741,7 +767,11 @@ def resolve_remaining_position_entry_time(
             continue
         direction = _to_normalized_text(getattr(trade, "direction", None))
         if direction == "buy":
-            lots.append([quantity, trade_time])
+            trigger_code = getattr(trade, "trigger_strategy_code", None)
+            trigger_code_str = (
+                str(trigger_code).strip() if trigger_code not in (None, "") else None
+            )
+            lots.append([quantity, trade_time, trigger_code_str])
             continue
         if direction != "sell":
             continue
@@ -760,7 +790,7 @@ def resolve_remaining_position_entry_time(
     if not lots:
         return None
 
-    total_remaining = sum(int(qty) for qty, _ in lots)
+    total_remaining = sum(int(lot[0]) for lot in lots)
     while total_remaining > current_qty and lots:
         overflow = total_remaining - current_qty
         oldest_qty = int(lots[0][0])
@@ -774,7 +804,9 @@ def resolve_remaining_position_entry_time(
 
     if not lots:
         return None
-    return lots[0][1]
+    entry_time = lots[0][1]
+    trigger_code = lots[0][2]
+    return entry_time, trigger_code
 
 
 def summarize_sellable_quantity(
@@ -876,3 +908,108 @@ def estimate_sellable_quantity_from_trade_log(
         service, session_id, symbol, current_qty, trade_date
     )
     return int(summary["sellable_qty"] or 0)
+
+
+# ---------------------------------------------------------------------------
+# Phase B-15：初始仓位分数（差距报告 2.5 "分批入场"止血）
+# ---------------------------------------------------------------------------
+
+
+def _coerce_initial_size_fraction(raw: Any) -> float:
+    """解析 action_policy.initial_size_fraction 为合法的分数。
+
+    非数字 / <=0 / >1 一律回退 1.0，保持向后兼容的"一次性建满仓"行为。
+    """
+    if raw is None:
+        return 1.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (0.0 < value <= 1.0):
+        return 1.0
+    return value
+
+
+def compute_buy_quantity(
+    *,
+    price: float,
+    portfolio_value: float,
+    available_cash: float,
+    max_position_pct: float,
+    reserved_cash: float,
+    current_position_value: float,
+    initial_size_fraction: float,
+    lot_size: int,
+) -> dict[str, Any]:
+    """Phase B-15 共享 helper：统一 daily / intraday 的买入 qty 计算，纳入
+    ``action_policy.initial_size_fraction`` 分批入场语义（差距报告 2.5 止血）。
+
+    核心规则：
+    - OPEN（``current_position_value <= 0``）：按 ``initial_size_fraction``
+      缩放 ``max_invest``，首次建仓仅下达分数比例的单（典型 0.4 → 40%）；
+    - ADD（``current_position_value > 0``）：按 ``max_invest - current_position_value``
+      计算 ``remaining_invest`` 逐步补足到满仓（既有 ADD 行为保持不变，
+      与 ``max_position_pct`` 仓位上限对齐）；
+    - ``initial_size_fraction=1.0``（默认）完全等价于 Phase B-15 前的历史行为。
+
+    Args:
+        price: 当前单价（> 0）。
+        portfolio_value: 当前总资产口径（cash + 所有持仓市值）。
+        available_cash: 可用现金。
+        max_position_pct: group.max_position_pct（单票最大仓位）。
+        reserved_cash: 已被 risk_budget 锁定的现金。
+        current_position_value: 当前标的持仓市值（ADD 时 >0，OPEN 时 ~0）。
+        initial_size_fraction: 0 < x <= 1，1.0 表示不生效；调用方应已通过
+            ``_coerce_initial_size_fraction`` 归一化。
+        lot_size: 最小下单单位（A 股默认 100）。
+
+    Returns:
+        包含以下键的 dict（便于上层记入日志 / decision snapshot）：
+        - qty: 最终下单数量（lot_size 对齐后，可能为 0）
+        - is_open: 本次是否为 OPEN（``current_position_value <= 0``）
+        - applied_fraction: 实际生效的分数（OPEN 时 = initial_size_fraction，ADD 时 = 1.0）
+        - base_max_invest: ``max_position_pct × portfolio_value``
+        - scaled_max_invest: 应用分数后用于首次 OPEN 的上限（OPEN 时 = base × fraction，ADD 时 = base）
+        - remaining_invest: 最终用于计算 max_by_pct 的金额
+        - max_by_pct: 按仓位上限换算的最大股数
+        - max_by_cash: 按现金上限换算的最大股数
+    """
+    base_max_invest = max_position_pct * portfolio_value
+    is_open = current_position_value <= 0
+    fraction = initial_size_fraction if is_open else 1.0
+    if is_open:
+        # 首次 OPEN 只下 fraction × base 的单。
+        scaled_max_invest = base_max_invest * fraction
+        remaining_invest = max(0.0, scaled_max_invest)
+    else:
+        # ADD：按总仓位上限 - 当前市值补足（fraction 不参与 ADD）。
+        scaled_max_invest = base_max_invest
+        remaining_invest = max(0.0, base_max_invest - current_position_value)
+
+    if price <= 0 or lot_size <= 0:
+        return {
+            "qty": 0,
+            "is_open": is_open,
+            "applied_fraction": fraction,
+            "base_max_invest": base_max_invest,
+            "scaled_max_invest": scaled_max_invest,
+            "remaining_invest": remaining_invest,
+            "max_by_pct": 0,
+            "max_by_cash": 0,
+        }
+
+    max_by_pct = int(remaining_invest / price / lot_size) * lot_size
+    spendable_cash = max(0.0, available_cash - reserved_cash)
+    max_by_cash = int(spendable_cash / price / lot_size) * lot_size
+    qty = max(0, min(max_by_pct, max_by_cash))
+    return {
+        "qty": qty,
+        "is_open": is_open,
+        "applied_fraction": fraction,
+        "base_max_invest": base_max_invest,
+        "scaled_max_invest": scaled_max_invest,
+        "remaining_invest": remaining_invest,
+        "max_by_pct": max_by_pct,
+        "max_by_cash": max_by_cash,
+    }

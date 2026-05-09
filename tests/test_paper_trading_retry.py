@@ -1,4 +1,4 @@
-"""拒单自动重试单元测试（phases.md 任务 7）。
+"""拒单自动重试单元测试
 
 覆盖三层语义：
 1. helpers 层：retry 资格 / 退避 / counts_as_effective_order / blocking sell 接管检测。

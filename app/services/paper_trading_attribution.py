@@ -35,7 +35,10 @@ from app.db.models import (
     PaperTradeAttribution,
 )
 from app.services.decision_snapshot_helper import find_trade_decision_snapshot
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L1_ATOMIC,
+    BasePaperSubService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +47,16 @@ UNATTRIBUTED_STRATEGY_CODE = "unattributed"
 
 
 class AttributionService(BasePaperSubService):
-    """模拟交易策略归因 sub-service。"""
+    """模拟交易策略归因 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L1 atomic。虽然有 DB 写入，但语义上
+    是"落单后补写归因行"的原子操作，不编排其它 sub-service；对外**不**发起任何
+    跨域调用（``ALLOWED_CROSS_CALLS`` 为空）。被 ``orders`` / ``reconciler`` 在
+    落库 / PnL 回填时反向调用。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L1_ATOMIC
+    ALLOWED_CROSS_CALLS = frozenset()
 
     # ------------------------------------------------------------------
     # 写入入口

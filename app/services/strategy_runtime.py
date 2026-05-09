@@ -26,7 +26,12 @@ from app.services.field_data_contracts import (
 
 logger = logging.getLogger("strategy_runtime")
 
-DEFAULT_COARSE_CANDIDATE_LIMIT = 300
+# 粗筛默认上限。历史默认值 300 已被主链放宽到 10000
+# （`paper_trading_candidates._get_coarse_candidates` 调用时显式传入
+# `_PAPER_TRADING_FULL_UNIVERSE_LIMIT`），这里保留为函数签名的 fallback，
+# 仅在未显式传 `default_limit` 的非主链调用（测试 / 外部工具）中生效。
+# 主板 ~3000 只标的的实际粗筛**不会触发截断**。
+DEFAULT_COARSE_CANDIDATE_LIMIT = 10000
 # 回测与模拟盘当前统一收口到沪深主板；显式传入的非主板 board/stock 也会被过滤。
 MAIN_BOARD_ALLOWLIST: set[str] = {"sh_main", "sz_main"}
 SELECTION_FILTERS_READY_STATUS = "selection_filters_ready"
@@ -36,6 +41,10 @@ _MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_market_cap_by_symbol"
 _FLOAT_MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_float_market_cap_by_symbol"
 _MARKET_CAP_ASOF_FILTER_KEY = "__derived_market_cap_asof_trade_date"
 _MARKET_CAP_UNIT_FACTOR = 100000000.0
+# Phase B-18（差距报告 3.11 止血）：min_market_cap 硬过滤严格性开关。
+# True  → 派生链路 ready 时，缺少 close/total_shares 的标的直接剔除（不再放宽筛选口径）
+# False → 维持历史 best-effort 行为：仅跳过该标的市值比较
+MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY = "min_market_cap_hard_filter_strict"
 
 
 @dataclass(frozen=True)
@@ -236,6 +245,30 @@ def _extract_min_market_cap_threshold(filters: Mapping[str, Any]) -> float:
     except (TypeError, ValueError):
         return 0.0
     return parsed if parsed > 0 else 0.0
+
+
+def _extract_min_market_cap_strict_flag(filters: Mapping[str, Any]) -> bool:
+    """解析 selection_filters.min_market_cap_hard_filter_strict（默认 False）。
+
+    True → `filter_coarse_candidates` 会把已启用派生但**单标的市值未派生**的样本直接剔除，
+            避免 "硬过滤" 语义在覆盖率不足时被动放宽；
+    False → 维持既有 best-effort 行为（未派生样本跳过市值比较）。
+    支持 bool / int(0|1) / 字符串（"true|1|yes|on" 与 "false|0|no|off"）；其余非法输入 fallback 到 False。
+    """
+    raw_value = filters.get(MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY)
+    if raw_value is None:
+        return False
+    if isinstance(raw_value, bool):
+        return raw_value
+    if isinstance(raw_value, (int, float)):
+        return bool(raw_value)
+    if isinstance(raw_value, str):
+        normalized = raw_value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off", ""}:
+            return False
+    return False
 
 
 def _to_positive_float(value: Any) -> float | None:
@@ -493,27 +526,45 @@ def resolve_selection_filters_with_contracts(
                 filters[_MARKET_CAP_ASOF_FILTER_KEY] = asof_trade_date
                 market_cap_runtime_status = "ready"
                 market_cap_coverage_status = "ready"
-                market_cap_runtime_note = (
-                    f"已基于 security_instruments.total_shares + daily_bars.close 动态派生市值（截至 {asof_trade_date}），"
-                    "按亿元口径执行 min_market_cap 硬过滤。"
-                )
+                strict_flag = _extract_min_market_cap_strict_flag(filters)
+                if strict_flag:
+                    market_cap_runtime_note = (
+                        f"已基于 security_instruments.total_shares + daily_bars.close 动态派生市值（截至 {asof_trade_date}），"
+                        "按亿元口径执行 min_market_cap 硬过滤；严格模式（min_market_cap_hard_filter_strict=true）下，"
+                        "未派生出市值的标的将被直接剔除。"
+                    )
+                else:
+                    market_cap_runtime_note = (
+                        f"已基于 security_instruments.total_shares + daily_bars.close 动态派生市值（截至 {asof_trade_date}），"
+                        "按亿元口径执行 min_market_cap 硬过滤。"
+                    )
                 float_market_cap_runtime_status = "ready"
                 float_market_cap_runtime_note = (
                     f"已基于 security_instruments.float_shares + daily_bars.close 动态派生流通市值（截至 {asof_trade_date}），"
                     "当前作为运行时可读派生字段。"
                 )
-                notes.append(
-                    "min_market_cap 已恢复为真实硬过滤；当单标的缺少 close/股本时仅该标的跳过市值比较，不抛异常。"
-                )
+                if strict_flag:
+                    notes.append(
+                        "min_market_cap 已恢复为真实硬过滤；严格模式下单标的缺少 close/股本将被剔除，口径不会被动放宽。"
+                    )
+                else:
+                    notes.append(
+                        "min_market_cap 已恢复为真实硬过滤；当单标的缺少 close/股本时仅该标的跳过市值比较，不抛异常。"
+                    )
                 notes.append(
                     f"当前市值派生覆盖 {len(market_cap_by_symbol)}/{len([symbol for symbol in symbol_candidates if str(symbol).strip()])} 只候选标的；未覆盖标的跳过市值比较。"
                 )
                 if len(market_cap_by_symbol) < len(
                     [symbol for symbol in symbol_candidates if str(symbol).strip()]
                 ):
-                    notes.append(
-                        "min_market_cap 当前仅对已派生出市值的标的生效；未覆盖标的跳过市值比较，可能放宽实际筛选口径。"
-                    )
+                    if strict_flag:
+                        notes.append(
+                            "min_market_cap 严格模式：未派生出市值的标的已在 filter_coarse_candidates 中剔除，实际筛选口径不会放宽。"
+                        )
+                    else:
+                        notes.append(
+                            "min_market_cap 当前仅对已派生出市值的标的生效；未覆盖标的跳过市值比较，可能放宽实际筛选口径。"
+                        )
             else:
                 filters.pop("min_market_cap", None)
                 status = SELECTION_FILTERS_DEGRADED_STATUS
@@ -691,6 +742,7 @@ def filter_coarse_candidates(
 
     exclude_new_listing_days = _extract_new_listing_days_threshold(filters)
     min_market_cap = _extract_min_market_cap_threshold(filters)
+    min_market_cap_strict = _extract_min_market_cap_strict_flag(filters)
     cutoff_trade_date = str(filters.get(_NEW_LISTING_CUTOFF_FILTER_KEY) or "").strip()
     market_cap_by_symbol = {
         str(symbol).strip(): _to_positive_float(value)
@@ -721,7 +773,13 @@ def filter_coarse_candidates(
                 continue
         if min_market_cap > 0 and market_cap_by_symbol:
             market_cap = market_cap_by_symbol.get(code)
-            if market_cap is not None and market_cap < min_market_cap:
+            if market_cap is None:
+                # 派生链路整体 ready 但当前标的缺 close/股本。
+                # strict=True → 视为"未达标"剔除，避免硬过滤口径被动放宽；
+                # strict=False → 维持历史 best-effort：跳过市值比较。
+                if min_market_cap_strict:
+                    continue
+            elif market_cap < min_market_cap:
                 continue
         candidates.append(code)
 
@@ -827,6 +885,29 @@ def collect_intraday_strategies_blocked_by_disabled_lanes(
     return blocked
 
 
+def _collect_hard_exit_avoid_codes(
+    registry: StrategyRegistry,
+    avoid_results: Iterable[StrategyResult],
+) -> frozenset[str]:
+    """Phase B-14（差距报告 2.4）：从注册表派生给定 avoid 结果对应的 hard_exit 策略 code 集合。
+
+    - 仅当 ``meta.avoid_severity == "hard_exit"`` 时才加入。
+    - 未在注册表中或缺字段的 code 静默跳过，避免未来删策略时 `evaluate_symbol_strategies` 崩溃。
+    - 返回 frozenset 以便下游做 `in` 判定。
+
+    返回的集合用作 `aggregate_signals(hard_exit_avoid_codes=...)` 入参。
+    """
+    codes: set[str] = set()
+    for result in avoid_results:
+        meta = registry.get_meta(result.strategy_code)
+        if meta is None:
+            continue
+        # 默认 "block_only"；仅 "hard_exit" 才进入升级集合。
+        if getattr(meta, "avoid_severity", "block_only") == "hard_exit":
+            codes.add(result.strategy_code)
+    return frozenset(codes)
+
+
 def evaluate_symbol_strategies(
     *,
     symbol: str,
@@ -849,6 +930,7 @@ def evaluate_symbol_strategies(
     action_policy: Mapping[str, Any] | None,
     has_position: bool,
     logger: logging.Logger,
+    now: datetime | None = None,
 ) -> StrategyEvaluationOutcome:
     factor_ctx = FactorContext(
         symbol=symbol,
@@ -861,6 +943,7 @@ def evaluate_symbol_strategies(
         event_scores=event_scores,
         sector_data=sector_data,
         extra=dict(extra_context or {}),
+        now=now,
     )
     factor_cache = FactorCache()
     hunt_results: list[StrategyResult] = []
@@ -897,6 +980,11 @@ def evaluate_symbol_strategies(
         else:
             avoid_results.append(result)
 
+    # Phase B-14（差距报告 2.4）：从注册表派生命中 avoid 策略的 hard_exit 严重度标注集合。
+    # 聚合器只对 "status=TRIGGERED 且 code 在此集合中" 的命中升级为 EXIT（且需 has_position=True）；
+    # 非命中策略即使含 hard_exit 也不影响（集合仅列"当前有命中潜力的策略"）。
+    hard_exit_avoid_codes = _collect_hard_exit_avoid_codes(registry, avoid_results)
+
     aggregated = aggregate_signals(
         symbol=symbol,
         trade_date=trade_date,
@@ -908,6 +996,7 @@ def evaluate_symbol_strategies(
         weight_mode=weight_mode,
         action_policy=dict(action_policy or {}),
         has_position=has_position,
+        hard_exit_avoid_codes=hard_exit_avoid_codes,
     )
     return StrategyEvaluationOutcome(
         factor_cache=factor_cache,

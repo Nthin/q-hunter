@@ -1,9 +1,46 @@
-"""盘中模拟交易执行逻辑。"""
+"""盘中模拟交易执行逻辑。
+
+## 模块结构（2026-05-08，差距报告 3.3 拆分）
+
+`execute_intraday` 是对外入口：负责 wall-clock 规范化、调用
+`_execute_intraday_impl`、统一的异常记录（`_record_intraday_exception_tick`）
+以及 realtime 预取缓存清理。业务流程全部集中在 `_execute_intraday_impl` 中，
+参照 `paper_trading_daily._execute_daily_impl` 的 `_step_*` 模式拆为 9 个步骤：
+
+1. `_step_resolve_tick_context` — 时区规范化、会话 / 策略组 / 成员加载、
+   盘中策略筛选、market-session 早退、entry/exit 窗口解析、止损预算检查。
+2. `_step_initial_reconcile` — reconcile_orders / sync_positions / 拒单重试；
+   返回 `local_positions` 与 `load_guard`。
+3. `_step_load_intraday_candidates` — `get_execution_candidates` +
+   IntradayLoadGuard candidate budget + 6 条 lane 的预热判定 +
+   禁用 lane 剖除策略 + 初始 manifest 写盘。
+4. `_step_warmup_intraday_lanes` — 4 条市场级 lane（events / northbound /
+   dragon_tiger / sector）+ xueqiu_hot_stock + 盘中日线批量缓存。
+5. `_step_evaluate_intraday_symbols` — 逐候选 symbol 评估，分类为 open /
+   add / exit / reduce 四组，中途依据 deadline / protective_exit_only 做
+   partial_evaluation 提前退出。
+6. `_step_apply_intraday_time_stop` — 按组级 + 策略级 `time_stop_days`
+   派生 exit 补丁。
+7. `_step_execute_intraday_exits_and_reduces` — 卖单执行（含 recommended_action
+   / uncertain submission 防重、FIFO sellable_qty）。
+8. `_step_execute_intraday_opens_and_adds` — 买单执行（ADD 优先于 OPEN，
+   受 `initial_size_fraction` 影响）。
+9. `_step_finalize_intraday_tick` — 最终 sync_positions + reconcile +
+   complete_tick + manifest 收尾 + 构造返回 dict。
+
+整体不改变业务语义：与拆分前相比，所有 `service.db.commit()`、日志、
+`input_manifest` 写入的顺序、以及与 `IntradayLoadGuard` /
+`IntradayLaneCache` 的交互均逐字节等价，仅把单一 1230 行函数拆为 step 化
+编排器。跨步共享的可变状态（`provider_timeout_detected` / 轴对齐后的
+`available_cash` / `partial_evaluation` 等）收敛到
+`_IntradayTickState` dataclass。
+"""
 
 from __future__ import annotations
 
 import logging
 import time as _time_mod
+from dataclasses import dataclass, field
 from datetime import datetime, time as time_type, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -30,10 +67,12 @@ from app.services.intraday_load_guard import (
     IntradayLoadState,
 )
 from app.services.paper_trading_helpers import (
+    _coerce_initial_size_fraction,
     _counts_as_effective_order,
     _is_open_buy_order_status,
     _is_open_sell_order_status,
     _utc_now,
+    compute_buy_quantity,
 )
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
@@ -301,6 +340,116 @@ def _record_intraday_exception_tick(
     except Exception:
         logger.debug("盘中负载失败状态记录失败", exc_info=True)
 
+# ---------------------------------------------------------------------------
+# Intraday tick state（差距报告 3.3 拆分后跨 step 共享的可变状态容器）
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _IntradayTickState:
+    """跨 `_step_*` 共享的 mutable tick state。
+
+    拆分前这些字段都是 `_execute_intraday_impl` 内部的局部变量 / nonlocal
+    闭包变量；拆分后由各 step 显式读写，避免闭包陷阱。所有字段的语义、
+    默认值、更新时机与拆分前完全一致。
+    """
+
+    # --- 请求 / 配置 ---
+    service: "PaperTradingService"
+    session_id: int
+    now_cst: datetime
+    force: bool
+    cycle_monotonic_start: float
+    interval_seconds: int
+    trade_date: str
+    slot_label: str
+
+    # --- _step_resolve_tick_context 产出 ---
+    session: "PaperTradingSession | None" = None
+    group: Any = None
+    strategies: dict[str, Any] = field(default_factory=dict)
+    weights: dict[str, float] = field(default_factory=dict)
+    params_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    entry_start: time_type | None = None
+    entry_end: time_type | None = None
+    exit_start: time_type | None = None
+    exit_end: time_type | None = None
+    in_entry_window: bool = False
+    in_exit_window: bool = False
+
+    # --- _step_initial_reconcile 产出 ---
+    gateway: Any = None
+    local_positions: dict[str, Any] = field(default_factory=dict)
+    load_guard: IntradayLoadGuard | None = None
+
+    # --- _step_load_intraday_candidates 产出 ---
+    load_decision: Any = None
+    candidates: list[str] = field(default_factory=list)
+    original_runtime_candidate_count: int = 0
+    used_snapshot_trade_date: str | None = None
+    stale_snapshot: bool = False
+    selection_filter_status: Any = None
+
+    # --- _step_warmup_intraday_lanes 产出 ---
+    requirements: Any = None
+    day_events: list[Any] = field(default_factory=list)
+    day_event_scores: dict[str, Any] = field(default_factory=dict)
+    events_by_symbol: dict[str, list[Any]] = field(default_factory=dict)
+    scores_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
+    day_northbound: dict[str, float] = field(default_factory=dict)
+    day_dragon_tiger: list[Any] = field(default_factory=list)
+    industry_map: dict[str, Any] | None = None
+    day_sector_stats: dict[str, dict[str, Any]] | None = None
+    ths_sector_map: dict[str, Any] | None = None
+    day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
+    day_xueqiu_hot_stock: dict[str, Any] | None = None
+    intraday_daily_bars_cache: dict[str, pd.DataFrame] = field(default_factory=dict)
+    lookback_start: str = ""
+    decision_time: datetime | None = None
+    need_events: bool = False
+    need_northbound: bool = False
+    need_dragon_tiger: bool = False
+    need_sector: bool = False
+    need_minute: bool = False
+
+    # --- _step_evaluate_intraday_symbols 产出 ---
+    open_signals: list[tuple[str, float, str, Any]] = field(default_factory=list)
+    add_signals: list[tuple[str, float, str, Any]] = field(default_factory=list)
+    reduce_signals: list[tuple[str, Any]] = field(default_factory=list)
+    exit_signals: list[tuple[str, Any]] = field(default_factory=list)
+    evaluated_count: int = 0
+    partial_evaluation: bool = False
+    partial_evaluation_reason: str = ""
+
+    # --- 跨 step 通用 flag ---
+    provider_timeout_detected: bool = False
+
+    # --- execute phase 共享状态 ---
+    exit_count: int = 0
+    open_count: int = 0
+    available_cash: float = 0.0
+    open_buy_trade_map: dict[str, list[Any]] = field(default_factory=dict)
+
+
+def _mark_provider_timeout(state: _IntradayTickState, *flags: bool) -> None:
+    """聚合多个 bool flag 到 state.provider_timeout_detected（单调 or 逻辑）。"""
+    if state.provider_timeout_detected:
+        return
+    state.provider_timeout_detected = any(bool(f) for f in flags)
+
+
+# ---------------------------------------------------------------------------
+# 主执行流：orchestrator + 9 个 _step_* 助手（差距报告 3.3）
+#
+# 拆分前：`_execute_intraday_impl` 单函数 1230+ 行，把 4 个 lane fetch、候选评估、
+# 订单执行、manifest 写盘等全部塞在一起，用 nonlocal 闭包互相耦合。
+#
+# 拆分后：仍保持单 session 作用域内严格的串行执行顺序（commit / manifest
+# 写入时机、日志输出、短熔断副作用、异常传播行为全部字节等价），仅把逻辑
+# 切到 9 个 step 级别的 module-level helper，共享状态通过
+# `_IntradayTickState` dataclass 显式传递。
+# ---------------------------------------------------------------------------
+
 
 def _execute_intraday_impl(
     service: "PaperTradingService",
@@ -310,15 +459,74 @@ def _execute_intraday_impl(
     force: bool = False,
     cycle_monotonic_start: float | None = None,
 ) -> dict[str, Any]:
+    """盘中单 tick 主编排器。串行调用 9 个 `_step_*` 助手。
+
+    任一 step 通过返回 dict（早退信号）跳过后续步骤，或抛异常交给
+    `execute_intraday` 统一处理（`_record_intraday_exception_tick`）。
+    """
     if now_cst.tzinfo is None:
         now_cst = now_cst.replace(tzinfo=_CST)
     else:
         now_cst = now_cst.astimezone(_CST)
 
-    trade_date = now_cst.date().isoformat()
-    slot_label = now_cst.strftime("%H%M")
-    cycle_monotonic_start = cycle_monotonic_start or _time_mod.monotonic()
-    interval_seconds = settings.paper_trading_intraday_interval_seconds
+    state = _IntradayTickState(
+        service=service,
+        session_id=session_id,
+        now_cst=now_cst,
+        force=force,
+        cycle_monotonic_start=cycle_monotonic_start or _time_mod.monotonic(),
+        interval_seconds=settings.paper_trading_intraday_interval_seconds,
+        trade_date=now_cst.date().isoformat(),
+        slot_label=now_cst.strftime("%H%M"),
+    )
+
+    # Step 1: 会话 / 策略组 / 成员解析 + market-session 早退 + 止损预算
+    early_return = _step_resolve_tick_context(state)
+    if early_return is not None:
+        return early_return
+
+    # Step 2: 首轮 reconcile / sync_positions / 拒单重试
+    _step_initial_reconcile(state)
+
+    # Step 3: 候选池加载 + load guard budget + 禁用 lane 剖除策略 + 初始 manifest
+    _step_load_intraday_candidates(state)
+
+    # Step 4: 4 条 lane 预热（events / northbound / dragon_tiger / sector）+
+    #        xueqiu_hot_stock + 盘中日线批量缓存
+    _step_warmup_intraday_lanes(state)
+
+    # Step 5: 逐 symbol 评估，分类为 open / add / exit / reduce 四组
+    _step_evaluate_intraday_symbols(state)
+
+    # Step 6: time_stop_days 超时止损补丁
+    time_stop_holding_days = _step_apply_intraday_time_stop(state)
+
+    # Step 7: 卖出执行（exit + reduce）
+    _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
+
+    # Step 8: 买入执行（add + open）
+    _step_execute_intraday_opens_and_adds(state)
+
+    # Step 9: finalize（sync / reconcile / complete_tick / manifest / 返回 dict）
+    return _step_finalize_intraday_tick(state)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: 解析 tick 上下文 —— 会话 / 策略组 / 成员 / 窗口 / 止损预算
+# ---------------------------------------------------------------------------
+
+
+def _step_resolve_tick_context(state: _IntradayTickState) -> dict[str, Any] | None:
+    """加载会话、物化策略组与成员、筛选可盘中执行策略、解析时间窗口。
+
+    返回 dict 表示早退（不在盘中执行窗口 / 无盘中策略）；返回 None 表示继续。
+    直接调用 `_apply_loss_budget`，在触发止损时通过抛 ValueError 中断 tick。
+    """
+    service = state.service
+    session_id = state.session_id
+    now_cst = state.now_cst
+    trade_date = state.trade_date
+
     session = service.lifecycle.get_session(session_id)
     if session.status != "active":
         raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
@@ -332,7 +540,7 @@ def _execute_intraday_impl(
         session.action_policy_snapshot,
     )
 
-    if not force and not _is_now_in_market_session(now_cst):
+    if not state.force and not _is_now_in_market_session(now_cst):
         return {
             "trade_date": trade_date,
             "tick_time": now_cst.isoformat(),
@@ -358,6 +566,7 @@ def _execute_intraday_impl(
             "skipped": True,
             "reason": "当前策略组无可盘中执行策略",
         }
+
     entry_start, entry_end = _resolve_window(
         group.execution_constraints.get("entry_time_window")
         if isinstance(group.execution_constraints, dict)
@@ -372,15 +581,38 @@ def _execute_intraday_impl(
         settings.paper_trading_intraday_exit_start,
         settings.paper_trading_intraday_exit_end,
     )
-    in_entry_window = _is_now_in_custom_window(now_cst, entry_start, entry_end)
-    in_exit_window = _is_now_in_custom_window(now_cst, exit_start, exit_end)
 
     _apply_loss_budget(service, session, session_id)
 
-    gateway = service._get_realtime_market_provider()
+    state.session = session
+    state.group = group
+    state.strategies = strategies
+    state.weights = weights
+    state.params_overrides = params_overrides
+    state.entry_start = entry_start
+    state.entry_end = entry_end
+    state.exit_start = exit_start
+    state.exit_end = exit_end
+    state.in_entry_window = _is_now_in_custom_window(now_cst, entry_start, entry_end)
+    state.in_exit_window = _is_now_in_custom_window(now_cst, exit_start, exit_end)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Step 2: 首轮 reconcile + sync_positions + 拒单重试
+# ---------------------------------------------------------------------------
+
+
+def _step_initial_reconcile(state: _IntradayTickState) -> None:
+    """同步 bridge 订单 / 持仓，并对 T 日拒单触发自动重试。"""
+    service = state.service
+    session_id = state.session_id
+    trade_date = state.trade_date
+
+    state.gateway = service._get_realtime_market_provider()
     service.reconciler.reconcile_orders(session_id)
     service.reconciler.sync_positions(session_id)
-    # phases.md 任务 7：拒单自动重试。必须在 reconcile_orders + sync_positions
+    # 拒单自动重试。必须在 reconcile_orders + sync_positions
     # 之后调用，确保候选 trade 状态已最新（broker 反查与持仓同步均已完成）。
     # 失败仅 warning，不阻塞主 tick 链路。
     try:
@@ -400,8 +632,30 @@ def _execute_intraday_impl(
             session_id,
             exc_info=True,
         )
-    local_positions = service.reconciler.load_local_positions(session_id)
-    load_guard = _get_intraday_load_guard(session.id)
+    state.local_positions = service.reconciler.load_local_positions(session_id)
+    state.load_guard = _get_intraday_load_guard(state.session.id)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: 候选池加载 + IntradayLoadGuard budget + 禁用 lane 剖除策略
+# ---------------------------------------------------------------------------
+
+
+def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
+    """加载候选池、按 candidate_budget 裁剪、预热 lane 决策、剖除禁用 lane 对应策略，
+    最后将初始 manifest 写盘并 commit。"""
+    service = state.service
+    session = state.session
+    group = state.group
+    strategies = state.strategies
+    weights = state.weights
+    params_overrides = state.params_overrides
+    now_cst = state.now_cst
+    trade_date = state.trade_date
+    interval_seconds = state.interval_seconds
+    local_positions = state.local_positions
+    load_guard = state.load_guard
+
     load_decision = load_guard.begin_tick(
         session.id,
         interval_seconds,
@@ -458,7 +712,7 @@ def _execute_intraday_impl(
         load_guard.should_enable_lane(
             lane_name,
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
     load_shed_removed_strategies = _drop_strategies_for_disabled_lanes(
         service,
@@ -529,52 +783,74 @@ def _execute_intraday_impl(
     session.input_manifest = started_manifest
     service.db.commit()
 
-    gateway.prefetch_snapshots(candidates)
-    td = now_cst.date()
-    lookback_start = (td - timedelta(days=60)).isoformat()
-    intraday_daily_bars_cache = _load_intraday_daily_bars_cache(
+    state.load_decision = load_decision
+    state.candidates = candidates
+    state.original_runtime_candidate_count = original_runtime_candidate_count
+    state.used_snapshot_trade_date = used_snapshot_trade_date
+    state.stale_snapshot = stale_snapshot
+    state.selection_filter_status = selection_filter_status
+    state.requirements = requirements
+
+
+# ---------------------------------------------------------------------------
+# Step 4: 4 条 lane 预热 + xueqiu_hot_stock + 盘中日线批量缓存
+# ---------------------------------------------------------------------------
+
+
+def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
+    """4 条市场级 lane 统一经 `intraday_lane_call` 编排。"""
+    service = state.service
+    load_guard = state.load_guard
+    load_decision = state.load_decision
+    requirements = state.requirements
+    strategies = state.strategies
+    candidates = state.candidates
+    local_positions = state.local_positions
+    session = state.session
+    trade_date = state.trade_date
+    interval_seconds = state.interval_seconds
+
+    state.gateway.prefetch_snapshots(candidates)
+    td = state.now_cst.date()
+    state.lookback_start = (td - timedelta(days=60)).isoformat()
+    state.intraday_daily_bars_cache = _load_intraday_daily_bars_cache(
         service,
         candidates,
-        start_date=lookback_start,
+        start_date=state.lookback_start,
         end_date=(td - timedelta(days=1)).isoformat(),
     )
-    decision_time = now_cst.replace(second=0, microsecond=0)
-    need_minute = requirements.need_minute_bars
-    provider_timeout_detected = False
+    state.decision_time = state.now_cst.replace(second=0, microsecond=0)
+    state.need_minute = requirements.need_minute_bars
 
     # ------------------------------------------------------------------
     # 加载当日事件数据（按 trade_date 缓存，盘中首次 tick 拉取，后续复用）
     # 走统一 intraday_lane_call：cache → lane_enabled → short_circuit → fetch → fallback
     # ------------------------------------------------------------------
-    events_by_symbol: dict[str, list[Any]] = {}
-    scores_by_symbol: dict[str, dict[str, Any]] = {}
     events_cold_fetch_enabled = load_guard.should_enable_lane(
         "events",
         load_decision,
-        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
     )
     # Phase B-8：通过 meta.intraday_required_lanes 判定是否需要拉取 events lane。
     # 包含 announcement_event / regulatory_risk_suppression（events lane 必需）以及
     # index_rebalance（同时需要 northbound + events 两条 lane）。
-    need_events = intraday_strategies_need_lane(
+    state.need_events = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "events"
     )
-    day_events: list["RawEventItem"] = []
-    day_event_scores: dict[str, "EventScoreResult"] = {}
-    if need_events:
+    if state.need_events:
         def _fetch_events() -> tuple[
             list["RawEventItem"], dict[str, "EventScoreResult"]
         ] | None:
-            nonlocal provider_timeout_detected
             ep = service._get_event_provider()
             target_symbols = set(candidates) | set(local_positions.keys())
             market_events_result = ep.fetch_market_events(
                 trade_date,
-                page_size=50,
+                page_size=30,
                 target_symbols=target_symbols,
             )
-            if _provider_result_timed_out(market_events_result):
-                provider_timeout_detected = True
+            _mark_provider_timeout(
+                state, _provider_result_timed_out(market_events_result)
+            )
             if not market_events_result.available:
                 # provider 显式不可用 → 视为 fetch failure，让短熔断累计
                 return None
@@ -601,43 +877,41 @@ def _execute_intraday_impl(
             default=([], {}),
         )
         if events_lane_result.provider_timed_out:
-            provider_timeout_detected = True
+            state.provider_timeout_detected = True
         if events_lane_result.value is not None:
-            day_events, day_event_scores = events_lane_result.value
+            state.day_events, state.day_event_scores = events_lane_result.value
         if events_lane_result.source == "fresh":
             # 仅在新拉取时清理 symbol-level secondary cache（与 lane cache 形态一致）
             _symbol_event_view_cache.clear()
 
-    for e in day_events:
+    for e in state.day_events:
         sym = getattr(e, "symbol", "")
-        events_by_symbol.setdefault(sym, []).append(e)
-    for fp, score in day_event_scores.items():
+        state.events_by_symbol.setdefault(sym, []).append(e)
+    for fp, score in state.day_event_scores.items():
         sym = getattr(score, "symbol", "")
-        scores_by_symbol.setdefault(sym, {})[fp] = score
+        state.scores_by_symbol.setdefault(sym, {})[fp] = score
 
     # ------------------------------------------------------------------
     # 加载当日北向资金标的级数据（30 分钟 TTL 缓存，按 trade_date 维护）
     # 走统一 intraday_lane_call；MISSING_DATA 由 fetch 内部转换为空 dict 视为成功，
     # 避免短熔断把"上游明确说没数据"的非故障响应计入失败计数。
     # ------------------------------------------------------------------
-    day_northbound: dict[str, float] = {}
-    need_northbound = intraday_strategies_need_lane(
+    state.need_northbound = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "northbound"
     )
-    if need_northbound:
+    if state.need_northbound:
         nb_lane_enabled = load_guard.should_enable_lane(
             "northbound",
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
 
         def _fetch_northbound() -> dict[str, float] | None:
-            nonlocal provider_timeout_detected
             nb_result = (
                 service.provider.market_flow.get_northbound_holdings_today_rank()
             )
             if _provider_result_timed_out(nb_result):
-                provider_timeout_detected = True
+                state.provider_timeout_detected = True
                 return None  # timeout → fetch failure，回退 stale
             if nb_result.status == ProviderStatus.MISSING_DATA:
                 # 上游显式 "无数据"：写入空 dict，视为成功（与历史 record_success 行为一致）
@@ -658,9 +932,9 @@ def _execute_intraday_impl(
             default={},
         )
         if nb_lane_result.provider_timed_out:
-            provider_timeout_detected = True
+            state.provider_timeout_detected = True
         if nb_lane_result.value is not None:
-            day_northbound = nb_lane_result.value
+            state.day_northbound = nb_lane_result.value
 
     # ------------------------------------------------------------------
     # 加载 T-1 龙虎榜数据（静态盘后数据，按 trade_date 缓存一天）
@@ -668,19 +942,17 @@ def _execute_intraday_impl(
     # 即使 dt_result.data 为空，只要请求成功（非 timeout）也写入缓存避免每 tick 重试，
     # 由 fetch 内部把 timeout 转为 None 触发 short-circuit failure。
     # ------------------------------------------------------------------
-    day_dragon_tiger: list[Any] = []
-    need_dragon_tiger = intraday_strategies_need_lane(
+    state.need_dragon_tiger = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "dragon_tiger"
     )
-    if need_dragon_tiger:
+    if state.need_dragon_tiger:
         dt_lane_enabled = load_guard.should_enable_lane(
             "dragon_tiger",
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
 
         def _fetch_dragon_tiger() -> tuple[str, list[Any]] | None:
-            nonlocal provider_timeout_detected
             prev_td = _resolve_prev_trade_date(service, trade_date)
             if not prev_td:
                 # 无 prev_td 不构成失败（与原代码一致：跳过整段，未 record_failure）
@@ -690,7 +962,7 @@ def _execute_intraday_impl(
                 service.provider.market_flow.get_dragon_tiger_standardized(prev_td)
             )
             if _provider_result_timed_out(dt_result):
-                provider_timeout_detected = True
+                state.provider_timeout_detected = True
                 return None  # timeout → fetch failure
             data = dt_result.data if (dt_result.available and dt_result.data) else []
             return (prev_td, data)
@@ -706,9 +978,9 @@ def _execute_intraday_impl(
             default=None,
         )
         if dt_lane_result.provider_timed_out:
-            provider_timeout_detected = True
+            state.provider_timeout_detected = True
         if dt_lane_result.value is not None:
-            day_dragon_tiger = dt_lane_result.value[1]
+            state.day_dragon_tiger = dt_lane_result.value[1]
 
     # ------------------------------------------------------------------
     # 加载板块统计数据（15 分钟 TTL 缓存，依赖 northbound + dragon_tiger）
@@ -716,16 +988,12 @@ def _execute_intraday_impl(
     # ths_sector_map, ths_sector_stats)`，TTL / fetched_at 由 IntradayLaneCache 自管。
     # 全空（两套 stats 都没拉到）→ fetch 返回 None，触发 short-circuit failure 并 stale 回退。
     # ------------------------------------------------------------------
-    industry_map: dict[str, Any] | None = None
-    day_sector_stats: dict[str, dict[str, Any]] | None = None
-    ths_sector_map: dict[str, Any] | None = None
-    day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
-    need_sector = requirements.need_sector_data
-    if need_sector:
+    state.need_sector = requirements.need_sector_data
+    if state.need_sector:
         sector_lane_enabled = load_guard.should_enable_lane(
             "sector_data",
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
 
         def _fetch_sector() -> tuple[
@@ -734,13 +1002,12 @@ def _execute_intraday_impl(
             dict[str, Any],
             dict[str, dict[str, Any]],
         ] | None:
-            nonlocal provider_timeout_detected
             board_result = service.provider.market_flow.get_industry_board_map()
             ths_result = service.provider.sector.get_ths_sector_map()
             if _provider_result_timed_out(board_result) or _provider_result_timed_out(
                 ths_result
             ):
-                provider_timeout_detected = True
+                state.provider_timeout_detected = True
             new_industry_map: dict[str, Any] | None = None
             if board_result.available and board_result.data:
                 new_industry_map = board_result.data
@@ -748,7 +1015,7 @@ def _execute_intraday_impl(
             if ths_result.available and ths_result.data:
                 new_ths_sector_map = ths_result.data
             realtime_returns = _build_realtime_returns_from_gateway(
-                gateway, candidates
+                state.gateway, candidates
             )
             new_day_sector_stats: dict[str, dict[str, Any]] | None = None
             if (
@@ -758,8 +1025,8 @@ def _execute_intraday_impl(
             ):
                 new_day_sector_stats = service.candidates.compute_sector_stats_simple(
                     industry_map=new_industry_map,
-                    day_northbound=day_northbound,
-                    day_dragon_tiger=day_dragon_tiger,
+                    day_northbound=state.day_northbound,
+                    day_dragon_tiger=state.day_dragon_tiger,
                     realtime_returns=realtime_returns,
                 )
             new_day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
@@ -771,8 +1038,8 @@ def _execute_intraday_impl(
                                 "sector_to_symbols", {}
                             ),
                         },
-                        day_northbound=day_northbound,
-                        day_dragon_tiger=day_dragon_tiger,
+                        day_northbound=state.day_northbound,
+                        day_dragon_tiger=state.day_dragon_tiger,
                         realtime_returns=realtime_returns,
                     )
                 )
@@ -797,56 +1064,73 @@ def _execute_intraday_impl(
             default=None,
         )
         if sector_lane_result.provider_timed_out:
-            provider_timeout_detected = True
+            state.provider_timeout_detected = True
         if sector_lane_result.value is not None:
             (
-                industry_map,
-                day_sector_stats,
-                ths_sector_map,
-                day_ths_sector_stats,
+                state.industry_map,
+                state.day_sector_stats,
+                state.ths_sector_map,
+                state.day_ths_sector_stats,
             ) = sector_lane_result.value
 
-    open_signals: list[tuple[str, float, str, Any]] = []
-    add_signals: list[tuple[str, float, str, Any]] = []
-    reduce_signals: list[tuple[str, Any]] = []
-    exit_signals: list[tuple[str, Any]] = []
-    evaluated_count = 0
-    partial_evaluation = False
-    partial_evaluation_reason = ""
-    day_xueqiu_hot_stock: dict[str, Any] | None = None
+    # ------------------------------------------------------------------
+    # 雪球热股 lane（非核心 lane，失败仅 debug 日志；拆分前为内联 try/except）
+    # ------------------------------------------------------------------
     if load_guard.should_enable_lane(
         "xueqiu_hot_stock",
         load_decision,
-        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
     ):
         try:
             xueqiu_hot_result = service.candidates.load_xueqiu_hot_stock()
-            provider_timeout_detected = (
-                provider_timeout_detected
-                or _provider_result_timed_out(xueqiu_hot_result)
+            _mark_provider_timeout(
+                state, _provider_result_timed_out(xueqiu_hot_result)
             )
             if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
-                day_xueqiu_hot_stock = xueqiu_hot_result.data
+                state.day_xueqiu_hot_stock = xueqiu_hot_result.data
         except Exception as exc:
-            provider_timeout_detected = (
-                provider_timeout_detected or _is_provider_timeout_error(exc)
-            )
+            _mark_provider_timeout(state, _is_provider_timeout_error(exc))
             logger.debug("盘中雪球热股加载失败", exc_info=True)
+
+
+# ---------------------------------------------------------------------------
+# Step 5: 逐 symbol 评估（分钟线加载 + factor/signal 评估 + 分类派发）
+# ---------------------------------------------------------------------------
+
+
+def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
+    """遍历候选股，构造 StrategyContext → 聚合 → 分类为 open / add / exit / reduce。"""
+    service = state.service
+    session = state.session
+    gateway = state.gateway
+    load_guard = state.load_guard
+    load_decision = state.load_decision
+    strategies = state.strategies
+    weights = state.weights
+    params_overrides = state.params_overrides
+    group = state.group
+    candidates = state.candidates
+    local_positions = state.local_positions
+    trade_date = state.trade_date
+    interval_seconds = state.interval_seconds
+    need_minute = state.need_minute
+    need_events = state.need_events
+    now_cst = state.now_cst
 
     for symbol in candidates:
         remaining_seconds = _remaining_cycle_seconds(
-            cycle_monotonic_start,
+            state.cycle_monotonic_start,
             interval_seconds,
         )
         if not load_guard.should_continue_candidate_loop(
-            evaluated_count,
+            state.evaluated_count,
             remaining_seconds,
             has_position=symbol in local_positions,
         ):
-            partial_evaluation = True
-            partial_evaluation_reason = "deadline_reserved_for_orders"
+            state.partial_evaluation = True
+            state.partial_evaluation_reason = "deadline_reserved_for_orders"
             load_decision.partial_evaluation = True
-            load_decision.partial_evaluation_reason = partial_evaluation_reason
+            load_decision.partial_evaluation_reason = state.partial_evaluation_reason
             break
         snapshot = gateway.get_snapshot(
             symbol, include_bridge=symbol in local_positions
@@ -856,10 +1140,10 @@ def _execute_intraday_impl(
         daily_bars = _build_intraday_daily_bars(
             service,
             symbol,
-            lookback_start,
+            state.lookback_start,
             trade_date,
             snapshot,
-            intraday_daily_bars_cache,
+            state.intraday_daily_bars_cache,
         )
         if daily_bars is None or daily_bars.empty:
             continue
@@ -868,27 +1152,22 @@ def _execute_intraday_impl(
         if need_minute and load_guard.should_enable_lane(
             "minute_bars",
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         ):
             try:
                 minute_result = gateway.get_minute_bars(symbol, trade_date, freq="5")
-                provider_timeout_detected = (
-                    provider_timeout_detected
-                    or _provider_result_timed_out(minute_result)
-                )
+                _mark_provider_timeout(state, _provider_result_timed_out(minute_result))
                 if minute_result.available and minute_result.data is not None:
                     minute_bars = _patch_minute_bars(minute_result.data, snapshot)
                 elif minute_result.status == ProviderStatus.ERROR:
-                    provider_timeout_detected = (
-                        provider_timeout_detected
-                        or _is_provider_timeout_error(
+                    _mark_provider_timeout(
+                        state,
+                        _is_provider_timeout_error(
                             RuntimeError(minute_result.error_message or "")
-                        )
+                        ),
                     )
             except Exception as exc:
-                provider_timeout_detected = (
-                    provider_timeout_detected or _is_provider_timeout_error(exc)
-                )
+                _mark_provider_timeout(state, _is_provider_timeout_error(exc))
                 logger.debug(
                     "盘中分钟线加载失败 | trade_date=%s symbol=%s",
                     trade_date,
@@ -896,7 +1175,7 @@ def _execute_intraday_impl(
                     exc_info=True,
                 )
 
-        # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
+        # 标的级事件视图（symbol-level 二级缓存）
         symbol_event_cache_key = (trade_date, symbol)
         if not need_events:
             symbol_events = []
@@ -908,7 +1187,7 @@ def _execute_intraday_impl(
         elif load_guard.should_enable_lane(
             "events",
             load_decision,
-            _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         ):
             symbol_events, symbol_event_scores = (
                 [],
@@ -919,8 +1198,8 @@ def _execute_intraday_impl(
                     service._get_event_provider().build_symbol_event_view(
                         symbol=symbol,
                         trade_date=trade_date,
-                        base_events=events_by_symbol.get(symbol, []),
-                        base_scores=scores_by_symbol.get(symbol, {}),
+                        base_events=state.events_by_symbol.get(symbol, []),
+                        base_scores=state.scores_by_symbol.get(symbol, {}),
                         context_type="paper_trading",
                         context_id=session.id,
                         allow_cold_fetch=False,
@@ -932,9 +1211,7 @@ def _execute_intraday_impl(
                     symbol_event_scores,
                 )
             except Exception as exc:
-                provider_timeout_detected = (
-                    provider_timeout_detected or _is_provider_timeout_error(exc)
-                )
+                _mark_provider_timeout(state, _is_provider_timeout_error(exc))
                 logger.debug(
                     "盘中标的事件视图构建失败 | trade_date=%s symbol=%s",
                     trade_date,
@@ -948,10 +1225,10 @@ def _execute_intraday_impl(
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         sector_data = resolve_symbol_sector_data(
             symbol=symbol,
-            baostock_map=industry_map,
-            baostock_stats=day_sector_stats,
-            ths_sector_map=ths_sector_map,
-            ths_sector_stats=day_ths_sector_stats,
+            baostock_map=state.industry_map,
+            baostock_stats=state.day_sector_stats,
+            ths_sector_map=state.ths_sector_map,
+            ths_sector_stats=state.day_ths_sector_stats,
         )
 
         evaluation = evaluate_symbol_strategies(
@@ -959,8 +1236,8 @@ def _execute_intraday_impl(
             trade_date=trade_date,
             daily_bars=daily_bars,
             minute_bars=minute_bars,
-            northbound=day_northbound.get(symbol) if day_northbound else None,
-            dragon_tiger=day_dragon_tiger,
+            northbound=state.day_northbound.get(symbol) if state.day_northbound else None,
+            dragon_tiger=state.day_dragon_tiger,
             events=symbol_events,
             event_scores=symbol_event_scores,
             sector_data=sector_data,
@@ -974,7 +1251,7 @@ def _execute_intraday_impl(
                     "prev_close": snapshot.prev_close,
                     "sources": snapshot.sources,
                 },
-                xueqiu_hot_stock=day_xueqiu_hot_stock,
+                xueqiu_hot_stock=state.day_xueqiu_hot_stock,
             ),
             strategies=strategies,
             registry=service.registry,
@@ -988,37 +1265,49 @@ def _execute_intraday_impl(
                 symbol in local_positions and local_positions[symbol].quantity > 0
             ),
             logger=logger,
+            # Phase B-12：盘中 wall-clock 透传给因子上下文，供策略专属窗口 gate 消费
+            # （如 tail_execution_continuation 仅在 14:50~14:55 触发）。
+            now=now_cst,
         )
-        factor_cache = evaluation.factor_cache
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
         _upsert_intraday_decision_snapshot(
             service=service,
             session_id=session.id,
             symbol=symbol,
-            decision_time=decision_time,
+            decision_time=state.decision_time,
             hunt_results=hunt_results,
             aggregated=aggregated,
         )
-        evaluated_count += 1
+        state.evaluated_count += 1
 
         trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
-        if in_entry_window and aggregated.verdict == ActionVerdict.OPEN:
+        # Phase B-12：策略专属盘中窗口（StrategyMeta.intraday_windows）覆盖 group 级
+        # entry_time_window；典型用例是 tail_execution_continuation 仅在 14:50~14:55
+        # 派发 OPEN/ADD，即使 group entry_time_window 只到 14:50。
+        # EXIT / REDUCE 不受此窗口约束（风险处置不能因窗口被阻塞）。
+        open_dispatch_allowed = _is_strategy_open_dispatch_allowed(
+            service=service,
+            trigger_code=trigger_code,
+            now_cst=now_cst,
+            in_group_entry_window=state.in_entry_window,
+        )
+        if open_dispatch_allowed and aggregated.verdict == ActionVerdict.OPEN:
             if load_guard.should_enable_lane(
                 "new_entries",
                 load_decision,
-                _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+                _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
             ):
-                open_signals.append(
+                state.open_signals.append(
                     (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
                 )
-        if in_entry_window and aggregated.verdict == ActionVerdict.ADD:
+        if open_dispatch_allowed and aggregated.verdict == ActionVerdict.ADD:
             if not load_decision.protective_exit_only:
-                add_signals.append(
+                state.add_signals.append(
                     (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
                 )
         if (
-            in_exit_window
+            state.in_exit_window
             and symbol in local_positions
             and (
                 aggregated.verdict == ActionVerdict.EXIT
@@ -1028,223 +1317,290 @@ def _execute_intraday_impl(
                 )
             )
         ):
-            exit_signals.append((symbol, snapshot))
+            state.exit_signals.append((symbol, snapshot))
         if (
-            in_exit_window
+            state.in_exit_window
             and symbol in local_positions
             and aggregated.verdict == ActionVerdict.REDUCE
         ):
-            reduce_signals.append((symbol, snapshot))
+            state.reduce_signals.append((symbol, snapshot))
 
     service.db.commit()
 
-    # time_stop_days 超时止损
+
+# ---------------------------------------------------------------------------
+# Step 6: time_stop_days 超时止损（组级 + 策略级）
+# ---------------------------------------------------------------------------
+
+
+def _step_apply_intraday_time_stop(state: _IntradayTickState) -> dict[str, int]:
+    """组级 + 策略级 time_stop_days 派生 exit 补丁，返回 ``{symbol: holding_days}``。"""
+    service = state.service
+    group = state.group
+    session_id = state.session_id
+    local_positions = state.local_positions
+    trade_date = state.trade_date
+    gateway = state.gateway
+
     time_stop_holding_days: dict[str, int] = {}
     time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
-    if time_stop_days > 0 and in_exit_window:
+    # Phase B-15（差距报告 2.6）：策略级 time_stop_days 覆盖。
+    # 即使组级 time_stop_days=0，若任一策略 meta.time_stop_days > 0 也需要评估。
+    has_any_strategy_override = any(
+        (getattr(m, "time_stop_days", 0) or 0) > 0
+        for m in service.registry.list_all()
+    )
+    if (time_stop_days > 0 or has_any_strategy_override) and state.in_exit_window:
         time_stop_exits = service.daily.detect_time_stop_exits(
             session_id, local_positions, trade_date, time_stop_days
         )
-        existing_exit_symbols = {s for s, _ in exit_signals}
+        existing_exit_symbols = {s for s, _ in state.exit_signals}
         for sym, holding_days in time_stop_exits.items():
             time_stop_holding_days[sym] = holding_days
             if sym not in existing_exit_symbols and sym in local_positions:
                 snapshot = gateway.get_snapshot(sym, include_bridge=True)
                 if snapshot is not None:
-                    exit_signals.append((sym, snapshot))
+                    state.exit_signals.append((sym, snapshot))
+    return time_stop_holding_days
 
-    exit_count = 0
+
+# ---------------------------------------------------------------------------
+# Step 7: 卖出执行（exit + reduce）
+# ---------------------------------------------------------------------------
+
+
+def _step_execute_intraday_exits_and_reduces(
+    state: _IntradayTickState,
+    time_stop_holding_days: dict[str, int],
+) -> None:
+    """派发 EXIT / REDUCE 卖单。仅在 in_exit_window + market_session 下运行。"""
+    service = state.service
+    session = state.session
+    session_id = state.session_id
+    group = state.group
+    trade_date = state.trade_date
+    slot_label = state.slot_label
+    gateway = state.gateway
+    local_positions = state.local_positions
+    now_cst = state.now_cst
+
+    if not (state.in_exit_window and _is_now_in_market_session(datetime.now(_CST))):
+        return
+
+    time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
-    if in_exit_window and _is_now_in_market_session(datetime.now(_CST)):
-        open_sell_trade_map = service.reconciler.get_open_sell_trade_map(session_id)
-        uncertain_sell_cache: dict[str, bool] = {}
-        for symbol, snapshot in exit_signals:
-            pos = local_positions.get(symbol)
-            if pos is None or pos.quantity <= 0:
-                continue
-            existing_open_sells = open_sell_trade_map.get(symbol, [])
-            if existing_open_sells:
-                logger.info(
-                    "paper intraday skip exit: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    len(existing_open_sells),
-                )
-                continue
-            if _should_skip_symbol_for_recommended_action(
-                service,
+    open_sell_trade_map = service.reconciler.get_open_sell_trade_map(session_id)
+    uncertain_sell_cache: dict[str, bool] = {}
+
+    for symbol, snapshot in state.exit_signals:
+        pos = local_positions.get(symbol)
+        if pos is None or pos.quantity <= 0:
+            continue
+        existing_open_sells = open_sell_trade_map.get(symbol, [])
+        if existing_open_sells:
+            logger.info(
+                "paper intraday skip exit: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
                 session.id,
-                trade_date,
+                now_cst.isoformat(),
                 symbol,
-                RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
-                sell_reject_cooldown_cache,
-            ):
-                continue
-            if _should_skip_symbol_for_uncertain_submission(
-                service,
-                session.id,
-                trade_date,
-                symbol,
-                uncertain_sell_cache,
-            ):
-                continue
-            priced_snapshot = (
-                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+                len(existing_open_sells),
             )
-            sellable_summary = analyze_sellable_quantity_from_trade_log(
-                service, session.id, symbol, pos.quantity, trade_date
-            )
-            sellable_qty = int(sellable_summary["sellable_qty"] or 0)
-            if sellable_qty <= 0:
-                if symbol in time_stop_holding_days:
-                    logger.info(
-                        "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
-                        session.id,
-                        now_cst.isoformat(),
-                        symbol,
-                        time_stop_holding_days[symbol],
-                        time_stop_days,
-                        pos.quantity,
-                        sellable_qty,
-                        sellable_summary.get("reason"),
-                        sellable_summary.get("bought_today"),
-                        sellable_summary.get("sold_today"),
-                        sellable_summary.get("open_sell_frozen"),
-                        sellable_summary.get("uncertain_sell_frozen"),
-                    )
-                continue
-            price = priced_snapshot.best_bid_price or priced_snapshot.last_price
-            if price is None or price <= 0:
-                continue
-            prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-                symbol, trade_date
-            )
-            trigger = (
-                "intraday_time_stop"
-                if symbol in time_stop_holding_days
-                else "intraday_exit_signal"
-            )
+            continue
+        if _should_skip_symbol_for_recommended_action(
+            service,
+            session.id,
+            trade_date,
+            symbol,
+            RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+            sell_reject_cooldown_cache,
+        ):
+            continue
+        if _should_skip_symbol_for_uncertain_submission(
+            service,
+            session.id,
+            trade_date,
+            symbol,
+            uncertain_sell_cache,
+        ):
+            continue
+        priced_snapshot = (
+            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        )
+        sellable_summary = analyze_sellable_quantity_from_trade_log(
+            service, session.id, symbol, pos.quantity, trade_date
+        )
+        sellable_qty = int(sellable_summary["sellable_qty"] or 0)
+        if sellable_qty <= 0:
             if symbol in time_stop_holding_days:
                 logger.info(
-                    "time_stop: session=%s tick=%s symbol=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
+                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                     session.id,
                     now_cst.isoformat(),
                     symbol,
                     time_stop_holding_days[symbol],
                     time_stop_days,
+                    pos.quantity,
                     sellable_qty,
+                    sellable_summary.get("reason"),
+                    sellable_summary.get("bought_today"),
+                    sellable_summary.get("sold_today"),
+                    sellable_summary.get("open_sell_frozen"),
+                    sellable_summary.get("uncertain_sell_frozen"),
                 )
-            trade = service.orders.place_sell_order(
-                session=session,
-                symbol=symbol,
-                quantity=sellable_qty,
-                trade_date=trade_date,
-                trigger_code=trigger,
-                prev_close=prev_close,
-                price=price,
-                slot_label=slot_label,
-            )
-            if (
-                trade is not None
-                and isinstance(trade.extra, dict)
-                and str(trade.extra.get("recommended_action") or "").strip().lower()
-                == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
-            ):
-                sell_reject_cooldown_cache[
-                    (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
-                ] = True
-            if trade is not None and _counts_as_effective_order(trade):
-                exit_count += 1
-                if _is_open_sell_order_status(trade.order_status):
-                    open_sell_trade_map.setdefault(symbol, []).append(trade)
-                service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
-
-        reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
-        for symbol, snapshot in reduce_signals:
-            pos = local_positions.get(symbol)
-            if pos is None or pos.quantity <= 0:
-                continue
-            existing_open_sells = open_sell_trade_map.get(symbol, [])
-            if existing_open_sells:
-                logger.info(
-                    "paper intraday skip reduce: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    len(existing_open_sells),
-                )
-                continue
-            if _should_skip_symbol_for_recommended_action(
-                service,
+            continue
+        price = priced_snapshot.best_bid_price or priced_snapshot.last_price
+        if price is None or price <= 0:
+            continue
+        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
+            symbol, trade_date
+        )
+        trigger = (
+            "intraday_time_stop"
+            if symbol in time_stop_holding_days
+            else "intraday_exit_signal"
+        )
+        if symbol in time_stop_holding_days:
+            logger.info(
+                "time_stop: session=%s tick=%s symbol=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
                 session.id,
-                trade_date,
+                now_cst.isoformat(),
                 symbol,
-                RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
-                sell_reject_cooldown_cache,
-            ):
-                continue
-            if _should_skip_symbol_for_uncertain_submission(
-                service,
-                session.id,
-                trade_date,
-                symbol,
-                uncertain_sell_cache,
-            ):
-                continue
-            reduce_qty = (
-                int(pos.quantity * reduce_fraction / _LOT_SIZE)
-                * _LOT_SIZE
+                time_stop_holding_days[symbol],
+                time_stop_days,
+                sellable_qty,
             )
-            if reduce_qty <= 0:
-                continue
-            priced_snapshot = (
-                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-            )
-            sellable_qty = _estimate_sellable_quantity(
-                service, session.id, symbol, pos.quantity, trade_date
-            )
-            sellable_qty = min(sellable_qty, reduce_qty)
-            if sellable_qty <= 0:
-                continue
-            price = priced_snapshot.best_bid_price or priced_snapshot.last_price
-            if price is None or price <= 0:
-                continue
-            prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-                symbol, trade_date
-            )
-            trade = service.orders.place_sell_order(
-                session=session,
-                symbol=symbol,
-                quantity=sellable_qty,
-                trade_date=trade_date,
-                trigger_code="intraday_reduce_signal",
-                prev_close=prev_close,
-                price=price,
-                slot_label=slot_label,
-            )
-            if (
-                trade is not None
-                and isinstance(trade.extra, dict)
-                and str(trade.extra.get("recommended_action") or "").strip().lower()
-                == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
-            ):
-                sell_reject_cooldown_cache[
-                    (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
-                ] = True
-            if trade is not None and _counts_as_effective_order(trade):
-                exit_count += 1
-                if _is_open_sell_order_status(trade.order_status):
-                    open_sell_trade_map.setdefault(symbol, []).append(trade)
-                service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+        trade = service.orders.place_sell_order(
+            session=session,
+            symbol=symbol,
+            quantity=sellable_qty,
+            trade_date=trade_date,
+            trigger_code=trigger,
+            prev_close=prev_close,
+            price=price,
+            slot_label=slot_label,
+        )
+        if (
+            trade is not None
+            and isinstance(trade.extra, dict)
+            and str(trade.extra.get("recommended_action") or "").strip().lower()
+            == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+        ):
+            sell_reject_cooldown_cache[
+                (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
+            ] = True
+        if trade is not None and _counts_as_effective_order(trade):
+            state.exit_count += 1
+            if _is_open_sell_order_status(trade.order_status):
+                open_sell_trade_map.setdefault(symbol, []).append(trade)
+            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
 
-    open_count = 0
+    reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
+    for symbol, snapshot in state.reduce_signals:
+        pos = local_positions.get(symbol)
+        if pos is None or pos.quantity <= 0:
+            continue
+        existing_open_sells = open_sell_trade_map.get(symbol, [])
+        if existing_open_sells:
+            logger.info(
+                "paper intraday skip reduce: session=%s tick=%s symbol=%s reason=open_sell_exists open_sell_count=%s",
+                session.id,
+                now_cst.isoformat(),
+                symbol,
+                len(existing_open_sells),
+            )
+            continue
+        if _should_skip_symbol_for_recommended_action(
+            service,
+            session.id,
+            trade_date,
+            symbol,
+            RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
+            sell_reject_cooldown_cache,
+        ):
+            continue
+        if _should_skip_symbol_for_uncertain_submission(
+            service,
+            session.id,
+            trade_date,
+            symbol,
+            uncertain_sell_cache,
+        ):
+            continue
+        reduce_qty = (
+            int(pos.quantity * reduce_fraction / _LOT_SIZE)
+            * _LOT_SIZE
+        )
+        if reduce_qty <= 0:
+            continue
+        priced_snapshot = (
+            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        )
+        sellable_qty = _estimate_sellable_quantity(
+            service, session.id, symbol, pos.quantity, trade_date
+        )
+        sellable_qty = min(sellable_qty, reduce_qty)
+        if sellable_qty <= 0:
+            continue
+        price = priced_snapshot.best_bid_price or priced_snapshot.last_price
+        if price is None or price <= 0:
+            continue
+        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
+            symbol, trade_date
+        )
+        trade = service.orders.place_sell_order(
+            session=session,
+            symbol=symbol,
+            quantity=sellable_qty,
+            trade_date=trade_date,
+            trigger_code="intraday_reduce_signal",
+            prev_close=prev_close,
+            price=price,
+            slot_label=slot_label,
+        )
+        if (
+            trade is not None
+            and isinstance(trade.extra, dict)
+            and str(trade.extra.get("recommended_action") or "").strip().lower()
+            == RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY
+        ):
+            sell_reject_cooldown_cache[
+                (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
+            ] = True
+        if trade is not None and _counts_as_effective_order(trade):
+            state.exit_count += 1
+            if _is_open_sell_order_status(trade.order_status):
+                open_sell_trade_map.setdefault(symbol, []).append(trade)
+            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+
+# ---------------------------------------------------------------------------
+# Step 8: 买入执行（ADD 优先于 OPEN）
+# ---------------------------------------------------------------------------
+
+
+def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
+    """派发 ADD / OPEN 买单。需同时满足 in_entry_window + new_entries lane + market_session。"""
+    service = state.service
+    session = state.session
+    session_id = state.session_id
+    group = state.group
+    trade_date = state.trade_date
+    slot_label = state.slot_label
+    gateway = state.gateway
+    load_guard = state.load_guard
+    load_decision = state.load_decision
+    local_positions = state.local_positions
+    now_cst = state.now_cst
+    interval_seconds = state.interval_seconds
+
     reconciled_orders = service.reconciler.reconcile_orders(session_id)
     bridge_snap = service.bridge.get_account_snapshot()
     available_cash = session.current_cash
     if bridge_snap is not None:
         available_cash = float(bridge_snap.get("available_cash", available_cash))
     open_buy_trade_map = service.reconciler.get_open_buy_trade_map(session_id)
+    state.available_cash = available_cash
+    state.open_buy_trade_map = open_buy_trade_map
     logger.info(
         "paper intraday tick: session=%s tick=%s reconciled_orders=%s open_buy_orders=%s available_cash=%.2f",
         session_id,
@@ -1255,204 +1611,201 @@ def _execute_intraday_impl(
     )
     active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
 
+    # Phase B-15（差距报告 2.5）：从 action_policy 读取 initial_size_fraction，
+    # 默认 1.0（一次性满仓 = 历史行为）；仅在首次 OPEN 时生效，ADD 仍按
+    # max_position_pct 补足到满仓。
+    initial_size_fraction = _coerce_initial_size_fraction(
+        (group.action_policy or {}).get("initial_size_fraction")
+    )
+
+    def _calc_intraday_buy_qty(symbol: str, price: float) -> dict[str, Any]:
+        """Phase B-15：统一 intraday ADD / OPEN 的 qty 计算。"""
+        portfolio_value = state.available_cash + sum(
+            (p.market_value or p.quantity * (p.avg_cost or 0))
+            for p in local_positions.values()
+            if p.quantity > 0
+        )
+        reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
+        current_position_value = 0.0
+        pos = local_positions.get(symbol)
+        if pos is not None and pos.quantity > 0:
+            current_position_value = pos.quantity * price
+        return compute_buy_quantity(
+            price=price,
+            portfolio_value=portfolio_value,
+            available_cash=state.available_cash,
+            max_position_pct=group.max_position_pct,
+            reserved_cash=reserved_cash,
+            current_position_value=current_position_value,
+            initial_size_fraction=initial_size_fraction,
+            lot_size=_LOT_SIZE,
+        )
+
     new_entries_enabled = load_guard.should_enable_lane(
         "new_entries",
         load_decision,
-        _remaining_cycle_seconds(cycle_monotonic_start, interval_seconds),
+        _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
     )
-    if (
-        in_entry_window
+    if not (
+        state.in_entry_window
         and new_entries_enabled
         and _is_now_in_market_session(datetime.now(_CST))
     ):
-        add_signals.sort(key=lambda item: item[1], reverse=True)
-        open_signals.sort(key=lambda item: item[1], reverse=True)
-        for symbol, _score, trigger_code, snapshot in add_signals:
-            if symbol not in local_positions or local_positions[symbol].quantity <= 0:
-                continue
-            if service.candidates.is_symbol_in_entry_cooldown(
-                session.id, symbol, trade_date, group
-            ):
-                continue
-            existing_open_buys = open_buy_trade_map.get(symbol, [])
-            if existing_open_buys:
-                logger.info(
-                    "paper intraday skip add: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    len(existing_open_buys),
-                )
-                continue
-            priced_snapshot = (
-                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-            )
-            price = priced_snapshot.best_ask_price or priced_snapshot.last_price
-            if price is None or price <= 0:
-                continue
-            prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-                symbol, trade_date
-            )
-            max_invest = group.max_position_pct * (
-                available_cash
-                + sum(
-                    (p.market_value or p.quantity * (p.avg_cost or 0))
-                    for p in local_positions.values()
-                    if p.quantity > 0
-                )
-            )
-            reserved_cash = compute_reserved_cash(
-                group.risk_budget,
-                available_cash
-                + sum(
-                    (p.market_value or p.quantity * (p.avg_cost or 0))
-                    for p in local_positions.values()
-                    if p.quantity > 0
-                ),
-            )
-            current_position_value = local_positions[symbol].quantity * price
-            remaining_invest = max(0.0, max_invest - current_position_value)
-            max_by_pct = (
-                int(remaining_invest / price / _LOT_SIZE)
-                * _LOT_SIZE
-            )
-            max_by_cash = (
-                int(
-                    max(0.0, available_cash - reserved_cash)
-                    / price
-                    / _LOT_SIZE
-                )
-                * _LOT_SIZE
-            )
-            qty = min(max_by_pct, max_by_cash)
-            if qty <= 0:
-                logger.info(
-                    "paper intraday skip add: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    price,
-                    available_cash,
-                    max_by_pct,
-                    max_by_cash,
-                    qty,
-                )
-                continue
-            trade = service.orders.place_buy_order(
-                session=session,
-                symbol=symbol,
-                quantity=qty,
-                price=price,
-                trade_date=trade_date,
-                trigger_code=trigger_code,
-                prev_close=prev_close,
-                slot_label=slot_label,
-            )
-            if trade is not None and _counts_as_effective_order(trade):
-                open_count += 1
-                available_cash -= qty * price
-                if _is_open_buy_order_status(trade.order_status):
-                    open_buy_trade_map.setdefault(symbol, []).append(trade)
-                service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+        return
 
-        for symbol, _score, trigger_code, snapshot in open_signals:
-            if symbol in local_positions and local_positions[symbol].quantity > 0:
-                continue
-            if service.candidates.is_symbol_in_entry_cooldown(
-                session.id, symbol, trade_date, group
-            ):
-                continue
-            if active_positions >= group.max_positions:
-                break
-            existing_open_buys = open_buy_trade_map.get(symbol, [])
-            if existing_open_buys:
-                logger.info(
-                    "paper intraday skip open: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    len(existing_open_buys),
-                )
-                continue
-            priced_snapshot = (
-                gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+    state.add_signals.sort(key=lambda item: item[1], reverse=True)
+    state.open_signals.sort(key=lambda item: item[1], reverse=True)
+    for symbol, _score, trigger_code, snapshot in state.add_signals:
+        if symbol not in local_positions or local_positions[symbol].quantity <= 0:
+            continue
+        if service.candidates.is_symbol_in_entry_cooldown(
+            session.id, symbol, trade_date, group
+        ):
+            continue
+        existing_open_buys = open_buy_trade_map.get(symbol, [])
+        if existing_open_buys:
+            logger.info(
+                "paper intraday skip add: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
+                session.id,
+                now_cst.isoformat(),
+                symbol,
+                len(existing_open_buys),
             )
-            price = priced_snapshot.best_ask_price or priced_snapshot.last_price
-            if price is None or price <= 0:
-                continue
-            prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-                symbol, trade_date
+            continue
+        priced_snapshot = (
+            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        )
+        price = priced_snapshot.best_ask_price or priced_snapshot.last_price
+        if price is None or price <= 0:
+            continue
+        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
+            symbol, trade_date
+        )
+        qty_calc = _calc_intraday_buy_qty(symbol, price)
+        qty = int(qty_calc["qty"])
+        max_by_pct = int(qty_calc["max_by_pct"])
+        max_by_cash = int(qty_calc["max_by_cash"])
+        if qty <= 0:
+            logger.info(
+                "paper intraday skip add: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
+                session.id,
+                now_cst.isoformat(),
+                symbol,
+                price,
+                state.available_cash,
+                max_by_pct,
+                max_by_cash,
+                qty,
             )
-            max_invest = group.max_position_pct * (
-                available_cash
-                + sum(
-                    (p.market_value or p.quantity * (p.avg_cost or 0))
-                    for p in local_positions.values()
-                    if p.quantity > 0
-                )
+            continue
+        trade = service.orders.place_buy_order(
+            session=session,
+            symbol=symbol,
+            quantity=qty,
+            price=price,
+            trade_date=trade_date,
+            trigger_code=trigger_code,
+            prev_close=prev_close,
+            slot_label=slot_label,
+        )
+        if trade is not None and _counts_as_effective_order(trade):
+            state.open_count += 1
+            state.available_cash -= qty * price
+            if _is_open_buy_order_status(trade.order_status):
+                open_buy_trade_map.setdefault(symbol, []).append(trade)
+            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+    for symbol, _score, trigger_code, snapshot in state.open_signals:
+        if symbol in local_positions and local_positions[symbol].quantity > 0:
+            continue
+        if service.candidates.is_symbol_in_entry_cooldown(
+            session.id, symbol, trade_date, group
+        ):
+            continue
+        if active_positions >= group.max_positions:
+            break
+        existing_open_buys = open_buy_trade_map.get(symbol, [])
+        if existing_open_buys:
+            logger.info(
+                "paper intraday skip open: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
+                session.id,
+                now_cst.isoformat(),
+                symbol,
+                len(existing_open_buys),
             )
-            reserved_cash = compute_reserved_cash(
-                group.risk_budget,
-                available_cash
-                + sum(
-                    (p.market_value or p.quantity * (p.avg_cost or 0))
-                    for p in local_positions.values()
-                    if p.quantity > 0
-                ),
+            continue
+        priced_snapshot = (
+            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        )
+        price = priced_snapshot.best_ask_price or priced_snapshot.last_price
+        if price is None or price <= 0:
+            continue
+        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
+            symbol, trade_date
+        )
+        qty_calc = _calc_intraday_buy_qty(symbol, price)
+        qty = int(qty_calc["qty"])
+        max_by_pct = int(qty_calc["max_by_pct"])
+        max_by_cash = int(qty_calc["max_by_cash"])
+        if qty <= 0:
+            logger.info(
+                "paper intraday skip open: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
+                session.id,
+                now_cst.isoformat(),
+                symbol,
+                price,
+                state.available_cash,
+                max_by_pct,
+                max_by_cash,
+                qty,
             )
-            max_by_pct = (
-                int(max_invest / price / _LOT_SIZE) * _LOT_SIZE
-            )
-            max_by_cash = (
-                int(
-                    max(0.0, available_cash - reserved_cash)
-                    / price
-                    / _LOT_SIZE
-                )
-                * _LOT_SIZE
-            )
-            qty = min(max_by_pct, max_by_cash)
-            if qty <= 0:
-                logger.info(
-                    "paper intraday skip open: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
-                    session.id,
-                    now_cst.isoformat(),
-                    symbol,
-                    price,
-                    available_cash,
-                    max_by_pct,
-                    max_by_cash,
-                    qty,
-                )
-                continue
-            trade = service.orders.place_buy_order(
-                session=session,
-                symbol=symbol,
-                quantity=qty,
-                price=price,
-                trade_date=trade_date,
-                trigger_code=trigger_code,
-                prev_close=prev_close,
-                slot_label=slot_label,
-            )
-            if trade is not None and _counts_as_effective_order(trade):
-                open_count += 1
-                available_cash -= qty * price
-                active_positions += 1
-                if _is_open_buy_order_status(trade.order_status):
-                    open_buy_trade_map.setdefault(symbol, []).append(trade)
-                service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+            continue
+        trade = service.orders.place_buy_order(
+            session=session,
+            symbol=symbol,
+            quantity=qty,
+            price=price,
+            trade_date=trade_date,
+            trigger_code=trigger_code,
+            prev_close=prev_close,
+            slot_label=slot_label,
+        )
+        if trade is not None and _counts_as_effective_order(trade):
+            state.open_count += 1
+            state.available_cash -= qty * price
+            active_positions += 1
+            if _is_open_buy_order_status(trade.order_status):
+                open_buy_trade_map.setdefault(symbol, []).append(trade)
+            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+
+
+# ---------------------------------------------------------------------------
+# Step 9: finalize —— sync_positions + reconcile + complete_tick + manifest 收尾
+# ---------------------------------------------------------------------------
+
+
+def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
+    """最终 sync + reconcile + IntradayLoadGuard.complete_tick + 构造返回 dict。"""
+    service = state.service
+    session = state.session
+    session_id = state.session_id
+    group = state.group
+    load_guard = state.load_guard
+    load_decision = state.load_decision
+    now_cst = state.now_cst
+    trade_date = state.trade_date
+    interval_seconds = state.interval_seconds
 
     synced_positions = service.reconciler.sync_positions(session_id)
     service.reconciler.reconcile_orders(session_id)
     tick_at = _utc_now()
     session.last_intraday_tick_at = tick_at
-    cycle_duration_seconds = _time_mod.monotonic() - cycle_monotonic_start
+    cycle_duration_seconds = _time_mod.monotonic() - state.cycle_monotonic_start
     cycle_lag_seconds = max(0.0, cycle_duration_seconds - float(interval_seconds))
     deadline_ratio = cycle_duration_seconds / max(float(interval_seconds), 1.0)
     per_symbol_eval_ms = (
-        (cycle_duration_seconds * 1000.0) / evaluated_count
-        if evaluated_count > 0
+        (cycle_duration_seconds * 1000.0) / state.evaluated_count
+        if state.evaluated_count > 0
         else 0.0
     )
     completed_decision = load_guard.complete_tick(
@@ -1467,13 +1820,13 @@ def _execute_intraday_impl(
             per_symbol_eval_ms=per_symbol_eval_ms,
             ewma_per_symbol_eval_ms=load_decision.ewma_per_symbol_eval_ms,
             candidate_budget=load_decision.candidate_budget,
-            candidate_count_before_budget=original_runtime_candidate_count,
-            candidate_count_after_budget=len(candidates),
+            candidate_count_before_budget=state.original_runtime_candidate_count,
+            candidate_count_after_budget=len(state.candidates),
             load_shed_applied=load_decision.load_shed_applied,
             disabled_data_lanes=load_decision.disabled_data_lanes,
-            partial_evaluation=partial_evaluation,
-            partial_evaluation_reason=partial_evaluation_reason,
-            provider_timeout=provider_timeout_detected,
+            partial_evaluation=state.partial_evaluation,
+            partial_evaluation_reason=state.partial_evaluation_reason,
+            provider_timeout=state.provider_timeout_detected,
             cycle_start_at=now_cst,
             cycle_completed_at=now_cst + timedelta(seconds=cycle_duration_seconds),
         )
@@ -1507,12 +1860,12 @@ def _execute_intraday_impl(
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
-    manifest["runtime_candidate_count"] = len(candidates)
+    manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
-        original_runtime_candidate_count
+        state.original_runtime_candidate_count
     )
-    manifest["candidate_count_before_budget"] = original_runtime_candidate_count
-    manifest["candidate_count_after_budget"] = len(candidates)
+    manifest["candidate_count_before_budget"] = state.original_runtime_candidate_count
+    manifest["candidate_count_after_budget"] = len(state.candidates)
     manifest["runtime_overload_pruned"] = False
     manifest.update(load_guard.to_manifest_patch())
     session.input_manifest = manifest
@@ -1521,22 +1874,22 @@ def _execute_intraday_impl(
     return {
         "trade_date": trade_date,
         "tick_time": now_cst.isoformat(),
-        "evaluated_count": evaluated_count,
-        "trades_count": exit_count + open_count,
-        "open_count": open_count,
-        "exit_count": exit_count,
-        "entry_window_open": in_entry_window,
-        "exit_window_open": in_exit_window,
-        "intraday_strategy_codes": sorted(strategies.keys()),
+        "evaluated_count": state.evaluated_count,
+        "trades_count": state.exit_count + state.open_count,
+        "open_count": state.open_count,
+        "exit_count": state.exit_count,
+        "entry_window_open": state.in_entry_window,
+        "exit_window_open": state.in_exit_window,
+        "intraday_strategy_codes": sorted(state.strategies.keys()),
         "positions_synced": len(synced_positions),
         "intraday_load_state": completed_decision.state.value,
         "candidate_budget": completed_decision.candidate_budget,
         "load_shed_applied": completed_decision.load_shed_applied,
         "disabled_data_lanes": list(completed_decision.disabled_data_lanes),
-        "candidate_trade_date": used_snapshot_trade_date,
-        "used_snapshot_trade_date": used_snapshot_trade_date,
-        "stale_snapshot": stale_snapshot,
-        "selection_filter_status": selection_filter_status,
+        "candidate_trade_date": state.used_snapshot_trade_date,
+        "used_snapshot_trade_date": state.used_snapshot_trade_date,
+        "stale_snapshot": state.stale_snapshot,
+        "selection_filter_status": state.selection_filter_status,
     }
 
 
@@ -1869,6 +2222,39 @@ def _is_now_in_market_session(now_cst: datetime) -> bool:
     in_morning = time_type(9, 30) <= current <= time_type(11, 30)
     in_afternoon = time_type(13, 0) <= current <= time_type(15, 0)
     return in_morning or in_afternoon
+
+
+def _is_strategy_open_dispatch_allowed(
+    *,
+    service: "PaperTradingService",
+    trigger_code: str,
+    now_cst: datetime,
+    in_group_entry_window: bool,
+) -> bool:
+    """判定某条 OPEN/ADD 信号是否可以在当前 tick 下单。
+
+    规则（Phase B-12）：
+    - trigger_code 为空（aggregator 未产出 top_hunt_code） → 回退到 group 级 entry_time_window；
+    - trigger 策略 meta.intraday_windows 为空 → 遵循 group 级 entry_time_window（与旧行为完全一致）；
+    - trigger 策略 meta.intraday_windows 非空 → 仅当 now_cst 落在任一窗口内才允许，
+      group 级 entry_time_window 在此路径下不再约束本策略（策略窗口是"专属覆盖"）。
+
+    这样既不破坏其它 10+ 条盘中策略的行为，又能让 tail_execution_continuation 在
+    group.entry_time_window=09:35-14:50（激进组默认）这类早于 14:50 结束的配置下仍能触发。
+    """
+    meta = service.registry.get_meta(trigger_code) if trigger_code else None
+    if meta is None or not meta.intraday_windows:
+        return in_group_entry_window
+    current = now_cst.timetz().replace(tzinfo=None)
+    for raw_start, raw_end in meta.intraday_windows:
+        try:
+            start = _parse_hhmm(raw_start)
+            end = _parse_hhmm(raw_end)
+        except Exception:
+            continue
+        if start <= current <= end:
+            return True
+    return False
 
 
 def _apply_loss_budget(

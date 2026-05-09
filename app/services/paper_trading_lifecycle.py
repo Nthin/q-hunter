@@ -26,7 +26,10 @@ from app.domain.strategies.base import StrategyStatus
 from app.services.field_data_contracts import (
     summarize_contract_violation_audit_matrix,
 )
-from app.services.paper_trading_base import BasePaperSubService
+from app.services.paper_trading_base import (
+    SERVICE_LAYER_L0_FOUNDATION,
+    BasePaperSubService,
+)
 from app.services.paper_trading_helpers import _utc_now
 from app.services.strategy_runtime import build_group_snapshot
 
@@ -34,7 +37,14 @@ logger = logging.getLogger(__name__)
 
 
 class LifecycleService(BasePaperSubService):
-    """会话生命周期 sub-service。"""
+    """会话生命周期 sub-service。
+
+    Phase B-16 layering（差距报告 3.4）：L0 foundation。只读 facade 共享资源
+    （db / bridge / provider / registry），不调用任何其它 sub-service。
+    """
+
+    SERVICE_LAYER = SERVICE_LAYER_L0_FOUNDATION
+    ALLOWED_CROSS_CALLS = frozenset()
 
     def get_session(self, session_id: int) -> PaperTradingSession:
         session = self.db.get(PaperTradingSession, session_id)
