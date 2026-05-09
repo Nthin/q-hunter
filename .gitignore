@@ -17,6 +17,7 @@ logs/
 *.env.local
 requirements.deploy.txt
 .venv.nosync
+.venv
 
 node_modules/
 dist/
@@ -39,3 +40,5 @@ dist/
 .kiro/
 
 ### Data cache ###
+.pytest_cache/
+.ruff_cache/
