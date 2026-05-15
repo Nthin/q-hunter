@@ -47,9 +47,9 @@
 
 | 项目       | 说明                                                                                                                                 |
 |----------|------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源     | gmtrade bridge`/quotes/snapshot` + pytdx（bridge 优先，pytdx 补齐/回退）                                                                    |
-| Fallback | 缺 `last_price` 时按新浪 HTTP → 腾讯 HTTP 补齐；`prev_close` 仅取 bridge / pytdx / 新浪 / 腾讯快照字段，不在实时链路额外调用历史日线回填；`turnover_rate` 由 pytdx 流通股本自算 |
-| 缓存层级     | pytdx`prefetch_snapshots` 批量预取 → 新浪/腾讯按序补齐；bridge 侧带短熔断                                                                            |
+| 主数据源     | gmtrade bridge`/quotes/snapshot` 主路径 + 新浪 HTTP 批量预取 + 腾讯 HTTP 批量补齐                                                                |
+| Fallback | 非持仓候选池盘中预取不再走 PyTDX 批量 quote；单标的读取仍可用 pytdx 兜底补齐 `last_price` / `prev_close`，`turnover_rate` 仅在已命中 PyTDX 流通股本缓存时自算，缺失/超时不阻断盘中执行 |
+| 缓存层级     | 新浪批量预取 → 腾讯批量补齐；bridge 侧带短熔断。2026-05-11 qh 现网起，盘中候选池快照预取已移除 PyTDX 批量 quote / 流通股本预取，避免大候选池下阻塞整轮 tick |
 | 代码入口     | `realtime_market.py:get_snapshot`                                                                                                  |
 | 消费方      | 盘中策略评估、板块统计涨跌幅计算                                                                                                                   |
 | 备注       | 2026-04-29 qh 盘中复测确认东财`ulist.np/get` 仍 `RemoteDisconnected`，已从实时快照 fallback 链路移除（详见 `data-source-blocklist.md`）；`stock_zh_a_spot_em` 仍保留为不可用告警项 |
@@ -154,7 +154,7 @@
 
 | 项目      | 说明                                                                                                                                 |
 |---------|------------------------------------------------------------------------------------------------------------------------------------|
-| 盘中路径    | 先由 `prefetch_snapshots` 预取 PyTDX → 新浪 → 腾讯快照，`_build_realtime_returns_from_gateway` 再以 `include_bridge=False` 读取缓存计算涨跌幅，不调用 bridge |
+| 盘中路径    | 先由 `prefetch_snapshots` 预取新浪 → 腾讯快照，`_build_realtime_returns_from_gateway` 再以 `include_bridge=False` 读取缓存计算涨跌幅；单标的缺口仍可由 PyTDX 兜底，不调用 bridge |
 | 日级模拟盘路径 | 仅当 `pytdx_enabled` 时用 pytdx`batch_get_quote_snapshots` 批量获取 `last_price` / `prev_close` 计算涨跌幅；否则返回空统计                              |
 | 缓存层级    | 盘中 15 分钟 TTL / 日线无持久化                                                                                                              |
 | 代码入口    | `paper_trading_candidates.py:CandidatePoolService.compute_sector_stats_simple`（facade `svc.candidates.compute_sector_stats_simple`）                                                                            |

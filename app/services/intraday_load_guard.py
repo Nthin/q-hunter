@@ -419,6 +419,7 @@ class IntradayLoadGuard:
         self._last_decision = decision
 
     def _compute_candidate_budget(self, state: IntradayLoadState) -> int:
+        min_budget = max(1, settings.paper_trading_intraday_load_min_candidate_budget)
         if state is IntradayLoadState.open:
             return 0
         if state is IntradayLoadState.half_open:
@@ -429,11 +430,9 @@ class IntradayLoadGuard:
         if self._next_candidate_budget is not None and self._next_candidate_budget > 0:
             return self._clamp_budget(self._next_candidate_budget)
         estimated = self._estimated_candidate_budget()
-        max_budget = max(
-            settings.paper_trading_intraday_load_min_candidate_budget,
-            settings.paper_trading_intraday_runtime_candidate_limit,
-        )
-        return self._clamp_budget(estimated or max_budget)
+        if estimated > 0:
+            return self._clamp_budget(estimated)
+        return min_budget
 
     def _estimated_candidate_budget(self) -> int:
         per_symbol_seconds = self._ewma_per_symbol_eval_seconds
@@ -490,15 +489,42 @@ class IntradayLoadGuard:
         if isinstance(ewma_duration, (int, float)) and ewma_duration > 0:
             self._ewma_duration_seconds = float(ewma_duration)
 
+        runtime_candidate_count = manifest.get("runtime_candidate_count")
+        candidate_count_after_budget = manifest.get("candidate_count_after_budget")
+        partial_evaluation = manifest.get("partial_evaluation")
+        restore_per_symbol_ewma = not bool(partial_evaluation)
+        if (
+            isinstance(runtime_candidate_count, (int, float))
+            and runtime_candidate_count <= 0
+        ):
+            restore_per_symbol_ewma = False
+        if (
+            isinstance(candidate_count_after_budget, (int, float))
+            and candidate_count_after_budget <= 0
+        ):
+            restore_per_symbol_ewma = False
+
         ewma_per_symbol_ms = manifest.get("ewma_per_symbol_eval_ms")
-        if isinstance(ewma_per_symbol_ms, (int, float)) and ewma_per_symbol_ms > 0:
+        if (
+            restore_per_symbol_ewma
+            and isinstance(ewma_per_symbol_ms, (int, float))
+            and ewma_per_symbol_ms > 0
+        ):
             self._ewma_per_symbol_eval_seconds = float(ewma_per_symbol_ms) / 1000.0
+        else:
+            self._ewma_per_symbol_eval_seconds = None
 
         restored_budget = manifest.get("next_candidate_budget") or manifest.get(
             "candidate_budget"
         )
-        if isinstance(restored_budget, (int, float)) and restored_budget > 0:
+        if (
+            restore_per_symbol_ewma
+            and isinstance(restored_budget, (int, float))
+            and restored_budget > 0
+        ):
             self._next_candidate_budget = self._clamp_budget(int(restored_budget))
+        else:
+            self._next_candidate_budget = None
 
     def _update_ewma(self, metrics: IntradayLoadMetrics) -> None:
         alpha = settings.paper_trading_intraday_load_ewma_alpha

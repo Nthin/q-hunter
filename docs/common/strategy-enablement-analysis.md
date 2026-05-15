@@ -191,8 +191,9 @@
 
 ### 实时快照
 
-- 当前主链路：**bridge `/quotes/snapshot` + pytdx**
+- 当前主链路：**bridge `/quotes/snapshot` 主路径 + 新浪/腾讯 HTTP 批量预取**
 - `stock_zh_a_spot_em` 与 `ulist.np/get` 已从主链路/预取链路移除
+- 2026-05-11 qh 现网校准：PyTDX 批量 quote / 流通股本预取在大候选池下会阻塞整轮 tick，已从盘中候选池批量预取主路径移除；PyTDX 保留为单标的兜底与分钟线回退
 - 结论：后续不要再把 Eastmoney 实时行情源作为主链路候选写回文档
 
 ### 北向资金 / 龙虎榜

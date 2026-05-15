@@ -227,70 +227,23 @@ class RealtimeMarketDataProvider:
         return self._can_attempt_pytdx()
 
     def prefetch_snapshots(self, symbols: list[str]) -> None:
-        """批量预加载行情到缓存；PyTDX 异常时降级到 Sina，不阻断盘中执行。"""
+        """批量预加载行情到缓存；优先走 HTTP 批量源，不阻断盘中执行。"""
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
-        deadline = time.monotonic() + _PREFETCH_TIME_BUDGET_SECONDS
+        if not codes:
+            return
 
-        if self._can_attempt_pytdx():
-            pytdx_failed = False
-            try:
-                self._pytdx_cache = self._pytdx.batch_get_quote_snapshots(
-                    codes, deadline_monotonic=deadline
-                )
-            except Exception as exc:
-                self._pytdx_cache = {}
-                self._record_pytdx_failure()
-                pytdx_failed = True
-                logger.warning("prefetch_snapshots: PyTDX 批量 quote 失败: %s", exc)
-            if self._pytdx_cache:
-                self._record_pytdx_success()
-            elif not pytdx_failed and self._can_attempt_pytdx():
-                self._record_pytdx_failure()
-            logger.info(
-                "prefetch_snapshots: %d symbols requested, %d pytdx cached",
-                len(codes),
-                len(self._pytdx_cache),
-            )
-            # 仅对成功拿到 PyTDX 行情的代码预取流通股本；空缓存直接跳过。
-            successful_codes = [
-                code for code, data in self._pytdx_cache.items() if data
-            ]
-            if successful_codes and time.monotonic() < deadline:
-                try:
-                    self._pytdx.batch_prefetch_float_shares(
-                        successful_codes, deadline_monotonic=deadline
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "prefetch_snapshots: PyTDX 流通股本预取失败: %s", exc
-                    )
-            # 为已有行情的股票计算 turnover_rate
-            cached_float_shares = getattr(self._pytdx, "get_cached_float_shares", None)
-            for code, data in self._pytdx_cache.items():
-                if data.get("turnover_rate") is None and data.get("volume"):
-                    float_shares = cast(
-                        float | None,
-                        cached_float_shares(code)
-                        if callable(cached_float_shares)
-                        else None,
-                    )
-                    if float_shares is not None and float_shares > 0:
-                        tr = data["volume"] / float_shares * 100.0
-                        data["turnover_rate"] = round(tr, 4)
+        # qh 现网中 PyTDX 批量 quote 在 50-symbol chunk 下可能长时间阻塞，
+        # 即使设置了 prefetch deadline 也会在单次 RPC 内卡满整轮 tick。
+        # 盘中主路径改为 HTTP 批量预取：新浪优先、腾讯补齐；PyTDX 仅保留
+        # 单标的兜底读取与分钟线回退，不再参与候选池批量预取。
+        self._sina_cache = self._sina.batch_get_quote_snapshots(codes)
         missing_codes = [
             code
             for code in codes
-            if not self._payload_has_last_price(self._pytdx_cache.get(code))
-        ]
-        if missing_codes:
-            self._sina_cache = self._sina.batch_get_quote_snapshots(missing_codes)
-        missing_codes = [
-            code
-            for code in missing_codes
             if not self._payload_has_last_price(self._sina_cache.get(code))
         ]
         if missing_codes:

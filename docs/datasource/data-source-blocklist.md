@@ -87,11 +87,11 @@
 **实时快照 / 板块涨跌幅统计 → bridge + pytdx + HTTP 尾端补齐**
 
 - 原方案曾调用 `ak.stock_zh_a_spot_em()` 获取全量 A 股实时行情；qh 当前该路径 `RemoteDisconnected`，已从实时链路移除
-- 现方案以 bridge `/quotes/snapshot` 为主，PyTDX 为第一层补齐/回退；仍缺 `last_price` 时仅按新浪 HTTP → 腾讯 HTTP 补齐
+- 现方案以 bridge `/quotes/snapshot` 为主，候选池批量快照预取走新浪 HTTP → 腾讯 HTTP；PyTDX 仅保留单标的补齐/回退
 - 东财 `ulist.np/get` 曾短暂复测成功，但 2026-04-29 qh 盘中复测再次 `RemoteDisconnected`；结论改为不稳定源，已从实时
   fallback 和 PE/PB 估值链路移除
 - `prev_close` 仅取 bridge / PyTDX / 新浪 / 腾讯快照字段，不在实时链路额外调用历史日线回填；涨跌停价在交易前校验链路按前收自算；
-  `turnover_rate` 走 pytdx 流通股本自算
+  `turnover_rate` 仅在已命中 PyTDX 流通股本缓存时自算；2026-05-11 qh 现网确认 PyTDX 批量 quote / 流通股本预取在大候选池下持续超时，已从盘中快照预取主路径移除，避免触发 intraday load breaker
 - PyTDX 走通达信 TCP 协议；新浪 / 腾讯 HTTP 只承担实时快照尾端补齐，不作为 A 股列表或行业映射来源
 
 **Tushare 临时 Token 实测 → Token 已可用但关键接口权限不足**

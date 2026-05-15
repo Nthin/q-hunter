@@ -71,8 +71,8 @@
 - **不支持**实盘交易，仅支持模拟交易（通过 gmtrade_bridge）
 - **不支持**历史回测：Phase 2 起 backtest 全链路已下线，未来不会再加回测功能（详见顶部"系统范围说明"）
 - **不做全量行情同步**，按需从外部 API 查询；分钟线由 GM Provider 前置获取，失败后回退 pytdx / BaoStock，并落到
-  TimescaleDB `minute_bars`，由 scheduler
-  预下载热点数据
+  TimescaleDB `minute_bars`，由 scheduler 预下载热点数据。2026-05-11 qh 现网补充校准：盘中候选池批量快照预取已切到新浪/腾讯 HTTP，
+  PyTDX 保留为单标的快照兜底与分钟线回退；其批量 quote / 流通股本预取不再作为盘中执行硬依赖。
 
 ---
 
