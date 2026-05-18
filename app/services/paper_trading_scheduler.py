@@ -93,9 +93,19 @@ class PaperTradingScheduler:
     # ------------------------------------------------------------------
 
     def _run_loop(self) -> None:
-        # 启动时立即做一次重启恢复
+        # 启动时立即做一次重启恢复（带超时保护，避免阻塞主循环）
         try:
-            self._recover_missed()
+            recovery_thread = Thread(
+                target=self._recover_missed,
+                name="scheduler-recovery",
+                daemon=True,
+            )
+            recovery_thread.start()
+            recovery_thread.join(timeout=120)
+            if recovery_thread.is_alive():
+                logger.warning(
+                    "调度器重启恢复超时（120s），跳过恢复直接进入调度循环"
+                )
         except Exception:
             logger.exception("调度器重启恢复失败")
 
