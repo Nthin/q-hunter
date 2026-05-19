@@ -53,6 +53,11 @@ def get_system_config() -> dict:
             "intraday_worker_running": False,
             "intraday_worker_stuck": False,
             "last_intraday_worker_error": None,
+            "last_daily_worker_started_at": None,
+            "last_daily_worker_completed_at": None,
+            "daily_worker_running": False,
+            "daily_worker_stuck": False,
+            "last_daily_worker_error": None,
         }
     )
     return {
@@ -103,6 +108,17 @@ def get_system_config() -> dict:
         "paper_trading_intraday_worker_stuck": runtime_status["intraday_worker_stuck"],
         "paper_trading_last_intraday_worker_error": runtime_status[
             "last_intraday_worker_error"
+        ],
+        "paper_trading_last_daily_worker_started_at": runtime_status[
+            "last_daily_worker_started_at"
+        ],
+        "paper_trading_last_daily_worker_completed_at": runtime_status[
+            "last_daily_worker_completed_at"
+        ],
+        "paper_trading_daily_worker_running": runtime_status["daily_worker_running"],
+        "paper_trading_daily_worker_stuck": runtime_status["daily_worker_stuck"],
+        "paper_trading_last_daily_worker_error": runtime_status[
+            "last_daily_worker_error"
         ],
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
