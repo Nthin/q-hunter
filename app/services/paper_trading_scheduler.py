@@ -62,6 +62,9 @@ class PaperTradingScheduler:
         self._daily_worker_completed_at: datetime | None = None
         self._daily_worker_last_error: str | None = None
 
+        # 缓存 phase，避免 get_runtime_status 触发外部 IO
+        self._cached_phase: str = "standby_market_closed"
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -130,6 +133,9 @@ class PaperTradingScheduler:
         try:
             today_str = now_cst.date().isoformat()
 
+            # 缓存 phase，避免 get_runtime_status 触发外部 IO
+            self._cached_phase = self._current_runtime_phase(now_cst)
+
             # 日期变化时清空当日已执行记录
             if self._calendar_cache_date != today_str:
                 with self._executed_lock:
@@ -144,7 +150,24 @@ class PaperTradingScheduler:
             if self._last_candidate_snapshot_warmup_date != trade_date:
                 current_minutes = now_cst.hour * 60 + now_cst.minute
                 if current_minutes < 9 * 60 + 20:
-                    if self._warmup_group_candidate_snapshots(trade_date):
+                    # 放到独立线程执行，避免外部 API 卡死主调度循环
+                    warmup_ok = False
+                    warmup_thread = Thread(
+                        target=lambda: setattr(
+                            self,
+                            "_warmup_ok",
+                            self._warmup_group_candidate_snapshots(trade_date),
+                        ),
+                        name="scheduler-warmup",
+                        daemon=True,
+                    )
+                    warmup_thread.start()
+                    warmup_thread.join(timeout=120)
+                    if warmup_thread.is_alive():
+                        logger.warning("策略组候选快照盘前预热超时（120s），跳过本轮")
+                    else:
+                        warmup_ok = getattr(self, "_warmup_ok", False)
+                    if warmup_ok:
                         self._last_candidate_snapshot_warmup_date = trade_date
 
             # 每个交易日盘前一次性 retention（与 candidate warmup 同窗口，避免占用盘中 IO）
@@ -618,7 +641,10 @@ class PaperTradingScheduler:
         return None
 
     def _load_trade_calendar(self, start: str, end: str) -> list[str]:
-        """加载交易日历，带日级缓存，支持跨年与降级。"""
+        """加载交易日历，带日级缓存，支持跨年与降级。
+
+        外部 API 调用带 30 秒超时保护，避免卡死主调度循环。
+        """
         today_str = datetime.now(_CST).date().isoformat()
 
         # 确定需要覆盖的年份范围
@@ -637,11 +663,26 @@ class PaperTradingScheduler:
         ):
             return [d for d in self._trade_calendar_cache if start <= d <= end]
 
-        # 重新加载（覆盖所有需要的年份）
+        # 重新加载（覆盖所有需要的年份），带 30 秒超时保护
         cal_start = f"{min(years)}-01-01"
         cal_end = f"{max(years)}-12-31"
-        result = self._provider.bars.get_trade_calendar(cal_start, cal_end)
-        if result.available and result.data:
+        result = None
+
+        def _fetch() -> Any:
+            return self._provider.bars.get_trade_calendar(cal_start, cal_end)
+
+        fetch_thread = Thread(
+            target=lambda: setattr(self, "_cal_result", _fetch()), daemon=True
+        )
+        fetch_thread.start()
+        fetch_thread.join(timeout=30)
+        if fetch_thread.is_alive():
+            logger.warning("交易日历加载超时（30s），降级使用缓存")
+            result = None
+        else:
+            result = getattr(self, "_cal_result", None)
+
+        if result is not None and result.available and result.data:
             self._trade_calendar_cache = result.data
             self._calendar_cache_date = today_str
             return [d for d in result.data if start <= d <= end]
@@ -651,13 +692,15 @@ class PaperTradingScheduler:
             logger.warning(
                 "交易日历加载失败，降级使用缓存 (cache_date=%s): %s",
                 self._calendar_cache_date,
-                result.error_message or result.degrade_reason,
+                result.error_message or result.degrade_reason
+                if result
+                else "超时或无响应",
             )
             return [d for d in self._trade_calendar_cache if start <= d <= end]
 
         logger.warning(
             "交易日历加载失败且无可用缓存: %s",
-            result.error_message or result.degrade_reason,
+            result.error_message or result.degrade_reason if result else "超时或无响应",
         )
         return []
 
@@ -732,7 +775,8 @@ class PaperTradingScheduler:
         now_cst = datetime.now(_CST)
         self._refresh_intraday_worker_state(now_cst)
         self._refresh_daily_worker_state(now_cst)
-        phase = self._current_runtime_phase(now_cst)
+        # 使用缓存的 phase，避免 _current_runtime_phase → _get_trade_date → 外部 API
+        phase = self._cached_phase
         last_tick_started_at = (
             self._tick_started_at.isoformat() if self._tick_started_at else None
         )
