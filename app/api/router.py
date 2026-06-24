@@ -184,3 +184,23 @@ def bridge_health_proxy() -> dict:
             "bridge_url": settings.gmtrade_bridge_base_url,
             "error": str(exc),
         }
+
+
+@api_router.get("/system/startup-config")
+def get_startup_config() -> dict:
+    """返回启动时的关键配置快照，用于巡检替代 docker logs 方式。
+
+    与 `_log_startup_env_banner` 输出的字段保持一致，确保巡检脚本
+    可以通过 API 获取配置信息，避免日志滚掉导致的误报。
+    """
+    return {
+        "env": settings.env,
+        "llm_enabled": settings.llm_enabled,
+        "llm_provider_type": settings.llm_provider_type,
+        "llm_model": settings.llm_model,
+        "llm_call_budget_per_run": settings.llm_call_budget_per_run,
+        "northbound_provider_chain": settings.northbound_provider_chain,
+        "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
+        "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
+        "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
+    }

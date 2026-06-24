@@ -9,12 +9,12 @@
 
 ### 1.1 可用接口
 
-| 接口                                                           | 用途         |   实测结果 | 备注                                 |
-|--------------------------------------------------------------|------------|-------:|------------------------------------|
-| `https://xueqiu.com/statuses/fundx/public/list.json`         | 基金 / 社区动态流 | 5/5 成功 | 必须先预热 `/hq`；本轮样例参数下不需要 `md5__1038` |
-| `https://stock.xueqiu.com/v5/stock/quote.json`               | 个股详情 / 快照  | 5/5 成功 | 必须先预热 `/hq`；未预热稳定 `400016`         |
-| `https://stock.xueqiu.com/v5/stock/chart/kline.json`         | K 线数据      | 5/5 成功 | 必须先预热 `/hq`；本轮样例参数下 unsigned 可直接访问 |
-| `https://stock.xueqiu.com/v5/stock/hot_stock/list.json`      | 热门股票榜单     | 5/5 成功 | 必须先预热 `/hq`；适合低频热度因子               |
+| 接口                                                           | 用途         |              实测结果 | 备注                                                            |
+|--------------------------------------------------------------|------------|------------------:|---------------------------------------------------------------|
+| `https://xueqiu.com/statuses/fundx/public/list.json`         | 基金 / 社区动态流 |            5/5 成功 | 必须先预热 `/hq`；本轮样例参数下不需要 `md5__1038`                            |
+| `https://stock.xueqiu.com/v5/stock/quote.json`               | 个股详情 / 快照  |            5/5 成功 | 必须先预热 `/hq`；未预热稳定 `400016`                                    |
+| `https://stock.xueqiu.com/v5/stock/chart/kline.json`         | K 线数据      |            5/5 成功 | 必须先预热 `/hq`；本轮样例参数下 unsigned 可直接访问                            |
+| `https://stock.xueqiu.com/v5/stock/hot_stock/list.json`      | 热门股票榜单     |            5/5 成功 | 必须先预热 `/hq`；适合低频热度因子                                          |
 | `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | 条件选股列表     | 5/5 成功；56 页批量实测成功 | 必须先预热 `/hq`；适合低频批量补充 `total_shares` / `float_shares`，不作盘中实时依赖 |
 
 ### 1.2 不可用 / 不建议接入接口
@@ -463,7 +463,8 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 
 ### 4.3 当前推荐方案
 
-**推荐把 `screener` 作为股本字段低频批量辅源和辅助因子来源，把 `quote detail` 作为单标的兜底 / 校验源；其他接口暂不进入主链路替换范围。**
+**推荐把 `screener` 作为股本字段低频批量辅源和辅助因子来源，把 `quote detail` 作为单标的兜底 / 校验源；其他接口暂不进入主链路替换范围。
+**
 
 理由：
 
@@ -488,4 +489,5 @@ GET https://xueqiu.com/query/v1/search/status.json?q=%E8%85%BE%E8%AE%AF&count=3&
 4. 对 q_hunter：
     - **可用接口仅做辅助因子或旁路数据**
     - **不要把雪球非官方接口放入首选 / 回退 / 熔断兜底主链路**
-    - **不要把雪球描述为盘中实时依赖或静态元数据主源**；screener 是 `total_shares` / `float_shares` 低频批量辅源，quote detail 是单标的兜底 / 校验源
+    - **不要把雪球描述为盘中实时依赖或静态元数据主源**；screener 是 `total_shares` / `float_shares` 低频批量辅源，quote
+      detail 是单标的兜底 / 校验源

@@ -4,7 +4,12 @@
 > 当前运行架构的权威视图：`docs/common/architecture.md`（§6 内置策略清单、§13 Phase 1 Enable Matrix）。
 > PRD 概念 → registry code → 实现状态的统一对照：[`docs/q_hunter/README.md`](./README.md) 表 1。
 >
-> 速览：A 表 10 策略中 `tail_execution_continuation` / `announcement_event` / `hidden_accumulation` / `dragon_tiger` / `opening_auction_continuation` / `sector_leader_diffusion` = ✅ 已实现；`northbound_flow` / `index_rebalance` = ⚠️ 已实现但因数据源降级 EXPERIMENTAL；`impact_sweep_recovery` / `intraday_execution_follow` / `liquidity_crash_recovery` = ❌ 未实现（依赖 L2 / tick）。B 表 7 过滤器中 `false_breakout_trap` / `high_distribution_divergence` / `crowded_momentum_terminal` / `machine_oscillation_harvest` / `regulatory_risk_suppression` = ✅ 已实现；`CancelRate` / `VPIN` 相关 = 🚫 不会实现（A 股免费源无 L2 逐笔委托 / 成交流）。
+> 速览：A 表 10 策略中 `tail_execution_continuation` / `announcement_event` / `hidden_accumulation` / `dragon_tiger` /
+`opening_auction_continuation` / `sector_leader_diffusion` = ✅ 已实现；`northbound_flow` / `index_rebalance` = ⚠️
+> 已实现但因数据源降级 EXPERIMENTAL；`impact_sweep_recovery` / `intraday_execution_follow` / `liquidity_crash_recovery` = ❌
+> 未实现（依赖 L2 / tick）。B 表 7 过滤器中 `false_breakout_trap` / `high_distribution_divergence` /
+`crowded_momentum_terminal` / `machine_oscillation_harvest` / `regulatory_risk_suppression` = ✅ 已实现；`CancelRate` /
+`VPIN` 相关 = 🚫 不会实现（A 股免费源无 L2 逐笔委托 / 成交流）。
 
 **Q-Hunter 统一优化版策略矩阵 v1.0**
 

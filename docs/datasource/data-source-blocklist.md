@@ -1,12 +1,15 @@
 # 数据源黑名单 / 不接入决策登记
 
-更新时间：2026-05-08（原 `data-source-registry.md` §3.12 P3 整改落地：将"已下线 / 不接入 / 受限 / 不稳定"的数据源从登记表拆出，集中收敛到本文件）
+更新时间：2026-05-08（原 `data-source-registry.md` §3.12 P3 整改落地：将"已下线 / 不接入 / 受限 / 不稳定"
+的数据源从登记表拆出，集中收敛到本文件）
 
 > 本文档只记录**已在 qh 目标验证环境实测失败、不稳定、或明确不接入生产主链**的数据路径，含：下线公告、qh 验真失败日志、不接入决策、替代源说明。
 >
-> 权威视图仍以 `data-source-registry.md` 为准：当前可用主链、缓存策略、代码入口只在 registry 中登记。本文件只承载"黑名单 / 历史决策"语义，避免 registry 被验真失败清单淹没导致新手难读（对应差距报告 §3.12）。
+> 权威视图仍以 `data-source-registry.md` 为准：当前可用主链、缓存策略、代码入口只在 registry 中登记。本文件只承载"黑名单 /
+> 历史决策"语义，避免 registry 被验真失败清单淹没导致新手难读（对应差距报告 §3.12）。
 >
-> 数据源状态只以 **qh** 目标环境（`ssh qh`，容器 `q_hunter_app`）实测为准；历史其他环境或网络路径结论不作为接入依据。任何想恢复本文件中已下线源的 PR，都必须先在 qh 复测并重写字段契约，不得仅凭旧排查结论或第三方文档。
+> 数据源状态只以 **qh** 目标环境（`ssh qh`，容器 `q_hunter_app`）实测为准；历史其他环境或网络路径结论不作为接入依据。任何想恢复本文件中已下线源的
+> PR，都必须先在 qh 复测并重写字段契约，不得仅凭旧排查结论或第三方文档。
 
 ---
 
@@ -17,34 +20,34 @@
 
 ### 1.1 个股资金流向（日频辅助因子，已下线）
 
-| 项目       | 说明                                                                                                    |
-|----------|-------------------------------------------------------------------------------------------------------|
-| 原数据源     | Eastmoney 非官方`qt/stock/fflow/kline/get` / `push2his...daykline/get`                                   |
-| 当前状态     | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                                                      |
-| Fallback | 无                                                                                                     |
+| 项目       | 说明                                                                                                                                                                          |
+|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 原数据源     | Eastmoney 非官方`qt/stock/fflow/kline/get` / `push2his...daykline/get`                                                                                                         |
+| 当前状态     | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                                                                                                                            |
+| Fallback | 无                                                                                                                                                                           |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_stock_money_flow_daily` / `get_stock_money_flow`（facade `provider.market_flow.<method>`）仅保留兼容签名，直接返回 `MISSING_DATA` |
-| 消费方      | `money_flow_main` 因子将按缺失处理；不得用 0 或旧缓存伪造贡献                                                             |
-| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约                                     |
+| 消费方      | `money_flow_main` 因子将按缺失处理；不得用 0 或旧缓存伪造贡献                                                                                                                                   |
+| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约                                                                                                           |
 
 ### 1.2 概念资金流向（已下线）
 
-| 项目   | 说明                                                                       |
-|------|--------------------------------------------------------------------------|
-| 原数据源 | Eastmoney `82.push2.eastmoney.com/api/qt/clist/get`                      |
-| 当前状态 | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                         |
+| 项目   | 说明                                                                                                                                                           |
+|------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 原数据源 | Eastmoney `82.push2.eastmoney.com/api/qt/clist/get`                                                                                                          |
+| 当前状态 | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                                                                                                             |
 | 代码入口 | `akshare_market_flow_provider.py:MarketFlowProvider.get_concept_money_flow`（facade `provider.market_flow.get_concept_money_flow`）仅保留兼容签名，直接返回 `MISSING_DATA` |
-| 消费方  | 无生产依赖                                                                    |
-| 备注   | 不再登记字段契约；后续不得以该接口恢复概念资金流                                                 |
+| 消费方  | 无生产依赖                                                                                                                                                        |
+| 备注   | 不再登记字段契约；后续不得以该接口恢复概念资金流                                                                                                                                     |
 
 ### 1.3 市场宽度（已下线）
 
-| 项目   | 说明                                                                   |
-|------|----------------------------------------------------------------------|
-| 原数据源 | Eastmoney `82.push2.eastmoney.com/api/qt/clist/get`                  |
-| 当前状态 | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                     |
+| 项目   | 说明                                                                                                                                                   |
+|------|------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 原数据源 | Eastmoney `82.push2.eastmoney.com/api/qt/clist/get`                                                                                                  |
+| 当前状态 | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                                                                                                     |
 | 代码入口 | `akshare_market_flow_provider.py:MarketFlowProvider.get_market_breadth`（facade `provider.market_flow.get_market_breadth`）仅保留兼容签名，直接返回 `MISSING_DATA` |
-| 消费方  | 无生产依赖                                                                |
-| 备注   | 不再登记字段契约；后续市场宽度需另找稳定源                                                |
+| 消费方  | 无生产依赖                                                                                                                                                |
+| 备注   | 不再登记字段契约；后续市场宽度需另找稳定源                                                                                                                                |
 
 ### 1.4 新浪 WebSocket 实时行情推送（已评估不接入）
 
@@ -91,7 +94,8 @@
 - 东财 `ulist.np/get` 曾短暂复测成功，但 2026-04-29 qh 盘中复测再次 `RemoteDisconnected`；结论改为不稳定源，已从实时
   fallback 和 PE/PB 估值链路移除
 - `prev_close` 仅取 bridge / PyTDX / 新浪 / 腾讯快照字段，不在实时链路额外调用历史日线回填；涨跌停价在交易前校验链路按前收自算；
-  `turnover_rate` 仅在已命中 PyTDX 流通股本缓存时自算；2026-05-11 qh 现网确认 PyTDX 批量 quote / 流通股本预取在大候选池下持续超时，已从盘中快照预取主路径移除，避免触发 intraday load breaker
+  `turnover_rate` 仅在已命中 PyTDX 流通股本缓存时自算；2026-05-11 qh 现网确认 PyTDX 批量 quote /
+  流通股本预取在大候选池下持续超时，已从盘中快照预取主路径移除，避免触发 intraday load breaker
 - PyTDX 走通达信 TCP 协议；新浪 / 腾讯 HTTP 只承担实时快照尾端补齐，不作为 A 股列表或行业映射来源
 
 **Tushare 临时 Token 实测 → Token 已可用但关键接口权限不足**

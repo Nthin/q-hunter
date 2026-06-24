@@ -1,10 +1,13 @@
 > ⚠️ **非权威 PRD 灵感稿 / Claude / 2026-04**
 >
-> 本 md 是 Claude 对"9 个 PRD 概念的公式升级（OFI / BSR / VPIN）+ 3 个代码专属新增类别（北向 / 公告 / 龙虎榜）"的研究稿，**不是运行架构 contract**。
+> 本 md 是 Claude 对"9 个 PRD 概念的公式升级（OFI / BSR / VPIN）+ 3 个代码专属新增类别（北向 / 公告 / 龙虎榜）"的研究稿，*
+*不是运行架构 contract**。
 > 运行架构权威视图：`docs/common/architecture.md`。
 > PRD 概念 → registry code → 实现状态统一对照：[`docs/q_hunter/README.md`](./README.md) 表 1。
 >
-> 速览：本 md 的 #1 CancelRate / #9 VPIN 依赖 L2 逐笔委托流，A 股免费源不提供，🚫 不会实现；#2 OFI / #10 北向 / #11 公告 / #12 龙虎榜，公告与龙虎榜 ✅ 已实现（registry code: `announcement_event` / `dragon_tiger`），北向 ⚠️ 已实现但数据源长期 stale 降级 EXPERIMENTAL（`northbound_flow`），OFI ❌ 未实现（`impact_sweep_recovery` 占位）。
+> 速览：本 md 的 #1 CancelRate / #9 VPIN 依赖 L2 逐笔委托流，A 股免费源不提供，🚫 不会实现；#2 OFI / #10 北向 / #11 公告 /
+> #12 龙虎榜，公告与龙虎榜 ✅ 已实现（registry code: `announcement_event` / `dragon_tiger`），北向 ⚠️ 已实现但数据源长期 stale
+> 降级 EXPERIMENTAL（`northbound_flow`），OFI ❌ 未实现（`impact_sweep_recovery` 占位）。
 
 ### 1 · 高频报撤 / 盘口闪烁（avoid）→ 升级最大
 

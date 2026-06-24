@@ -1,19 +1,29 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-05-08（在 2026-04-10 基线上追加：① `northbound_flow` / `index_rebalance` 已降级为 experimental，本文档三组 JSON 入参中两策略 member 已置 `enabled: false`；② `tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略，Phase B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 最小触发数门槛，激进组默认 `2`、保守组默认 `3`，止血差距报告 2.3 "单 hunt 触发陷阱"）
+更新时间：2026-05-08（在 2026-04-10 基线上追加：① `northbound_flow` / `index_rebalance` 已降级为 experimental，本文档三组
+JSON 入参中两策略 member 已置 `enabled: false`；② `tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略，Phase
+B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 最小触发数门槛，激进组默认
+`2`、保守组默认 `3`，止血差距报告 2.3 "单 hunt 触发陷阱"）
 
 > ⚠️ **【止血公告 2：`tail_execution_continuation` 已升级为盘中 14:50~14:55 专属窗口策略】（2026-05-08 Phase B-12）**
 >
-> 该策略在 `StrategyMeta` 中注解 `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`，实现 PRD "14:50~14:55 自动限价挂单" 语义；daily 流程不再评估，避免 intraday 已触发后 daily 再下一次单。
+> 该策略在 `StrategyMeta` 中注解 `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`，实现 PRD "14:
+> 50~14:55 自动限价挂单" 语义；daily 流程不再评估，避免 intraday 已触发后 daily 再下一次单。
 >
 > **对本文档三组 JSON 入参的影响（无需手工改配置）**：
 >
-> - 组级 `execution_constraints.entry_time_window` 不再对 `tail_execution_continuation` 生效。派发器 `paper_trading_intraday._is_strategy_open_dispatch_allowed` 优先读 meta.intraday_windows 覆盖 group entry_time_window。其它 hunt 策略仍按组级窗口。
-> - 保守组 `entry_time_window=09:45-14:40` 不再阻止尾盘挂单：14:50 tick 派发 tail_execution OPEN 时直接读 meta 的 14:50~14:55 窗口。
-> - 激进组 `entry_time_window=09:35-14:55` 天然覆盖尾盘窗口，不受影响；下列 `params_override` 里的 `tail_vol_threshold` / `dev_vwap_min` 差异保留。
+> - 组级 `execution_constraints.entry_time_window` 不再对 `tail_execution_continuation` 生效。派发器
+    `paper_trading_intraday._is_strategy_open_dispatch_allowed` 优先读 meta.intraday_windows 覆盖 group
+    entry_time_window。其它 hunt 策略仍按组级窗口。
+> - 保守组 `entry_time_window=09:45-14:40` 不再阻止尾盘挂单：14:50 tick 派发 tail_execution OPEN 时直接读 meta 的 14:50~
+    14:55 窗口。
+> - 激进组 `entry_time_window=09:35-14:55` 天然覆盖尾盘窗口，不受影响；下列 `params_override` 里的 `tail_vol_threshold` /
+    `dev_vwap_min` 差异保留。
 > - EXIT / REDUCE 不受 intraday_windows 约束，三组 `exit_time_window` 继续生效。
 >
-> **前提**：`tail_execution_continuation` 的 `intraday_required_lanes=("minute_bars",)`，需要 `settings.pytdx_enabled=True` 或 GM Provider 分钟线可用；否则 `_load_intraday_strategies` 自动跳过本策略（与其它依赖 minute_bars 的策略行为一致）。
+> **前提**：`tail_execution_continuation` 的 `intraday_required_lanes=("minute_bars",)`，需要
+`settings.pytdx_enabled=True` 或 GM Provider 分钟线可用；否则 `_load_intraday_strategies` 自动跳过本策略（与其它依赖
+> minute_bars 的策略行为一致）。
 >
 > 详见 `docs/common/architecture.md` 顶部"止血公告 3"。
 
@@ -24,9 +34,14 @@
 > - `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，因子 100% `MISSING_DATA`；
 > - `index_rebalance`：缺稳定的指数调仓事件源，策略 100% `not_triggered` 0 分。
 >
-> 本文档下方的"激进 / 均衡 / 保守"三组 JSON 入参中，两策略对应 member 仍登记但已置 `enabled: false`、`weight: 0`，并保留注释 `// data_source_unavailable @ 2026-05-08`。即使复制下面 JSON 直接 POST 创建策略组，这两个 member 也不会进入加载列表（`paper_trading_daily._step_load_strategies` / `paper_trading_intraday._load_intraday_strategies` 通过 `meta.status == StrategyStatus.ENABLED` 自动跳过）。
+> 本文档下方的"激进 / 均衡 / 保守"三组 JSON 入参中，两策略对应 member 仍登记但已置 `enabled: false`、`weight: 0`，并保留注释
+`// data_source_unavailable @ 2026-05-08`。即使复制下面 JSON 直接 POST 创建策略组，这两个 member 也不会进入加载列表（
+`paper_trading_daily._step_load_strategies` / `paper_trading_intraday._load_intraday_strategies` 通过
+`meta.status == StrategyStatus.ENABLED` 自动跳过）。
 >
-> 文档中"权重模型 / 激进组配置"等关于这两个策略的讨论保留为历史背景，**实际生效的 enabled hunt 集合已收敛至**：`tail_execution_continuation` / `opening_auction_continuation` / `hidden_accumulation` / `announcement_event` / `dragon_tiger` / `sector_leader_diffusion`（共 6 个）。
+> 文档中"权重模型 / 激进组配置"等关于这两个策略的讨论保留为历史背景，**实际生效的 enabled hunt 集合已收敛至**：
+`tail_execution_continuation` / `opening_auction_continuation` / `hidden_accumulation` / `announcement_event` /
+`dragon_tiger` / `sector_leader_diffusion`（共 6 个）。
 >
 > 详见 `docs/common/architecture.md` 顶部"止血公告 2"。恢复条件见同文件 13.3.2 节。
 
@@ -34,7 +49,8 @@
 `app/domain/strategies/signal_aggregator.py`、以及现有"均衡型主策略组"配置，给出两套可直接落地的推荐方案：**相对激进** 与 *
 *相对保守**。
 >
-> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 11 个策略**范围内（2026-05-08 整改前为 13 个），给出更偏进攻或更偏防守的组装方式，并提供调用
+> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 11 个策略**范围内（2026-05-08 整改前为 13
+> 个），给出更偏进攻或更偏防守的组装方式，并提供调用
 `POST /strategy-groups` 创建策略组时可直接使用的请求体 JSON。
 
 ---
@@ -305,7 +321,9 @@
 
 #### 5. 最小触发数门槛收紧至 2（Phase B-13，止血 2.3 "单 hunt 触发陷阱"）
 
-激进组使用 `triggered_relative` + 低 `open_threshold=0.52`，在只做分母归一化的口径下，单一 hunt 触发（原始 `score ≥ 0.52`）就可直接越过开仓线。为避免噪声突破直接驱动决策，激进组将 `action_policy.min_triggered_hunts_for_open=2`、`min_triggered_hunts_for_add=2`：
+激进组使用 `triggered_relative` + 低 `open_threshold=0.52`，在只做分母归一化的口径下，单一 hunt 触发（原始 `score ≥ 0.52`
+）就可直接越过开仓线。为避免噪声突破直接驱动决策，激进组将 `action_policy.min_triggered_hunts_for_open=2`、
+`min_triggered_hunts_for_add=2`：
 
 - 效果：`norm_score` 仍按既有公式计算，但 `triggered_hunt_count < 2` 时动作从 OPEN / ADD 降级为 HOLD。
 - 不受影响：REDUCE / EXIT / 无 hunt 触发的弱信号退出路径不受门槛约束，风控动作仍可正常触发。
@@ -580,7 +598,8 @@
 
 #### 5. 最小触发数门槛收紧至 3（Phase B-13）
 
-保守组在 `absolute_contribution` 分母下本来就不易被单 hunt 分数推过 `open_threshold`；但为了匹配"多信号强确认"风格，进一步将 `action_policy.min_triggered_hunts_for_open=3`、`min_triggered_hunts_for_add=3`：
+保守组在 `absolute_contribution` 分母下本来就不易被单 hunt 分数推过 `open_threshold`；但为了匹配"多信号强确认"风格，进一步将
+`action_policy.min_triggered_hunts_for_open=3`、`min_triggered_hunts_for_add=3`：
 
 - 即使分母稀释后 `norm_score` 达到 0.64，也要求至少 3 个 hunt 同时 triggered 才允许 OPEN / ADD；
 - 不影响 REDUCE / EXIT；
@@ -820,7 +839,8 @@
 - `reduce_threshold < open_threshold`
 - `exit_threshold <= reduce_threshold`
 - `reduce_fraction` 必须在 `0~1` 开区间内
-- `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 必须为 `>= 1` 的整数（Phase B-13；默认 1 保持历史行为，>= 2 强制多信号共振后才允许 OPEN / ADD，是差距报告 2.3 "单 hunt 触发陷阱"的止血点；门槛不影响 REDUCE / EXIT）
+- `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 必须为 `>= 1` 的整数（Phase B-13；默认 1 保持历史行为，>=
+  2 强制多信号共振后才允许 OPEN / ADD，是差距报告 2.3 "单 hunt 触发陷阱"的止血点；门槛不影响 REDUCE / EXIT）
 
 #### 成员策略必须满足
 

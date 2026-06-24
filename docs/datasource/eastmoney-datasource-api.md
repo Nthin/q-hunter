@@ -9,30 +9,31 @@
 
 ### 1.1 当前可用但只适合低频辅助的接口
 
-| 接口 | 用途 | qh 实测结果 | 接入判断 |
-| --- | --- | --- | --- |
-| `https://push2.eastmoney.com/api/qt/ulist.np/get` | 股票实时行情尾端 fallback | qh 复测已恢复可用，HTTP 200，`rc=0`，`data.diff` 有效 | 仅作为实时尾端 fallback，带冷却保护 |
-| `https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get` | 个股资金流向日频 | HTTP 200，`rc=0`，`data.klines` 5 条 | 可作为日频辅助信号 |
-| `https://82.push2.eastmoney.com/api/qt/clist/get` | 概念资金流 / 市场宽度 | HTTP 200，`rc=0`，分别可取概念资金流与市场宽度 | 可作为低频辅助候选 |
-| `https://data.eastmoney.com/dataapi/bkzj/getbkzj` | 板块资金流向 | HTTP 200，JSON，`rc=0`，返回板块资金数据 | 可作为低频辅助候选 |
-| `https://fundgz.1234567.com.cn/js/{基金代码}.js` | 基金估值 | HTTP 200，JSONP 可解析 | 可用，但与当前 A 股交易主流程无关 |
-| `https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx` | 基金搜索 | HTTP 200，`ErrCode=0` | 可用，但与当前 A 股交易主流程无关 |
-| `datacenter-web` / `RPT_MUTUAL_HOLDSTOCKNORTH_STA` | 北向持股 | HTTP 200，样本日期 2026-03-31 | 低频持股辅源，不是日频净流入主源 |
-| `datacenter-web` / `RPT_PUBLIC_OP_NEWPREDICT` | 业绩预告 | HTTP 200，`success=true`，含 `NOTICE_DATE`、`PREDICT_FINANCE` | 可作为辅助信号 |
-| `datacenter-web` / `RPT_PUBLIC_BS_APPOIN` | 财报预约 | HTTP 200，`success=true`，含 `FIRST_APPOINT_DATE` | 可作为辅助信号；不得使用 `UPDATE_DATE` |
+| 接口                                                                    | 用途                | qh 实测结果                                                   | 接入判断                       |
+|-----------------------------------------------------------------------|-------------------|-----------------------------------------------------------|----------------------------|
+| `https://push2.eastmoney.com/api/qt/ulist.np/get`                     | 股票实时行情尾端 fallback | qh 复测已恢复可用，HTTP 200，`rc=0`，`data.diff` 有效                 | 仅作为实时尾端 fallback，带冷却保护     |
+| `https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get`      | 个股资金流向日频          | HTTP 200，`rc=0`，`data.klines` 5 条                         | 可作为日频辅助信号                  |
+| `https://82.push2.eastmoney.com/api/qt/clist/get`                     | 概念资金流 / 市场宽度      | HTTP 200，`rc=0`，分别可取概念资金流与市场宽度                            | 可作为低频辅助候选                  |
+| `https://data.eastmoney.com/dataapi/bkzj/getbkzj`                     | 板块资金流向            | HTTP 200，JSON，`rc=0`，返回板块资金数据                             | 可作为低频辅助候选                  |
+| `https://fundgz.1234567.com.cn/js/{基金代码}.js`                          | 基金估值              | HTTP 200，JSONP 可解析                                        | 可用，但与当前 A 股交易主流程无关         |
+| `https://fundsuggest.eastmoney.com/FundSearch/api/FundSearchAPI.ashx` | 基金搜索              | HTTP 200，`ErrCode=0`                                      | 可用，但与当前 A 股交易主流程无关         |
+| `datacenter-web` / `RPT_MUTUAL_HOLDSTOCKNORTH_STA`                    | 北向持股              | HTTP 200，样本日期 2026-03-31                                  | 低频持股辅源，不是日频净流入主源           |
+| `datacenter-web` / `RPT_PUBLIC_OP_NEWPREDICT`                         | 业绩预告              | HTTP 200，`success=true`，含 `NOTICE_DATE`、`PREDICT_FINANCE` | 可作为辅助信号                    |
+| `datacenter-web` / `RPT_PUBLIC_BS_APPOIN`                             | 财报预约              | HTTP 200，`success=true`，含 `FIRST_APPOINT_DATE`            | 可作为辅助信号；不得使用 `UPDATE_DATE` |
 
 ### 1.2 当前不可用或不应进入近期盘中源的接口
 
-| 接口 | 用途 | qh 实测结果 | 接入判断 |
-| --- | --- | --- | --- |
-| `https://push2.eastmoney.com/api/qt/stock/fflow/kline/get` | 个股资金流向旧接口 | 当前 `RemoteDisconnected` | 保留旧链路兼容，不作为本 PRD 主链路 |
-| `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNFInfo` | 基金详情 | HTTP 200，但 `ErrCode=61136`、`Success=false` | 业务不可用；不接入 |
-| `datacenter-web` / `RPT_MUTUAL_STOCK_NORTHSTA` | 北向日频统计 | HTTP 200，最新样本停在 2024-08-16 | 不能作为近期盘中源 |
+| 接口                                                         | 用途        | qh 实测结果                                    | 接入判断                 |
+|------------------------------------------------------------|-----------|--------------------------------------------|----------------------|
+| `https://push2.eastmoney.com/api/qt/stock/fflow/kline/get` | 个股资金流向旧接口 | 当前 `RemoteDisconnected`                    | 保留旧链路兼容，不作为本 PRD 主链路 |
+| `https://fundmobapi.eastmoney.com/FundMNewApi/FundMNFInfo` | 基金详情      | HTTP 200，但 `ErrCode=61136`、`Success=false` | 业务不可用；不接入            |
+| `datacenter-web` / `RPT_MUTUAL_STOCK_NORTHSTA`             | 北向日频统计    | HTTP 200，最新样本停在 2024-08-16                 | 不能作为近期盘中源            |
 
 ### 1.3 总体判断
 
 1. qh 是唯一数据源验证环境，本文所有接入建议只使用 qh 复测结果。
-2. Eastmoney 不应替代 q_hunter 实时行情主链路；实时快照继续使用 gmtrade bridge + PyTDX 体系，`ulist.np/get` 仅作为实时尾端 fallback。
+2. Eastmoney 不应替代 q_hunter 实时行情主链路；实时快照继续使用 gmtrade bridge + PyTDX 体系，`ulist.np/get` 仅作为实时尾端
+   fallback。
 3. 当前可考虑的仅是低频辅助：个股日频资金流、概念资金流、市场宽度、业绩预告、财报预约，以及与主流程无关的基金接口。
 4. 资金流与财报类接口仅作为辅助/软信号，不进入硬过滤；财报预约字段不得使用 `UPDATE_DATE`。
 
@@ -158,7 +159,8 @@ qh 复测结果：HTTP 200，`success=true`，样本含 `NOTICE_DATE` 与 `PREDI
 
 qh 复测结果：HTTP 200，`success=true`，样本含 `FIRST_APPOINT_DATE`，未使用 `UPDATE_DATE`。
 
-结论：可接入 `get_report_appointment`；**禁止使用 `UPDATE_DATE` 过滤**。当前 provider 仅开放 `SECURITY_CODE` 与 `FIRST_APPOINT_DATE` 过滤，`ACTUAL_PUBLISH_DATE` 只作为返回字段。
+结论：可接入 `get_report_appointment`；**禁止使用 `UPDATE_DATE` 过滤**。当前 provider 仅开放 `SECURITY_CODE` 与
+`FIRST_APPOINT_DATE` 过滤，`ACTUAL_PUBLISH_DATE` 只作为返回字段。
 
 ---
 

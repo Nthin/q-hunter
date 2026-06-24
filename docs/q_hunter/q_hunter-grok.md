@@ -4,7 +4,10 @@
 > 运行架构权威视图：`docs/common/architecture.md`。
 > PRD 概念 → registry code → 实现状态统一对照：[`docs/q_hunter/README.md`](./README.md) 表 1。
 >
-> 速览：本 md 核心思路（"时间 + 基本面 + 事件早一步"）已在 `announcement_event` / `regulatory_risk_suppression` 策略 + `event_provider` + LLM 评分链路落地；#1 流动性踩踏恢复 / #2 尾盘刚性执行（income 部分）完整落地为 `tail_execution_continuation` + `liquidity_crash_recovery`（后者占位）；#4 冲击扫单 = ❌ 未实现（依赖 L2 OFI）；#6 统计套利迟钝 = 🚫 不会单独实现（未纳入 Phase 1~2 路线图）。
+> 速览：本 md 核心思路（"时间 + 基本面 + 事件早一步"）已在 `announcement_event` / `regulatory_risk_suppression` 策略 +
+`event_provider` + LLM 评分链路落地；#1 流动性踩踏恢复 / #2 尾盘刚性执行（income 部分）完整落地为
+`tail_execution_continuation` + `liquidity_crash_recovery`（后者占位）；#4 冲击扫单 = ❌ 未实现（依赖 L2 OFI）；#6
+> 统计套利迟钝 = 🚫 不会单独实现（未纳入 Phase 1~2 路线图）。
 
 ### 1. 名称：极端流动性冲击与风控踩踏/止损猎杀错杀类
 
