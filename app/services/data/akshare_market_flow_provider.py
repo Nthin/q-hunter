@@ -15,6 +15,7 @@ import pandas as pd
 from app.services.data.akshare_provider_base import (
     BaseAkshareProvider,
     dragon_tiger_breaker,
+    dragon_tiger_eastmoney_breaker,
     logger,
     northbound_holdings_today_breaker,
 )
@@ -248,8 +249,7 @@ class MarketFlowProvider(BaseAkshareProvider):
                         "exception_type": type(exc).__name__,
                     },
                     degrade_reason=(
-                        f"XueqiuProvider 初始化失败 | "
-                        f"{type(exc).__name__}: {exc}"
+                        f"XueqiuProvider 初始化失败 | {type(exc).__name__}: {exc}"
                     ),
                 )
 
@@ -353,8 +353,7 @@ class MarketFlowProvider(BaseAkshareProvider):
             logger.debug("北向今日排行接口异常", exc_info=True)
             return _missing_result(
                 degrade_reason=(
-                    f"AkShare 北向今日排行接口异常 | "
-                    f"{type(exc).__name__}: {exc}"
+                    f"AkShare 北向今日排行接口异常 | {type(exc).__name__}: {exc}"
                 ),
                 stage="api_exception",
                 extra_query_info={
@@ -369,9 +368,7 @@ class MarketFlowProvider(BaseAkshareProvider):
                 stage="empty_response",
                 extra_query_info={
                     "rows": 0 if df is None else len(df),
-                    "columns": []
-                    if df is None
-                    else [str(c) for c in df.columns],
+                    "columns": [] if df is None else [str(c) for c in df.columns],
                 },
             )
 
@@ -470,6 +467,130 @@ class MarketFlowProvider(BaseAkshareProvider):
     # 龙虎榜
     # ------------------------------------------------------------------
 
+    def _fetch_dragon_tiger_eastmoney(
+        self,
+        td_plain: str,
+        cache_key: tuple[str, str],
+        disk_key: str,
+        query: dict[str, Any],
+    ) -> ProviderResult | None:
+        """Eastmoney 龙虎榜同源直连兜底。
+
+        AkShare stock_lhb_detail_em 失败时调用 RPT_DAILYBILLBOARD_DETAILS。
+        返回 None 表示未触发兜底（熔断打开/请求失败），由调用方降级为原结果。
+        """
+        if dragon_tiger_eastmoney_breaker.is_open:
+            logger.debug(
+                "龙虎榜 Eastmoney 兜底跳过一次（熔断中） | trade_date=%s", td_plain
+            )
+            return None
+
+        # YYYYMMDD → YYYY-MM-DD
+        trade_date_dashed = f"{td_plain[:4]}-{td_plain[4:6]}-{td_plain[6:8]}"
+        try:
+            payload = self._eastmoney_get_json(
+                "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                params={
+                    "reportName": "RPT_DAILYBILLBOARD_DETAILS",
+                    "columns": "ALL",
+                    "source": "WEB",
+                    "client": "WEB",
+                    "sortColumns": "TRADE_DATE,SECURITY_CODE",
+                    "sortTypes": "-1,1",
+                    "pageSize": "500",
+                    "pageNumber": "1",
+                    "filter": f"""(TRADE_DATE='{trade_date_dashed}')""",
+                },
+                referer="https://data.eastmoney.com/",
+                timeout=15,
+            )
+            dragon_tiger_eastmoney_breaker.record_success()
+
+            # 该端点信封返回 {success, code, message}，不返回 rc（qh 实测 code=0/
+            # success=true）；以 success/code 判定，避免误用缺失的 rc 字段。
+            if payload.get("success") is False or int(payload.get("code", 0) or 0) != 0:
+                logger.debug(
+                    "龙虎榜 Eastmoney 兜底失败信封 | trade_date=%s success=%s code=%s",
+                    td_plain,
+                    payload.get("success"),
+                    payload.get("code"),
+                )
+                return None
+
+            data_wrapper = payload.get("result") or {}
+            rows = data_wrapper.get("data") or []
+            if not isinstance(rows, list) or not rows:
+                # 空结果：返回 MISSING_DATA 由调用方写 4h 短缓存
+                logger.debug("龙虎榜 Eastmoney 兜底无数据 | trade_date=%s", td_plain)
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, "source": "eastmoney_billboard_fallback"},
+                    degrade_reason=f"{td_plain} Eastmoney 龙虎榜兜底无数据",
+                )
+
+            # 只映射指定列，避免污染 get_dragon_tiger_standardized 的中文列名匹配
+            mapped_rows: list[dict[str, Any]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                explanation = row.get("EXPLANATION") or row.get("EXPLAIN") or ""
+                mapped_rows.append(
+                    {
+                        "代码": str(row.get("SECURITY_CODE", "")).strip(),
+                        "名称": str(row.get("SECURITY_NAME_ABBR", "")).strip(),
+                        "买入额": row.get("BILLBOARD_BUY_AMT"),
+                        "卖出额": row.get("BILLBOARD_SELL_AMT"),
+                        "净买额": row.get("BILLBOARD_NET_AMT"),
+                        "上榜原因": explanation,
+                        "日期": str(row.get("TRADE_DATE", "")).strip(),
+                    }
+                )
+
+            if not mapped_rows:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, "source": "eastmoney_billboard_fallback"},
+                    degrade_reason=f"{td_plain} Eastmoney 龙虎榜兜底映射后无有效行",
+                )
+
+            df = pd.DataFrame(mapped_rows)
+
+            # 写入磁盘缓存（与 AkShare 成功路径一致，保证盘后预热后盘中命中）
+            disk_cache = self._get_disk_cache()
+            try:
+                disk_cache.put_static(disk_key, df.to_dict(orient="records"))
+            except Exception:
+                logger.debug(
+                    "龙虎榜 Eastmoney 兜底磁盘缓存写入失败 | trade_date=%s",
+                    td_plain,
+                    exc_info=True,
+                )
+
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=df,
+                query_info={
+                    **query,
+                    "source": "eastmoney_billboard_fallback",
+                },
+            )
+            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            logger.info(
+                "龙虎榜 Eastmoney 兜底成功 | trade_date=%s rows=%d",
+                td_plain,
+                len(df),
+            )
+            return result
+        except Exception as exc:
+            dragon_tiger_eastmoney_breaker.record_failure()
+            logger.debug(
+                "龙虎榜 Eastmoney 兜底请求失败 | trade_date=%s err=%s",
+                td_plain,
+                exc,
+                exc_info=True,
+            )
+            return None
+
     def get_dragon_tiger(
         self,
         trade_date: str,
@@ -478,7 +599,7 @@ class MarketFlowProvider(BaseAkshareProvider):
 
         调用 ak.stock_lhb_detail_em(start_date, end_date)。
         日期格式需为 YYYYMMDD。
-        查询顺序：内存缓存 → 磁盘缓存 → AkShare API。
+        查询顺序：内存缓存 → 磁盘缓存 → AkShare API → Eastmoney 同源直连兜底。
         """
         query = {"provider": self.provider_name, "trade_date": trade_date}
         # 将 YYYY-MM-DD 转为 YYYYMMDD
@@ -510,11 +631,22 @@ class MarketFlowProvider(BaseAkshareProvider):
                     exc_info=True,
                 )
 
+        # 分支 1：AkShare 龙虎榜熔断 → 尝试 Eastmoney 同源兜底
         if dragon_tiger_breaker.is_open:
+            fallback = self._fetch_dragon_tiger_eastmoney(
+                td_plain, cache_key, disk_key, query
+            )
+            if fallback is not None and fallback.status == ProviderStatus.OK:
+                return fallback
+            if fallback is not None and fallback.status == ProviderStatus.MISSING_DATA:
+                # 兜底返回空也缓存（避免反复请求）
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=fallback)
+                return fallback
+
             result = ProviderResult(
                 status=ProviderStatus.MISSING_DATA,
                 query_info=query,
-                degrade_reason="龙虎榜接口短时熔断中，跳过 AkShare 请求",
+                degrade_reason="龙虎榜接口短时熔断中，Eastmoney 兜底也未成功",
             )
             self._set_cache(cache_key, ttl_seconds=15 * 60, result=result)
             return result
@@ -526,7 +658,20 @@ class MarketFlowProvider(BaseAkshareProvider):
                 end_date=td_plain,
             )
             dragon_tiger_breaker.record_success()
+            # 分支 2：AkShare 返回空 → 尝试 Eastmoney 同源兜底
             if df is None or df.empty:
+                fallback = self._fetch_dragon_tiger_eastmoney(
+                    td_plain, cache_key, disk_key, query
+                )
+                if fallback is not None and fallback.status == ProviderStatus.OK:
+                    return fallback
+                if (
+                    fallback is not None
+                    and fallback.status == ProviderStatus.MISSING_DATA
+                ):
+                    self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=fallback)
+                    return fallback
+
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info=query,
@@ -550,6 +695,20 @@ class MarketFlowProvider(BaseAkshareProvider):
             return result
         except Exception as e:
             dragon_tiger_breaker.record_failure()
+            # 分支 3：AkShare 调用异常 → 尝试 Eastmoney 同源兜底
+            fallback = self._fetch_dragon_tiger_eastmoney(
+                td_plain, cache_key, disk_key, query
+            )
+            if fallback is not None and fallback.status == ProviderStatus.OK:
+                logger.info(
+                    "龙虎榜 AkShare 异常，Eastmoney 兜底成功 | trade_date=%s",
+                    td_plain,
+                )
+                return fallback
+            if fallback is not None and fallback.status == ProviderStatus.MISSING_DATA:
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=fallback)
+                return fallback
+
             return ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(
@@ -581,15 +740,19 @@ class MarketFlowProvider(BaseAkshareProvider):
         code_col = name_col = buy_col = sell_col = net_col = None
         for col in df.columns:
             col_str = str(col)
+            # 排除占比 / 百分比类列（如 "净买额占总成交比"、"成交额占总成交比"）：
+            # 这些列同样含 "净/额"，按列序排在金额列之后会覆盖 net_col，导致
+            # net_buy 取成占比（~12.78）而非金额（~944927），归一化后恒≈0。
+            is_ratio = "占" in col_str or "比" in col_str or "%" in col_str
             if "代码" in col_str or col_str == "code":
                 code_col = col
             elif "名称" in col_str or col_str == "name":
                 name_col = col
-            elif "买入" in col_str and "净" not in col_str:
+            elif "买入" in col_str and "净" not in col_str and not is_ratio:
                 buy_col = col
-            elif "卖出" in col_str and "净" not in col_str:
+            elif "卖出" in col_str and "净" not in col_str and not is_ratio:
                 sell_col = col
-            elif "净" in col_str and ("买" in col_str or "额" in col_str):
+            elif "净" in col_str and ("买" in col_str or "额" in col_str) and not is_ratio:
                 net_col = col
 
         if code_col is None:

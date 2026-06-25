@@ -76,6 +76,10 @@ class _ApiCircuitBreaker:
 # 模块级熔断器（保留同名导出，下游可继续 from akshare_provider_base import xxx）
 northbound_holdings_today_breaker = _ApiCircuitBreaker()
 dragon_tiger_breaker = _ApiCircuitBreaker()
+dragon_tiger_eastmoney_breaker = _ApiCircuitBreaker(
+    failure_threshold=2,
+    cooldown_seconds=15 * 60,
+)
 p0_datacenter_breaker = _ApiCircuitBreaker(
     failure_threshold=2,
     cooldown_seconds=15 * 60,

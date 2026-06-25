@@ -246,9 +246,7 @@ def _load_keywords_v2(
             normalized[category] = clean_bucket
 
     if not normalized:
-        logger.warning(
-            "event_keywords.json 加载后无合法词，降级 v1 | path=%s", target
-        )
+        logger.warning("event_keywords.json 加载后无合法词，降级 v1 | path=%s", target)
         return None
 
     logger.info(
@@ -467,6 +465,7 @@ class EventDataProvider:
         self._cninfo = None
         self._akshare = None
         self._llm_scorer = None
+        self._szse = None
 
     def _get_cninfo(self):
         if self._cninfo is None:
@@ -474,6 +473,17 @@ class EventDataProvider:
 
             self._cninfo = CninfoProvider()
         return self._cninfo
+
+    def _get_szse(self):
+        # 懒加载单例：SzseAnnouncementProvider 的熔断器与缓存均为实例级，
+        # 必须复用同一实例才能跨调用累计失败计数 / 命中缓存。
+        if self._szse is None:
+            from app.services.data.szse_announcement_provider import (
+                SzseAnnouncementProvider,
+            )
+
+            self._szse = SzseAnnouncementProvider()
+        return self._szse
 
     def _get_akshare(self):
         if self._akshare is None:
@@ -638,7 +648,9 @@ class EventDataProvider:
             logger.debug("股东持股变动接入失败 | symbol=%s", symbol, exc_info=True)
 
         try:
-            profit = akshare.security_master.get_profit_forecast(symbol, indicator="盈利预测详表")
+            profit = akshare.security_master.get_profit_forecast(
+                symbol, indicator="盈利预测详表"
+            )
             if profit.available:
                 self._append_df_events(
                     events,
@@ -828,7 +840,9 @@ class EventDataProvider:
         if not events:
             try:
                 akshare = self._get_akshare()
-                result = akshare.market_flow.get_announcements(symbol, trade_date, trade_date)
+                result = akshare.market_flow.get_announcements(
+                    symbol, trade_date, trade_date
+                )
                 if (
                     result.available
                     and result.data is not None
@@ -897,17 +911,20 @@ class EventDataProvider:
 
         ``target_symbols`` 非空时在 RawEventItem 转换前按 6 位代码过滤，避免后续
         score_events 浪费 LLM 调用在不参与 evaluate 的标的上。
+
+        CnInfo szse 列失败 / DEGRADED / 分页截断时触发深交所 SZSE annList 补充源，
+        补齐全量深市公告后按 event_fingerprint 去重。
         """
         from app.core.config import settings
 
         effective_max_pages = (
-            int(max_pages) if max_pages is not None else int(settings.event_market_max_pages)
+            int(max_pages)
+            if max_pages is not None
+            else int(settings.event_market_max_pages)
         )
         normalized_targets: set[str] | None = None
         if target_symbols:
-            normalized_targets = {
-                str(s).strip().zfill(6) for s in target_symbols if s
-            }
+            normalized_targets = {str(s).strip().zfill(6) for s in target_symbols if s}
             if not normalized_targets:
                 normalized_targets = None
 
@@ -918,6 +935,13 @@ class EventDataProvider:
             "max_pages": effective_max_pages,
             "target_symbol_count": len(normalized_targets) if normalized_targets else 0,
         }
+
+        cninfo_status: ProviderStatus | None = None
+        cninfo_query_info: dict[str, Any] = {}
+        cninfo_events: list[RawEventItem] = []
+        szse_supplement_triggered = False
+        szse_supplement_count = 0
+
         try:
             cninfo = self._get_cninfo()
             result = cninfo.query_announcements(
@@ -927,16 +951,20 @@ class EventDataProvider:
                 page_size=page_size,
                 max_pages=effective_max_pages,
             )
+            cninfo_status = result.status
+            cninfo_query_info = result.query_info or {}
+
             if result.available and result.data:
-                events: list[RawEventItem] = []
-                pre_filter_count = len(result.data)
                 for ann in result.data:
                     code6 = ann.sec_code.zfill(6)
-                    if normalized_targets is not None and code6 not in normalized_targets:
+                    if (
+                        normalized_targets is not None
+                        and code6 not in normalized_targets
+                    ):
                         continue
                     event_type, _, _ = _classify_event(ann.title)
                     fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
-                    events.append(
+                    cninfo_events.append(
                         RawEventItem(
                             event_fingerprint=fp,
                             symbol=code6,
@@ -950,26 +978,134 @@ class EventDataProvider:
                             },
                         )
                     )
-                return ProviderResult(
-                    status=ProviderStatus.OK,
-                    data=events,
-                    query_info={
-                        **query_info,
-                        "pre_filter_count": pre_filter_count,
-                        "post_filter_count": len(events),
-                        "count": len(events),
-                        "pages_fetched": (result.query_info or {}).get("pages_fetched"),
-                    },
-                )
         except Exception:
-            logger.debug("全市场公告获取失败", exc_info=True)
+            logger.debug("巨潮全市场公告获取失败", exc_info=True)
+            cninfo_status = None
+
+        # 判定是否需要 SZSE 补充深市公告
+        need_szse = self._should_trigger_szse_supplement(
+            cninfo_status, cninfo_query_info, effective_max_pages
+        )
+
+        # 目标集非空且无深市标的（0/3 开头）时，SZSE 只覆盖深市，补充必然为空，
+        # 直接短路避免无谓网络请求。
+        if (
+            need_szse
+            and normalized_targets is not None
+            and not any(code[:1] in ("0", "3") for code in normalized_targets)
+        ):
+            need_szse = False
+
+        if need_szse:
+            szse_supplement_triggered = True
+            try:
+                szse = self._get_szse()
+                szse_rows = szse.query_announcements(trade_date, normalized_targets)
+                if szse_rows:
+                    # 构建已有指纹集合，按指纹去重
+                    existing_fps = {e.event_fingerprint for e in cninfo_events}
+                    for row in szse_rows:
+                        fp = row.get("event_fingerprint")
+                        if not fp or fp in existing_fps:
+                            continue
+                        existing_fps.add(fp)
+                        cninfo_events.append(
+                            RawEventItem(
+                                event_fingerprint=fp,
+                                symbol=row["symbol"],
+                                event_type=row.get("event_type", "neutral"),
+                                raw_text=row["raw_text"],
+                                source_url=row.get("source_url"),
+                                publish_time=row.get("publish_time"),
+                                extra=row.get("extra", {"source": "szse"}),
+                            )
+                        )
+                    szse_supplement_count = len(
+                        [e for e in cninfo_events if e.extra.get("source") == "szse"]
+                    )
+                    logger.info(
+                        "SZSE 公告补充成功 | trade_date=%s supplement=%d total=%d",
+                        trade_date,
+                        szse_supplement_count,
+                        len(cninfo_events),
+                    )
+            except Exception:
+                logger.debug("SZSE 公告补充失败", exc_info=True)
+
+        if cninfo_events:
+            # 状态以数据质量为准，而非"是否触发过 SZSE"：CnInfo OK 且 SZSE 实际未补入
+            # 任何新公告（count==0）时仍视为 OK，避免触发即降级造成的状态噪声；
+            # 仅当 CnInfo 本身非 OK，或 SZSE 真实补入了 CnInfo 缺失的公告时才标 DEGRADED。
+            return ProviderResult(
+                status=(
+                    ProviderStatus.OK
+                    if cninfo_status == ProviderStatus.OK
+                    and szse_supplement_count == 0
+                    else ProviderStatus.DEGRADED
+                ),
+                data=cninfo_events,
+                query_info={
+                    **query_info,
+                    **cninfo_query_info,
+                    "count": len(cninfo_events),
+                    "szse_supplement_triggered": szse_supplement_triggered,
+                    "szse_supplement_count": szse_supplement_count,
+                    "pages_fetched": cninfo_query_info.get("pages_fetched"),
+                },
+            )
 
         return ProviderResult(
             status=ProviderStatus.MISSING_DATA,
             data=[],
-            query_info=query_info,
+            query_info={
+                **query_info,
+                "szse_supplement_triggered": szse_supplement_triggered,
+            },
             degrade_reason=f"{trade_date} 全市场公告获取失败",
         )
+
+    @staticmethod
+    def _should_trigger_szse_supplement(
+        cninfo_status: ProviderStatus | None,
+        cninfo_query_info: dict[str, Any],
+        effective_max_pages: int,
+    ) -> bool:
+        """判定是否触发 SZSE 深市公告补充。
+
+        触发条件（任一满足即触发）：
+        - CnInfo 整体不可用或结果为空
+        - szse 在 error_columns 中
+        - szse 在 empty_columns 中
+        - szse 分页撞上限（pages_per_column["szse"] >= max_pages），大概率还有后续被丢
+
+        注意：CnInfo `_query_column` 在 szse 中途 5xx 但已有数据时会把状态记为
+        "ok"（不进 error_columns），且 query_info 不暴露 hasMore；因此 szse 取到
+        page 上限（registry 记录约第 24 页 5xx，默认 max_pages=20 会先撞上限）是
+        判定"后段被截断/丢失"的唯一可用信号——必须用 `>= max_pages` 而非
+        `< 某固定值`，否则真实截断（szse_pages≈20）反而检测不到。
+        """
+        if cninfo_status is None:
+            return True
+        if cninfo_status == ProviderStatus.MISSING_DATA:
+            return True
+        if cninfo_status == ProviderStatus.ERROR:
+            return True
+
+        error_columns = cninfo_query_info.get("error_columns") or []
+        if "szse" in error_columns:
+            return True
+
+        empty_columns = cninfo_query_info.get("empty_columns") or []
+        if "szse" in empty_columns:
+            return True
+
+        # 分页截断检测：szse 撞 max_pages 上限即视为可能还有后段被丢
+        pages_per_column = cninfo_query_info.get("pages_per_column") or {}
+        szse_pages = int(pages_per_column.get("szse", 0))
+        if szse_pages >= effective_max_pages:
+            return True
+
+        return False
 
     def build_symbol_event_view(
         self,
