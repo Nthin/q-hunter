@@ -208,6 +208,10 @@ class DailyRunService(BasePaperSubService):
         local_positions = runtime_ctx["local_positions"]
         execution_candidates = runtime_ctx["execution_candidates"]
 
+        # 提前 commit 候选清单的变更，避免 _step_preload_market_data 耗时较长
+        # （1688 个标的）期间持有 paper_trading_sessions 行锁阻塞并发访问
+        self.db.commit()
+
         # 2-3. 预加载市场级 + 个股级数据，并评估全部 symbol
         market_ctx = self._step_preload_market_data(
             session=session,
@@ -647,6 +651,7 @@ class DailyRunService(BasePaperSubService):
         exit_signals: set[str] = set()
 
         # 3. 逐候选股评估
+        eval_count = 0
         for symbol in runtime_candidates:
             daily_bars = daily_bars_cache.get(symbol)
             if daily_bars is None:
@@ -803,6 +808,13 @@ class DailyRunService(BasePaperSubService):
 
             if symbol in local_positions and aggregated.verdict == ActionVerdict.REDUCE:
                 reduce_signals.add(symbol)
+
+            # 每 20 标的提交一次，避免单次事务过大阻塞决策快照表
+            eval_count += 1
+            if eval_count % 20 == 0:
+                self.db.commit()
+
+        self.db.commit()
 
         return {
             "open_signals": open_signals,

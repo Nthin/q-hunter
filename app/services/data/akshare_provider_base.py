@@ -196,17 +196,31 @@ class BaseAkshareProvider:
         func: Callable[..., Any], timeout: int, *args: Any, **kwargs: Any
     ) -> Any:
         """在独立线程中执行函数并限时，防止网络请求无限阻塞。"""
-        import concurrent.futures
+        import queue
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(func, *args, **kwargs)
+        result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+        def _runner() -> None:
             try:
-                return future.result(timeout=timeout)
-            except concurrent.futures.TimeoutError:
-                future.cancel()
-                raise TimeoutError(
-                    f"{getattr(func, '__name__', repr(func))} 超时 ({timeout}s)"
-                )
+                result_queue.put((True, func(*args, **kwargs)))
+            except BaseException as exc:  # noqa: BLE001
+                result_queue.put((False, exc))
+
+        worker = threading.Thread(
+            target=_runner,
+            name=f"akshare-timeout-{getattr(func, '__name__', 'call')}",
+            daemon=True,
+        )
+        worker.start()
+        try:
+            ok, payload = result_queue.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(
+                f"{getattr(func, '__name__', repr(func))} 超时 ({timeout}s)"
+            ) from exc
+        if ok:
+            return payload
+        raise payload
 
     # ------------------------------------------------------------------
     # HTTP helper（Eastmoney 直连）
