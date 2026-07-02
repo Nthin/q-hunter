@@ -74,18 +74,31 @@ class OrderPlacementService(BasePaperSubService):
             return None
 
     def get_prev_close(self, symbol: str, trade_date: str) -> float | None:
-        """获取前一交易日收盘价，用于涨跌停预校验。"""
+        """获取前一交易日未复权收盘价，用于涨跌停预校验。"""
         td = date_type.fromisoformat(trade_date)
         lookback = (td - timedelta(days=10)).isoformat()
-        result = self._service.provider.bars.get_daily_bars(symbol, lookback, trade_date)
+        result = self._service.provider.bars.get_daily_bars(
+            symbol,
+            lookback,
+            trade_date,
+            adjust="",
+            persist_to_db=False,
+        )
         if not result.available or result.data is None:
             return None
         df = result.data
-        if df.empty or "close" not in df.columns or len(df) < 2:
+        if df.empty or "close" not in df.columns:
             return None
         try:
+            date_col = "__bt_date_key" if "__bt_date_key" in df.columns else "date"
+            if date_col in df.columns:
+                prev_df = df[df[date_col].astype(str).str[:10] < trade_date]
+                if not prev_df.empty:
+                    return float(prev_df["close"].iloc[-1])
+            if len(df) < 2:
+                return None
             return float(df["close"].iloc[-2])
-        except (IndexError, ValueError):
+        except (IndexError, TypeError, ValueError):
             return None
 
     def get_sell_fallback_price(
@@ -401,7 +414,11 @@ class OrderPlacementService(BasePaperSubService):
             trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
 
         is_retry = retry_attempt > 0 and parent_trade is not None
-        if is_retry and parent_trade.idempotency_key:
+        if (
+            retry_attempt > 0
+            and parent_trade is not None
+            and parent_trade.idempotency_key
+        ):
             idempotency_key = make_retry_idempotency_key(
                 parent_trade.idempotency_key, retry_attempt
             )

@@ -319,6 +319,7 @@ class BarsProvider(BaseAkshareProvider):
         start_date: str,
         end_date: str,
         adjust: str = "hfq",
+        persist_to_db: bool = True,
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
@@ -337,7 +338,12 @@ class BarsProvider(BaseAkshareProvider):
         cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
         cached = self._get_cache(cache_key)
         if cached is not None:
-            if cached.available and cached.data is not None and not cached.data.empty:
+            if (
+                persist_to_db
+                and cached.available
+                and cached.data is not None
+                and not cached.data.empty
+            ):
                 self._persist_daily_bars_to_db(symbol_6, cached.data)
             return cached
 
@@ -359,7 +365,8 @@ class BarsProvider(BaseAkshareProvider):
             and expected_trade_dates is not None
             and set(expected_trade_dates).issubset(actual_cached_dates)
         ):
-            self._persist_daily_bars_to_db(symbol_6, partial_disk_df)
+            if persist_to_db:
+                self._persist_daily_bars_to_db(symbol_6, partial_disk_df)
             result = ProviderResult(
                 status=ProviderStatus.OK,
                 data=partial_disk_df,
@@ -466,7 +473,8 @@ class BarsProvider(BaseAkshareProvider):
                         },
                         degrade_reason=degrade_reason,
                     )
-                    self._persist_daily_bars_to_db(symbol_6, merged_df)
+                    if persist_to_db:
+                        self._persist_daily_bars_to_db(symbol_6, merged_df)
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     try:
                         disk_cache.put_daily_bars(symbol_6, adjust, merged_df)
@@ -487,7 +495,8 @@ class BarsProvider(BaseAkshareProvider):
         if result.available and result.data is not None and not result.data.empty:
             prepared = self._prepare_daily_bars_df(result.data)
             if not prepared.empty:
-                self._persist_daily_bars_to_db(symbol_6, prepared)
+                if persist_to_db:
+                    self._persist_daily_bars_to_db(symbol_6, prepared)
                 final_result = ProviderResult(
                     status=result.status,
                     data=prepared,
