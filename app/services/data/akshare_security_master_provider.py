@@ -14,6 +14,7 @@ import akshare as ak
 import pandas as pd
 from sqlalchemy import bindparam, text
 
+from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.services.data.akshare_provider_base import (
     BaseAkshareProvider,
@@ -23,6 +24,18 @@ from app.services.data.akshare_provider_base import (
 )
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.xueqiu_provider import XueqiuProvider
+
+_stockdb_provider_instance = None
+
+
+def _get_stockdb_provider():
+    """延迟初始化 StockDBProvider，避免默认未启用时产生额外依赖。"""
+    global _stockdb_provider_instance
+    if _stockdb_provider_instance is None:
+        from app.services.data.stockdb_provider import StockDBProvider
+
+        _stockdb_provider_instance = StockDBProvider()
+    return _stockdb_provider_instance
 
 
 class SecurityMasterProvider(BaseAkshareProvider):
@@ -649,8 +662,26 @@ class SecurityMasterProvider(BaseAkshareProvider):
         float_shares: float | None = None
         listed_date: str | None = None
         listed_date_source: str | None = None
+        share_source: str | None = None
         eastmoney_result: ProviderResult | None = None
         xueqiu_result: ProviderResult | None = None
+
+        if settings.stockdb_enabled and settings.stockdb_share_info_enabled:
+            stockdb_result = _get_stockdb_provider().get_share_info(
+                symbol_6,
+                datetime.now(_CST).date().isoformat(),
+            )
+            if stockdb_result.status == ProviderStatus.OK and isinstance(
+                stockdb_result.data, dict
+            ):
+                total_shares = self._parse_share_value(
+                    stockdb_result.data.get("total_shares")
+                )
+                float_shares = self._parse_share_value(
+                    stockdb_result.data.get("float_shares")
+                )
+                if total_shares is not None or float_shares is not None:
+                    share_source = "stockdb"
 
         eastmoney_result = self._get_individual_share_info_eastmoney(symbol_6)
         if eastmoney_result.status == ProviderStatus.OK and isinstance(
@@ -708,8 +739,14 @@ class SecurityMasterProvider(BaseAkshareProvider):
                     ),
                 )
 
-                total_shares = self._parse_share_value(total_raw)
-                float_shares = self._parse_share_value(float_raw)
+                ak_total_shares = self._parse_share_value(total_raw)
+                ak_float_shares = self._parse_share_value(float_raw)
+                if total_shares is None and ak_total_shares is not None:
+                    total_shares = ak_total_shares
+                    share_source = self.provider_name
+                if float_shares is None and ak_float_shares is not None:
+                    float_shares = ak_float_shares
+                    share_source = self.provider_name
                 if listed_date is None:
                     listed_date = self._normalize_stock_list_date(listed_date_raw)
                     if listed_date is not None:
@@ -760,7 +797,7 @@ class SecurityMasterProvider(BaseAkshareProvider):
                 "total_shares": total_shares,
                 "float_shares": float_shares,
                 "listed_date": listed_date,
-                "source": listed_date_source or self.provider_name,
+                "source": share_source or listed_date_source or self.provider_name,
             },
             query_info=query,
         )
@@ -849,7 +886,7 @@ class SecurityMasterProvider(BaseAkshareProvider):
             rows = db.execute(
                 text(
                     """
-                    SELECT symbol
+                    SELECT symbol, total_shares, float_shares, listed_date
                     FROM security_instruments
                     WHERE total_shares IS NULL
                        OR float_shares IS NULL
@@ -860,7 +897,11 @@ class SecurityMasterProvider(BaseAkshareProvider):
                 ),
                 {"limit": hard_limit},
             ).mappings()
-            symbols = [str(row.get("symbol") or "").strip() for row in rows]
+            missing_by_symbol = {
+                str(row.get("symbol") or "").strip(): dict(row)
+                for row in rows
+                if str(row.get("symbol") or "").strip()
+            }
         except Exception:
             db.rollback()
             summary["errors"].append("query_missing_symbols_failed")
@@ -868,13 +909,39 @@ class SecurityMasterProvider(BaseAkshareProvider):
         finally:
             db.close()
 
-        symbols = [s for s in symbols if s]
+        symbols = list(missing_by_symbol)
         summary["candidates"] = len(symbols)
         if not symbols:
             return summary
 
         upsert_rows: list[dict[str, Any]] = []
+        stockdb_rows: dict[str, dict[str, Any]] = {}
+        if settings.stockdb_enabled and settings.stockdb_share_info_enabled:
+            try:
+                stockdb_rows = _get_stockdb_provider().batch_get_share_info(
+                    symbols,
+                    datetime.now(_CST).date().isoformat(),
+                )
+                upsert_rows.extend(stockdb_rows.values())
+                summary["stockdb_hits"] = len(stockdb_rows)
+            except Exception:
+                logger.debug("StockDB 股本批量补源失败", exc_info=True)
+                summary["stockdb_hits"] = 0
+
         for symbol in symbols:
+            stockdb_rec = stockdb_rows.get(symbol)
+            missing_row = missing_by_symbol.get(symbol, {})
+            if stockdb_rec and missing_row.get("listed_date") is not None:
+                total_ready = missing_row.get("total_shares") is not None or stockdb_rec.get(
+                    "total_shares"
+                ) is not None
+                float_ready = missing_row.get("float_shares") is not None or stockdb_rec.get(
+                    "float_shares"
+                ) is not None
+                if total_ready and float_ready:
+                    summary["processed"] += 1
+                    continue
+
             result = self.get_individual_share_info(symbol)
             summary["processed"] += 1
             if result.status == ProviderStatus.OK and isinstance(result.data, dict):
@@ -1012,7 +1079,8 @@ class SecurityMasterProvider(BaseAkshareProvider):
 
         路由顺序：
         1. DB 缓存（daily_basic_snapshots，当日已有则命中返回）
-        2. 补充链路：雪球 Screener（pe_ttm/pb/ps_ttm/股本），写 DB 缓存
+        2. 本地补源：StockDB（pe_ttm/pb/股本），写 DB 缓存
+        3. 补充链路：雪球 Screener（pe_ttm/pb/ps_ttm/股本），写 DB 缓存
         任一来源成功即返回 OK；全失败返回 MISSING_DATA。
 
         所有字段 hard_filter_ready=False，仅作辅助信号。
@@ -1070,7 +1138,82 @@ class SecurityMasterProvider(BaseAkshareProvider):
                 query_info={**query, "source": "db_cache"},
             )
 
-        # 2. 补充链路（低频）：雪球 Screener
+        # 2. 本地补源：StockDB（PE/PB/股本）
+        still_missing = [s for s in missing if s not in result_map]
+        if still_missing and settings.stockdb_enabled and settings.stockdb_share_info_enabled:
+            try:
+                stockdb_rows = _get_stockdb_provider().batch_get_share_info(
+                    still_missing,
+                    today.isoformat(),
+                )
+                rows_to_write_stockdb: list[dict[str, Any]] = []
+                for sym in still_missing:
+                    stockdb_rec = stockdb_rows.get(sym)
+                    if not stockdb_rec:
+                        continue
+                    entry = {
+                        "pe_ttm": stockdb_rec.get("pe_ttm"),
+                        "pb": stockdb_rec.get("pb"),
+                        "ps_ttm": None,
+                        "total_shares": stockdb_rec.get("total_shares"),
+                        "float_shares": stockdb_rec.get("float_shares"),
+                        "source": "stockdb",
+                    }
+                    if not any(
+                        entry.get(field) is not None
+                        for field in ("pe_ttm", "pb", "total_shares", "float_shares")
+                    ):
+                        continue
+                    result_map[sym] = entry
+                    rows_to_write_stockdb.append(
+                        {**entry, "symbol": sym, "trade_date": today}
+                    )
+                if rows_to_write_stockdb:
+                    try:
+                        with SessionLocal() as db:
+                            db.execute(
+                                text(
+                                    """
+                                    INSERT INTO daily_basic_snapshots (
+                                        symbol,
+                                        trade_date,
+                                        pe_ttm,
+                                        pb,
+                                        ps_ttm,
+                                        total_shares,
+                                        float_shares,
+                                        source
+                                    ) VALUES (
+                                        :symbol,
+                                        :trade_date,
+                                        :pe_ttm,
+                                        :pb,
+                                        :ps_ttm,
+                                        :total_shares,
+                                        :float_shares,
+                                        :source
+                                    )
+                                    ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                                        pe_ttm = COALESCE(EXCLUDED.pe_ttm, daily_basic_snapshots.pe_ttm),
+                                        pb = COALESCE(EXCLUDED.pb, daily_basic_snapshots.pb),
+                                        ps_ttm = COALESCE(EXCLUDED.ps_ttm, daily_basic_snapshots.ps_ttm),
+                                        total_shares = COALESCE(EXCLUDED.total_shares, daily_basic_snapshots.total_shares),
+                                        float_shares = COALESCE(EXCLUDED.float_shares, daily_basic_snapshots.float_shares),
+                                        source = EXCLUDED.source,
+                                        fetched_at = NOW()
+                                    """
+                                ),
+                                rows_to_write_stockdb,
+                            )
+                            db.commit()
+                    except Exception:
+                        logger.debug(
+                            "get_daily_basic_batch StockDB 写 DB 失败", exc_info=True
+                        )
+            except Exception:
+                logger.debug("get_daily_basic_batch StockDB 失败", exc_info=True)
+
+        # 3. 补充链路（低频）：雪球 Screener
         still_missing = [s for s in missing if s not in result_map]
         xueqiu_provider = self._get_xueqiu_provider()
         if still_missing and xueqiu_provider is not None:
@@ -1168,13 +1311,20 @@ class SecurityMasterProvider(BaseAkshareProvider):
                 status=ProviderStatus.MISSING_DATA,
                 data={},
                 query_info=query,
-                degrade_reason="DB 缓存和雪球 Screener 均未返回有效 daily_basic 数据",
+                degrade_reason="DB 缓存、StockDB 和雪球 Screener 均未返回有效 daily_basic 数据",
             )
 
+        sources = sorted(
+            {
+                str(entry.get("source") or "unknown")
+                for entry in result_map.values()
+                if isinstance(entry, dict)
+            }
+        )
         return ProviderResult(
             status=ProviderStatus.OK,
             data=result_map,
-            query_info={**query, "source": "db_cache + xueqiu_screener"},
+            query_info={**query, "source": " + ".join(sources) or "unknown"},
         )
 
     def _get_xueqiu_provider(self) -> XueqiuProvider | None:

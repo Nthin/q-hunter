@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import time
-from datetime import datetime, timezone
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -38,6 +42,12 @@ _ORDER_IDEMPOTENCY_STORE_PATH = os.getenv(
 _TERMINAL_HEALTHCHECK_SYMBOL = os.getenv(
     "GM_TERMINAL_HEALTHCHECK_SYMBOL", "SHSE.600000"
 )
+_STOCKDB_HOST = os.getenv("STOCKDB_HOST", "127.0.0.1")
+_STOCKDB_PORT = int(os.getenv("STOCKDB_PORT", "7899") or "7899")
+_STOCKDB_TIMEOUT_SECONDS = float(os.getenv("STOCKDB_TIMEOUT_SECONDS", "5") or "5")
+_STOCKDB_HEALTH_TTL_SECONDS = float(os.getenv("STOCKDB_HEALTH_TTL_SECONDS", "5") or "5")
+_STOCKDB_HEALTH_LOCK = threading.Lock()
+_STOCKDB_HEALTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "available": False}
 
 
 class BridgeRuntimeConfig(BaseModel):
@@ -1598,6 +1608,103 @@ def _execute_readonly_query_route(
     )
 
 
+def _parse_yyyymmdd(value: str, *, name: str) -> datetime:
+    text = str(value or "").strip().replace("-", "")
+    if len(text) != 8 or not text.isdigit():
+        raise HTTPException(status_code=400, detail=f"{name} must be YYYYMMDD")
+    try:
+        return datetime.strptime(text, "%Y%m%d")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{name} must be YYYYMMDD") from exc
+
+
+def _stockdb_socket_available(timeout_seconds: float | None = None) -> bool:
+    timeout = _STOCKDB_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+    try:
+        with socket.create_connection((_STOCKDB_HOST, _STOCKDB_PORT), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _stockdb_health_payload(*, available: bool | None = None) -> dict[str, Any]:
+    if available is None:
+        now = time.monotonic()
+        with _STOCKDB_HEALTH_LOCK:
+            checked_at = float(_STOCKDB_HEALTH_CACHE.get("checked_at") or 0.0)
+            if now - checked_at <= _STOCKDB_HEALTH_TTL_SECONDS:
+                is_available = bool(_STOCKDB_HEALTH_CACHE.get("available"))
+            else:
+                is_available = _stockdb_socket_available(timeout_seconds=0.2)
+                _STOCKDB_HEALTH_CACHE.update(
+                    {"checked_at": now, "available": is_available}
+                )
+    else:
+        is_available = available
+    return {
+        "available": is_available,
+        "host": _STOCKDB_HOST,
+        "port": _STOCKDB_PORT,
+    }
+
+
+def _require_stockdb_available() -> None:
+    if not _stockdb_socket_available():
+        raise HTTPException(status_code=503, detail=_stockdb_health_payload(available=False))
+
+
+def _stockdb_get_json(params: dict[str, str]) -> Any:
+    _require_stockdb_available()
+    query = urllib.parse.urlencode(params)
+    url = f"http://{_STOCKDB_HOST}:{_STOCKDB_PORT}/?{query}"
+    try:
+        with urllib.request.urlopen(url, timeout=_STOCKDB_TIMEOUT_SECONDS) as response:
+            raw = response.read().decode("utf-8-sig")
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"stockdb http error: {exc.code}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"stockdb unavailable: {exc}") from exc
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="stockdb returned non-json payload") from exc
+
+
+def _extract_stockdb_rows(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)]
+    if isinstance(payload, dict):
+        for key in ("items", "data", "rows", "values", "vals"):
+            value = payload.get(key)
+            if isinstance(value, list):
+                return [row for row in value if isinstance(row, dict)]
+            if isinstance(value, dict):
+                nested = _extract_stockdb_rows(value)
+                if nested:
+                    return nested
+    return []
+
+
+def _normalize_stockdb_symbol(symbol: str) -> str:
+    text = str(symbol or "").strip()
+    digits = "".join(ch for ch in text if ch.isdigit())
+    if len(digits) >= 6:
+        return digits[-6:]
+    return text[-6:]
+
+
+def _stockdb_daily_rows(symbol: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
+    payload = _stockdb_get_json(
+        {
+            "cmd": "vals",
+            "t": "日k",
+            "k1": f"key:{symbol}",
+            "k2": f"fwd:{start_date},{end_date}",
+        }
+    )
+    return _extract_stockdb_rows(payload)
+
+
 def _drop_none_values(params: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in params.items() if value is not None}
 
@@ -1620,6 +1727,76 @@ def health():
             **_build_terminal_config_summary(config),
             "config_error": config_error,
         },
+        "stockdb": _stockdb_health_payload(),
+    }
+
+
+@app.get("/stockdb/health")
+def stockdb_health(authorization: str | None = Header(None)):
+    _extract_token(authorization)
+    payload = _stockdb_health_payload()
+    if not payload["available"]:
+        raise HTTPException(status_code=503, detail=payload)
+    return payload
+
+
+@app.get("/stockdb/daily-bars")
+def stockdb_daily_bars(
+    symbol: str = Query(...),
+    start_date: str = Query(...),
+    end_date: str = Query(...),
+    authorization: str | None = Header(None),
+):
+    _extract_token(authorization)
+    symbol_6 = _normalize_stockdb_symbol(symbol)
+    if len(symbol_6) != 6 or not symbol_6.isdigit():
+        raise HTTPException(status_code=400, detail="symbol must contain 6 digits")
+    start_dt = _parse_yyyymmdd(start_date, name="start_date")
+    end_dt = _parse_yyyymmdd(end_date, name="end_date")
+    if start_dt > end_dt:
+        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
+    return _stockdb_daily_rows(
+        symbol_6,
+        start_dt.strftime("%Y%m%d"),
+        end_dt.strftime("%Y%m%d"),
+    )
+
+
+@app.get("/stockdb/share-info")
+def stockdb_share_info(
+    symbol: str = Query(...),
+    trade_date: str = Query(...),
+    authorization: str | None = Header(None),
+):
+    _extract_token(authorization)
+    symbol_6 = _normalize_stockdb_symbol(symbol)
+    if len(symbol_6) != 6 or not symbol_6.isdigit():
+        raise HTTPException(status_code=400, detail="symbol must contain 6 digits")
+    end_dt = _parse_yyyymmdd(trade_date, name="trade_date")
+    rows = _stockdb_daily_rows(symbol_6, end_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"))
+    if not rows:
+        start_dt = end_dt - timedelta(days=31)
+        rows = _stockdb_daily_rows(
+            symbol_6,
+            start_dt.strftime("%Y%m%d"),
+            end_dt.strftime("%Y%m%d"),
+        )
+    if not rows:
+        raise HTTPException(status_code=404, detail="stockdb share info missing")
+    rows = sorted(rows, key=lambda row: str(row.get("date") or row.get("trade_date") or ""))
+    row = rows[-1]
+    return {
+        "symbol": symbol_6,
+        "trade_date": str(row.get("date") or row.get("trade_date") or trade_date),
+        "total_share": row.get("total_share"),
+        "float_share": row.get("float_share"),
+        "total_mv": row.get("total_mv"),
+        "float_mv": row.get("float_mv"),
+        "pe_ttm": row.get("pe_ttm"),
+        "pb": row.get("pb"),
+        "is_st": row.get("is_st"),
+        "pre_close": row.get("pre_close"),
+        "source": "stockdb",
     }
 
 

@@ -1054,6 +1054,8 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 
 - 股票基础列表 / 交易日历
 - 日线 / 分钟线
+- 日线非价格字段补源：StockDB 仅补 `turnover_rate` / `amplitude` / `pct_change`，不作为完整 OHLCV 价格 fallback
+- 股本/估值补源：StockDB 可补 `total_shares` / `float_shares` / `pe_ttm` / `pb`，但不补 `listed_date`
 - 北向资金
 - 龙虎榜
 - 公告 / 新闻事件
@@ -1256,17 +1258,20 @@ q_hunter_app (Docker, qh)
   → qh 宿主机 FRP 映射
   → frps / frpc 转发
   → Windows:4400 gmtrade_bridge
-  → gm.api / gmtrade SDK
-  → 掘金终端本地行情/交易服务 (当前 serv_addr=127.0.0.1:7001)
+  ├→ gm.api / gmtrade SDK
+  │  → 掘金终端本地行情/交易服务 (当前 serv_addr=127.0.0.1:7001)
+  └→ StockDB 代理路由 /stockdb/*
+     → Windows 本机 stockdb.exe (127.0.0.1:7899)
 ```
 
 其中：
 
 - `q_hunter_app` 容器内通过 `GMTRADE_BRIDGE_BASE_URL=http://host.docker.internal:47001` 访问宿主机映射端口。
 - Windows 侧 `gmtrade_bridge` 是 **唯一 bridge 边界**；FRP 只负责端口转发，不承载业务逻辑。
-- `gmtrade_bridge` 内部同时承接两类能力：
+- `gmtrade_bridge` 内部同时承接三类能力：
     - `gmtrade`：订单、资产、持仓
     - `gm.api`：终端行情、交易日历、只读查询
+    - `stockdb.exe`：本地历史日线与股本/估值字段代理，仅用于数据质量补源，不参与实时快照主链路和交易事实源
 
 #### 9.3.2 本次排障沉淀的有效判断
 
@@ -1309,6 +1314,9 @@ q_hunter_app (Docker, qh)
 - `get_order(bridge_order_id)`：查询订单状态
 - `list_positions(session/account)`：查询持仓
 - `get_account_snapshot(session/account)`：查询现金与总资产
+- `get_stockdb_health()`：查询 Windows 本机 `stockdb.exe` 可用性
+- `get_stockdb_daily_bars(symbol, start_date, end_date)`：读取 StockDB 日线原始字段；q-hunter 当前仅用于补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`
+- `get_stockdb_share_info(symbol, trade_date)`：读取 StockDB 最近可用股本、估值、市值字段，用于 `security_instruments` 与 `daily_basic_snapshots` 补源
 
 #### 9.4.1 运行探针与最小验活集合
 
@@ -1320,6 +1328,7 @@ q_hunter_app (Docker, qh)
 4. `GET /market/current?symbol=SHSE.600000`
 5. `GET /instruments/trading-dates?exchange=SHSE&start_date=YYYY-01-01&end_date=YYYY-12-31`
 6. `GET /account?account_id=...`
+7. `GET /stockdb/health`（仅用于数据质量补源验活；失败不应影响交易健康判断）
 
 解释：
 
@@ -1327,8 +1336,9 @@ q_hunter_app (Docker, qh)
 - 3 用于确认快照主链路可用；
 - 4/5 用于覆盖 `query_executor` 的只读查询路径；
 - 6 用于确认 `gmtrade` 账户/持仓链路可用。
+- 7 用于确认 StockDB 本地补源可用；该探针只影响数据质量观察，不影响交易事实源判断。
 
-若 1/2/3/6 正常而 4/5 失败，优先检查 bridge 启动方式与 Python 包导入上下文。
+若 1/2/3/6 正常而 4/5 失败，优先检查 bridge 启动方式与 Python 包导入上下文。若仅 7 失败，优先检查 Windows `stockdb.exe` 与 `数据更新.exe`，不得直接判定 gmtrade bridge 交易链路不可用。
 
 #### 9.4.2 Windows 启动约束（2026-04-18 校准）
 

@@ -59,6 +59,7 @@
 
 - Provider 基类：`app/services/data/provider_base.py`
 - AkShare 数据源：`app/services/data/akshare_provider.py`（A 股日线、交易日历、北向资金、龙虎榜、指数成分、行业板块）
+- StockDB 本地补源：`app/services/data/stockdb_provider.py`（经 Windows `gmtrade_bridge` 访问 free-stockdb；补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`，以及股本、PE/PB 字段；不作为实时行情或完整价格 fallback）
 - BaoStock 数据源：`app/services/data/baostock_provider.py`（5 分钟线历史数据，写入 TimescaleDB `minute_bars`）
 - iTick 数据源：`app/services/data/itick_provider.py`
 - 事件数据源：`app/services/data/event_provider.py`（公告采集、关键词分类、LLM 批量评分、冻结持久化）
@@ -86,8 +87,9 @@
 
 - 独立部署的 HTTP 桥接服务：`gmtrade_bridge/`
 - 用于对接掘金量化（gmtrade）仿真交易环境
+- 同时代理 Windows 本机 free-stockdb：`/stockdb/health`、`/stockdb/daily-bars`、`/stockdb/share-info`
 - Docker 化部署：`gmtrade_bridge/Dockerfile` + `gmtrade_bridge/deploy.sh`
-- 本仓库通过 `bridge_adapter` 与 bridge 通信，只做 tracking projection 与审计
+- 本仓库通过 `bridge_adapter` 与 bridge 通信，只做 tracking projection、审计与本地数据质量补源
 
 ## 运行方式
 
@@ -191,4 +193,5 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 - 5 个 experimental 策略为占位实现，暂不可用于回测和模拟交易
 - 不开放策略级参数覆盖（`params_override`），只使用内置默认参数
 - gmtrade 原生 SDK 受 Python 版本与平台兼容性影响，当前通过独立 HTTP bridge 接入
+- StockDB 依赖 Windows 侧 `stockdb.exe` 与 `数据更新.exe`，只作为本地补源，不替代盘中实时快照主链路
 - 仓库当前没有自动化测试套件

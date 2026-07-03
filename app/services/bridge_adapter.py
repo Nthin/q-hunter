@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT = 30  # seconds
 _QUOTE_TIMEOUT = 5  # seconds
+_STOCKDB_TIMEOUT = 10  # seconds
 
 # 掘金 SDK order status 整数枚举 → 可读字符串
 _GM_ORDER_STATUS_MAP: dict[int, str] = {
@@ -551,6 +552,47 @@ class BridgeAdapter:
             params=params,
             timeout=_REQUEST_TIMEOUT,
             log_name="get_market_history",
+        )
+
+    def get_stockdb_health(self, *, timeout: int = _STOCKDB_TIMEOUT) -> Any | None:
+        """GET /stockdb/health — 查询 Windows StockDB 代理可用性。"""
+        return self._get_json(
+            path="/stockdb/health",
+            timeout=timeout,
+            log_name="get_stockdb_health",
+        )
+
+    def get_stockdb_daily_bars(
+        self,
+        *,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/daily-bars — 获取 StockDB 日线原始字段。"""
+        return self._get_json(
+            path="/stockdb/daily-bars",
+            params={"symbol": symbol, "start_date": start_date, "end_date": end_date},
+            timeout=timeout,
+            log_name="get_stockdb_daily_bars",
+            allow_404=True,
+        )
+
+    def get_stockdb_share_info(
+        self,
+        *,
+        symbol: str,
+        trade_date: str,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/share-info — 获取 StockDB 股本/估值截面字段。"""
+        return self._get_json(
+            path="/stockdb/share-info",
+            params={"symbol": symbol, "trade_date": trade_date},
+            timeout=timeout,
+            log_name="get_stockdb_share_info",
+            allow_404=True,
         )
 
     def get_market_history_n(

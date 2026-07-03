@@ -12,6 +12,7 @@ import akshare as ak
 import pandas as pd
 from sqlalchemy import text
 
+from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.services.data.akshare_provider_base import (
     BaseAkshareProvider,
@@ -20,6 +21,18 @@ from app.services.data.akshare_provider_base import (
     logger,
 )
 from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+_stockdb_provider_instance = None
+
+
+def _get_stockdb_provider():
+    """延迟初始化 StockDBProvider，避免默认未启用时产生额外依赖。"""
+    global _stockdb_provider_instance
+    if _stockdb_provider_instance is None:
+        from app.services.data.stockdb_provider import StockDBProvider
+
+        _stockdb_provider_instance = StockDBProvider()
+    return _stockdb_provider_instance
 
 
 class BarsProvider(BaseAkshareProvider):
@@ -160,6 +173,58 @@ class BarsProvider(BaseAkshareProvider):
             prepared = prepared[prepared["__bt_date_key"] != ""].reset_index(drop=True)
         return prepared
 
+    @staticmethod
+    def _has_non_empty_column(df: pd.DataFrame | None, column: str) -> bool:
+        if df is None or df.empty or column not in df.columns:
+            return False
+        return pd.to_numeric(df[column], errors="coerce").notna().any()
+
+    def _enrich_daily_fields_with_stockdb(
+        self,
+        df: pd.DataFrame | None,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+    ) -> pd.DataFrame | None:
+        prepared = self._prepare_daily_bars_df(df)
+        if prepared.empty or not settings.stockdb_enabled:
+            return df
+        missing_columns = [
+            column
+            for column in ("turnover_rate", "amplitude", "pct_change")
+            if not self._has_non_empty_column(prepared, column)
+        ]
+        if not missing_columns:
+            return df
+
+        stockdb_result = _get_stockdb_provider().get_daily_bars(
+            symbol_6,
+            start_date,
+            end_date,
+            adjust="qfq",
+        )
+        if stockdb_result.status != ProviderStatus.OK or not isinstance(
+            stockdb_result.data, pd.DataFrame
+        ):
+            return df
+        stockdb_df = self._prepare_daily_bars_df(stockdb_result.data)
+        if stockdb_df.empty:
+            return df
+
+        enriched = prepared.copy()
+        stockdb_by_date = stockdb_df.set_index("__bt_date_key")
+        for column in ("turnover_rate", "amplitude", "pct_change"):
+            if column not in stockdb_by_date.columns:
+                continue
+            if column not in enriched.columns:
+                enriched[column] = pd.NA
+            mapped = enriched["__bt_date_key"].map(stockdb_by_date[column])
+            current = pd.to_numeric(enriched[column], errors="coerce")
+            enriched.loc[current.isna() & mapped.notna(), column] = mapped[
+                current.isna() & mapped.notna()
+            ]
+        return enriched
+
     def _get_expected_trade_dates(
         self, start_date: str, end_date: str
     ) -> list[str] | None:
@@ -251,7 +316,7 @@ class BarsProvider(BaseAkshareProvider):
         adjust: str,
         query: dict[str, Any],
     ) -> ProviderResult:
-        """历史日线优先走新浪源，GM 作为 fallback。"""
+        """历史日线优先走新浪源、GM fallback，StockDB 仅补非价格字段。"""
         sina_result = self._fetch_daily_bars_sina(
             symbol_6,
             start_date.replace("-", ""),
@@ -270,13 +335,17 @@ class BarsProvider(BaseAkshareProvider):
         )
         if gm_result.available:
             gm_data = gm_result.data
-            turnover_rate_missing = True
             if isinstance(gm_data, pd.DataFrame) and not gm_data.empty:
-                turnover_col = gm_data.get("turnover_rate")
-                if turnover_col is not None:
-                    turnover_rate_missing = (
-                        not pd.to_numeric(turnover_col, errors="coerce").notna().any()
-                    )
+                gm_data = self._enrich_daily_fields_with_stockdb(
+                    gm_data,
+                    symbol_6,
+                    start_date,
+                    end_date,
+                )
+            turnover_rate_missing = not self._has_non_empty_column(
+                gm_data if isinstance(gm_data, pd.DataFrame) else None,
+                "turnover_rate",
+            )
             if turnover_rate_missing:
                 degrade_reason = (
                     "GM fallback 命中，但 turnover_rate 缺失或全空，已按降级返回"
@@ -292,6 +361,15 @@ class BarsProvider(BaseAkshareProvider):
                     data=gm_data,
                     query_info=gm_result.query_info,
                     degrade_reason=degrade_reason,
+                )
+            if gm_data is not gm_result.data:
+                return ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=gm_data,
+                    query_info={
+                        **gm_result.query_info,
+                        "stockdb_enrichment": True,
+                    },
                 )
             return gm_result
 
@@ -323,7 +401,7 @@ class BarsProvider(BaseAkshareProvider):
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
-        查询顺序：内存缓存 → 磁盘缓存 → 新浪源 → GM fallback。
+        查询顺序：内存缓存 → 磁盘缓存 → 新浪源 → GM fallback；StockDB 仅做非价格字段补全。
         API 返回后同时写入磁盘缓存和内存缓存。
         """
         symbol_6 = self._to_symbol_6(symbol)

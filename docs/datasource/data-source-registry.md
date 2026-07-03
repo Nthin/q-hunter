@@ -49,8 +49,8 @@ EXPERIMENTAL）
 | 项目       | 说明                                                                                            |
 |----------|-----------------------------------------------------------------------------------------------|
 | 主数据源     | AkShare`stock_zh_a_daily`（新浪源）                                                                |
-| Fallback | GM Provider（经 gmtrade bridge 获取日线）                                                            |
-| 缓存层级     | 进程内 TTL → Redis 增量缓存 → API；API 命中后同步写 `daily_bars` 表                                          |
+| Fallback | GM Provider（经 gmtrade bridge 获取日线）；StockDB 仅在 GM 日线已返回但非价格字段缺失时补 `turnover_rate` / `amplitude` / `pct_change`，不作为完整 OHLCV 价格 fallback（能力与实测见 `free-stockdb-datasource-api.md`） |
+| 缓存层级     | 进程内 TTL → Redis 增量缓存 → API；API 命中后同步写 `daily_bars` 表；StockDB `turnover` 写入前统一除以 100，保持 `turnover_rate` 小数比例契约 |
 | 代码入口     | `akshare_bars_provider.py:BarsProvider.get_daily_bars`（facade `provider.bars.get_daily_bars`） |
 | 消费方      | 全部策略因子计算（技术指标、价量、动量等）                                                                         |
 
@@ -72,6 +72,7 @@ EXPERIMENTAL）
 | 盘中路径    | `realtime_market.py:get_minute_bars`：GM Provider（经 gmtrade bridge 获取分钟线） → pytdx → BaoStock`query_history_k_data_plus`                                                                                                               |
 | 日级模拟盘路径 | `baostock_provider.py:get_minute_bars`：先读 `minute_bars` 缓存表 → GM Provider → BaoStock`query_history_k_data_plus`，不经过 pytdx（2026-05-08：backtest 全链路已下线，此路径仅服务 paper_trading 每日收盘决策与分钟线预下载；详见 `docs/common/architecture.md` 顶部"系统范围说明"） |
 | 持久化     | `minute_bars` 表缓存（读取命中后直接返回；GM / BaoStock 命中后写回）                                                                                                                                                                                     |
+| StockDB 状态 | free-stockdb 具备 1 分钟历史数据，但 q-hunter 第一批未接入分钟线 fallback；当前分钟线链路仍不消费 StockDB                                                                                                                                                         |
 | 消费方     | hidden_accumulation、high_distribution_divergence、machine_oscillation_harvest                                                                                                                                                         |
 
 ### 4. 北向资金（标的级）
@@ -180,23 +181,23 @@ EXPERIMENTAL）
 | 缓存层级     | 进程内缓存 → Redis 静态缓存（24 小时 TTL）；GM 命中、Redis 命中或 AkShare 命中都会回填 `security_instruments`                                                                                                                            |
 | 代码入口     | `akshare_security_master_provider.py:SecurityMasterProvider.get_stock_list`（facade `provider.security_master.get_stock_list`）                                                                                  |
 | 消费方      | 模拟交易候选池粗筛                                                                                                                                                                                                      |
-| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入（验真失败记录见 `data-source-blocklist.md`）；股票列表结果会继续回填 `security_instruments`，但主列表源并不稳定携带完整股本字段；`total_shares` / `float_shares` 当前已通过雪球 screener 低频补空显著改善，仍需按覆盖率、新鲜度和异常率判断是否可作为硬过滤输入 |
+| 备注       | `stock_zh_a_spot_em` 已不再作为降级路径接入（验真失败记录见 `data-source-blocklist.md`）；股票列表结果会继续回填 `security_instruments`，但主列表源并不稳定携带完整股本字段；`total_shares` / `float_shares` 当前已通过雪球 screener 低频补空显著改善，并在 2026-07-03 起增加 StockDB 本地补空；仍需按覆盖率、新鲜度和异常率判断是否可作为硬过滤输入 |
 
 #### 11.1 `security_instruments` 静态证券元数据现状
 
-- 设计目标：承接 GM 股票列表、AkShare 股票列表增强、雪球 screener 批量补空，以及 AkShare / 雪球 / BaoStock 单标的补空链路回填的
+- 设计目标：承接 GM 股票列表、AkShare 股票列表增强、StockDB 本地补空、雪球 screener 批量补空，以及 AkShare / 雪球 / BaoStock 单标的补空链路回填的
   `listed_date`、`total_shares`、`float_shares` 等静态字段，供
   `exclude_new_listing_days_lt` 与 `min_market_cap` 等 selection filters 使用。
 - 线上现状：截至 2026-04-26 核查，qh 当前 `security_instruments` 中 6 位股票代码 5511 条，`total_shares` 与
-  `float_shares` 覆盖各 4920 条。此前"股本字段几乎为空"的状态已通过低频补空显著改善，但仍不是无需治理的完成态。
+  `float_shares` 覆盖各 4920 条。此前"股本字段几乎为空"的状态已通过低频补空显著改善；2026-07-03 起新增 StockDB 本地补空并进入 5 个交易日观察期，但仍不是无需治理的完成态。
 - 雪球 screener 实测：在 qh 服务器先访问 `/hq` 预热后，调用
   `v5/stock/screener/quote/list.json?page=<n>&size=90&order=asc&order_by=symbol&market=CN&type=sh_sz`，56 页返回
   5000 行，完整覆盖激进型主策略组 2026-04-24 的 1584 个 execution candidate；`total_shares` / `float_shares`
   校验为 1584/1584 有效。已部署并执行一次低频补空预热：`pages=56`、`fetched_rows=5000`、有效记录 5000、
   `updated_total_shares=4919`、`updated_float_shares=4919`、`errors=0`。
-- 数据源角色：GM 股票列表是当前股票列表优先源；雪球 screener 可作为 `total_shares` / `float_shares` 的低频批量补空源；雪球
+- 数据源角色：GM 股票列表是当前股票列表优先源；StockDB 可作为 Windows 本地 `total_shares` / `float_shares` 补空源；雪球 screener 可作为低频批量补空源；雪球
   company profile 仅用于单标的上市日期兜底；BaoStock 用于单标的上市日期兜底。
-  不应把雪球描述为静态元数据主源，也不应让它成为盘中实时依赖。雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；
+  不应把 StockDB 描述为上市日期来源，也不应让它成为盘中实时依赖；不应把雪球描述为静态元数据主源。雪球没有 `free_share` / `free_shares`，不得描述为可提供自由流通股本；
   `float_market_capital` 只适合用于校验，不作为静态元数据落库。
 - 影响：`selection_filters.min_market_cap` 当前由 `daily_bars.close × security_instruments.total_shares`
   动态派生总市值，单位按亿元比较；当派生链路整体 ready 时会执行真实硬过滤；单标的缺少 close / 股本时仅该标的跳过市值比较，可能放宽实际筛选口径。
@@ -298,43 +299,47 @@ EXPERIMENTAL）
 
 ---
 
-## 四、P1-1：daily_basic 估值补源（2026-04-29 更新）
+## 四、P1-1：daily_basic 估值补源（2026-07-03 更新）
 
 ### 4.1 数据来源
 
 | 来源          | 接口                                                           | 字段                                                           | 优先级   | 缓存策略                      |
 |-------------|--------------------------------------------------------------|--------------------------------------------------------------|-------|---------------------------|
-| 雪球 Screener | `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | `pe_ttm` / `pb` / `ps_ttm` / `total_shares` / `float_shares` | 低频主链路 | 写 `daily_basic_snapshots` |
+| StockDB     | bridge `/stockdb/share-info`                                 | `pe_ttm` / `pb` / `total_shares` / `float_shares`            | 本地优先补源 | 写 `daily_basic_snapshots` |
+| 雪球 Screener | `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | `pe_ttm` / `pb` / `ps_ttm` / `total_shares` / `float_shares` | 低频补充链路 | 写 `daily_basic_snapshots` |
 
-### 4.2 qh 验真结论（2026-04-29 更新）
+### 4.2 qh 验真结论（2026-07-03 更新）
 
 | 接口                           | qh 实测状态                                        | 结论                                                                                                                 |
 |------------------------------|------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
+| StockDB `/stockdb/share-info` | ✅ bridge 可达，`stockdb.available=true`；样例 `600633` 返回股本、PE、PB、市值字段 | **本地补源可用**；用于 `daily_basic_snapshots` 的 `pe_ttm` / `pb` / 股本字段，不提供 `ps_ttm`，不作为上市日期来源 |
 | 东财 ulist f9/f23（PE/PB）       | ❌ 2026-04-29 盘中 `RemoteDisconnected`           | **不稳定，已下线**；不得作为 PE/PB 或实时行情来源（详见 `data-source-blocklist.md`）                                                      |
-| 雪球 Screener pe_ttm/pb/ps_ttm | ✅ HTTP 200，5000 条（经 `XueqiuProvider` `/hq` 预热） | **完整可用**；`pe_ttm` 3588 条、`ps_ttm` 4996 条、`total_shares`/`float_shares` 全量；已修复 `ps` 字段名 bug（API 返回 `ps` 非 `ps_ttm`） |
+| 雪球 Screener pe_ttm/pb/ps_ttm | ✅ HTTP 200，5000 条（经 `XueqiuProvider` `/hq` 预热） | **可作为补充链路**；`pe_ttm` 3588 条、`ps_ttm` 4996 条、`total_shares`/`float_shares` 全量；已修复 `ps` 字段名 bug（API 返回 `ps` 非 `ps_ttm`） |
 
 ### 4.3 字段映射
 
-| field_key                  | source            | hard_filter_ready | missing_behavior |
-|----------------------------|-------------------|-------------------|------------------|
-| `daily_basic.pe_ttm`       | `xueqiu_screener` | `False`           | skip             |
-| `daily_basic.pb`           | `xueqiu_screener` | `False`           | skip             |
-| `daily_basic.ps_ttm`       | `xueqiu_screener` | `False`           | skip             |
-| `daily_basic.total_shares` | `xueqiu_screener` | `False`           | skip             |
-| `daily_basic.float_shares` | `xueqiu_screener` | `False`           | skip             |
+| field_key                  | source                              | hard_filter_ready | missing_behavior |
+|----------------------------|-------------------------------------|-------------------|------------------|
+| `daily_basic.pe_ttm`       | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
+| `daily_basic.pb`           | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
+| `daily_basic.ps_ttm`       | `xueqiu_screener`                   | `False`           | skip             |
+| `daily_basic.total_shares` | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
+| `daily_basic.float_shares` | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
 
 ### 4.4 降级行为
 
+- StockDB 不可用或无数据：跳过本地补源，继续走雪球 Screener 补充链路。
 - 雪球 Screener WAF 拦截（403/HTML）：标记为「待配置 Token」，跳过补充链路。
 - 全失败：返回 `MISSING_DATA`，不伪造零值。
-- 历史 `source=eastmoney_ulist` 的缓存行不再作为有效来源读取；若本轮获取到雪球数据，会按雪球返回完整覆盖旧字段（包括空值）并改写为
-  `source=xueqiu_screener`。
+- 历史 `source=eastmoney_ulist` 的缓存行不再作为有效来源读取；若本轮获取到 StockDB 或雪球数据，会按有效返回字段覆盖旧字段并改写为
+  `source=stockdb` 或 `source=xueqiu_screener`。
 
 ### 4.5 接入模块
 
 - `app/db/models.py`：`DailyBasicSnapshot` 模型
 - `app/services/data/akshare_security_master_provider.py`：`SecurityMasterProvider.get_daily_basic_batch` 方法（facade
   `provider.security_master.get_daily_basic_batch`）
+- `app/services/data/stockdb_provider.py`：`StockDBProvider.get_share_info` / `batch_get_share_info`，经 bridge `/stockdb/share-info` 获取本地估值与股本字段
 - `app/services/data/xueqiu_provider.py`：screener 字段扩展（pe_ttm/pb/ps_ttm）
 
 ---
@@ -348,10 +353,12 @@ EXPERIMENTAL）
 │   ├── 候选源说明：模拟盘 `_get_execution_candidates` 统一走全 A 股主板筛选路线（沪深主板 + 非 ST + Phase A 流动性预筛）；2026-05-07 Phase B-5 配套整改已清理 `_load_hs300_candidates` / `_Hs300SelectionResolution` / `_build_hs300_selection_resolution` 等指数成分股候选源死代码，`default_candidate_source` 配置项与 `build_selection_filter_hash.candidate_source` 字段已删除，`_CANDIDATE_FINGERPRINT_VERSION` 同步从 v1 升级到 v2（再由 B-9 升级到 v3）
 │   ├── 统一硬过滤 ← 沪深主板 sh_main / sz_main + 非 ST（严格排除创业板 / 科创板 / 北交所）
 │   ├── 日线衍生字段 ← daily_bars（OHLCV / close / amount / turnover_rate）
+│   │   ├── 主链路：AkShare/Sina → GM fallback
+│   │   ├── StockDB enrichment：仅补 GM 日线缺失的 turnover_rate / amplitude / pct_change，不作为完整价格 fallback
 │   │   └── 用于近 10 日成交额、近 10 日换手率、价格与市值派生
 │   ├── 静态证券元数据 ← security_instruments
 │   │   ├── listed_date → exclude_new_listing_days_lt（交易日历可用时执行硬过滤；单标的缺失则剔除）
-│   │   └── total_shares / float_shares ← GM 股票列表 / AkShare 股票列表增强 / 雪球 Screener 低频补空 / 单标的补空
+│   │   └── total_shares / float_shares ← GM 股票列表 / AkShare 股票列表增强 / StockDB 本地补空 / 雪球 Screener 低频补空 / 单标的补空
 │   ├── selection_filters / execution_prefilter
 │   │   ├── base_coarse_count：主板 / 非 ST / 通用硬过滤后的基础池
 │   │   ├── min_market_cap：daily_bars.close × security_instruments.total_shares 派生总市值；已覆盖标的硬过滤，未覆盖标的跳过市值比较
@@ -361,7 +368,7 @@ EXPERIMENTAL）
 │   └── strategy_group_candidate_snapshot ← `StrategyGroupCandidateSnapshot` / `paper_trading_candidates.py:CandidatePoolService.upsert_group_candidate_snapshot`（facade `svc.candidates.upsert_group_candidate_snapshot`）盘后预热写入 → 盘中模拟交易只读读取，并由 `_prune_runtime_candidates_for_overload` 按 `paper_trading_intraday_runtime_candidate_limit=600` 持仓优先截断运行池
 │
 ├── 全部策略
-│   └── 日线 OHLCV ← AkShare stock_zh_a_daily → [fallback] GM Provider
+│   └── 日线 OHLCV ← AkShare stock_zh_a_daily → [fallback] GM Provider → [enrichment] StockDB 仅补非价格字段
 │
 ├── 盘中策略 (opening_auction_continuation, false_breakout_trap, ...)
 │   └── 实时行情 ← bridge /quotes/snapshot → [补齐/回退] PyTDX → 新浪 HTTP → 腾讯 HTTP

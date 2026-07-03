@@ -104,6 +104,15 @@ class Settings(BaseSettings):
     gmtrade_bridge_bearer_token: str = ""
     gmtrade_bridge_account_id: str = ""
 
+    # ---------- StockDB（经 gmtrade_bridge 只读代理） ----------
+    stockdb_enabled: bool = False
+    stockdb_bridge_timeout: int = 10
+    stockdb_daily_fallback_enabled: bool = True
+    stockdb_share_info_enabled: bool = True
+    stockdb_realtime_turnover_helper_enabled: bool = True
+    stockdb_minute_fallback_enabled: bool = False
+    stockdb_cache_warmup_enabled: bool = False
+
     # ---------- 模拟交易调度器 ----------
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5
