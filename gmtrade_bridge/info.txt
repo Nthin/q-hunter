@@ -1,5 +1,0 @@
-account id
-83c287fd-2669-11f1-8180-00163e022aa6
-
-token
-0a5b3df23c0adb054a538b1c4efb7f337f9aa493

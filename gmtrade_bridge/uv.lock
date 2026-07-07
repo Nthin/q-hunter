@@ -138,7 +138,7 @@ wheels = [
 
 [[package]]
 name = "gm"
-version = "3.0.183"
+version = "3.0.185"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple/" }
 dependencies = [
     { name = "cachetools" },
@@ -150,9 +150,9 @@ dependencies = [
     { name = "wheel" },
 ]
 wheels = [
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/94/1a/4515e78a8ba591ad94daaccd63b6bb009393d0004e703a5e9c1ef55d95eb/gm-3.0.183-cp310-cp310-manylinux1_x86_64.whl", hash = "sha256:b780a03747f6d5b7ee5958236c8845cd6f27b7d56486ccf3ef2e9811bb7a4388", size = 12254656, upload-time = "2026-02-07T14:58:20.346Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/e0/8d/5eb6c2a4a25d6e0e99a784bd06152cb680286bca922c0dd9cd759605a8b6/gm-3.0.183-cp310-cp310-win32.whl", hash = "sha256:e573c1a6235946b70ae49182454e179adbce87894173cdc0586a9c245b6214ca", size = 4633935, upload-time = "2026-02-07T14:58:30.451Z" },
-    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/03/b0/68ea2e9afb567b589db253a3de754f3ec5c0781b13a43c8d21c003b1abdb/gm-3.0.183-cp310-cp310-win_amd64.whl", hash = "sha256:a7da78820e638cda841bc66e5dfea1d1cd756707d5b0f7ec54323b335fbc9592", size = 5607427, upload-time = "2026-02-07T14:58:33.59Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/4a/86/3df62a063d4d9d7be080b80b130c32852df68ecfb048f4ff8557e83e278f/gm-3.0.185-cp310-cp310-manylinux1_x86_64.whl", hash = "sha256:1e340ee0ed3206e7b7b864b9dcaab718cdb15392c408c792b78d31c36206a088", size = 12194471, upload-time = "2026-06-30T09:39:57.048Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/63/87/adfea3b08366cb1cb58fd8589e454721517260d59259278ee41c696dec5a/gm-3.0.185-cp310-cp310-win32.whl", hash = "sha256:a923d1c36a01906da333f551d7bf8a4adf666b47380828dd9e4fe4b263f88140", size = 5271090, upload-time = "2026-06-30T09:39:59.607Z" },
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/d2/ae/1f98764cdb5a7d5bfbe0eac1c434454a214ae3dc3e298f6c09676025856a/gm-3.0.185-cp310-cp310-win_amd64.whl", hash = "sha256:83aa8d6a3692f7050a681e948bebd3b959583c2d21d2a3ded8c9fc0e1fdb8853", size = 6590775, upload-time = "2026-06-30T09:40:01.585Z" },
 ]
 
 [[package]]
@@ -189,8 +189,8 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.100.0" },
-    { name = "gm", specifier = ">=3.0.183" },
-    { name = "gmtrade" },
+    { name = "gm", specifier = ">=3.0.185" },
+    { name = "gmtrade", specifier = ">=3.0.6" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.20.0" },
 ]

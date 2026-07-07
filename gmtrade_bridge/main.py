@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import importlib.metadata as importlib_metadata
 import json
+import logging
 import os
+import platform
 import socket
 import threading
 import time
@@ -16,6 +19,7 @@ from fastapi import FastAPI, HTTPException, Query, Header
 from pydantic import BaseModel
 
 app = FastAPI(title="gmtrade HTTP bridge", version="0.1.0")
+logger = logging.getLogger("gmtrade_bridge")
 
 _ACCOUNT_SYNC_WAIT_SECONDS = 10
 _ACCOUNT_SYNC_POLL_INTERVAL_SECONDS = 1
@@ -216,6 +220,61 @@ def _load_bridge_runtime_config() -> tuple[BridgeRuntimeConfig, str | None]:
         )
 
 
+def _package_version(package_name: str) -> str:
+    try:
+        return importlib_metadata.version(package_name)
+    except importlib_metadata.PackageNotFoundError:
+        return "not-installed"
+    except Exception as exc:
+        return f"unknown: {type(exc).__name__}: {exc}"
+
+
+def _gmtrade_environment_summary() -> dict[str, Any]:
+    return {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "gm_version": _package_version("gm"),
+        "gmtrade_version": _package_version("gmtrade"),
+        "endpoint": _normalized_endpoint(),
+    }
+
+
+def _summarize_sdk_object(value: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {"type": type(value).__name__}
+    try:
+        plain = {
+            str(key): str(val)
+            for key, val in vars(value).items()
+            if not str(key).startswith("_") and "token" not in str(key).lower()
+        }
+    except Exception:
+        plain = {}
+    if plain:
+        summary["fields"] = plain
+    return summary
+
+
+def _log_sdk_failure(
+    action: str,
+    account_id: str,
+    exc: Exception,
+    *,
+    endpoint: str | None = None,
+    elapsed_ms: int | None = None,
+) -> None:
+    logger.exception(
+        "gmtrade SDK call failed action=%s account_id=%s endpoint=%s elapsed_ms=%s "
+        "exc_type=%s exc=%r env=%s",
+        action,
+        account_id,
+        endpoint or _normalized_endpoint(),
+        elapsed_ms,
+        type(exc).__name__,
+        exc,
+        _gmtrade_environment_summary(),
+    )
+
+
 def _get_gmtrade_api(
     token: str, account_id: str, *, force_refresh: bool = False
 ) -> dict[str, Any]:
@@ -238,36 +297,78 @@ def _get_gmtrade_api(
             return cached
 
     with _GMTRADE_CALL_LOCK:
+        start = time.monotonic()
         try:
             gm_api.set_token(token)
         except Exception as exc:
+            _log_sdk_failure(
+                "set_token",
+                account_id,
+                exc,
+                endpoint=endpoint,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             raise HTTPException(
                 status_code=401,
-                detail=f"gmtrade set_token failed: {exc}",
+                detail=f"gmtrade set_token failed: {type(exc).__name__}: {exc}",
             ) from exc
 
         try:
+            start = time.monotonic()
             gm_api.set_endpoint(endpoint)
         except Exception as exc:
+            _log_sdk_failure(
+                "set_endpoint",
+                account_id,
+                exc,
+                endpoint=endpoint,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             raise HTTPException(
                 status_code=502,
-                detail=f"gmtrade set_endpoint failed: {exc}",
+                detail=f"gmtrade set_endpoint failed: {type(exc).__name__}: {exc}",
             ) from exc
 
         try:
+            start = time.monotonic()
             account = gm_api.account(account_id=account_id, account_alias="")
         except Exception as exc:
+            _log_sdk_failure(
+                "account",
+                account_id,
+                exc,
+                endpoint=endpoint,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             raise HTTPException(
                 status_code=502,
-                detail=f"gmtrade account lookup failed for {account_id}: {exc}",
+                detail=(
+                    f"gmtrade account lookup failed for {account_id}: "
+                    f"{type(exc).__name__}: {exc}"
+                ),
             ) from exc
 
         try:
-            gm_api.login(account)
+            start = time.monotonic()
+            login_result = gm_api.login(account)
+            if login_result is None:
+                logger.warning(
+                    "gmtrade login returned None account_id=%s elapsed_ms=%s env=%s",
+                    account_id,
+                    round((time.monotonic() - start) * 1000),
+                    _gmtrade_environment_summary(),
+                )
         except Exception as exc:
+            _log_sdk_failure(
+                "login",
+                account_id,
+                exc,
+                endpoint=endpoint,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             raise HTTPException(
                 status_code=401,
-                detail=f"gmtrade login failed for {account_id}: {exc}",
+                detail=f"gmtrade login failed for {account_id}: {type(exc).__name__}: {exc}",
             ) from exc
 
     get_positions = getattr(gm_api, "get_positions", None)
@@ -579,15 +680,30 @@ def _extract_payload_rows(payload: Any) -> list[dict[str, Any]]:
 def _call_optional_api_rows(
     api_fn,
     call_specs: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    *,
+    api_name: str = "optional_api",
+    account_id: str | None = None,
 ) -> list[dict[str, Any]]:
     if not callable(api_fn):
+        logger.warning(
+            "gmtrade optional API unavailable api=%s account_id=%s",
+            api_name,
+            account_id,
+        )
         return []
     for args, kwargs in call_specs:
+        start = time.monotonic()
         try:
             return _extract_payload_rows(api_fn(*args, **kwargs))
         except TypeError:
             continue
-        except Exception:
+        except Exception as exc:
+            _log_sdk_failure(
+                api_name,
+                account_id or "",
+                exc,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             return []
     return []
 
@@ -1186,24 +1302,28 @@ def _load_order_rows(api: dict[str, Any], account_id: str) -> list[dict[str, Any
     rows = _call_optional_api_rows(
         api.get("get_orders"),
         [
-            ((), {"account_id": account_id}),
+            ((), {}),
             ((account_id,), {}),
             ((), {"account": api.get("account")}),
             ((api.get("account"),), {}),
-            ((), {}),
+            ((), {"account_id": account_id}),
         ],
+        api_name="get_orders",
+        account_id=account_id,
     )
     if rows:
         return rows
     return _call_optional_api_rows(
         api.get("get_unfinished_orders"),
         [
-            ((), {"account_id": account_id}),
+            ((), {}),
             ((account_id,), {}),
             ((), {"account": api.get("account")}),
             ((api.get("account"),), {}),
-            ((), {}),
+            ((), {"account_id": account_id}),
         ],
+        api_name="get_unfinished_orders",
+        account_id=account_id,
     )
 
 
@@ -1213,12 +1333,14 @@ def _load_execution_report_rows(
     return _call_optional_api_rows(
         api.get("get_execution_reports"),
         [
-            ((), {"account_id": account_id}),
+            ((), {}),
             ((account_id,), {}),
             ((), {"account": api.get("account")}),
             ((api.get("account"),), {}),
-            ((), {}),
+            ((), {"account_id": account_id}),
         ],
+        api_name="get_execution_reports",
+        account_id=account_id,
     )
 
 
@@ -1449,19 +1571,33 @@ def _fetch_account_snapshot(
 
     for attempt in range(_ACCOUNT_SYNC_WAIT_SECONDS + 1):
         with _GMTRADE_CALL_LOCK:
+            start = time.monotonic()
             try:
-                last_cash = api["get_cash"](api["account"])
+                last_cash = api["get_cash"](account_id)
             except Exception as exc:
+                _log_sdk_failure(
+                    "get_cash",
+                    account_id,
+                    exc,
+                    elapsed_ms=round((time.monotonic() - start) * 1000),
+                )
                 raise HTTPException(
                     status_code=502,
-                    detail=f"gmtrade get_cash failed for {account_id}: {exc}",
+                    detail=f"gmtrade get_cash failed for {account_id}: {type(exc).__name__}: {exc}",
                 ) from exc
             try:
-                last_positions = api["get_positions"](api["account"]) or []
+                start = time.monotonic()
+                last_positions = api["get_positions"](account_id) or []
             except Exception as exc:
+                _log_sdk_failure(
+                    "get_positions",
+                    account_id,
+                    exc,
+                    elapsed_ms=round((time.monotonic() - start) * 1000),
+                )
                 raise HTTPException(
                     status_code=502,
-                    detail=f"gmtrade get_positions failed for {account_id}: {exc}",
+                    detail=f"gmtrade get_positions failed for {account_id}: {type(exc).__name__}: {exc}",
                 ) from exc
 
         if last_cash is not None:
@@ -1470,21 +1606,22 @@ def _fetch_account_snapshot(
             time.sleep(_ACCOUNT_SYNC_POLL_INTERVAL_SECONDS)
 
     if last_cash is None:
-        if session_key:
-            _mark_session_error(
-                session_key,
-                (
-                    f"gmtrade account {account_id} cash data not ready after "
-                    f"{_ACCOUNT_SYNC_WAIT_SECONDS}s; account may not be fully connected or synchronized"
-                ),
-            )
-        raise HTTPException(
-            status_code=502,
-            detail=(
-                f"gmtrade account {account_id} cash data not ready after "
-                f"{_ACCOUNT_SYNC_WAIT_SECONDS}s; account may not be fully connected or synchronized"
-            ),
+        detail = (
+            f"gmtrade account {account_id} cash data not ready after "
+            f"{_ACCOUNT_SYNC_WAIT_SECONDS}s; SDK returned cash=None. "
+            "If the SDK log also shows error code=1001, the local 掘金终端服务 is not reachable by gmtrade."
         )
+        logger.error(
+            "gmtrade account snapshot failed account_id=%s reason=cash_none attempts=%s "
+            "last_positions_count=%s env=%s",
+            account_id,
+            _ACCOUNT_SYNC_WAIT_SECONDS + 1,
+            len(last_positions) if isinstance(last_positions, list) else "unknown",
+            _gmtrade_environment_summary(),
+        )
+        if session_key:
+            _mark_session_error(session_key, detail)
+        raise HTTPException(status_code=502, detail=detail)
 
     cash = _as_plain_object(last_cash)
     positions = [_as_plain_object(item) for item in last_positions]
@@ -2120,6 +2257,7 @@ def _submit_order_locked(
         requested_price=_coerce_optional_float(payload.limit_price),
     )
     with _GMTRADE_CALL_LOCK:
+        start = time.monotonic()
         try:
             orders = api["order_volume"](
                 symbol=normalized_symbol,
@@ -2134,16 +2272,25 @@ def _submit_order_locked(
                 if payload.order_side.upper() == "BUY"
                 else api["PositionEffect_Close"],
                 price=price_context["limit_price"],
-                account=api["account"],
+                account=account_id,
             )
         except HTTPException:
             raise
         except Exception as exc:
+            _log_sdk_failure(
+                "order_volume",
+                account_id,
+                exc,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             if session_key:
-                _mark_session_error(session_key, f"gmtrade order_volume failed: {exc}")
+                _mark_session_error(
+                    session_key,
+                    f"gmtrade order_volume failed: {type(exc).__name__}: {exc}",
+                )
             raise HTTPException(
                 status_code=502,
-                detail=f"gmtrade order_volume failed: {exc}",
+                detail=f"gmtrade order_volume failed: {type(exc).__name__}: {exc}",
             ) from exc
     order = _as_plain_object(
         orders[0] if isinstance(orders, list) and orders else orders
@@ -2222,16 +2369,26 @@ def cancel_order(
         "account_id": account_id,
     }
     with _GMTRADE_CALL_LOCK:
+        start = time.monotonic()
         try:
             cancelled_orders = cancel_api(cancel_payload)
         except HTTPException:
             raise
         except Exception as exc:
+            _log_sdk_failure(
+                "order_cancel",
+                account_id,
+                exc,
+                elapsed_ms=round((time.monotonic() - start) * 1000),
+            )
             if session_key:
-                _mark_session_error(session_key, f"gmtrade order_cancel failed: {exc}")
+                _mark_session_error(
+                    session_key,
+                    f"gmtrade order_cancel failed: {type(exc).__name__}: {exc}",
+                )
             raise HTTPException(
                 status_code=502,
-                detail=f"gmtrade order_cancel failed: {exc}",
+                detail=f"gmtrade order_cancel failed: {type(exc).__name__}: {exc}",
             ) from exc
 
     cancel_row = _as_plain_object(
@@ -2329,6 +2486,16 @@ def query_orders(
         )
 
     if (provider_order_id or client_order_id) and not items:
+        logger.warning(
+            "gmtrade orders query not found account_id=%s provider_order_id=%s "
+            "client_order_id=%s symbol=%s order_rows=%s execution_reports=%s",
+            account_id,
+            provider_order_id,
+            client_order_id,
+            symbol,
+            len(order_rows),
+            len(execution_report_rows),
+        )
         raise HTTPException(
             status_code=404,
             detail=f"No gmtrade order found for provider_order_id={provider_order_id} client_order_id={client_order_id}",
