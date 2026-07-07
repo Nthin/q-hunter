@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Header
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 app = FastAPI(title="gmtrade HTTP bridge", version="0.1.0")
 logger = logging.getLogger("gmtrade_bridge")
@@ -54,10 +54,32 @@ _STOCKDB_HEALTH_LOCK = threading.Lock()
 _STOCKDB_HEALTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "available": False}
 
 
+class GmApiAgentRuntimeConfig(BaseModel):
+    db_path: str = "runtime/gm_api_agent.sqlite3"
+    strategy_id: str = ""
+    command_timeout_seconds: float = 8.0
+    command_poll_interval_ms: int = 50
+    snapshot_ttl_seconds: float = 3.0
+    heartbeat_interval_ms: int = 1000
+    heartbeat_stale_seconds: float = 20.0
+    poll_interval_ms: int = 250
+    max_command_age_seconds: float = 120.0
+    max_running_seconds: float = 20.0
+    max_attempts: int = 3
+    maintenance_interval_seconds: float = 60.0
+    events_retention_days: int = 7
+
+
 class BridgeRuntimeConfig(BaseModel):
     terminal_enabled: bool = False
     serv_addr: str | None = None
     terminal_mode: str = "remote"
+    trade_backend: str = "gmtrade"
+    bridge_auth_token: str = ""
+    gm_api_token: str = ""
+    gm_quote_token: str = ""
+    gm_api_account_id: str = ""
+    gm_api_agent: GmApiAgentRuntimeConfig = Field(default_factory=GmApiAgentRuntimeConfig)
     quote_cache_ttl_seconds: float = 3.0
     quote_timeout_seconds: float = 5.0
     allow_submit_without_quote_validation: bool = True
@@ -218,6 +240,67 @@ def _load_bridge_runtime_config() -> tuple[BridgeRuntimeConfig, str | None]:
             BridgeRuntimeConfig(),
             f"bridge config validation failed for {_BRIDGE_CONFIG_PATH}: {exc}",
         )
+
+
+def _using_gm_api_agent(config: BridgeRuntimeConfig) -> bool:
+    return config.trade_backend == "gm_api_agent"
+
+
+def _validate_bridge_auth_token(token: str, config: BridgeRuntimeConfig) -> None:
+    expected = (config.bridge_auth_token or "").strip()
+    if _using_gm_api_agent(config) and not expected:
+        raise HTTPException(
+            status_code=503,
+            detail="agent 模式要求在 bridge_config.json 配置 bridge_auth_token",
+        )
+    if expected and token != expected:
+        raise HTTPException(status_code=403, detail="Invalid bridge bearer token")
+
+
+def _resolve_quote_token(request_token: str, config: BridgeRuntimeConfig) -> str:
+    if _using_gm_api_agent(config):
+        quote_token = (config.gm_quote_token or config.gm_api_token or "").strip()
+        if not quote_token:
+            raise HTTPException(
+                status_code=503,
+                detail="agent 模式 quote 路径要求在 bridge_config.json 配置 gm_quote_token 或 gm_api_token",
+            )
+        return quote_token
+    return request_token
+
+
+def _get_agent_client(config: BridgeRuntimeConfig):
+    from .gm_api_agent_client import build_agent_client_from_config
+
+    return build_agent_client_from_config(config, config_path=_BRIDGE_CONFIG_PATH)
+
+
+def _get_gmtrade_backend():
+    from .gmtrade_backend import GmtradeBackend
+
+    return GmtradeBackend(
+        get_gmtrade_api=_get_gmtrade_api,
+        fetch_account_snapshot_with_relogin=_fetch_account_snapshot_with_relogin,
+        normalized_endpoint=_normalized_endpoint,
+        build_session_key=_build_session_key,
+        peek_cached_session=_peek_cached_session,
+        order_idempotency_key=_order_idempotency_key,
+        get_order_idempotency_inflight_lock=_get_order_idempotency_inflight_lock,
+        submit_order_locked=_submit_order_locked,
+        load_order_rows=_load_order_rows,
+        load_execution_report_rows=_load_execution_report_rows,
+        extract_provider_order_id=_extract_provider_order_id,
+        get_order_idempotency_record=_get_order_idempotency_record,
+        find_order_idempotency_record_by_provider_order_id=_find_order_idempotency_record_by_provider_order_id,
+        build_order_query_item=_build_order_query_item,
+        build_synthetic_order_query_item_from_record=_build_synthetic_order_query_item_from_record,
+        normalize_gm_symbol=_normalize_gm_symbol,
+        as_plain_object=_as_plain_object,
+        log_sdk_failure=_log_sdk_failure,
+        mark_session_error=_mark_session_error,
+        gmtrade_call_lock=_GMTRADE_CALL_LOCK,
+        logger=logger,
+    )
 
 
 def _package_version(package_name: str) -> str:
@@ -1730,13 +1813,15 @@ def _execute_readonly_query_route(
     params: dict[str, Any] | None,
     route: str,
 ) -> dict[str, Any]:
-    token = _extract_token(authorization)
+    request_token = _extract_token(authorization)
     config, config_error = _load_bridge_runtime_config()
     if config_error:
         raise HTTPException(status_code=503, detail=config_error)
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(request_token, config)
     return _ensure_json_serializable(
         _execute_readonly_query_with_http_mapping(
-            token=token,
+            token=_resolve_quote_token(request_token, config),
             function=function,
             params=params,
             config=config,
@@ -1976,7 +2061,7 @@ def quotes_snapshot(
     symbol: str = Query(..., min_length=1),
     authorization: str | None = Header(None),
 ):
-    token = _extract_token(authorization)
+    request_token = _extract_token(authorization)
     config, config_error = _load_bridge_runtime_config()
     normalized_symbol = _normalize_gm_symbol(symbol)
     if config_error:
@@ -1984,8 +2069,12 @@ def quotes_snapshot(
             status_code=503,
             detail=config_error,
         )
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(request_token, config)
     try:
-        quote_snapshot = _fetch_flat_quote_snapshot(token, normalized_symbol, config)
+        quote_snapshot = _fetch_flat_quote_snapshot(
+            _resolve_quote_token(request_token, config), normalized_symbol, config
+        )
     except Exception as exc:
         raise HTTPException(
             status_code=502,
@@ -2157,21 +2246,73 @@ def session_status(
     authorization: str | None = Header(None),
 ):
     token = _extract_token(authorization)
-    endpoint = _normalized_endpoint()
-    session_key = _build_session_key(endpoint, account_id, token)
-    now = time.time()
-    cached = _peek_cached_session(session_key, now, touch=True)
-    if cached is None:
-        raise HTTPException(
-            status_code=404, detail=f"No active gmtrade session for {account_id}"
-        )
-    return {
-        "account_id": account_id,
-        "state": cached.get("state") or "unknown",
-        "last_error": cached.get("last_error"),
-        "last_synced_at": cached.get("last_synced_at"),
-        "has_snapshot": bool(cached.get("last_snapshot")),
-    }
+    config, config_error = _load_bridge_runtime_config()
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(token, config)
+        health_payload = _get_agent_client(config).health()
+        return {
+            "account_id": account_id,
+            "state": "healthy" if health_payload.get("healthy") else "stale",
+            "last_error": health_payload.get("state", {}).get("last_error", {}).get("value"),
+            "last_synced_at": health_payload.get("state", {}).get("heartbeat_at", {}).get("value"),
+            "has_snapshot": False,
+            "backend": "gm_api_agent",
+            "agent": health_payload,
+        }
+    return _get_gmtrade_backend().session_status(token=token, account_id=account_id)
+
+
+@app.get("/agent/health")
+def agent_health(authorization: str | None = Header(None)):
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        raise HTTPException(status_code=503, detail=config_error)
+    _validate_bridge_auth_token(token, config)
+    return _ensure_json_serializable(_get_agent_client(config).health(), context="/agent/health")
+
+
+@app.get("/agent/commands")
+def agent_commands(
+    status: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        raise HTTPException(status_code=503, detail=config_error)
+    _validate_bridge_auth_token(token, config)
+    return _ensure_json_serializable(
+        {"items": _get_agent_client(config).list_commands(status=status, limit=limit)},
+        context="/agent/commands",
+    )
+
+
+@app.get("/agent/orders")
+def agent_orders(
+    account_id: str | None = Query(None),
+    client_order_id: str | None = Query(None),
+    provider_order_id: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    authorization: str | None = Header(None),
+):
+    token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        raise HTTPException(status_code=503, detail=config_error)
+    _validate_bridge_auth_token(token, config)
+    return _ensure_json_serializable(
+        {
+            "items": _get_agent_client(config).list_orders(
+                account_id=account_id,
+                client_order_id=client_order_id,
+                provider_order_id=provider_order_id,
+                limit=limit,
+            )
+        },
+        context="/agent/orders",
+    )
 
 
 @app.get("/account")
@@ -2180,12 +2321,19 @@ def account(
     authorization: str | None = Header(None),
 ):
     token = _extract_token(authorization)
-    snapshot = _fetch_account_snapshot_with_relogin(token, account_id)
+    config, config_error = _load_bridge_runtime_config()
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(token, config)
+        snapshot = _get_agent_client(config).account_snapshot(account_id=account_id)
+        return _ensure_json_serializable(
+            {
+                **snapshot,
+                "note": "来自 gm.api agent bridge 账户同步。",
+            },
+            context="/account",
+        )
     return _ensure_json_serializable(
-        {
-            **snapshot,
-            "note": "来自 gmtrade HTTP bridge 账户同步。",
-        },
+        _get_gmtrade_backend().get_account_snapshot(token=token, account_id=account_id),
         context="/account",
     )
 
@@ -2205,26 +2353,34 @@ def submit_order(
         raise HTTPException(status_code=400, detail="account_id 不能为空")
 
     config, config_error = _load_bridge_runtime_config()
-    session_payload = _get_gmtrade_api(token, account_id)
-    api = session_payload["api"]
-    session_key = str(session_payload.get("session_key") or "")
     normalized_symbol = _normalize_gm_symbol(payload.symbol)
-    idempotency_key = _order_idempotency_key(account_id, payload.client_order_id)
-    idempotency_lock = _get_order_idempotency_inflight_lock(idempotency_key)
-
-    with idempotency_lock:
-        return _submit_order_locked(
-            payload=payload,
-            token=token,
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(token, config)
+        price_context = _resolve_submit_price(
+            token=_resolve_quote_token(token, config),
             config=config,
-            config_error=config_error,
-            account_id=account_id,
-            session_payload=session_payload,
-            api=api,
-            session_key=session_key,
-            normalized_symbol=normalized_symbol,
-            idempotency_key=idempotency_key,
+            symbol=normalized_symbol,
+            order_side=payload.order_side,
+            requested_price=_coerce_optional_float(payload.limit_price),
         )
+        return _ensure_json_serializable(
+            _get_agent_client(config).place_order(
+                payload=payload,
+                account_id=account_id,
+                normalized_symbol=normalized_symbol,
+                price_context=price_context,
+                config_error=config_error,
+            ),
+            context="/orders",
+        )
+    return _get_gmtrade_backend().place_order(
+        token=token,
+        payload=payload,
+        config=config,
+        config_error=config_error,
+        account_id=account_id,
+        normalized_symbol=normalized_symbol,
+    )
 
 
 def _submit_order_locked(
@@ -2355,72 +2511,23 @@ def cancel_order(
     if not provider_order_id:
         raise HTTPException(status_code=400, detail="provider_order_id 不能为空")
 
-    session_payload = _get_gmtrade_api(token, account_id)
-    api = session_payload["api"]
-    session_key = str(session_payload.get("session_key") or "")
-    cancel_api = api.get("order_cancel")
-    if not callable(cancel_api):
-        raise HTTPException(
-            status_code=501, detail="gmtrade SDK missing order_cancel API"
+    config, config_error = _load_bridge_runtime_config()
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(token, config)
+        return _ensure_json_serializable(
+            _get_agent_client(config).cancel_order(
+                account_id=account_id,
+                provider_order_id=provider_order_id,
+            ),
+            context="/orders/cancel",
         )
 
-    cancel_payload = {
-        "cl_ord_id": provider_order_id,
-        "account_id": account_id,
-    }
-    with _GMTRADE_CALL_LOCK:
-        start = time.monotonic()
-        try:
-            cancelled_orders = cancel_api(cancel_payload)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _log_sdk_failure(
-                "order_cancel",
-                account_id,
-                exc,
-                elapsed_ms=round((time.monotonic() - start) * 1000),
-            )
-            if session_key:
-                _mark_session_error(
-                    session_key,
-                    f"gmtrade order_cancel failed: {type(exc).__name__}: {exc}",
-                )
-            raise HTTPException(
-                status_code=502,
-                detail=f"gmtrade order_cancel failed: {type(exc).__name__}: {exc}",
-            ) from exc
-
-    cancel_row = _as_plain_object(
-        cancelled_orders[0]
-        if isinstance(cancelled_orders, list) and cancelled_orders
-        else cancelled_orders
-    )
-    if not isinstance(cancel_row, dict):
-        cancel_row = {}
-    if not cancel_row or not (
-        cancel_row.get("status") or cancel_row.get("order_status")
-    ):
-        for order_row in _load_order_rows(api, account_id):
-            if _extract_provider_order_id(order_row) == provider_order_id:
-                cancel_row = order_row
-                break
-
-    resolved_provider_order_id = (
-        _extract_provider_order_id(cancel_row) or provider_order_id
-    )
     return _ensure_json_serializable(
-        {
-            "provider_order_id": resolved_provider_order_id,
-            "account_id": account_id,
-            "order_status": cancel_row.get("status")
-            or cancel_row.get("order_status")
-            or "pending_cancel",
-            "ord_rej_reason": cancel_row.get("ord_rej_reason"),
-            "ord_rej_reason_detail": cancel_row.get("ord_rej_reason_detail"),
-            "message": "gmtrade bridge 撤单请求已提交。",
-            "raw_order": cancel_row,
-        },
+        _get_gmtrade_backend().cancel_order(
+            token=token,
+            account_id=account_id,
+            provider_order_id=provider_order_id,
+        ),
         context="/orders/cancel",
     )
 
@@ -2434,81 +2541,27 @@ def query_orders(
     authorization: str | None = Header(None),
 ):
     token = _extract_token(authorization)
-    session_payload = _get_gmtrade_api(token, account_id)
-    api = session_payload["api"]
-    order_rows = _load_order_rows(api, account_id)
-    execution_report_rows = _load_execution_report_rows(api, account_id)
-
-    reports_by_order_id: dict[str, list[dict[str, Any]]] = {}
-    for report in execution_report_rows:
-        report_order_id = _extract_provider_order_id(report)
-        if not report_order_id:
-            continue
-        reports_by_order_id.setdefault(report_order_id, []).append(report)
-
-    normalized_symbol = _normalize_gm_symbol(symbol) if symbol else None
-    resolved_provider_order_id = provider_order_id
-    idempotency_record = _get_order_idempotency_record(
-        _order_idempotency_key(account_id, client_order_id)
-    )
-    if idempotency_record is not None and not resolved_provider_order_id:
-        resolved_provider_order_id = str(
-            idempotency_record.get("provider_order_id") or ""
-        ).strip()
-    items = []
-    for order_row in order_rows:
-        current_provider_order_id = _extract_provider_order_id(order_row)
-        current_symbol = str(order_row.get("symbol") or "").strip()
-        if (
-            resolved_provider_order_id
-            and current_provider_order_id != resolved_provider_order_id
-        ):
-            continue
-        if normalized_symbol and current_symbol != normalized_symbol:
-            continue
-        item = _build_order_query_item(
-            order_row,
-            reports_by_order_id.get(current_provider_order_id or "", []),
-        )
-        item_record = _find_order_idempotency_record_by_provider_order_id(
-            account_id, current_provider_order_id
-        )
-        if item_record is not None:
-            item["client_order_id"] = item_record.get("client_order_id")
-        items.append(item)
-
-    if client_order_id and idempotency_record is not None and not items:
-        items.append(
-            _build_synthetic_order_query_item_from_record(
-                idempotency_record,
+    config, config_error = _load_bridge_runtime_config()
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(token, config)
+        return _ensure_json_serializable(
+            _get_agent_client(config).query_orders(
+                account_id=account_id,
+                provider_order_id=provider_order_id,
                 client_order_id=client_order_id,
-            )
-        )
-
-    if (provider_order_id or client_order_id) and not items:
-        logger.warning(
-            "gmtrade orders query not found account_id=%s provider_order_id=%s "
-            "client_order_id=%s symbol=%s order_rows=%s execution_reports=%s",
-            account_id,
-            provider_order_id,
-            client_order_id,
-            symbol,
-            len(order_rows),
-            len(execution_report_rows),
-        )
-        raise HTTPException(
-            status_code=404,
-            detail=f"No gmtrade order found for provider_order_id={provider_order_id} client_order_id={client_order_id}",
+                symbol=_normalize_gm_symbol(symbol) if symbol else None,
+            ),
+            context="/orders/query",
         )
 
     return _ensure_json_serializable(
-        {
-            "account_id": account_id,
-            "provider_order_id": resolved_provider_order_id,
-            "client_order_id": client_order_id,
-            "symbol": symbol,
-            "items": items,
-        },
+        _get_gmtrade_backend().query_orders(
+            token=token,
+            account_id=account_id,
+            provider_order_id=provider_order_id,
+            client_order_id=client_order_id,
+            symbol=symbol,
+        ),
         context="/orders/query",
     )
 
