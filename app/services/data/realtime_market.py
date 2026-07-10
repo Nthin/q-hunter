@@ -13,7 +13,7 @@ from typing import Any, Callable, cast
 
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
-from app.services.data.provider_base import ProviderResult
+from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.pytdx_provider import PytdxProvider
 from app.services.data.sina_realtime_provider import SinaRealtimeProvider
 from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
@@ -344,4 +344,10 @@ class RealtimeMarketDataProvider:
                 self._record_pytdx_success()
                 return pytdx_result
             self._record_pytdx_failure()
-        return self._baostock_factory().get_minute_bars(code, trade_date, freq=freq)
+        # 盘中分钟线为可选 lane；BaoStock 的 socket 无超时，断连时可阻塞整轮 tick。
+        # daily/warmup 路径直接调用 BaostockProvider.get_minute_bars，不受影响。
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info={"provider": "realtime_market", "symbol": code, "trade_date": trade_date, "freq": freq},
+            degrade_reason="intraday skip baostock minute bars fallback",
+        )
