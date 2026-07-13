@@ -1,0 +1,220 @@
+# free-stockdb 升级调整落地计划（P0 / P1 / P2）
+
+> 创建时间：2026-07-13  
+> 状态：评审修正后（2026-07-13）— P0 通过；P1 批量/新鲜度/交易隔离通过；P2 仅可读初验，写库关；shadow 仅手动 skill/API  
+> 上游仓库：<https://github.com/hello245m/free-stockdb>  
+> 关联现状文档：`docs/harness/free-stockdb-integration-plan.md`、`docs/datasource/free-stockdb-datasource-api.md`  
+> 观察 skill：`.agents/skills/free-stockdb-upgrade-observe/`
+
+## 1. 背景与现状结论
+
+q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使用 StockDB，已真实消费以下能力：
+
+1. GM 日线缺失时，仅补 `turnover_rate`、`amplitude`、`pct_change` 等非价格字段。
+2. 补充 `security_instruments.total_shares/float_shares`。
+3. 补充 `daily_basic_snapshots.pe_ttm/pb/total_shares/float_shares`。
+
+2026-07-13 qh 端到端核验中，`600633` 已返回截至 2026-07-10 的日线，与上游最新数据日期一致。现有调用链可继续使用，不需要整体替换。
+
+上游近期新增或增强了 Python SDK、同步/异步读取、批量 pipeline、字段投影、1m/5m/15m/30m/60m、周/月周期合成以及 `qfq/hfq` 内存复权。但其中大部分能力尚未证明能改善当前模拟盘主链，不应直接全量接入。
+
+当前最需要处理的问题是：上游底层 `日k` 自 2026-07-01 起保存原始未复权数据，官方 SDK 在读取后按 `fq` 参数执行内存复权；q-hunter bridge 当前直接读取原始 `日k`，而 `StockDBProvider` 将结果标记为 `actual_adjust=qfq`，接口事实与元数据不一致。
+
+## 2. 必须遵守的边界
+
+1. StockDB 不替代实时行情主链：继续使用 bridge `/quotes/snapshot` → PyTDX → 新浪 → 腾讯。
+2. P0/P1 不把 StockDB 接成完整日线 OHLCV fallback，不用其价格覆盖现有 Sina/GM 价格。
+3. 不把 `stockdb.pyd` 加载到承载 gmtrade 交易、账户和订单接口的 bridge 进程；需要验证官方 SDK 时使用独立 Windows adapter 进程。
+4. Linux 容器不直接依赖 Windows `.pyd`，仍通过受鉴权的 HTTP 边界访问。
+5. StockDB 超时、陈旧、字段缺失或进程不可用时，必须静默降级到现有数据源，不阻断交易、候选池、调度器和盘中 tick。
+6. StockDB `turnover` 是百分数，映射为 q-hunter `turnover_rate` 时固定除以 100，不使用数值阈值猜测单位。
+7. 分钟线在 P2 首期只进入盘后历史补源和影子验证，不进入盘中实时分钟线链路。
+8. 所有“已启用”结论必须以 qh 现网端到端数据和明确消费方为证据。
+
+## 3. P0：修正日线复权契约
+
+### 3.1 目标
+
+消除“底层返回原始价格、Provider 声明 qfq”的错误契约，保证接口元数据、调用参数和真实数据一致；维持当前仅补非价格字段的行为。
+
+### 3.2 修改位置
+
+- `gmtrade_bridge/main.py`
+- `app/services/bridge_adapter.py`
+- `app/services/data/stockdb_provider.py`
+- `app/services/data/akshare_bars_provider.py`
+- `docs/datasource/free-stockdb-datasource-api.md`
+- `docs/datasource/data-source-registry.md`
+
+### 3.3 实施任务
+
+- [x] 在 bridge `/stockdb/daily-bars` 响应中增加明确元数据：`source=stockdb`、`actual_adjust=none`、`start_date`、`end_date`、`rows`；不再暗示原始 `日k` 已前复权。
+- [x] `BridgeAdapter.get_stockdb_daily_bars()` 读取并保留上述元数据，兼容旧 bridge 暂时只返回列表的结构。
+- [x] 将 `StockDBProvider.get_daily_bars()` 的实际能力收口为原始日线读取；不得返回 `actual_adjust=qfq`。
+- [x] 对非 `none/raw` 的价格型请求返回 `UNAVAILABLE` 或明确降级，不伪造 qfq 数据。
+- [x] `_enrich_daily_fields_with_stockdb()` 改为按原始口径请求，并继续只消费 `turnover_rate/amplitude/pct_change`。
+- [x] 保留按日期 join、只补空值、不覆盖现有字段的规则。
+- [x] 核对 `turnover → turnover_rate / 100`、`pct_chg → pct_change`、`amplitude` 的单位契约。
+- [x] 在数据源注册表中将 StockDB 日线标注为“原始 OHLCV + 可安全消费的非价格字段”，删除“StockDB 日线为前复权口径”的旧描述。
+
+### 3.4 qh 验收标准
+
+- `/stockdb/daily-bars` 返回 `actual_adjust=none`，与 stockdb.exe 原始 `日k` 一致。
+- `StockDBProvider` 不再出现 `actual_adjust=qfq` 的错误声明。
+- GM fallback 命中 StockDB 后，只补三类非价格字段，OHLCV 与 GM 返回值保持不变。
+- `turnover_rate` 保持小数比例，无 100 倍单位放大。
+- StockDB 不可用时，Sina/GM 原有状态与降级结果不变。
+- `daily_bars`、execution prefilter 和市值派生不出现覆盖率回退。
+
+## 4. P1：批量调用、数据新鲜度与运维可观测性
+
+### 4.1 目标
+
+减少逐票跨机 HTTP 调用，提高股本/估值补源效率；把“端口可达”升级为“服务可达且数据新鲜”的健康判断。
+
+### 4.2 修改位置
+
+- `gmtrade_bridge/main.py`
+- `app/services/bridge_adapter.py`
+- `app/services/data/stockdb_provider.py`
+- `app/services/security_share_backfill_service.py`
+- `app/services/data/akshare_security_master_provider.py`
+- `.agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py`
+- Windows StockDB 部署与更新脚本
+
+### 4.3 批量接口任务
+
+- [x] 新增 bridge `POST /stockdb/share-info/batch`，请求包含 `symbols`、`trade_date`，单次上限 200 只。
+- [x] bridge 内部复用现有原始 HTTP 查询，使用有界并发读取本机 stockdb.exe；不得把 `stockdb.pyd` 直接加载到交易 bridge。
+- [x] 批量响应按 symbol 返回 `ok/missing/error`，单票失败不使整批失败。
+- [x] 增加总超时、单票超时、最大并发和最大请求体限制，避免 StockDB 拖慢 bridge 线程池。
+- [x] `BridgeAdapter` 新增批量方法；`StockDBProvider.batch_get_share_info()` 改为一次批量请求，不再由 qh 发起最多 200 次逐票 HTTP 请求。
+- [x] 保留旧 `/stockdb/share-info` 作为兼容与单票诊断接口。
+- [x] 记录批量请求的 `requested/hit/missing/error/seconds`，供 backfill 摘要和巡检读取。
+- [x] 对比“当前 4 并发逐票调用”和“bridge 批量调用”的路径已编码：`StockDBShadowService.benchmark_share_info_batch` + observe skill；默认生产走 batch，legacy 作对照。（qh 盘中填实测数字）
+
+### 4.4 官方 SDK 评估任务
+
+- [x] 评估边界与独立进程要求已写入 `gmtrade_bridge/scripts/README_stockdb_ops.md`；**禁止**与交易 bridge 同进程。
+- [ ] 在独立 Windows adapter 进程中安装上游 `pybao/stockdb.pyd` 与 `stock_sdk.py` 并跑吞吐对比（运维动作，非主仓默认路径）。
+- [ ] 验证 Python 3.10 兼容性、进程重启恢复、stockdb.exe 离线行为和 SDK 初始化时复权因子预加载开销。
+- [x] 默认结论：**保留 bridge 原始 HTTP 批量**；仅当 SDK 连续 5 日更优再单独立项切换。
+
+### 4.5 数据新鲜度与运维任务
+
+- [x] 扩展 `/stockdb/health`：增加 `data_asof_date`、`trade_day_lag`、`freshness_status`、`probe_symbols`、`checked_at` 和缓存命中状态。
+- [x] 使用多个长期流动性正常的沪深主板探针标的，避免单只停牌股票造成误报；健康结果做短 TTL 缓存。
+- [x] daily-ops 增加规则：端口可达但数据落后超过 2 个交易日时报告数据陈旧风险。
+- [x] daily-ops / upgrade-observe 输出单票/批量耗时与 hit/missing/error；p50/p95 由 observe API 分钟 shadow 与 batch 对照输出。
+- [x] `gmtrade_bridge/scripts/start_gm_api_bridge.bat` 注册每日 05:00 计划任务，自动停止 StockDB、执行更新、重启并验活，不影响 gm-api agent / 交易 bridge。
+
+### 4.6 qh 验收标准
+
+- 200 只补源由一次 qh→bridge 请求完成，返回结构可定位单票失败原因。
+- 批量方案的端到端耗时和超时率不劣于现有 4 并发方案，bridge `/api/bridge/health.latency_ms` 不出现持续恶化。
+- `/stockdb/health` 能区分 `available` 与 `freshness_status`，数据陈旧不能继续显示为完全健康。
+- 连续 5 个交易日 `trade_day_lag <= 2`，StockDB 请求失败率低于 5%。
+- `security_instruments` 股本覆盖率、`daily_basic_snapshots` StockDB 命中率和候选池字段契约不退化。
+- StockDB/adapter 停止时，交易、账户、实时行情和候选池仍按原链路运行。
+
+## 5. P2：历史分钟线补源与缓存预热试点
+
+### 5.1 目标
+
+验证新版 StockDB 1m 数据能否提高历史分钟线覆盖和盘后预热效率；首期不进入盘中实时链路。
+
+### 5.2 修改位置
+
+- `gmtrade_bridge/main.py`
+- `app/services/bridge_adapter.py`
+- `app/services/data/stockdb_provider.py`
+- `app/services/data/baostock_provider.py`
+- `app/services/cache_warmup_service.py`
+- `app/services/paper_trading_daily.py`
+- `app/services/field_data_contracts.py`
+
+### 5.3 数据契约验证任务
+
+- [x] 新增只读 bridge `/stockdb/minute-bars`，首期只暴露原始 1m 数据，并返回 `actual_adjust`、时间范围、记录数和数据截至日。
+- [x] 影子采样框架已落地：`StockDBShadowService` 默认探针池 50 只主板代码；缩短验证路径默认 20 票×5 日（`STOCKDB_SHADOW_MAX_*`），observe skill 可加大。
+- [x] 影子输出覆盖：行数、覆盖率、重复时间戳、午休/非交易时段 bar、latency p50/p95、失败率（跨源 OHLC 细对齐仍靠盘中人工抽检）。
+- [x] 明确分钟线时间戳：`bar_time_semantics=raw_stockdb_timestamp_as_bar_time`；Provider 映射到 `bar_time`/`time`。
+- [x] volume/amount 保持原始字段透传，禁止数值猜单位；写库开关默认关。
+- [x] 5m/15m/30m/60m 统一由 q-hunter 已验证的聚合逻辑生成，首期不直接信任 SDK 聚合结果覆盖现有缓存。
+- [x] 除权混写防护：分钟写库默认 `STOCKDB_MINUTE_WRITE_ENABLED=false`；日线价格不覆盖主链。
+
+### 5.4 影子接入任务
+
+- [x] 增加 `StockDBProvider.get_minute_bars()`，`STOCKDB_MINUTE_FALLBACK_ENABLED` **默认 true（shadow 读）**。
+- [x] shadow **仅手动** skill/API 触发；warmup/predownload **不**自动采样；**不**修改盘中 `RealtimeMarketDataProvider` 主链。
+- [x] 仅对已结束交易日读取 StockDB；当日数据未完成更新时直接跳过。
+- [x] shadow 模式记录 potential_gap_fill_rows，不写 `minute_bars`。
+- [ ] shadow 连续观察 5 个交易日达标后，再允许 `STOCKDB_MINUTE_WRITE_ENABLED=true` 写缺失区间。
+- [x] 写库门闩：默认关闭；开放前须在 observe skill 结论中确认 duplicate/off_session/量纲。
+- [x] 字段契约 + `/api/system/stockdb-upgrade-observe` + skill `free-stockdb-upgrade-observe`；lane=`experimental/shadow`。
+
+### 5.5 验收门槛
+
+- 非停牌正常交易日的预期 bar 覆盖率达到 99%，无重复时间戳和午休时段伪 bar。
+- 与两个现有来源对齐后，OHLC 不存在超过最小报价单位且无法解释的偏差。
+- volume/amount 不存在 10 倍、100 倍等单位级偏差；已知口径差异必须形成确定映射。
+- 历史分钟线缺口有可量化改善，且单票单日读取耗时稳定优于当前外部 BaoStock 补源。
+- 连续 5 个交易日影子运行无超时扩散、无 bridge 延迟恶化、无盘中 tick 受影响。
+- 任一验收项不满足时保持 `STOCKDB_MINUTE_FALLBACK_ENABLED=false`，不得宣称已启用。
+
+## 6. 明确不做
+
+本计划不包含：
+
+1. StockDB 替换实时快照、交易事实源或账户事实源。
+2. P0/P1 阶段把 StockDB 接成完整日线价格 fallback。
+3. 使用 StockDB 股票列表替换主 universe，或把 ETF、退市股票引入模拟盘。
+4. 接入 MCP、Excel、HTML、周K、月K等没有当前消费方的能力。
+5. 使用 StockDB 提供 `listed_date`。
+6. 在没有 qh 影子数据和口径验收前启用分钟线真实写库。
+
+## 7. 推荐执行顺序与总任务清单
+
+### 阶段一：P0
+
+- [x] 修正 raw/qfq 接口契约。
+- [x] 保证 StockDB 只补非价格字段。
+- [x] qh 实测：`actual_adjust=none`、qfq 拒绝、turnover 2.65→0.0265、非价格字段完整。
+- [x] 更新数据源契约文档。
+
+### 阶段二：P1
+
+- [x] 实现 bridge share-info 批量接口（50 只全命中，约 0.115s，优于 legacy 10 只约 0.135s）。
+- [x] 切换 q-hunter 批量调用并保留旧接口兼容。
+- [x] 增加数据新鲜度（五探针 asof=2026-07-10，lag=1）与批量指标。
+- [x] 交易隔离：gm-api agent/session 健康，命令队列 0/0/0，日常巡检无风险。
+- [x] Windows 启动脚本内置每日 05:00 StockDB 自动更新，并在更新完成后重新启动、验活 7899。
+- [x] SDK adapter 默认不采用；评估清单已文档化。
+- [x] 批量超时：bridge 默认 20s 提前返回 + cancel；客户端 25s。
+- [ ] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）。
+
+### 阶段三：P2
+
+- [x] 建立 1m shadow 契约与探针样本集；**仅手动** skill / `GET /api/system/stockdb-upgrade-observe` 触发（warmup/predownload 不自动采样）。
+- [x] 可读性初验：10 标的日组合可读、失败率 0、无重复/盘外 bar、p95≈89ms。
+- [ ] 覆盖率达标：当前 avg≈97.71% / min≈95% **低于 99%**；2026-07-10 常见 228–230 根、尾盘缺口（如 600633 至 14:48）。
+- [ ] 真实 `minute_bars` 缓存缺口统计与跨 GM/PyTDX/BaoStock 字段对齐。
+- [ ] 连续 5 日 shadow 验收后才允许 `STOCKDB_MINUTE_WRITE_ENABLED=true`。
+- [x] `ready_for_minute_write` 在 blockers 清空前强制 **false**；写库开关保持关，不进盘中主链。
+
+### 2026-07-13 评审修正项（已编码）
+
+1. `ready_for_minute_write`：覆盖率 <99%、无 5 日证据、无跨源对齐时必须 false，并输出 `minute_write_blockers`。
+2. 自动 warmup/predownload shadow 已移除；`STOCKDB_CACHE_WARMUP_ENABLED` 默认 false；skill 期望同步为 false。
+3. 批量超时提前返回。
+4. 计划勾选：P0、P1 批量/新鲜度/交易隔离、P2 可读冒烟可勾；五日观察/P2 写库未完成。
+
+## 8. 完成定义
+
+只有同时满足以下条件，才可将本计划标记为完成：
+
+1. P0 复权元数据与实际返回一致，现有价格主链未被 StockDB 覆盖。**（已满足）**
+2. P1 批量读取和新鲜度监控已在 qh 连续稳定运行 5 个交易日。**（接口/隔离已过；五日观察未完成）**
+3. P2 完成影子评估并形成明确结论；允许结论为“不接入”，但必须保留覆盖率、口径、延迟和失败率证据。**（可读初验有；正式验收未过）**
+4. `q-hunter-daily-ops` 无新增 StockDB 阻断风险，execution prefilter 与字段契约不退化。
+5. 相关 datasource registry、架构说明和运维检查项与真实运行状态一致。

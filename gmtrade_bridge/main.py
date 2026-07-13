@@ -11,7 +11,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from typing import Any
 
@@ -50,8 +51,29 @@ _STOCKDB_HOST = os.getenv("STOCKDB_HOST", "127.0.0.1")
 _STOCKDB_PORT = int(os.getenv("STOCKDB_PORT", "7899") or "7899")
 _STOCKDB_TIMEOUT_SECONDS = float(os.getenv("STOCKDB_TIMEOUT_SECONDS", "5") or "5")
 _STOCKDB_HEALTH_TTL_SECONDS = float(os.getenv("STOCKDB_HEALTH_TTL_SECONDS", "5") or "5")
+_STOCKDB_FRESHNESS_TTL_SECONDS = float(
+    os.getenv("STOCKDB_FRESHNESS_TTL_SECONDS", "60") or "60"
+)
+_STOCKDB_BATCH_MAX_SYMBOLS = int(os.getenv("STOCKDB_BATCH_MAX_SYMBOLS", "200") or "200")
+_STOCKDB_BATCH_MAX_WORKERS = int(os.getenv("STOCKDB_BATCH_MAX_WORKERS", "8") or "8")
+_STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS = float(
+    os.getenv("STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS", "3") or "3"
+)
+# 总超时须小于 q-hunter 客户端 batch timeout（默认 25s），留出返回余量。
+_STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS = float(
+    os.getenv("STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS", "20") or "20"
+)
+_STOCKDB_PROBE_SYMBOLS = [
+    item.strip()
+    for item in os.getenv(
+        "STOCKDB_PROBE_SYMBOLS", "600000,600519,000001,601318,000858"
+    ).split(",")
+    if item.strip()
+]
 _STOCKDB_HEALTH_LOCK = threading.Lock()
 _STOCKDB_HEALTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "available": False}
+_STOCKDB_FRESHNESS_LOCK = threading.Lock()
+_STOCKDB_FRESHNESS_CACHE: dict[str, Any] = {"checked_at": 0.0, "payload": None}
 
 
 class GmApiAgentRuntimeConfig(BaseModel):
@@ -190,6 +212,11 @@ class OrderRequest(BaseModel):
 class CancelOrderRequest(BaseModel):
     account_id: str | None = None
     provider_order_id: str = ""
+
+
+class StockDBShareInfoBatchRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
+    trade_date: str = ""
 
 
 def _import_gmtrade():
@@ -1849,13 +1876,50 @@ def _stockdb_socket_available(timeout_seconds: float | None = None) -> bool:
         return False
 
 
-def _stockdb_health_payload(*, available: bool | None = None) -> dict[str, Any]:
+def _stockdb_cst_today() -> date:
+    return datetime.now(timezone(timedelta(hours=8))).date()
+
+
+def _stockdb_weekday_lag(asof_date: date | None) -> int | None:
+    if asof_date is None:
+        return None
+    today = _stockdb_cst_today()
+    if asof_date > today:
+        return 0
+    lag = 0
+    cursor = asof_date
+    while cursor < today:
+        cursor += timedelta(days=1)
+        if cursor.weekday() < 5:
+            lag += 1
+    return lag
+
+
+def _stockdb_freshness_status(*, available: bool, trade_day_lag: int | None) -> str:
+    if not available:
+        return "unavailable"
+    if trade_day_lag is None:
+        return "unknown"
+    if trade_day_lag <= 1:
+        return "fresh"
+    if trade_day_lag <= 2:
+        return "acceptable"
+    return "stale"
+
+
+def _stockdb_health_payload(
+    *,
+    available: bool | None = None,
+    detail: bool = False,
+) -> dict[str, Any]:
+    cache_hit = False
     if available is None:
         now = time.monotonic()
         with _STOCKDB_HEALTH_LOCK:
             checked_at = float(_STOCKDB_HEALTH_CACHE.get("checked_at") or 0.0)
             if now - checked_at <= _STOCKDB_HEALTH_TTL_SECONDS:
                 is_available = bool(_STOCKDB_HEALTH_CACHE.get("available"))
+                cache_hit = True
             else:
                 is_available = _stockdb_socket_available(timeout_seconds=0.2)
                 _STOCKDB_HEALTH_CACHE.update(
@@ -1863,24 +1927,119 @@ def _stockdb_health_payload(*, available: bool | None = None) -> dict[str, Any]:
                 )
     else:
         is_available = available
-    return {
+    payload: dict[str, Any] = {
         "available": is_available,
         "host": _STOCKDB_HOST,
         "port": _STOCKDB_PORT,
     }
+    if not detail:
+        return payload
+
+    now_mono = time.monotonic()
+    with _STOCKDB_FRESHNESS_LOCK:
+        freshness_checked_at = float(_STOCKDB_FRESHNESS_CACHE.get("checked_at") or 0.0)
+        cached_payload = _STOCKDB_FRESHNESS_CACHE.get("payload")
+        if (
+            is_available
+            and cached_payload is not None
+            and now_mono - freshness_checked_at <= _STOCKDB_FRESHNESS_TTL_SECONDS
+        ):
+            merged = dict(cached_payload)
+            merged["available"] = is_available
+            merged["socket_cache_hit"] = cache_hit
+            merged["freshness_cache_hit"] = True
+            return merged
+
+    data_asof_date: str | None = None
+    probe_results: list[dict[str, Any]] = []
+    if is_available:
+        end_dt = _stockdb_cst_today()
+        start_dt = end_dt - timedelta(days=14)
+        asof_candidates: list[str] = []
+        for probe in _STOCKDB_PROBE_SYMBOLS:
+            symbol_6 = _normalize_stockdb_symbol(probe)
+            item: dict[str, Any] = {"symbol": symbol_6, "status": "error"}
+            try:
+                rows = _stockdb_daily_rows(
+                    symbol_6,
+                    start_dt.strftime("%Y%m%d"),
+                    end_dt.strftime("%Y%m%d"),
+                    require_available=False,
+                    timeout_seconds=min(2.0, _STOCKDB_TIMEOUT_SECONDS),
+                )
+                if not rows:
+                    item["status"] = "missing"
+                else:
+                    latest = sorted(
+                        rows,
+                        key=lambda row: str(
+                            row.get("date") or row.get("trade_date") or ""
+                        ),
+                    )[-1]
+                    latest_date = str(
+                        latest.get("date") or latest.get("trade_date") or ""
+                    ).replace("-", "")[:8]
+                    item["status"] = "ok"
+                    item["data_asof_date"] = latest_date
+                    if latest_date:
+                        asof_candidates.append(latest_date)
+            except Exception as exc:
+                item["status"] = "error"
+                item["error"] = str(exc)
+            probe_results.append(item)
+        if asof_candidates:
+            data_asof_date = max(asof_candidates)
+
+    asof_date_obj: date | None = None
+    if data_asof_date and len(data_asof_date) == 8 and data_asof_date.isdigit():
+        try:
+            asof_date_obj = datetime.strptime(data_asof_date, "%Y%m%d").date()
+        except ValueError:
+            asof_date_obj = None
+    trade_day_lag = _stockdb_weekday_lag(asof_date_obj)
+    freshness_status = _stockdb_freshness_status(
+        available=is_available, trade_day_lag=trade_day_lag
+    )
+    checked_at_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
+    detail_payload = {
+        **payload,
+        "data_asof_date": data_asof_date,
+        "trade_day_lag": trade_day_lag,
+        "freshness_status": freshness_status,
+        "probe_symbols": [item.get("symbol") for item in probe_results],
+        "probe_results": probe_results,
+        "checked_at": checked_at_iso,
+        "socket_cache_hit": cache_hit,
+        "freshness_cache_hit": False,
+    }
+    if is_available:
+        with _STOCKDB_FRESHNESS_LOCK:
+            _STOCKDB_FRESHNESS_CACHE.update(
+                {"checked_at": now_mono, "payload": detail_payload}
+            )
+    return detail_payload
 
 
 def _require_stockdb_available() -> None:
     if not _stockdb_socket_available():
-        raise HTTPException(status_code=503, detail=_stockdb_health_payload(available=False))
+        raise HTTPException(
+            status_code=503, detail=_stockdb_health_payload(available=False)
+        )
 
 
-def _stockdb_get_json(params: dict[str, str]) -> Any:
-    _require_stockdb_available()
+def _stockdb_get_json(
+    params: dict[str, str],
+    *,
+    require_available: bool = True,
+    timeout_seconds: float | None = None,
+) -> Any:
+    if require_available:
+        _require_stockdb_available()
     query = urllib.parse.urlencode(params)
     url = f"http://{_STOCKDB_HOST}:{_STOCKDB_PORT}/?{query}"
+    timeout = _STOCKDB_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        with urllib.request.urlopen(url, timeout=_STOCKDB_TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
             raw = response.read().decode("utf-8-sig")
     except urllib.error.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"stockdb http error: {exc.code}") from exc
@@ -1915,16 +2074,137 @@ def _normalize_stockdb_symbol(symbol: str) -> str:
     return text[-6:]
 
 
-def _stockdb_daily_rows(symbol: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
+def _stockdb_daily_rows(
+    symbol: str,
+    start_date: str,
+    end_date: str,
+    *,
+    require_available: bool = True,
+    timeout_seconds: float | None = None,
+) -> list[dict[str, Any]]:
     payload = _stockdb_get_json(
         {
             "cmd": "vals",
             "t": "日k",
             "k1": f"key:{symbol}",
             "k2": f"fwd:{start_date},{end_date}",
-        }
+        },
+        require_available=require_available,
+        timeout_seconds=timeout_seconds,
     )
     return _extract_stockdb_rows(payload)
+
+
+def _stockdb_minute_rows(
+    symbol: str,
+    start_ts: str,
+    end_ts: str,
+    *,
+    require_available: bool = True,
+    timeout_seconds: float | None = None,
+) -> list[dict[str, Any]]:
+    payload = _stockdb_get_json(
+        {
+            "cmd": "vals",
+            "t": "分钟k",
+            "k1": f"key:{symbol}",
+            "k2": f"fwd:{start_ts},{end_ts}",
+        },
+        require_available=require_available,
+        timeout_seconds=timeout_seconds,
+    )
+    return _extract_stockdb_rows(payload)
+
+
+def _stockdb_share_info_row(symbol_6: str, trade_date: str) -> dict[str, Any] | None:
+    end_dt = _parse_yyyymmdd(trade_date, name="trade_date")
+    rows = _stockdb_daily_rows(
+        symbol_6,
+        end_dt.strftime("%Y%m%d"),
+        end_dt.strftime("%Y%m%d"),
+        require_available=False,
+        timeout_seconds=_STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS,
+    )
+    if not rows:
+        start_dt = end_dt - timedelta(days=31)
+        rows = _stockdb_daily_rows(
+            symbol_6,
+            start_dt.strftime("%Y%m%d"),
+            end_dt.strftime("%Y%m%d"),
+            require_available=False,
+            timeout_seconds=_STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS,
+        )
+    if not rows:
+        return None
+    rows = sorted(
+        rows, key=lambda row: str(row.get("date") or row.get("trade_date") or "")
+    )
+    row = rows[-1]
+    return {
+        "symbol": symbol_6,
+        "trade_date": str(row.get("date") or row.get("trade_date") or trade_date),
+        "total_share": row.get("total_share"),
+        "float_share": row.get("float_share"),
+        "total_mv": row.get("total_mv"),
+        "float_mv": row.get("float_mv"),
+        "pe_ttm": row.get("pe_ttm"),
+        "pb": row.get("pb"),
+        "is_st": row.get("is_st"),
+        "pre_close": row.get("pre_close"),
+        "source": "stockdb",
+    }
+
+
+def _stockdb_daily_bars_payload(
+    symbol_6: str, start_date: str, end_date: str
+) -> dict[str, Any]:
+    rows = _stockdb_daily_rows(symbol_6, start_date, end_date)
+    return {
+        "source": "stockdb",
+        "actual_adjust": "none",
+        "symbol": symbol_6,
+        "start_date": start_date,
+        "end_date": end_date,
+        "rows": len(rows),
+        "items": rows,
+    }
+
+
+def _stockdb_minute_bars_payload(
+    symbol_6: str, start_date: str, end_date: str
+) -> dict[str, Any]:
+    start_ts = start_date if len(start_date) >= 14 else f"{start_date[:8]}000000"
+    end_ts = end_date if len(end_date) >= 14 else f"{end_date[:8]}235959"
+    rows = _stockdb_minute_rows(symbol_6, start_ts, end_ts)
+    data_asof = None
+    if rows:
+        latest = sorted(
+            rows,
+            key=lambda row: str(
+                row.get("date") or row.get("time") or row.get("datetime") or ""
+            ),
+        )[-1]
+        raw_asof = str(
+            latest.get("date") or latest.get("time") or latest.get("datetime") or ""
+        )
+        digits = "".join(ch for ch in raw_asof if ch.isdigit())
+        if len(digits) >= 8:
+            data_asof = digits[:8]
+    return {
+        "source": "stockdb",
+        "actual_adjust": "none",
+        "frequency": "1m",
+        "symbol": symbol_6,
+        "start_date": start_date[:8],
+        "end_date": end_date[:8],
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "rows": len(rows),
+        "data_asof_date": data_asof,
+        "items": rows,
+        "lane": "experimental/shadow",
+        "bar_time_semantics": "raw_stockdb_timestamp",
+    }
 
 
 def _drop_none_values(params: dict[str, Any]) -> dict[str, Any]:
@@ -1956,7 +2236,7 @@ def health():
 @app.get("/stockdb/health")
 def stockdb_health(authorization: str | None = Header(None)):
     _extract_token(authorization)
-    payload = _stockdb_health_payload()
+    payload = _stockdb_health_payload(detail=True)
     if not payload["available"]:
         raise HTTPException(status_code=503, detail=payload)
     return payload
@@ -1977,11 +2257,42 @@ def stockdb_daily_bars(
     end_dt = _parse_yyyymmdd(end_date, name="end_date")
     if start_dt > end_dt:
         raise HTTPException(status_code=400, detail="start_date must be <= end_date")
-    return _stockdb_daily_rows(
+    return _stockdb_daily_bars_payload(
         symbol_6,
         start_dt.strftime("%Y%m%d"),
         end_dt.strftime("%Y%m%d"),
     )
+
+
+@app.get("/stockdb/minute-bars")
+def stockdb_minute_bars(
+    symbol: str = Query(...),
+    start_date: str = Query(...),
+    end_date: str = Query(...),
+    authorization: str | None = Header(None),
+):
+    """只读原始 1m 分钟线；首期 experimental/shadow，不做内存复权。"""
+    _extract_token(authorization)
+    symbol_6 = _normalize_stockdb_symbol(symbol)
+    if len(symbol_6) != 6 or not symbol_6.isdigit():
+        raise HTTPException(status_code=400, detail="symbol must contain 6 digits")
+    start_raw = str(start_date or "").strip().replace("-", "")
+    end_raw = str(end_date or "").strip().replace("-", "")
+    start_digits = "".join(ch for ch in start_raw if ch.isdigit())
+    end_digits = "".join(ch for ch in end_raw if ch.isdigit())
+    if len(start_digits) < 8 or len(end_digits) < 8:
+        raise HTTPException(
+            status_code=400, detail="start_date/end_date must be YYYYMMDD or YYYYMMDDHHmmss"
+        )
+    start_day = start_digits[:8]
+    end_day = end_digits[:8]
+    start_dt = _parse_yyyymmdd(start_day, name="start_date")
+    end_dt = _parse_yyyymmdd(end_day, name="end_date")
+    if start_dt > end_dt:
+        raise HTTPException(status_code=400, detail="start_date must be <= end_date")
+    start_ts = start_digits if len(start_digits) >= 14 else start_day
+    end_ts = end_digits if len(end_digits) >= 14 else end_day
+    return _stockdb_minute_bars_payload(symbol_6, start_ts, end_ts)
 
 
 @app.get("/stockdb/share-info")
@@ -1994,31 +2305,137 @@ def stockdb_share_info(
     symbol_6 = _normalize_stockdb_symbol(symbol)
     if len(symbol_6) != 6 or not symbol_6.isdigit():
         raise HTTPException(status_code=400, detail="symbol must contain 6 digits")
-    end_dt = _parse_yyyymmdd(trade_date, name="trade_date")
-    rows = _stockdb_daily_rows(symbol_6, end_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"))
-    if not rows:
-        start_dt = end_dt - timedelta(days=31)
-        rows = _stockdb_daily_rows(
-            symbol_6,
-            start_dt.strftime("%Y%m%d"),
-            end_dt.strftime("%Y%m%d"),
-        )
-    if not rows:
+    _parse_yyyymmdd(trade_date, name="trade_date")
+    _require_stockdb_available()
+    row = _stockdb_share_info_row(symbol_6, trade_date)
+    if not row:
         raise HTTPException(status_code=404, detail="stockdb share info missing")
-    rows = sorted(rows, key=lambda row: str(row.get("date") or row.get("trade_date") or ""))
-    row = rows[-1]
+    return row
+
+
+@app.post("/stockdb/share-info/batch")
+def stockdb_share_info_batch(
+    body: StockDBShareInfoBatchRequest,
+    authorization: str | None = Header(None),
+):
+    _extract_token(authorization)
+    trade_date = str(body.trade_date or "").strip()
+    _parse_yyyymmdd(trade_date, name="trade_date")
+    raw_symbols = body.symbols or []
+    if not raw_symbols:
+        raise HTTPException(status_code=400, detail="symbols must not be empty")
+    if len(raw_symbols) > _STOCKDB_BATCH_MAX_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"symbols exceeds max {_STOCKDB_BATCH_MAX_SYMBOLS}",
+        )
+
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for symbol in raw_symbols:
+        symbol_6 = _normalize_stockdb_symbol(symbol)
+        if len(symbol_6) != 6 or not symbol_6.isdigit():
+            continue
+        if symbol_6 in seen:
+            continue
+        seen.add(symbol_6)
+        symbols.append(symbol_6)
+    if not symbols:
+        raise HTTPException(status_code=400, detail="no valid 6-digit symbols")
+
+    _require_stockdb_available()
+    started = time.monotonic()
+    deadline = started + _STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS
+    items: dict[str, dict[str, Any]] = {}
+    hit = 0
+    missing = 0
+    error = 0
+    timed_out = False
+    max_workers = max(1, min(_STOCKDB_BATCH_MAX_WORKERS, len(symbols)))
+
+    def _fetch_one(symbol_6: str) -> tuple[str, dict[str, Any]]:
+        try:
+            row = _stockdb_share_info_row(symbol_6, trade_date)
+            if row is None:
+                return symbol_6, {"symbol": symbol_6, "status": "missing"}
+            return symbol_6, {"status": "ok", **row}
+        except Exception as exc:
+            return symbol_6, {
+                "symbol": symbol_6,
+                "status": "error",
+                "error": str(exc),
+            }
+
+    # 不使用 with+wait=True：超时后立即返回并 cancel，避免晚于 q-hunter 客户端超时。
+    executor = ThreadPoolExecutor(max_workers=max_workers)
+    future_map: dict[Any, str] = {
+        executor.submit(_fetch_one, symbol_6): symbol_6 for symbol_6 in symbols
+    }
+    try:
+        pending = set(future_map.keys())
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            done, pending = wait(
+                pending, timeout=remaining, return_when=FIRST_COMPLETED
+            )
+            if not done and remaining > 0 and pending:
+                # wait 超时
+                timed_out = True
+                break
+            for future in done:
+                symbol_6 = future_map[future]
+                try:
+                    item_timeout = min(
+                        _STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS,
+                        max(0.05, deadline - time.monotonic()),
+                    )
+                    _, item = future.result(timeout=item_timeout)
+                except Exception as exc:
+                    item = {
+                        "symbol": symbol_6,
+                        "status": "error",
+                        "error": str(exc),
+                    }
+                status = str(item.get("status") or "error")
+                if status == "ok":
+                    hit += 1
+                elif status == "missing":
+                    missing += 1
+                else:
+                    error += 1
+                items[symbol_6] = item
+    finally:
+        for future, symbol_6 in future_map.items():
+            if symbol_6 in items:
+                continue
+            future.cancel()
+            items[symbol_6] = {
+                "symbol": symbol_6,
+                "status": "error",
+                "error": "batch total timeout" if timed_out else "not completed",
+            }
+            error += 1
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            executor.shutdown(wait=False)
+
+    seconds = round(time.monotonic() - started, 3)
     return {
-        "symbol": symbol_6,
-        "trade_date": str(row.get("date") or row.get("trade_date") or trade_date),
-        "total_share": row.get("total_share"),
-        "float_share": row.get("float_share"),
-        "total_mv": row.get("total_mv"),
-        "float_mv": row.get("float_mv"),
-        "pe_ttm": row.get("pe_ttm"),
-        "pb": row.get("pb"),
-        "is_st": row.get("is_st"),
-        "pre_close": row.get("pre_close"),
         "source": "stockdb",
+        "trade_date": trade_date,
+        "requested": len(symbols),
+        "hit": hit,
+        "missing": missing,
+        "error": error,
+        "seconds": seconds,
+        "max_workers": max_workers,
+        "timed_out": timed_out,
+        "timeout_budget_seconds": _STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS,
+        "items": items,
     }
 
 

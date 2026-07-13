@@ -153,6 +153,7 @@ class DailyRunService(BasePaperSubService):
             trade_date,
             freq="5",
         )
+        # StockDB 分钟 shadow 不在会话预下载链路自动采样；仅手动 skill/API 触发。
 
     # ---- 主执行循环 ---------------------------------------------------------
 

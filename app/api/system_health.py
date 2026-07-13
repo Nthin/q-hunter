@@ -22,11 +22,13 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.dependencies import get_db
 from app.db.models import DecisionSnapshot, EventScoreSnapshot
 from app.services.data.northbound_chain_health import (
     get_northbound_chain_health_tracker,
 )
+from app.services.data.stockdb_shadow_service import StockDBShadowService
 
 
 router = APIRouter(prefix="/system", tags=["system-health"])
@@ -219,3 +221,31 @@ def get_runtime_health(
         "dragon_tiger": _aggregate_dragon_tiger_triggers(db, since_utc=since_utc),
         "event_score_method": _aggregate_event_score_method(db, since_utc=since_utc),
     }
+
+
+@router.get("/stockdb-upgrade-observe")
+def get_stockdb_upgrade_observe(
+    include_minute_shadow: bool = Query(
+        True, description="是否跑分钟线 shadow 采样（缩短验证路径默认真）"
+    ),
+    include_batch_benchmark: bool = Query(
+        True, description="是否跑批量 vs 逐票对照"
+    ),
+    max_symbols: int | None = Query(
+        default=None, ge=1, le=50, description="分钟 shadow 标的数；默认读配置"
+    ),
+    max_days: int | None = Query(
+        default=None, ge=1, le=20, description="分钟 shadow 交易日数；默认读配置"
+    ),
+) -> dict[str, Any]:
+    """free-stockdb 升级观察端点：配置、契约、批量性能、分钟 shadow 结论。
+
+    只读，不写 minute_bars；供 ``free-stockdb-upgrade-observe`` skill 与盘中观察使用。
+    """
+    service = StockDBShadowService()
+    return service.run_observe(
+        include_minute_shadow=include_minute_shadow,
+        include_batch_benchmark=include_batch_benchmark,
+        max_symbols=max_symbols or settings.stockdb_shadow_max_symbols,
+        max_days=max_days or settings.stockdb_shadow_max_days,
+    )

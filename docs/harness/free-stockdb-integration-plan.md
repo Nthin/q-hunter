@@ -18,7 +18,7 @@ free-stockdb 已在 Windows 机器上运行，`stockdb.exe` 监听 `127.0.0.1:78
 ## 2. 必须遵守的边界
 
 1. **不替代实时行情主链路**：实时快照仍走 bridge `/quotes/snapshot` → PyTDX → 新浪 → 腾讯。
-2. **不作为完整日线价格 fallback**：StockDB 日线为前复权口径，本轮只补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`，不覆盖 `open/high/low/close/volume/amount`。
+2. **不作为完整日线价格 fallback**：StockDB 日线为**原始未复权**口径（`actual_adjust=none`），本轮只补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`，不覆盖 `open/high/low/close/volume/amount`。
 3. **不补上市日期**：free-stockdb 当前已验证字段中没有 `listed_date`，不得用于 `exclude_new_listing_days_lt`。
 4. **不绕过 bridge**：Linux 容器不得直接依赖 Windows `.pyd`，所有访问必须走 `BridgeAdapter` → `gmtrade_bridge`。
 5. **失败必须隔离**：StockDB 不可用不得影响 GM 交易、下单、撤单、账户同步、实时快照和现有外部数据源降级行为。
@@ -214,7 +214,7 @@ stockdb_share_info_enabled=true
 
 本轮已编码落地范围不包括：
 
-1. **完整日线价格 fallback**：避免 StockDB 前复权口径污染现有价格序列。
+1. **完整日线价格 fallback**：避免 StockDB 原始价格序列污染现有 qfq 主链。
 2. **分钟线历史 fallback**：未新增 `/stockdb/minute-bars`，也未接入 `realtime_market.py` / `baostock_provider.py`。
 3. **缓存预热替换**：未改 `_warmup_daily_bars`。
 4. **实时换手率辅助计算**：未证明实时快照主链真实消费 StockDB 股本，不作为本轮已启用功能。

@@ -91,7 +91,12 @@ def _log_startup_env_banner() -> None:
         f"(provider={settings.llm_provider_type}, model={settings.llm_model}, "
         f"budget_per_run={settings.llm_call_budget_per_run}) | "
         f"northbound_chain={settings.northbound_provider_chain!r} | "
-        f"bridge={settings.gmtrade_bridge_base_url}"
+        f"bridge={settings.gmtrade_bridge_base_url} | "
+        f"stockdb=enabled:{settings.stockdb_enabled}/"
+        f"daily:{settings.stockdb_daily_fallback_enabled}/"
+        f"share:{settings.stockdb_share_info_enabled}/"
+        f"minute_shadow:{settings.stockdb_minute_fallback_enabled}/"
+        f"write:{settings.stockdb_minute_write_enabled}"
     )
 
     logger = logging.getLogger("app.startup")

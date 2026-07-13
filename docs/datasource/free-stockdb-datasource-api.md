@@ -1,8 +1,9 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-07-03  
+> 更新时间：2026-07-13
 > 测试位置：qh 现网容器 `q_hunter_app` → Windows `gmtrade_bridge` → Windows 本机 `stockdb.exe`  
 > 结论口径：q-hunter 不直接加载 `stockdb.pyd`；所有可用性以 bridge `/stockdb/*` 路由和 qh 容器端到端实测为准。
+> 关联升级计划：`docs/harness/free-stockdb-upgrade-plan-20260713.md`
 
 ## 1. 实测结论总览
 
@@ -10,17 +11,19 @@
 
 | 接口 | 用途 | qh 实测结果 | 接入判断 |
 |---|---|---|---|
-| bridge `GET /stockdb/health` | 探测 Windows 本机 `stockdb.exe` | ✅ HTTP 200，`available=true`，`host=127.0.0.1`，`port=7899` | 已接入 bridge health；只影响 StockDB 补源状态，不影响交易链路健康判断 |
-| bridge `GET /stockdb/daily-bars` | 查询 free-stockdb 日线原始字段 | ✅ 样例 `600633` 返回 2 条日线，字段包含 OHLCV、换手率、涨跌幅、振幅、股本、市值、PE/PB | 已接入 `StockDBProvider.get_daily_bars()`；当前只用于 GM 日线非价格字段补全 |
-| bridge `GET /stockdb/share-info` | 从最近可用日K提取股本、估值、市值字段 | ✅ 样例 `600633` 返回 `total_share`、`float_share`、`pe_ttm`、`pb`、`total_mv`、`float_mv` | 已接入 `StockDBProvider.get_share_info()` / `batch_get_share_info()`，用于股本与 daily_basic 补源 |
+| bridge `GET /stockdb/health` | 探测 `stockdb.exe` 可用性 + 数据新鲜度 | ✅ 返回 `available` / `data_asof_date` / `trade_day_lag` / `freshness_status` | 已接入 bridge health 子状态与 daily-ops；只影响 StockDB 补源，不影响交易链路健康判断 |
+| bridge `GET /stockdb/daily-bars` | 查询 free-stockdb **原始未复权**日线 | ✅ 样例 `600633` 返回日线；响应元数据 `source=stockdb`、`actual_adjust=none` | 已接入 `StockDBProvider.get_daily_bars()`；**仅补** GM 日线缺失的非价格字段 |
+| bridge `GET /stockdb/share-info` | 从最近可用日K提取股本、估值、市值字段 | ✅ 样例 `600633` 返回 `total_share`、`float_share`、`pe_ttm`、`pb`、`total_mv`、`float_mv` | 单票诊断与兼容接口；批量补源优先走 batch |
+| bridge `POST /stockdb/share-info/batch` | 批量股本/估值（≤200） | 代码已落地；按 symbol 返回 `ok/missing/error` 与 `requested/hit/missing/error/seconds` | `StockDBProvider.batch_get_share_info()` 默认一次批量请求；旧 bridge 自动回退 4 并发逐票 |
 
 ### 1.2 当前可用但未接入主链的能力
 
 | 能力 | free-stockdb 支持情况 | 当前判断 |
 |---|---|---|
-| 1 分钟线历史数据 | free-stockdb 提供 1m，SDK 可聚合 5/15/30/60m | 暂未接入 q-hunter 分钟线 fallback；需等 GM/PyTDX/BaoStock 质量或覆盖问题明确后再做二阶段计划 |
+| 1 分钟线历史数据 | 底层表 `分钟k`；bridge `GET /stockdb/minute-bars` 原始 1m | **可读初验通过、正式验收未过**：`MINUTE_FALLBACK=true` / `MINUTE_WRITE=false`；shadow **仅手动** observe skill/API；覆盖率 <99% 时不得写库 |
 | 股票代码列表 / 退市股票 | `股票代码`、`退市*` 可查询完整股票列表与退市标的 | 当前主 universe 严格限定沪深主板，且上市日期不来自 StockDB；暂不接入主筛选链 |
-| 完整日线价格 fallback | 日线含 `open/high/low/close/volume/amount` | 当前不接入，避免 StockDB 前复权口径与现有 qfq/hfq/未复权价格链路混用 |
+| 完整日线价格 fallback | 日线含原始 `open/high/low/close/volume/amount` | **不接入**；StockDB 日线为原始 OHLCV，不得覆盖 Sina/GM 价格序列 |
+| 官方 SDK 内存 qfq/hfq | SDK 读原始 `日k` 后按 `fq` 在内存复权 | 不得加载到交易 bridge 进程；独立 adapter 评估前不切换 |
 | 实时换手率辅助 | 可通过 `float_share` 辅助计算 | 当前未证明实时链路真实消费；不作为已启用效果宣传 |
 
 ### 1.3 总体判断
@@ -28,7 +31,7 @@
 1. free-stockdb 适合作为 Windows 本地、低成本、可隔离的历史行情与基础字段补源。
 2. q-hunter 当前只消费三类已验证能力：日线非价格字段补全、`security_instruments` 股本补空、`daily_basic_snapshots` PE/PB/股本补源。
 3. StockDB 不替代实时行情主链路，不替代 gmtrade 交易事实源，不作为完整 OHLCV 价格 fallback。
-4. StockDB 日线为前复权口径；`turnover` 原始值是百分数，q-hunter 写入 `turnover_rate` 前必须除以 100，保持小数比例契约。
+4. **StockDB 日线是原始未复权 OHLCV + 可安全消费的非价格字段**（`turnover_rate` / `amplitude` / `pct_change`）；接口元数据固定 `actual_adjust=none`。`turnover` 原始值是百分数，q-hunter 写入 `turnover_rate` 前必须除以 100。
 5. free-stockdb 不提供已验证的 `listed_date` 字段，不能用于 `exclude_new_listing_days_lt`。
 
 ---
@@ -56,19 +59,29 @@ socket connect 127.0.0.1:7899
 {
   "available": true,
   "host": "127.0.0.1",
-  "port": 7899
+  "port": 7899,
+  "data_asof_date": "20260710",
+  "trade_day_lag": 1,
+  "freshness_status": "fresh",
+  "probe_symbols": ["600000", "600519", "000001", "601318", "000858"],
+  "checked_at": "2026-07-13T10:00:00+08:00",
+  "socket_cache_hit": false,
+  "freshness_cache_hit": false
 }
 ```
+
+`freshness_status`：`fresh`（lag≤1）/ `acceptable`（lag=2）/ `stale`（lag>2）/ `unknown` / `unavailable`。
 
 #### qh 实测结论
 
 - 2026-07-03，`q_hunter_app` 通过 `/api/bridge/health` 读取到 `stockdb.available=true`。
 - 直接从容器访问 bridge `/stockdb/health` 返回 HTTP 200。
-- bridge `/health` 中 StockDB socket 探测有短 TTL 缓存与短超时；StockDB 离线时不得拖慢主健康检查。
+- bridge 主 `/health` 仅嵌入轻量 socket 可用性；完整新鲜度只在 `/stockdb/health` 计算并短 TTL 缓存，避免拖慢交易健康检查。
+- daily-ops：端口可达但 `trade_day_lag > 2` 时报告数据陈旧风险。
 
 #### 接入建议
 
-- 作为 StockDB 补源可用性探针。
+- 作为 StockDB 补源可用性 + 新鲜度探针。
 - 失败时只标记 StockDB 补源降级，不得判定 gmtrade bridge 交易、账户、实时行情链路不可用。
 
 ---
@@ -88,6 +101,8 @@ bridge 内部调用 free-stockdb HTTP 服务：
 GET http://127.0.0.1:7899/?cmd=vals&t=日k&k1=key:600633&k2=fwd:20260701,20260703
 ```
 
+> 说明：底层 `日k` 自 2026-07-01 起保存**原始未复权**数据；官方 SDK 才在读取后按 `fq` 做内存复权。q-hunter bridge **不**做内存复权。
+
 #### 参数
 
 | 参数 | 必选 | 说明 |
@@ -96,9 +111,21 @@ GET http://127.0.0.1:7899/?cmd=vals&t=日k&k1=key:600633&k2=fwd:20260701,2026070
 | `start_date` | 是 | `YYYYMMDD` |
 | `end_date` | 是 | `YYYYMMDD`，需不早于 `start_date` |
 
-#### 返回字段
+#### 返回结构（2026-07-13 起）
 
-实测单行字段包括：
+```json
+{
+  "source": "stockdb",
+  "actual_adjust": "none",
+  "symbol": "600633",
+  "start_date": "20260701",
+  "end_date": "20260703",
+  "rows": 2,
+  "items": [ { "...": "原始日k字段" } ]
+}
+```
+
+`items[]` 实测字段包括：
 
 ```text
 amount, amplitude, close, code, date, float_mv, float_share,
@@ -110,22 +137,23 @@ pre_close, total_mv, total_share, turnover, vol_ratio, volume
 
 | free-stockdb 字段 | q-hunter 字段 | 当前消费状态 |
 |---|---|---|
-| `turnover` | `turnover_rate` | 已消费；原始百分数除以 100 后写入小数比例 |
+| `turnover` | `turnover_rate` | 已消费；原始百分数 **固定 /100** 后写入小数比例 |
 | `pct_chg` | `pct_change` | 已消费；仅补 GM 日线缺失字段 |
 | `amplitude` | `amplitude` | 已消费；仅补 GM 日线缺失字段 |
-| `open/high/low/close/volume/amount` | 同名字段 | 当前不作为完整价格 fallback 写入 |
+| `open/high/low/close/volume/amount` | 同名字段 | **不作为完整价格 fallback**；Provider 仅对 `none/raw` 请求返回，且标注 `actual_adjust=none` |
 | `total_share/float_share/pe_ttm/pb` | 股本 / 估值字段 | 通过 `/stockdb/share-info` 消费，不由日线价格 fallback 直接落库 |
 
 #### qh 实测结论
 
-- 2026-07-03，样例 `600633` 返回 2 条日线。
+- 2026-07-03 / 2026-07-13，样例 `600633` 可返回截至上游最新交易日的日线。
 - 返回字段完整包含换手率、涨跌幅、振幅、股本、PE/PB。
-- q-hunter `StockDBProvider` 已验证会把 `turnover` 归一为小数比例，例如百分数值写入前除以 100。
+- q-hunter `StockDBProvider` 把 `turnover` 归一为小数比例；**不再**声明 `actual_adjust=qfq`。
+- `_enrich_daily_fields_with_stockdb()` 按 `adjust=none` 请求，仅按日期 join 补空 `turnover_rate/amplitude/pct_change`，不覆盖已有 OHLCV。
 
 #### 接入建议
 
 - 当前只用于 `akshare_bars_provider.py` 中 GM fallback 日线的非价格字段补全。
-- 不得在 Sina/AkShare 和 GM 都失败时直接返回 StockDB 完整 OHLCV，除非后续单独解决复权口径与价格一致性问题。
+- 不得在 Sina/AkShare 和 GM 都失败时直接返回 StockDB 完整 OHLCV 作为价格主链。
 
 ---
 
@@ -178,7 +206,7 @@ Authorization: Bearer <GMTRADE_BRIDGE_BEARER_TOKEN>
 #### qh 实测结论
 
 - 2026-07-03，样例 `600633` 返回股本、PE、PB、市值字段。
-- `StockDBProvider.batch_get_share_info()` 已做 4 并发上限，避免 200 只股票串行放大耗时。
+- 单票接口保留作兼容与诊断；生产补源优先 `POST /stockdb/share-info/batch`。
 
 #### 接入建议
 
@@ -189,13 +217,72 @@ Authorization: Bearer <GMTRADE_BRIDGE_BEARER_TOKEN>
 
 ---
 
+### 2.4 批量股本估值 `/stockdb/share-info/batch`
+
+#### 请求
+
+```http
+POST http://<gmtrade_bridge_host>:4400/stockdb/share-info/batch
+Authorization: Bearer <GMTRADE_BRIDGE_BEARER_TOKEN>
+Content-Type: application/json
+
+{
+  "symbols": ["600633", "600000", "000001"],
+  "trade_date": "20260710"
+}
+```
+
+| 约束 | 说明 |
+|---|---|
+| 单次上限 | 200 只（`STOCKDB_BATCH_MAX_SYMBOLS`） |
+| 并发 | bridge 内有界线程池读本机 HTTP（默认 8），**不**加载 `stockdb.pyd` |
+| 失败语义 | 单票 `missing/error` 不使整批失败 |
+
+#### 返回摘要字段
+
+`requested` / `hit` / `missing` / `error` / `seconds` / `items[symbol].status`
+
+#### 接入建议
+
+- `StockDBProvider.batch_get_share_info()` 一次 HTTP 批量请求；若旧 bridge 无该路由则回退 4 并发逐票。
+- backfill 摘要记录 `stockdb_requested/hit/missing/error/seconds/mode`。
+
+---
+
+### 2.5 分钟线影子 `/stockdb/minute-bars`（experimental）
+
+#### 请求
+
+```http
+GET http://<gmtrade_bridge_host>:4400/stockdb/minute-bars?symbol=600633&start_date=20260710&end_date=20260710
+Authorization: Bearer <GMTRADE_BRIDGE_BEARER_TOKEN>
+```
+
+bridge 内部：
+
+```text
+GET http://127.0.0.1:7899/?cmd=vals&t=分钟k&k1=key:600633&k2=fwd:20260710000000,20260710235959
+```
+
+#### 返回元数据
+
+`source=stockdb`、`actual_adjust=none`、`frequency=1m`、`rows`、`data_asof_date`、`lane=experimental/shadow`
+
+#### 接入边界
+
+- 仅 `STOCKDB_MINUTE_FALLBACK_ENABLED=true` 时可调用 `StockDBProvider.get_minute_bars()`。
+- 首期只读原始 1m；5m/15m/30m/60m 由 q-hunter 已验证聚合逻辑生成，不信任 SDK 聚合覆盖缓存。
+- 不进入 `RealtimeMarketDataProvider` 盘中链路；未通过 5 日影子验收前不得写 `minute_bars`。
+
+---
+
 ## 3. 对 q_hunter 的接入建议
 
 ### 3.1 不建议替换的主链路
 
 - 实时快照：继续使用 bridge `/quotes/snapshot` → PyTDX → 新浪 → 腾讯。
 - 完整日线价格：继续使用 AkShare/Sina → GM fallback；StockDB 只补非价格字段。
-- 分钟线：当前继续使用 GM → PyTDX → BaoStock；StockDB 分钟线能力待二阶段评估。
+- 分钟线：盘中继续使用 GM → PyTDX → BaoStock；StockDB 1m 仅 shadow 观察，默认关闭。
 - 上市日期：继续使用 GM 股票列表 / 现有单标的补空链路；StockDB 不作为 `listed_date` 来源。
 
 ### 3.2 已接入的低频补源路径
@@ -216,7 +303,7 @@ Authorization: Bearer <GMTRADE_BRIDGE_BEARER_TOKEN>
 
 ## 4. 注意事项
 
-1. StockDB 部署在 Windows 侧，依赖 `stockdb.exe` 与 `数据更新.exe`，数据新鲜度取决于更新程序。
+1. StockDB 部署在 Windows 侧，`start_gm_api_bridge.bat` 注册每日 05:00 计划任务，依次停止 `stockdb.exe`、执行 `数据更新.exe`、重新启动并验活 7899。
 2. `stockdb.exe` 应只监听 Windows 本机 `127.0.0.1:7899`，由 `gmtrade_bridge` 统一鉴权和代理。
 3. StockDB 不可用时，q-hunter 必须保持现有 AkShare/Sina、GM、雪球等链路的原降级行为。
 4. q-hunter 当前通过 `STOCKDB_ENABLED` 总开关控制 StockDB 消费；子开关包括 `STOCKDB_DAILY_FALLBACK_ENABLED`、`STOCKDB_SHARE_INFO_ENABLED`、`STOCKDB_MINUTE_FALLBACK_ENABLED` 等。

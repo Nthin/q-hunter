@@ -49,7 +49,7 @@ EXPERIMENTAL）
 | 项目       | 说明                                                                                            |
 |----------|-----------------------------------------------------------------------------------------------|
 | 主数据源     | AkShare`stock_zh_a_daily`（新浪源）                                                                |
-| Fallback | GM Provider（经 gmtrade bridge 获取日线）；StockDB 仅在 GM 日线已返回但非价格字段缺失时补 `turnover_rate` / `amplitude` / `pct_change`，不作为完整 OHLCV 价格 fallback（能力与实测见 `free-stockdb-datasource-api.md`） |
+| Fallback | GM Provider（经 gmtrade bridge 获取日线）；StockDB 仅在 GM 日线已返回但非价格字段缺失时补 `turnover_rate` / `amplitude` / `pct_change`。StockDB 日线为**原始 OHLCV + 可安全消费的非价格字段**（`actual_adjust=none`），**不作为**完整价格 fallback，不覆盖 Sina/GM 的 OHLCV（能力与实测见 `free-stockdb-datasource-api.md`） |
 | 缓存层级     | 进程内 TTL → Redis 增量缓存 → API；API 命中后同步写 `daily_bars` 表；StockDB `turnover` 写入前统一除以 100，保持 `turnover_rate` 小数比例契约 |
 | 代码入口     | `akshare_bars_provider.py:BarsProvider.get_daily_bars`（facade `provider.bars.get_daily_bars`） |
 | 消费方      | 全部策略因子计算（技术指标、价量、动量等）                                                                         |
@@ -72,7 +72,7 @@ EXPERIMENTAL）
 | 盘中路径    | `realtime_market.py:get_minute_bars`：GM Provider（经 gmtrade bridge 获取分钟线） → pytdx → BaoStock`query_history_k_data_plus`                                                                                                               |
 | 日级模拟盘路径 | `baostock_provider.py:get_minute_bars`：先读 `minute_bars` 缓存表 → GM Provider → BaoStock`query_history_k_data_plus`，不经过 pytdx（2026-05-08：backtest 全链路已下线，此路径仅服务 paper_trading 每日收盘决策与分钟线预下载；详见 `docs/common/architecture.md` 顶部"系统范围说明"） |
 | 持久化     | `minute_bars` 表缓存（读取命中后直接返回；GM / BaoStock 命中后写回）                                                                                                                                                                                     |
-| StockDB 状态 | free-stockdb 具备 1 分钟历史数据，但 q-hunter 第一批未接入分钟线 fallback；当前分钟线链路仍不消费 StockDB                                                                                                                                                         |
+| StockDB 状态 | 原始 1m **可读**（`MINUTE_FALLBACK` 默认 true）；写库关。shadow **仅** `/free-stockdb-upgrade-observe` 或 `/api/system/stockdb-upgrade-observe` 手动触发（warmup 不自动采样）。覆盖率未达 99% 前 `ready_for_minute_write` 必须 false                                                                 |
 | 消费方     | hidden_accumulation、high_distribution_divergence、machine_oscillation_harvest                                                                                                                                                         |
 
 ### 4. 北向资金（标的级）
@@ -305,14 +305,14 @@ EXPERIMENTAL）
 
 | 来源          | 接口                                                           | 字段                                                           | 优先级   | 缓存策略                      |
 |-------------|--------------------------------------------------------------|--------------------------------------------------------------|-------|---------------------------|
-| StockDB     | bridge `/stockdb/share-info`                                 | `pe_ttm` / `pb` / `total_shares` / `float_shares`            | 本地优先补源 | 写 `daily_basic_snapshots` |
+| StockDB     | bridge `POST /stockdb/share-info/batch`（兼容 GET 单票）      | `pe_ttm` / `pb` / `total_shares` / `float_shares`            | 本地优先补源 | 写 `daily_basic_snapshots` |
 | 雪球 Screener | `https://stock.xueqiu.com/v5/stock/screener/quote/list.json` | `pe_ttm` / `pb` / `ps_ttm` / `total_shares` / `float_shares` | 低频补充链路 | 写 `daily_basic_snapshots` |
 
 ### 4.2 qh 验真结论（2026-07-03 更新）
 
 | 接口                           | qh 实测状态                                        | 结论                                                                                                                 |
 |------------------------------|------------------------------------------------|--------------------------------------------------------------------------------------------------------------------|
-| StockDB `/stockdb/share-info` | ✅ bridge 可达，`stockdb.available=true`；样例 `600633` 返回股本、PE、PB、市值字段 | **本地补源可用**；用于 `daily_basic_snapshots` 的 `pe_ttm` / `pb` / 股本字段，不提供 `ps_ttm`，不作为上市日期来源 |
+| StockDB `/stockdb/share-info` + `/batch` | ✅ bridge 可达；单票兼容 + 批量一次请求（≤200）；health 含 `freshness_status` / `trade_day_lag` | **本地补源可用**；用于 `daily_basic_snapshots` 的 `pe_ttm` / `pb` / 股本字段，不提供 `ps_ttm`，不作为上市日期来源；日线仅原始非价格字段补全 |
 | 东财 ulist f9/f23（PE/PB）       | ❌ 2026-04-29 盘中 `RemoteDisconnected`           | **不稳定，已下线**；不得作为 PE/PB 或实时行情来源（详见 `data-source-blocklist.md`）                                                      |
 | 雪球 Screener pe_ttm/pb/ps_ttm | ✅ HTTP 200，5000 条（经 `XueqiuProvider` `/hq` 预热） | **可作为补充链路**；`pe_ttm` 3588 条、`ps_ttm` 4996 条、`total_shares`/`float_shares` 全量；已修复 `ps` 字段名 bug（API 返回 `ps` 非 `ps_ttm`） |
 
@@ -339,7 +339,7 @@ EXPERIMENTAL）
 - `app/db/models.py`：`DailyBasicSnapshot` 模型
 - `app/services/data/akshare_security_master_provider.py`：`SecurityMasterProvider.get_daily_basic_batch` 方法（facade
   `provider.security_master.get_daily_basic_batch`）
-- `app/services/data/stockdb_provider.py`：`StockDBProvider.get_share_info` / `batch_get_share_info`，经 bridge `/stockdb/share-info` 获取本地估值与股本字段
+- `app/services/data/stockdb_provider.py`：`StockDBProvider.get_share_info` / `batch_get_share_info`（优先 bridge `POST /stockdb/share-info/batch`）；`get_daily_bars` 仅原始口径（`actual_adjust=none`）；`get_minute_bars` 为 experimental/shadow
 - `app/services/data/xueqiu_provider.py`：screener 字段扩展（pe_ttm/pb/ps_ttm）
 
 ---

@@ -136,6 +136,8 @@ class CacheWarmupService:
 
             # 6. 分钟线数据（权重 55%：45% ~ 100%）
             self._warmup_minute_bars(symbols, trade_dates)
+            # StockDB 分钟 shadow 仅由 /free-stockdb-upgrade-observe 或
+            # GET /api/system/stockdb-upgrade-observe 手动触发，避免盘后 warmup 重复采样。
 
             _update_state(
                 status="completed",

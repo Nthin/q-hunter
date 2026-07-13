@@ -1314,9 +1314,10 @@ q_hunter_app (Docker, qh)
 - `get_order(bridge_order_id)`：查询订单状态
 - `list_positions(session/account)`：查询持仓
 - `get_account_snapshot(session/account)`：查询现金与总资产
-- `get_stockdb_health()`：查询 Windows 本机 `stockdb.exe` 可用性
-- `get_stockdb_daily_bars(symbol, start_date, end_date)`：读取 StockDB 日线原始字段；q-hunter 当前仅用于补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`
-- `get_stockdb_share_info(symbol, trade_date)`：读取 StockDB 最近可用股本、估值、市值字段，用于 `security_instruments` 与 `daily_basic_snapshots` 补源
+- `get_stockdb_health()`：查询 Windows 本机 `stockdb.exe` 可用性与数据新鲜度（`data_asof_date` / `trade_day_lag` / `freshness_status`）
+- `get_stockdb_daily_bars(symbol, start_date, end_date)`：读取 StockDB **原始未复权**日线（`actual_adjust=none`）；q-hunter 当前仅用于补 GM 日线缺失的 `turnover_rate` / `amplitude` / `pct_change`
+- `get_stockdb_share_info(symbol, trade_date)` / `batch_get_stockdb_share_info(symbols, trade_date)`：单票诊断 + 批量（≤200）读取股本/估值/市值，用于 `security_instruments` 与 `daily_basic_snapshots` 补源
+- `get_stockdb_minute_bars(symbol, start_date, end_date)`：原始 1m experimental/shadow，默认启用读、写库关；**仅手动** observe skill/API 采样，warmup 不自动跑；`ready_for_minute_write` 在覆盖率/5 日 blockers 清空前强制 false
 
 #### 9.4.1 运行探针与最小验活集合
 

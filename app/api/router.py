@@ -203,4 +203,12 @@ def get_startup_config() -> dict:
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
         "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
+        "stockdb_enabled": settings.stockdb_enabled,
+        "stockdb_daily_fallback_enabled": settings.stockdb_daily_fallback_enabled,
+        "stockdb_share_info_enabled": settings.stockdb_share_info_enabled,
+        "stockdb_minute_fallback_enabled": settings.stockdb_minute_fallback_enabled,
+        "stockdb_cache_warmup_enabled": settings.stockdb_cache_warmup_enabled,
+        "stockdb_minute_write_enabled": settings.stockdb_minute_write_enabled,
+        "stockdb_shadow_max_symbols": settings.stockdb_shadow_max_symbols,
+        "stockdb_shadow_max_days": settings.stockdb_shadow_max_days,
     }

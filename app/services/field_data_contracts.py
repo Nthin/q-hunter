@@ -72,12 +72,22 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "daily_bars.turnover_rate": FieldDataContract(
         field_key="daily_bars.turnover_rate",
-        source="akshare_provider.get_daily_bars -> daily_bars",
+        source="akshare_provider.get_daily_bars -> daily_bars；缺失时可由 StockDB 原始日k 补非价格字段",
         update_frequency="daily",
         freshness_requirement="最近10个交易日有覆盖",
         coverage_scope="执行候选池的近10日日线聚合",
         missing_behavior="表缺失或覆盖不足时降级为 selection_filters_only",
         description="支撑 execution_prefilter 最近10日平均换手率与达标天数计算",
+    ),
+    "minute_bars.stockdb_1m_shadow": FieldDataContract(
+        field_key="minute_bars.stockdb_1m_shadow",
+        source="StockDBProvider.get_minute_bars -> bridge /stockdb/minute-bars（experimental/shadow）",
+        update_frequency="daily_after_close",
+        freshness_requirement="仅已结束交易日；trade_day_lag<=2",
+        coverage_scope="盘后历史分钟线影子采样；不进入盘中 realtime 主链，默认不写 minute_bars",
+        missing_behavior="开关关闭或数据不可用时静默跳过",
+        hard_filter_ready=False,
+        description="StockDB 原始 1m 影子 lane；未通过 5 日验收前不得宣称已启用写库",
     ),
     "daily_bars.amount": FieldDataContract(
         field_key="daily_bars.amount",

@@ -67,10 +67,19 @@ class SecurityShareBackfillService:
             return
 
         try:
-            records = _get_stockdb_provider().batch_get_share_info(
+            provider = _get_stockdb_provider()
+            records = provider.batch_get_share_info(
                 symbols,
                 datetime.now(_CST).date().isoformat(),
             )
+            metrics = getattr(provider, "last_batch_metrics", None)
+            if isinstance(metrics, dict):
+                summary["stockdb_requested"] = metrics.get("requested")
+                summary["stockdb_hit"] = metrics.get("hit")
+                summary["stockdb_missing"] = metrics.get("missing")
+                summary["stockdb_error"] = metrics.get("error")
+                summary["stockdb_seconds"] = metrics.get("seconds")
+                summary["stockdb_mode"] = metrics.get("mode")
         except Exception as exc:
             summary["errors"] = int(summary.get("errors") or 0) + 1
             summary["error_samples"].append(f"stockdb_fetch_failed: {exc}")

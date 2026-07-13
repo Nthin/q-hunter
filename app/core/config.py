@@ -104,14 +104,25 @@ class Settings(BaseSettings):
     gmtrade_bridge_bearer_token: str = ""
     gmtrade_bridge_account_id: str = ""
 
-    # ---------- StockDB（经 gmtrade_bridge 只读代理） ----------
-    stockdb_enabled: bool = False
+    # ---------- StockDB（经 gmtrade_bridge 只读代理；2026-07-13 upgrade 默认启用） ----------
+    # 主链路：日线非价格字段补源 + 股本/估值批量补源。
+    # 分钟线：默认启用 shadow 读取与盘后观察，默认不写 minute_bars。
+    stockdb_enabled: bool = True
     stockdb_bridge_timeout: int = 10
+    # 批量接口客户端超时须 > bridge STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS（默认 20）
+    stockdb_batch_timeout: int = 25
     stockdb_daily_fallback_enabled: bool = True
     stockdb_share_info_enabled: bool = True
     stockdb_realtime_turnover_helper_enabled: bool = True
-    stockdb_minute_fallback_enabled: bool = False
+    stockdb_minute_fallback_enabled: bool = True
+    # 盘后 warmup 不自动跑 shadow；仅 /free-stockdb-upgrade-observe 或 observe API 手动触发。
     stockdb_cache_warmup_enabled: bool = False
+    # 未通过覆盖率 99% + 连续 5 日 shadow 验收前必须 false。
+    stockdb_minute_write_enabled: bool = False
+    # 缩短验证路径：默认小样本 shadow；观察 skill 可传更大 max_symbols/days。
+    stockdb_shadow_max_symbols: int = 20
+    stockdb_shadow_max_days: int = 5
+    stockdb_shadow_expected_1m_bars: int = 240
 
     # ---------- 模拟交易调度器 ----------
     paper_trading_execute_hour: int = 15

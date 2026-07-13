@@ -201,7 +201,7 @@ class BarsProvider(BaseAkshareProvider):
             symbol_6,
             start_date,
             end_date,
-            adjust="qfq",
+            adjust="none",
         )
         if stockdb_result.status != ProviderStatus.OK or not isinstance(
             stockdb_result.data, pd.DataFrame

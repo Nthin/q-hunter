@@ -453,6 +453,36 @@ class BridgeAdapter:
             logger.warning("bridge %s failed: %s", log_name, exc)
             return None
 
+    def _post_json(
+        self,
+        *,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: int = _REQUEST_TIMEOUT,
+        log_name: str,
+        allow_404: bool = False,
+    ) -> Any | None:
+        self.last_error_status_code = None
+        try:
+            resp = requests.post(
+                f"{self.base_url}{path}",
+                json=payload or {},
+                headers=self._headers,
+                timeout=timeout,
+            )
+            if allow_404 and resp.status_code == 404:
+                return None
+            if resp.status_code >= 400:
+                self.last_error_status_code = resp.status_code
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code is not None:
+                self.last_error_status_code = status_code
+            logger.warning("bridge %s failed: %s", log_name, exc)
+            return None
+
     def get_order(self, provider_order_id: str) -> dict[str, Any] | None:
         """GET /orders/query?provider_order_id=X — 查询单笔订单。"""
         try:
@@ -555,7 +585,7 @@ class BridgeAdapter:
         )
 
     def get_stockdb_health(self, *, timeout: int = _STOCKDB_TIMEOUT) -> Any | None:
-        """GET /stockdb/health — 查询 Windows StockDB 代理可用性。"""
+        """GET /stockdb/health — 查询 Windows StockDB 可用性与数据新鲜度。"""
         return self._get_json(
             path="/stockdb/health",
             timeout=timeout,
@@ -570,12 +600,29 @@ class BridgeAdapter:
         end_date: str,
         timeout: int = _STOCKDB_TIMEOUT,
     ) -> Any | None:
-        """GET /stockdb/daily-bars — 获取 StockDB 日线原始字段。"""
+        """GET /stockdb/daily-bars — 获取 StockDB 原始日线（含元数据，兼容旧列表响应）。"""
         return self._get_json(
             path="/stockdb/daily-bars",
             params={"symbol": symbol, "start_date": start_date, "end_date": end_date},
             timeout=timeout,
             log_name="get_stockdb_daily_bars",
+            allow_404=True,
+        )
+
+    def get_stockdb_minute_bars(
+        self,
+        *,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/minute-bars — 获取 StockDB 原始 1m（experimental/shadow）。"""
+        return self._get_json(
+            path="/stockdb/minute-bars",
+            params={"symbol": symbol, "start_date": start_date, "end_date": end_date},
+            timeout=timeout,
+            log_name="get_stockdb_minute_bars",
             allow_404=True,
         )
 
@@ -592,6 +639,22 @@ class BridgeAdapter:
             params={"symbol": symbol, "trade_date": trade_date},
             timeout=timeout,
             log_name="get_stockdb_share_info",
+            allow_404=True,
+        )
+
+    def batch_get_stockdb_share_info(
+        self,
+        *,
+        symbols: list[str],
+        trade_date: str,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """POST /stockdb/share-info/batch — 批量获取股本/估值；单票失败不影响整批。"""
+        return self._post_json(
+            path="/stockdb/share-info/batch",
+            payload={"symbols": list(symbols), "trade_date": trade_date},
+            timeout=timeout,
+            log_name="batch_get_stockdb_share_info",
             allow_404=True,
         )
 
