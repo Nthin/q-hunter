@@ -1,7 +1,10 @@
 # free-stockdb 升级调整落地计划（P0 / P1 / P2）
 
 > 创建时间：2026-07-13  
-> 状态：评审修正后（2026-07-13）— P0 通过；P1 批量/新鲜度/交易隔离通过；P2 仅可读初验，写库关；shadow 仅手动 skill/API  
+> 状态：2026-07-14 观察后 — P0 通过；P1 批量/新鲜度/交易隔离通过；P2 可读性初验通过，写库关；shadow 仅手动 skill/API
+> 2026-07-16 观察后 — verdict=pass（无新增风险）；P0 契约（actual_adjust=none、qfq 拒绝、turnover/100）通过；P1 批量（5/5,0.042s）/新鲜度（lag=1 fresh）/交易隔离通过；P2 分钟可读冒烟通过（ok=100、coverage_avg=0.994、coverage_min=0.95）；P1 五日连续观察与 P2 正式验收/写库保持未完成，STOCKDB_MINUTE_WRITE_ENABLED 维持 false  
+> 2026-07-17 观察后 — verdict=pass（D3，无风险）；P0 契约通过（actual_adjust=none、qfq 拒绝、daily 8 行）；P1 批量（5/5,0.016s）/新鲜度（lag=1 fresh，asof=20260716）/交易隔离通过；bridge latency_ms=444；P2 分钟可读冒烟通过（ok=100、coverage_avg=0.994、coverage_min=0.95、duplicate=0、off_session=0）；P1 五日连续观察与 P2 正式验收/写库保持未完成，STOCKDB_MINUTE_WRITE_ENABLED 维持 false  
+> 2026-07-20 观察后 — 10:27 首测 verdict=warn（StockDB 数据层全超时：/stockdb/health 5/5 探针超时、data_asof_date/lag 为 null；daily-bars 与 minute-bars 均 503；share-info/batch 路由 ok 但 hit=0 error=5）；10:37 重测恢复 verdict=pass（freshness lag=1 asof=20260717；daily actual_adjust=none rows=8；batch 5/5 0.016s；minute shadow ok coverage_avg=0.9999 min=0.9958；latency_ms=123）；交易隔离边界正常；07-20 计入连续 pass（D4：07-14/07-16/07-17/07-20），仍缺 1 日；P2 写库保持 false  
 > 上游仓库：<https://github.com/hello245m/free-stockdb>  
 > 关联现状文档：`docs/harness/free-stockdb-integration-plan.md`、`docs/datasource/free-stockdb-datasource-api.md`  
 > 观察 skill：`.agents/skills/free-stockdb-upgrade-observe/`
@@ -191,13 +194,13 @@ q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使
 - [x] Windows 启动脚本内置每日 05:00 StockDB 自动更新，并在更新完成后重新启动、验活 7899。
 - [x] SDK adapter 默认不采用；评估清单已文档化。
 - [x] 批量超时：bridge 默认 20s 提前返回 + cancel；客户端 25s。
-- [ ] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）。
+- [ ] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）：已累计 2026-07-14、2026-07-16、2026-07-17、2026-07-20 四轮 pass（07-20 早盘曾瞬断，10:37 重测恢复），仍需 1 个有效 pass 日
 
 ### 阶段三：P2
 
 - [x] 建立 1m shadow 契约与探针样本集；**仅手动** skill / `GET /api/system/stockdb-upgrade-observe` 触发（warmup/predownload 不自动采样）。
 - [x] 可读性初验：10 标的日组合可读、失败率 0、无重复/盘外 bar、p95≈89ms。
-- [ ] 覆盖率达标：当前 avg≈97.71% / min≈95% **低于 99%**；2026-07-10 常见 228–230 根、尾盘缺口（如 600633 至 14:48）。
+- [ ] 覆盖率达标：2026-07-20 重测 avg≈0.9999 / min≈0.9958、241 根（07-10 尾盘缺口已消失），首次达到 99% 门槛；但写库仍需连续 5 日 + 跨源对齐证据，保持未勾。
 - [ ] 真实 `minute_bars` 缓存缺口统计与跨 GM/PyTDX/BaoStock 字段对齐。
 - [ ] 连续 5 日 shadow 验收后才允许 `STOCKDB_MINUTE_WRITE_ENABLED=true`。
 - [x] `ready_for_minute_write` 在 blockers 清空前强制 **false**；写库开关保持关，不进盘中主链。
