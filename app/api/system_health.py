@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -32,6 +33,7 @@ from app.services.data.stockdb_shadow_service import StockDBShadowService
 
 
 router = APIRouter(prefix="/system", tags=["system-health"])
+_STOCKDB_OBSERVE_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -226,10 +228,10 @@ def get_runtime_health(
 @router.get("/stockdb-upgrade-observe")
 def get_stockdb_upgrade_observe(
     include_minute_shadow: bool = Query(
-        True, description="是否跑分钟线 shadow 采样（缩短验证路径默认真）"
+        False, description="是否跑分钟线 shadow 采样；默认关闭，须显式开启"
     ),
     include_batch_benchmark: bool = Query(
-        True, description="是否跑批量 vs 逐票对照"
+        False, description="是否跑批量 vs 逐票对照；默认关闭，须显式开启"
     ),
     max_symbols: int | None = Query(
         default=None, ge=1, le=50, description="分钟 shadow 标的数；默认读配置"
@@ -242,10 +244,15 @@ def get_stockdb_upgrade_observe(
 
     只读，不写 minute_bars；供 ``free-stockdb-upgrade-observe`` skill 与盘中观察使用。
     """
-    service = StockDBShadowService()
-    return service.run_observe(
-        include_minute_shadow=include_minute_shadow,
-        include_batch_benchmark=include_batch_benchmark,
-        max_symbols=max_symbols or settings.stockdb_shadow_max_symbols,
-        max_days=max_days or settings.stockdb_shadow_max_days,
-    )
+    if not _STOCKDB_OBSERVE_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="StockDB 观察任务正在运行")
+    try:
+        service = StockDBShadowService()
+        return service.run_observe(
+            include_minute_shadow=include_minute_shadow,
+            include_batch_benchmark=include_batch_benchmark,
+            max_symbols=max_symbols or settings.stockdb_shadow_max_symbols,
+            max_days=max_days or settings.stockdb_shadow_max_days,
+        )
+    finally:
+        _STOCKDB_OBSERVE_LOCK.release()

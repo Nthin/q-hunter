@@ -649,7 +649,9 @@ class SecurityMasterProvider(BaseAkshareProvider):
     # 单股静态基础信息（股本缺失回填）
     # ------------------------------------------------------------------
 
-    def get_individual_share_info(self, symbol: str) -> ProviderResult:
+    def get_individual_share_info(
+        self, symbol: str, *, use_stockdb: bool = True
+    ) -> ProviderResult:
         symbol_6 = self._to_symbol_6(symbol).zfill(6)
         query = {
             "provider": self.provider_name,
@@ -666,7 +668,11 @@ class SecurityMasterProvider(BaseAkshareProvider):
         eastmoney_result: ProviderResult | None = None
         xueqiu_result: ProviderResult | None = None
 
-        if settings.stockdb_enabled and settings.stockdb_share_info_enabled:
+        if (
+            use_stockdb
+            and settings.stockdb_enabled
+            and settings.stockdb_share_info_enabled
+        ):
             stockdb_result = _get_stockdb_provider().get_share_info(
                 symbol_6,
                 datetime.now(_CST).date().isoformat(),
@@ -916,17 +922,44 @@ class SecurityMasterProvider(BaseAkshareProvider):
 
         upsert_rows: list[dict[str, Any]] = []
         stockdb_rows: dict[str, dict[str, Any]] = {}
+        stockdb_batch_failed = False
         if settings.stockdb_enabled and settings.stockdb_share_info_enabled:
             try:
-                stockdb_rows = _get_stockdb_provider().batch_get_share_info(
+                stockdb_provider = _get_stockdb_provider()
+                stockdb_rows = stockdb_provider.batch_get_share_info(
                     symbols,
                     datetime.now(_CST).date().isoformat(),
                 )
                 upsert_rows.extend(stockdb_rows.values())
                 summary["stockdb_hits"] = len(stockdb_rows)
+                metrics = getattr(stockdb_provider, "last_batch_metrics", None)
+                if isinstance(metrics, dict):
+                    summary["stockdb_mode"] = metrics.get("mode")
+                    summary["stockdb_timed_out"] = bool(metrics.get("timed_out"))
+                    requested = int(metrics.get("requested") or 0)
+                    errors = int(metrics.get("error") or 0)
+                    hits = int(metrics.get("hit") or 0)
+                    missing = int(metrics.get("missing") or 0)
+                    stockdb_batch_failed = bool(
+                        metrics.get("batch_failed")
+                        or metrics.get("mode")
+                        in {"batch_unavailable", "circuit_open"}
+                        or (
+                            requested > 0
+                            and errors >= requested
+                            and hits == 0
+                            and missing == 0
+                        )
+                    )
             except Exception:
                 logger.debug("StockDB 股本批量补源失败", exc_info=True)
                 summary["stockdb_hits"] = 0
+                stockdb_batch_failed = True
+        summary["stockdb_batch_failed"] = stockdb_batch_failed
+        if stockdb_batch_failed:
+            logger.warning(
+                "StockDB 股本批量补源不可用，本轮逐票回填跳过 StockDB"
+            )
 
         for symbol in symbols:
             stockdb_rec = stockdb_rows.get(symbol)
@@ -942,7 +975,10 @@ class SecurityMasterProvider(BaseAkshareProvider):
                     summary["processed"] += 1
                     continue
 
-            result = self.get_individual_share_info(symbol)
+            result = self.get_individual_share_info(
+                symbol,
+                use_stockdb=not stockdb_batch_failed,
+            )
             summary["processed"] += 1
             if result.status == ProviderStatus.OK and isinstance(result.data, dict):
                 upsert_rows.append(result.data)

@@ -15,6 +15,8 @@ from app.services.data.stockdb_provider import StockDBProvider
 
 logger = logging.getLogger("data.stockdb_shadow")
 _CST = ZoneInfo("Asia/Shanghai")
+_MINUTE_SHADOW_TOTAL_BUDGET_SECONDS = 45.0
+_MINUTE_SHADOW_MAX_CONSECUTIVE_FAILURES = 1
 
 # 缩短验证路径用的默认主板探针池（覆盖沪/深 + 高流动性）
 _DEFAULT_SHADOW_SYMBOLS = [
@@ -136,6 +138,9 @@ class StockDBShadowService:
             "stockdb_cache_warmup_enabled": settings.stockdb_cache_warmup_enabled,
             "stockdb_minute_write_enabled": settings.stockdb_minute_write_enabled,
             "stockdb_bridge_timeout": settings.stockdb_bridge_timeout,
+            "stockdb_circuit_breaker_cooldown_seconds": (
+                settings.stockdb_circuit_breaker_cooldown_seconds
+            ),
             "stockdb_shadow_max_symbols": settings.stockdb_shadow_max_symbols,
             "stockdb_shadow_max_days": settings.stockdb_shadow_max_days,
             "gmtrade_bridge_configured": bool(settings.gmtrade_bridge_base_url),
@@ -304,13 +309,28 @@ class StockDBShadowService:
         lunch_pseudo_bars = 0
         duplicate_timestamps = 0
         coverage_ratios: list[float] = []
+        shadow_started = time.perf_counter()
+        attempted_pairs = 0
+        consecutive_failures = 0
+        aborted = False
+        abort_reason: str | None = None
 
         for trade_date in dates:
             for symbol in symbol_list:
+                elapsed = time.perf_counter() - shadow_started
+                if elapsed >= _MINUTE_SHADOW_TOTAL_BUDGET_SECONDS:
+                    aborted = True
+                    abort_reason = (
+                        "分钟 shadow 超过总时间预算 "
+                        f"{_MINUTE_SHADOW_TOTAL_BUDGET_SECONDS:.0f}s"
+                    )
+                    break
+
                 started = time.perf_counter()
                 result = self._provider.get_minute_bars(
                     symbol, trade_date, trade_date, frequency="1m"
                 )
+                attempted_pairs += 1
                 seconds = round(time.perf_counter() - started, 4)
                 latencies.append(seconds)
                 item: dict[str, Any] = {
@@ -366,6 +386,27 @@ class StockDBShadowService:
                     item["reason"] = result.degrade_reason or result.error_message
                 samples.append(item)
 
+                if result.status in {
+                    ProviderStatus.ERROR,
+                    ProviderStatus.UNAVAILABLE,
+                }:
+                    consecutive_failures += 1
+                    if (
+                        consecutive_failures
+                        >= _MINUTE_SHADOW_MAX_CONSECUTIVE_FAILURES
+                    ):
+                        aborted = True
+                        abort_reason = (
+                            "分钟 shadow 遇到不可用响应，已熔断剩余请求 | "
+                            f"symbol={symbol} trade_date={trade_date} "
+                            f"status={result.status}"
+                        )
+                        break
+                else:
+                    consecutive_failures = 0
+            if aborted:
+                break
+
         requested = len(symbol_list) * len(dates)
         return {
             "enabled": True,
@@ -373,6 +414,11 @@ class StockDBShadowService:
             "lane": "experimental/shadow",
             "write_enabled": settings.stockdb_minute_write_enabled,
             "requested_pairs": requested,
+            "attempted_pairs": attempted_pairs,
+            "skipped_pairs": max(0, requested - attempted_pairs),
+            "aborted": aborted,
+            "abort_reason": abort_reason,
+            "total_budget_seconds": _MINUTE_SHADOW_TOTAL_BUDGET_SECONDS,
             "symbols": symbol_list,
             "trade_dates": dates,
             "ok": ok_count,
@@ -388,8 +434,10 @@ class StockDBShadowService:
             "coverage_min": round(min(coverage_ratios), 4) if coverage_ratios else None,
             "latency_p50": _percentile(latencies, 0.50),
             "latency_p95": _percentile(latencies, 0.95),
-            "failure_rate": round((missing_count + error_count) / requested, 4)
-            if requested
+            "failure_rate": round(
+                (missing_count + error_count) / attempted_pairs, 4
+            )
+            if attempted_pairs
             else None,
             "bar_time_semantics": "raw_stockdb_timestamp_as_bar_time",
             "note": (
@@ -497,6 +545,11 @@ class StockDBShadowService:
 
         if minute.get("enabled") and not minute.get("skipped"):
             fr = minute.get("failure_rate")
+            if minute.get("aborted"):
+                risks.append(
+                    "分钟 shadow 已提前熔断："
+                    + str(minute.get("abort_reason") or "unknown")
+                )
             if fr is not None and fr > 0.2:
                 risks.append(f"分钟 shadow 失败率偏高 failure_rate={fr}")
             elif minute.get("ok", 0) > 0:

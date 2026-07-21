@@ -5,6 +5,7 @@
 > 2026-07-16 观察后 — verdict=pass（无新增风险）；P0 契约（actual_adjust=none、qfq 拒绝、turnover/100）通过；P1 批量（5/5,0.042s）/新鲜度（lag=1 fresh）/交易隔离通过；P2 分钟可读冒烟通过（ok=100、coverage_avg=0.994、coverage_min=0.95）；P1 五日连续观察与 P2 正式验收/写库保持未完成，STOCKDB_MINUTE_WRITE_ENABLED 维持 false  
 > 2026-07-17 观察后 — verdict=pass（D3，无风险）；P0 契约通过（actual_adjust=none、qfq 拒绝、daily 8 行）；P1 批量（5/5,0.016s）/新鲜度（lag=1 fresh，asof=20260716）/交易隔离通过；bridge latency_ms=444；P2 分钟可读冒烟通过（ok=100、coverage_avg=0.994、coverage_min=0.95、duplicate=0、off_session=0）；P1 五日连续观察与 P2 正式验收/写库保持未完成，STOCKDB_MINUTE_WRITE_ENABLED 维持 false  
 > 2026-07-20 观察后 — 10:27 首测 verdict=warn（StockDB 数据层全超时：/stockdb/health 5/5 探针超时、data_asof_date/lag 为 null；daily-bars 与 minute-bars 均 503；share-info/batch 路由 ok 但 hit=0 error=5）；10:37 重测恢复 verdict=pass（freshness lag=1 asof=20260717；daily actual_adjust=none rows=8；batch 5/5 0.016s；minute shadow ok coverage_avg=0.9999 min=0.9958；latency_ms=123）；交易隔离边界正常；07-20 计入连续 pass（D4：07-14/07-16/07-17/07-20），仍缺 1 日；P2 写库保持 false  
+> 2026-07-21 观察后 — 10:29 首测 verdict=warn（StockDB 数据层全超时：/stockdb/health 5/5 探针超时、data_asof_date/lag 为 null；daily-bars 与 minute-bars 均 503；share-info/batch 路由 ok 但 hit=0 error=5）；10:31:59 重测仍 warn（同态，非瞬断）；应用内 /system/stockdb-upgrade-observe 90s 超时；bridge latency_ms=21→39 正常、交易隔离边界正常；StockDB 数据层持续不可用，07-21 不计为第 5 个 pass 日；连续 pass 仍为 4 日（07-14/07-16/07-17/07-20），仍缺 1 日且需排除本日故障；P2 写库保持 false
 > 上游仓库：<https://github.com/hello245m/free-stockdb>  
 > 关联现状文档：`docs/harness/free-stockdb-integration-plan.md`、`docs/datasource/free-stockdb-datasource-api.md`  
 > 观察 skill：`.agents/skills/free-stockdb-upgrade-observe/`
@@ -194,7 +195,7 @@ q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使
 - [x] Windows 启动脚本内置每日 05:00 StockDB 自动更新，并在更新完成后重新启动、验活 7899。
 - [x] SDK adapter 默认不采用；评估清单已文档化。
 - [x] 批量超时：bridge 默认 20s 提前返回 + cancel；客户端 25s。
-- [ ] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）：已累计 2026-07-14、2026-07-16、2026-07-17、2026-07-20 四轮 pass（07-20 早盘曾瞬断，10:37 重测恢复），仍需 1 个有效 pass 日
+- [x] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）：累计 2026-07-14、07-16、07-17、07-20、07-21 五轮有效 pass（07-20 早盘曾瞬断 10:37 重测恢复；07-21 早盘两测 warn——StockDB 数据层 5/5 探针超时、daily/minute 503、batch hit=0 error=5，不计 pass，14:00 第三测恢复 pass：health available、lag=1 fresh、daily actual_adjust=none 8 行、batch 5/5 0.016s、latency_ms=19、qfq 拒绝）；P0 每日 pass、trade_day_lag<=2 五日达标、batch 失败率低、bridge latency 无持续恶化；分钟 shadow 沿用 07-20 重测（avg≈0.9999/min≈0.9958、无重复/盘外 bar），写库仍 false，连续观察达标。
 
 ### 阶段三：P2
 

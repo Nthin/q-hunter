@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import importlib.metadata as importlib_metadata
 import json
 import logging
@@ -55,7 +56,7 @@ _STOCKDB_FRESHNESS_TTL_SECONDS = float(
     os.getenv("STOCKDB_FRESHNESS_TTL_SECONDS", "60") or "60"
 )
 _STOCKDB_BATCH_MAX_SYMBOLS = int(os.getenv("STOCKDB_BATCH_MAX_SYMBOLS", "200") or "200")
-_STOCKDB_BATCH_MAX_WORKERS = int(os.getenv("STOCKDB_BATCH_MAX_WORKERS", "8") or "8")
+_STOCKDB_BATCH_MAX_WORKERS = int(os.getenv("STOCKDB_BATCH_MAX_WORKERS", "1") or "1")
 _STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS = float(
     os.getenv("STOCKDB_BATCH_ITEM_TIMEOUT_SECONDS", "3") or "3"
 )
@@ -70,6 +71,9 @@ _STOCKDB_PROBE_SYMBOLS = [
     ).split(",")
     if item.strip()
 ]
+# stockdb-server 在并发查询下可能阻塞整个进程；所有数据请求必须串行。
+_STOCKDB_REQUEST_LOCK = threading.Lock()
+_STOCKDB_BATCH_LOCK = threading.Lock()
 _STOCKDB_HEALTH_LOCK = threading.Lock()
 _STOCKDB_HEALTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "available": False}
 _STOCKDB_FRESHNESS_LOCK = threading.Lock()
@@ -2039,8 +2043,9 @@ def _stockdb_get_json(
     url = f"http://{_STOCKDB_HOST}:{_STOCKDB_PORT}/?{query}"
     timeout = _STOCKDB_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
-            raw = response.read().decode("utf-8-sig")
+        with _STOCKDB_REQUEST_LOCK:
+            with urllib.request.urlopen(url, timeout=timeout) as response:
+                raw = response.read().decode("utf-8-sig")
     except urllib.error.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"stockdb http error: {exc.code}") from exc
     except Exception as exc:
@@ -2313,7 +2318,21 @@ def stockdb_share_info(
     return row
 
 
+def _serialize_stockdb_batch(func):
+    @functools.wraps(func)
+    def _wrapped(*args, **kwargs):
+        if not _STOCKDB_BATCH_LOCK.acquire(blocking=False):
+            raise HTTPException(status_code=429, detail="stockdb batch request is busy")
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _STOCKDB_BATCH_LOCK.release()
+
+    return _wrapped
+
+
 @app.post("/stockdb/share-info/batch")
+@_serialize_stockdb_batch
 def stockdb_share_info_batch(
     body: StockDBShareInfoBatchRequest,
     authorization: str | None = Header(None),

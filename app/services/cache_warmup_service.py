@@ -462,6 +462,7 @@ class CacheScheduler:
         self._stop_event = Event()
         self._thread: Thread | None = None
         self._today_done: str = ""
+        self._daily_worker_wait_logged_date: str = ""
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -519,6 +520,24 @@ class CacheScheduler:
             # 非交易日，标记为已完成避免重复检查
             self._today_done = today_str
             return
+
+        # 日级模拟盘与 cache incremental 都会批量拉取日线；禁止两者重叠。
+        from app.services.paper_trading_scheduler import (
+            get_paper_trading_scheduler,
+        )
+
+        paper_scheduler = get_paper_trading_scheduler()
+        if paper_scheduler is not None:
+            runtime_status = paper_scheduler.get_runtime_status()
+            if runtime_status.get("daily_worker_running"):
+                if self._daily_worker_wait_logged_date != today_str:
+                    logger.info(
+                        "缓存增量调度器等待：日级 Worker 仍在运行 | trade_date=%s",
+                        today_str,
+                    )
+                    self._daily_worker_wait_logged_date = today_str
+                return
+        self._daily_worker_wait_logged_date = ""
 
         logger.info("缓存增量调度器开始执行 | trade_date=%s", today_str)
         svc = CacheWarmupService()

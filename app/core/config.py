@@ -109,6 +109,8 @@ class Settings(BaseSettings):
     # 分钟线：默认启用 shadow 读取与盘后观察，默认不写 minute_bars。
     stockdb_enabled: bool = True
     stockdb_bridge_timeout: int = 10
+    # bridge 明确返回 503 后的进程级冷却时间；结束后仅放行一个半开探针。
+    stockdb_circuit_breaker_cooldown_seconds: int = 300
     # 批量接口客户端超时须 > bridge STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS（默认 20）
     stockdb_batch_timeout: int = 25
     stockdb_daily_fallback_enabled: bool = True
@@ -152,8 +154,8 @@ class Settings(BaseSettings):
 
     # ---------- 缓存增量调度器 ----------
     cache_scheduler_enabled: bool = True
-    cache_scheduler_hour: int = 15
-    cache_scheduler_minute: int = 35
+    cache_scheduler_hour: int = 16
+    cache_scheduler_minute: int = 0
 
     # ---------- 决策快照 retention（Phase B-11） ----------
     # 小于等于 0 表示禁用 retention（不删除）。

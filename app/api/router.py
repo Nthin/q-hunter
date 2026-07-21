@@ -204,6 +204,9 @@ def get_startup_config() -> dict:
         "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),
         "stockdb_enabled": settings.stockdb_enabled,
+        "stockdb_circuit_breaker_cooldown_seconds": (
+            settings.stockdb_circuit_breaker_cooldown_seconds
+        ),
         "stockdb_daily_fallback_enabled": settings.stockdb_daily_fallback_enabled,
         "stockdb_share_info_enabled": settings.stockdb_share_info_enabled,
         "stockdb_minute_fallback_enabled": settings.stockdb_minute_fallback_enabled,
@@ -211,4 +214,9 @@ def get_startup_config() -> dict:
         "stockdb_minute_write_enabled": settings.stockdb_minute_write_enabled,
         "stockdb_shadow_max_symbols": settings.stockdb_shadow_max_symbols,
         "stockdb_shadow_max_days": settings.stockdb_shadow_max_days,
+        "cache_scheduler_enabled": settings.cache_scheduler_enabled,
+        "cache_scheduler_time": (
+            f"{settings.cache_scheduler_hour:02d}:"
+            f"{settings.cache_scheduler_minute:02d} GMT+8"
+        ),
     }

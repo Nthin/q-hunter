@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from typing import Any
@@ -18,6 +20,75 @@ _CST = ZoneInfo("Asia/Shanghai")
 
 # 底层日k 自 2026-07-01 起为原始未复权；仅接受 none/raw 口径请求。
 _SUPPORTED_DAILY_ADJUSTS = {"", "none", "raw", "n", "no", "unadjusted"}
+
+# StockDB 原生服务可能出现“端口可达但查询超时”；一次明确 503 后立即冷却，
+# 防止日级任务和缓存任务继续排队放大故障。冷却结束仅允许一个半开探针。
+_STOCKDB_CIRCUIT_LOCK = threading.Lock()
+_STOCKDB_CIRCUIT_OPEN_UNTIL = 0.0
+_STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
+
+
+def _stockdb_circuit_cooldown_seconds() -> float:
+    return max(1.0, float(settings.stockdb_circuit_breaker_cooldown_seconds))
+
+
+def _begin_stockdb_request() -> tuple[bool, bool, float]:
+    """返回 (允许请求, 是否半开探针, 剩余冷却秒数)。"""
+    global _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT
+
+    now = time.monotonic()
+    with _STOCKDB_CIRCUIT_LOCK:
+        if _STOCKDB_CIRCUIT_OPEN_UNTIL > now:
+            return False, False, _STOCKDB_CIRCUIT_OPEN_UNTIL - now
+        if _STOCKDB_CIRCUIT_OPEN_UNTIL > 0:
+            if _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT:
+                return False, False, 1.0
+            _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = True
+            return True, True, 0.0
+        return True, False, 0.0
+
+
+def _finish_stockdb_request(
+    *,
+    half_open_probe: bool,
+    status_code: int | None,
+) -> None:
+    """503 打开熔断；半开探针只要不再返回 503 即恢复关闭态。"""
+    global _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT
+    global _STOCKDB_CIRCUIT_OPEN_UNTIL
+
+    now = time.monotonic()
+    with _STOCKDB_CIRCUIT_LOCK:
+        if status_code == 503:
+            was_open = _STOCKDB_CIRCUIT_OPEN_UNTIL > now
+            _STOCKDB_CIRCUIT_OPEN_UNTIL = (
+                now + _stockdb_circuit_cooldown_seconds()
+            )
+            _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
+            if not was_open:
+                logger.warning(
+                    "StockDB 503 熔断已打开 | cooldown_seconds=%s",
+                    settings.stockdb_circuit_breaker_cooldown_seconds,
+                )
+            return
+        if half_open_probe:
+            _STOCKDB_CIRCUIT_OPEN_UNTIL = 0.0
+            _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
+            logger.info("StockDB 半开探针恢复，熔断已关闭")
+
+
+def _circuit_unavailable_result(
+    query: dict[str, Any], retry_after_seconds: float
+) -> ProviderResult:
+    return ProviderResult(
+        status=ProviderStatus.UNAVAILABLE,
+        query_info={
+            **query,
+            "circuit_open": True,
+            "retry_after_seconds": round(max(0.0, retry_after_seconds), 3),
+        },
+        degrade_reason="StockDB 503 冷却熔断中，本次跳过 bridge 请求",
+    )
 
 
 def _make_bridge() -> BridgeAdapter:
@@ -86,6 +157,20 @@ def _normalize_turnover_rate(value: Any) -> float | None:
     if turnover_rate is None:
         return None
     return turnover_rate / 100
+
+
+def _metric_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _metric_float(value: Any, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _extract_rows(payload: Any) -> list[dict[str, Any]]:
@@ -170,16 +255,25 @@ class StockDBProvider:
                 ),
             )
 
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
         symbol_6 = _normalize_symbol(symbol)
         try:
-            payload = self._get_bridge().get_stockdb_daily_bars(
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_daily_bars(
                 symbol=symbol_6,
                 start_date=_compact_date(start_date),
                 end_date=_compact_date(end_date),
                 timeout=settings.stockdb_bridge_timeout,
             )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=status,
+            )
             if payload is None:
-                status = self._get_bridge().last_error_status_code
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE
                     if status == 503
@@ -217,6 +311,10 @@ class StockDBProvider:
                 },
             )
         except Exception as exc:
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=None,
+            )
             logger.debug("stockdb get_daily_bars 失败: %s", exc)
             return ProviderResult(
                 status=ProviderStatus.ERROR,
@@ -233,16 +331,24 @@ class StockDBProvider:
         }
         if not _is_enabled() or not settings.stockdb_share_info_enabled:
             return self._unavailable("get_share_info")
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
 
         symbol_6 = _normalize_symbol(symbol)
         try:
-            payload = self._get_bridge().get_stockdb_share_info(
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_share_info(
                 symbol=symbol_6,
                 trade_date=_compact_date(trade_date),
                 timeout=settings.stockdb_bridge_timeout,
             )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=status,
+            )
             if payload is None:
-                status = self._get_bridge().last_error_status_code
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE
                     if status == 503
@@ -273,6 +379,10 @@ class StockDBProvider:
                 query_info={**query, "source": self.provider_name},
             )
         except Exception as exc:
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=None,
+            )
             logger.debug("stockdb get_share_info 失败: %s", exc)
             return ProviderResult(
                 status=ProviderStatus.ERROR,
@@ -298,10 +408,24 @@ class StockDBProvider:
             self.last_batch_metrics["mode"] = "disabled"
             return {}
 
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            self.last_batch_metrics = {
+                "requested": len(symbol_list),
+                "hit": 0,
+                "missing": 0,
+                "error": len(symbol_list),
+                "seconds": 0.0,
+                "mode": "circuit_open",
+                "retry_after_seconds": round(retry_after, 3),
+            }
+            return {}
+
         compact_trade_date = _compact_date(trade_date)
         started = datetime.now(_CST)
+        bridge = self._get_bridge()
         try:
-            payload = self._get_bridge().batch_get_stockdb_share_info(
+            payload = bridge.batch_get_stockdb_share_info(
                 symbols=symbol_list,
                 trade_date=compact_trade_date,
                 timeout=max(
@@ -312,6 +436,7 @@ class StockDBProvider:
         except Exception:
             logger.debug("stockdb batch share-info 请求异常", exc_info=True)
             payload = None
+        status_code = bridge.last_error_status_code
 
         if isinstance(payload, dict) and isinstance(payload.get("items"), dict):
             results: dict[str, dict[str, Any]] = {}
@@ -338,27 +463,55 @@ class StockDBProvider:
                     missing += 1
                 else:
                     error += 1
+            requested_count = _metric_int(
+                payload.get("requested"), len(symbol_list)
+            )
+            hit_count = _metric_int(payload.get("hit"), hit)
+            missing_count = _metric_int(payload.get("missing"), missing)
+            error_count = _metric_int(payload.get("error"), error)
+            timed_out = bool(payload.get("timed_out"))
+            batch_failed = timed_out or (
+                requested_count > 0
+                and error_count >= requested_count
+                and hit_count == 0
+                and missing_count == 0
+            )
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=503 if batch_failed else status_code,
+            )
             self.last_batch_metrics = {
-                "requested": int(payload.get("requested") or len(symbol_list)),
-                "hit": int(payload.get("hit") if payload.get("hit") is not None else hit),
-                "missing": int(
-                    payload.get("missing")
-                    if payload.get("missing") is not None
-                    else missing
-                ),
-                "error": int(
-                    payload.get("error") if payload.get("error") is not None else error
-                ),
-                "seconds": float(
-                    payload.get("seconds")
-                    if payload.get("seconds") is not None
-                    else (datetime.now(_CST) - started).total_seconds()
+                "requested": requested_count,
+                "hit": hit_count,
+                "missing": missing_count,
+                "error": error_count,
+                "seconds": _metric_float(
+                    payload.get("seconds"),
+                    (datetime.now(_CST) - started).total_seconds(),
                 ),
                 "mode": "batch",
+                "timed_out": timed_out,
+                "batch_failed": batch_failed,
             }
             return results
 
-        # 旧 bridge 无批量接口时回退逐票并发，保证补源不中断。
+        _finish_stockdb_request(
+            half_open_probe=half_open_probe,
+            status_code=status_code,
+        )
+        if status_code not in {404, 405}:
+            self.last_batch_metrics = {
+                "requested": len(symbol_list),
+                "hit": 0,
+                "missing": 0,
+                "error": len(symbol_list),
+                "seconds": (datetime.now(_CST) - started).total_seconds(),
+                "mode": "batch_unavailable",
+                "status_code": status_code,
+            }
+            return {}
+
+        # 仅旧 bridge 明确没有批量路由时回退逐票并发。
         return self._batch_get_share_info_legacy(symbol_list, compact_trade_date, started)
 
     def _batch_get_share_info_legacy(
@@ -383,7 +536,8 @@ class StockDBProvider:
         hit = 0
         missing = 0
         error = 0
-        max_workers = max(1, min(4, len(symbol_list)))
+        # 旧 bridge 兼容路径也必须串行，避免原生 stockdb.exe 被并发查询拖死。
+        max_workers = 1
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             future_map = {
                 executor.submit(fetch_one, symbol): symbol for symbol in symbol_list
@@ -408,7 +562,7 @@ class StockDBProvider:
             "missing": missing,
             "error": error,
             "seconds": round((datetime.now(_CST) - started).total_seconds(), 3),
-            "mode": "legacy_concurrent",
+            "mode": "legacy_serial",
         }
         return results
 
@@ -459,16 +613,25 @@ class StockDBProvider:
                         degrade_reason="StockDB 分钟线仅允许已结束交易日读取",
                     )
 
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
         symbol_6 = _normalize_symbol(symbol)
         try:
-            payload = self._get_bridge().get_stockdb_minute_bars(
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_minute_bars(
                 symbol=symbol_6,
                 start_date=_compact_date(start_date),
                 end_date=_compact_date(end_date),
                 timeout=settings.stockdb_bridge_timeout,
             )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=status,
+            )
             if payload is None:
-                status = self._get_bridge().last_error_status_code
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE
                     if status == 503
@@ -504,6 +667,10 @@ class StockDBProvider:
                 },
             )
         except Exception as exc:
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe,
+                status_code=None,
+            )
             logger.debug("stockdb get_minute_bars 失败: %s", exc)
             return ProviderResult(
                 status=ProviderStatus.ERROR,
