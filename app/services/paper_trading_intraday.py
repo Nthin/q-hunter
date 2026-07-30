@@ -38,6 +38,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time as _time_mod
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ from sqlalchemy import bindparam, text
 from app.core.config import settings
 from app.db.models import PaperTrade, StrategyGroup
 from app.db.models import DecisionSnapshot
+from app.domain.factors.rolling import cross_section_percentile
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.domain.trading_constants import _LOT_SIZE
@@ -130,7 +132,9 @@ _event_lane_short_circuit: IntradayLaneShortCircuit = (
     _intraday_lane_registry.short_circuit("events")
 )
 _northbound_lane_cache: IntradayLaneCache[dict[str, float]] = (
-    _intraday_lane_registry.cache("northbound", ttl_seconds=float(_NORTHBOUND_INTRADAY_TTL))
+    _intraday_lane_registry.cache(
+        "northbound", ttl_seconds=float(_NORTHBOUND_INTRADAY_TTL)
+    )
 )
 _northbound_lane_short_circuit: IntradayLaneShortCircuit = (
     _intraday_lane_registry.short_circuit("northbound")
@@ -156,6 +160,45 @@ _sector_lane_short_circuit: IntradayLaneShortCircuit = (
 _symbol_event_view_cache: dict[
     tuple[str, str], tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]
 ] = {}
+
+# ---------------------------------------------------------------------------
+# 盘中日级进程内缓存（性能优化：T-1 之前数据盘中不变，按 trade_date 复用）
+# - `_intraday_bars_day_cache`：候选池 T-1 日线 DataFrame，首 tick 批量查库，
+#   后续 tick 只查增量 symbol；provider 补拉结果回写并标记 provider_verified。
+# - `_crowding_xs_cache`：crowding_score 截面每日构建一次（基于 T-1 日线）。
+# - `_decision_write_fingerprints`：DecisionSnapshot 差异去重指纹（session, symbol）。
+# - `_prev_trade_date_cache`：前一交易日按 trade_date 缓存，避免每 tick 查日历。
+# 统一由 `_reset_intraday_day_caches_if_needed` 在日期翻转时清理。
+# ---------------------------------------------------------------------------
+_intraday_bars_day_cache: dict[str, Any] = {
+    "trade_date": "",
+    "frames": {},
+    "db_missing": set(),
+    "provider_verified": set(),
+}
+_crowding_xs_cache: dict[str, Any] = {"trade_date": "", "value": None}
+_decision_write_fingerprints: dict[tuple[int, str], int] = {}
+_prev_trade_date_cache: dict[str, str] = {}
+
+
+def _reset_intraday_day_caches_if_needed(trade_date: str) -> None:
+    """日期翻转时统一清理所有盘中进程内缓存（P8）。
+
+    长运行进程中 lane cache / symbol 事件视图 / 日线帧缓存均按 trade_date
+    键控，此入口保证跨日不残留；同时重置 lane 短熔断计数。
+    """
+    if _intraday_bars_day_cache["trade_date"] == trade_date:
+        return
+    _intraday_bars_day_cache["trade_date"] = trade_date
+    _intraday_bars_day_cache["frames"] = {}
+    _intraday_bars_day_cache["db_missing"] = set()
+    _intraday_bars_day_cache["provider_verified"] = set()
+    _crowding_xs_cache["trade_date"] = ""
+    _crowding_xs_cache["value"] = None
+    _decision_write_fingerprints.clear()
+    _prev_trade_date_cache.clear()
+    _symbol_event_view_cache.clear()
+    get_intraday_lane_registry().reset_all()
 
 
 # Phase B-10 后续整改：4 个 lane 的 fetch 路径已直接走 `intraday_lane_call(...)`，
@@ -340,6 +383,7 @@ def _record_intraday_exception_tick(
     except Exception:
         logger.debug("盘中负载失败状态记录失败", exc_info=True)
 
+
 # ---------------------------------------------------------------------------
 # Intraday tick state（差距报告 3.3 拆分后跨 step 共享的可变状态容器）
 # ---------------------------------------------------------------------------
@@ -385,6 +429,7 @@ class _IntradayTickState:
     # --- _step_load_intraday_candidates 产出 ---
     load_decision: Any = None
     candidates: list[str] = field(default_factory=list)
+    execution_candidates: list[str] = field(default_factory=list)
     original_runtime_candidate_count: int = 0
     used_snapshot_trade_date: str | None = None
     stale_snapshot: bool = False
@@ -398,12 +443,15 @@ class _IntradayTickState:
     scores_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     day_northbound: dict[str, float] = field(default_factory=dict)
     day_dragon_tiger: list[Any] = field(default_factory=list)
+    dragon_tiger_runtime: dict[str, Any] = field(default_factory=dict)
     industry_map: dict[str, Any] | None = None
     day_sector_stats: dict[str, dict[str, Any]] | None = None
     ths_sector_map: dict[str, Any] | None = None
     day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
     day_xueqiu_hot_stock: dict[str, Any] | None = None
+    cross_section_factors: dict[str, dict[str, float]] | None = None
     intraday_daily_bars_cache: dict[str, pd.DataFrame] = field(default_factory=dict)
+    prev_trade_date: str | None = None
     lookback_start: str = ""
     decision_time: datetime | None = None
     need_events: bool = False
@@ -420,6 +468,12 @@ class _IntradayTickState:
     evaluated_count: int = 0
     partial_evaluation: bool = False
     partial_evaluation_reason: str = ""
+    # P6：盘中日线构建统计（turnover_rate T-1 回退 / 尾行校验 provider 重拉）
+    intraday_bars_stats: dict[str, int] = field(default_factory=dict)
+    # P2：待批量落库的决策快照行（已过差异去重）
+    pending_decision_rows: list[dict[str, Any]] = field(default_factory=list)
+    decision_rows_written: int = 0
+    decision_rows_deduped: int = 0
 
     # --- 跨 step 通用 flag ---
     provider_timeout_detected: bool = False
@@ -479,6 +533,10 @@ def _execute_intraday_impl(
         trade_date=now_cst.date().isoformat(),
         slot_label=now_cst.strftime("%H%M"),
     )
+
+    # P8：日期翻转时统一清理所有盘中进程内缓存（日线帧 / 截面 / 指纹 /
+    # 前一交易日 / symbol 事件视图 / lane cache + 短熔断）。
+    _reset_intraday_day_caches_if_needed(state.trade_date)
 
     # Step 1: 会话 / 策略组 / 成员解析 + market-session 早退 + 止损预算
     early_return = _step_resolve_tick_context(state)
@@ -681,11 +739,12 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
         snapshot_fallback_trade_days=0,
         universe_scope=group.universe_scope,
     )
+    state.execution_candidates = list(dict.fromkeys(execution_candidates))
     candidates = list(
         dict.fromkeys(
             [
                 *local_positions.keys(),
-                *execution_candidates,
+                *state.execution_candidates,
             ]
         )
     )
@@ -810,15 +869,22 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     trade_date = state.trade_date
     interval_seconds = state.interval_seconds
 
-    state.gateway.prefetch_snapshots(candidates)
+    # P3：持仓标的的 bridge 快照随候选池一起批量预取，避免评估阶段逐只 HTTP。
+    state.gateway.prefetch_snapshots(
+        candidates, bridge_symbols=list(local_positions.keys())
+    )
     td = state.now_cst.date()
     state.lookback_start = (td - timedelta(days=60)).isoformat()
-    state.intraday_daily_bars_cache = _load_intraday_daily_bars_cache(
+    # P1：T-1 及以前日线盘中不变，按 trade_date 进程内复用；首 tick 批量查库，
+    # 后续 tick 仅对新进入候选池的 symbol 增量查询。
+    state.intraday_daily_bars_cache = _get_intraday_daily_bars_for_tick(
         service,
         candidates,
         start_date=state.lookback_start,
         end_date=(td - timedelta(days=1)).isoformat(),
     )
+    # P5：前一交易日按 trade_date 缓存，供日线缓存尾行校验与 dragon_tiger 复用。
+    state.prev_trade_date = _get_prev_trade_date_cached(service, trade_date)
     state.decision_time = state.now_cst.replace(second=0, microsecond=0)
     state.need_minute = requirements.need_minute_bars
 
@@ -838,9 +904,10 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         service.registry, strategies.keys(), "events"
     )
     if state.need_events:
-        def _fetch_events() -> tuple[
-            list["RawEventItem"], dict[str, "EventScoreResult"]
-        ] | None:
+
+        def _fetch_events() -> (
+            tuple[list["RawEventItem"], dict[str, "EventScoreResult"]] | None
+        ):
             ep = service._get_event_provider()
             target_symbols = set(candidates) | set(local_positions.keys())
             market_events_result = ep.fetch_market_events(
@@ -939,8 +1006,8 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     # ------------------------------------------------------------------
     # 加载 T-1 龙虎榜数据（静态盘后数据，按 trade_date 缓存一天）
     # 走统一 intraday_lane_call；缓存值仍为 (prev_td, list)，便于诊断与潜在二级用途。
-    # 即使 dt_result.data 为空，只要请求成功（非 timeout）也写入缓存避免每 tick 重试，
-    # 由 fetch 内部把 timeout 转为 None 触发 short-circuit failure。
+    # ProviderResult 不可用时返回 None 触发短熔断与后续重试；仅可用结果（包括
+    # 上游明确返回的空榜单）才写入当天缓存。
     # ------------------------------------------------------------------
     state.need_dragon_tiger = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "dragon_tiger"
@@ -953,18 +1020,30 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         )
 
         def _fetch_dragon_tiger() -> tuple[str, list[Any]] | None:
-            prev_td = _resolve_prev_trade_date(service, trade_date)
+            prev_td = _get_prev_trade_date_cached(service, trade_date)
             if not prev_td:
-                # 无 prev_td 不构成失败（与原代码一致：跳过整段，未 record_failure）
-                # 返回非 None 让 record_success 把累计失败清零
+                state.dragon_tiger_runtime = {
+                    "trade_date": None,
+                    "provider_status": "trade_date_unavailable",
+                }
                 return ("", [])
-            dt_result = (
-                service.provider.market_flow.get_dragon_tiger_standardized(prev_td)
+            dt_result = service.provider.market_flow.get_dragon_tiger_standardized(
+                prev_td
             )
+            provider_status = getattr(dt_result.status, "value", dt_result.status)
+            state.dragon_tiger_runtime = {
+                "trade_date": prev_td,
+                "provider_status": str(provider_status),
+                "provider_source": (dt_result.query_info or {}).get("source"),
+                "provider_error": dt_result.error_message or None,
+            }
             if _provider_result_timed_out(dt_result):
                 state.provider_timeout_detected = True
-                return None  # timeout → fetch failure
-            data = dt_result.data if (dt_result.available and dt_result.data) else []
+                return None
+            if not dt_result.available:
+                # 不可用结果不可被缓存为当天空榜单；让 lane 记录失败并按短熔断策略重试。
+                return None
+            data = dt_result.data if isinstance(dt_result.data, list) else []
             return (prev_td, data)
 
         dt_lane_result = intraday_lane_call(
@@ -979,8 +1058,11 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         )
         if dt_lane_result.provider_timed_out:
             state.provider_timeout_detected = True
+        state.dragon_tiger_runtime["lane_source"] = dt_lane_result.source
         if dt_lane_result.value is not None:
             state.day_dragon_tiger = dt_lane_result.value[1]
+        _apply_dragon_tiger_priority(state)
+        candidates = state.candidates
 
     # ------------------------------------------------------------------
     # 加载板块统计数据（15 分钟 TTL 缓存，依赖 northbound + dragon_tiger）
@@ -996,12 +1078,15 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
 
-        def _fetch_sector() -> tuple[
-            dict[str, Any],
-            dict[str, dict[str, Any]],
-            dict[str, Any],
-            dict[str, dict[str, Any]],
-        ] | None:
+        def _fetch_sector() -> (
+            tuple[
+                dict[str, Any],
+                dict[str, dict[str, Any]],
+                dict[str, Any],
+                dict[str, dict[str, Any]],
+            ]
+            | None
+        ):
             board_result = service.provider.market_flow.get_industry_board_map()
             ths_result = service.provider.sector.get_ths_sector_map()
             if _provider_result_timed_out(board_result) or _provider_result_timed_out(
@@ -1083,14 +1168,113 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     ):
         try:
             xueqiu_hot_result = service.candidates.load_xueqiu_hot_stock()
-            _mark_provider_timeout(
-                state, _provider_result_timed_out(xueqiu_hot_result)
-            )
+            _mark_provider_timeout(state, _provider_result_timed_out(xueqiu_hot_result))
             if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
                 state.day_xueqiu_hot_stock = xueqiu_hot_result.data
         except Exception as exc:
             _mark_provider_timeout(state, _is_provider_timeout_error(exc))
             logger.debug("盘中雪球热股加载失败", exc_info=True)
+
+
+def _apply_dragon_tiger_priority(state: _IntradayTickState) -> None:
+    """在龙虎榜 lane 可用后，优先保留已进入执行候选池的上榜标的。
+
+    首轮候选切片无法依赖尚未加载的 T-1 榜单；本函数在榜单到位后只重排既有
+    execution candidates，不扩大候选池，也不为排序额外请求外部数据。
+    """
+    service = state.service
+    source_net_buy: dict[str, float] = {}
+    for item in state.day_dragon_tiger:
+        if not isinstance(item, dict):
+            continue
+        raw_symbol = str(item.get("symbol", item.get("code", ""))).strip()
+        if not raw_symbol:
+            continue
+        symbol = raw_symbol.zfill(6) if raw_symbol.isdigit() else raw_symbol
+        try:
+            source_net_buy[symbol] = source_net_buy.get(symbol, 0.0) + float(
+                item.get("net_buy", item.get("net_buy_amount", 0))
+            )
+        except (TypeError, ValueError):
+            continue
+
+    source_symbols = set(source_net_buy)
+    execution_symbols = list(dict.fromkeys(state.execution_candidates))
+    execution_set = set(execution_symbols)
+    priority_symbols = [
+        symbol for symbol in execution_symbols if symbol in source_symbols
+    ]
+    before_priority_candidates = set(state.candidates)
+    if priority_symbols:
+        state.candidates = state.load_guard.slice_candidates(
+            state.execution_candidates,
+            state.local_positions,
+            state.load_decision,
+            priority_symbols=priority_symbols,
+        )
+        added_candidates = [
+            symbol
+            for symbol in state.candidates
+            if symbol not in before_priority_candidates
+        ]
+        if added_candidates:
+            state.gateway.prefetch_snapshots(
+                added_candidates,
+                bridge_symbols=[
+                    symbol
+                    for symbol in state.local_positions
+                    if symbol in added_candidates
+                ],
+            )
+            state.intraday_daily_bars_cache = _get_intraday_daily_bars_for_tick(
+                service,
+                state.candidates,
+                start_date=state.lookback_start,
+                end_date=(state.now_cst.date() - timedelta(days=1)).isoformat(),
+            )
+
+    min_cross_section_pct = float(
+        (state.params_overrides.get("dragon_tiger") or {}).get(
+            "min_cross_section_pct", 0.85
+        )
+    )
+    top_signal_symbols: set[str] = set()
+    if len(source_net_buy) >= 30:
+        top_signal_symbols = {
+            symbol
+            for symbol in source_net_buy
+            if (pct := cross_section_percentile(source_net_buy, symbol, min_samples=30))
+            is not None
+            and pct >= min_cross_section_pct
+            and symbol in execution_set
+        }
+
+    runtime_symbols = set(state.candidates)
+    runtime_priority_count = len(runtime_symbols & set(priority_symbols))
+    runtime_top_signal_count = len(runtime_symbols & top_signal_symbols)
+    state.dragon_tiger_runtime.update(
+        {
+            "source_row_count": len(state.day_dragon_tiger),
+            "source_unique_symbol_count": len(source_symbols),
+            "execution_overlap_count": len(priority_symbols),
+            "runtime_overlap_count": runtime_priority_count,
+            "runtime_priority_recall": round(
+                runtime_priority_count / len(priority_symbols), 4
+            )
+            if priority_symbols
+            else None,
+            "top_signal_threshold": min_cross_section_pct,
+            "top_signal_count": len(top_signal_symbols),
+            "top_signal_runtime_count": runtime_top_signal_count,
+            "top_signal_recall": round(
+                runtime_top_signal_count / len(top_signal_symbols), 4
+            )
+            if top_signal_symbols
+            else None,
+            "candidate_budget": state.load_decision.candidate_budget,
+            "priority_reordered": bool(priority_symbols),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1116,6 +1300,46 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
     need_minute = state.need_minute
     need_events = state.need_events
     now_cst = state.now_cst
+
+    # 横向截面因子：每 tick 构建一次（T-1 龙虎榜 / 北向 / 板块龙头），供
+    # dragon_tiger 等策略做 min_cross_section_pct 同日横向分位。
+    # P7：crowding_score 截面基于 T-1 日线（盘中不变），复用 P1 日线帧缓存
+    # 每日构建一次后进程内缓存，不再恒跳过（消除盘中 100% 冷启动回退）。
+    if state.cross_section_factors is None:
+        try:
+            crowding_symbols: list[str] = []
+            if _crowding_xs_cache["trade_date"] != trade_date:
+                crowding_symbols = [
+                    s for s in candidates if s in state.intraday_daily_bars_cache
+                ]
+            state.cross_section_factors = (
+                service.candidates.build_cross_section_factors(
+                    symbols=crowding_symbols,
+                    day_northbound=state.day_northbound,
+                    day_dragon_tiger=state.day_dragon_tiger,
+                    day_sector_stats=state.day_sector_stats,
+                    industry_map=state.industry_map,
+                    daily_bars_cache=state.intraday_daily_bars_cache,
+                    day_xueqiu_hot_stock=state.day_xueqiu_hot_stock,
+                )
+            )
+            if crowding_symbols:
+                # 新构建的 crowding 截面写入日级缓存
+                _crowding_xs_cache["trade_date"] = trade_date
+                _crowding_xs_cache["value"] = dict(
+                    state.cross_section_factors.get("crowding_score", {})
+                )
+            elif (
+                _crowding_xs_cache["trade_date"] == trade_date
+                and _crowding_xs_cache["value"]
+            ):
+                # 后续 tick：直接复用当日 crowding 截面
+                state.cross_section_factors["crowding_score"] = dict(
+                    _crowding_xs_cache["value"]
+                )
+        except Exception:
+            state.cross_section_factors = None
+            logger.debug("盘中截面因子构建失败", exc_info=True)
 
     for symbol in candidates:
         remaining_seconds = _remaining_cycle_seconds(
@@ -1144,6 +1368,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             trade_date,
             snapshot,
             state.intraday_daily_bars_cache,
+            prev_trade_date=state.prev_trade_date,
+            stats=state.intraday_bars_stats,
         )
         if daily_bars is None or daily_bars.empty:
             continue
@@ -1236,7 +1462,9 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             trade_date=trade_date,
             daily_bars=daily_bars,
             minute_bars=minute_bars,
-            northbound=state.day_northbound.get(symbol) if state.day_northbound else None,
+            northbound=state.day_northbound.get(symbol)
+            if state.day_northbound
+            else None,
             dragon_tiger=state.day_dragon_tiger,
             events=symbol_events,
             event_scores=symbol_event_scores,
@@ -1252,6 +1480,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                     "sources": snapshot.sources,
                 },
                 xueqiu_hot_stock=state.day_xueqiu_hot_stock,
+                cross_section_factors=state.cross_section_factors,
             ),
             strategies=strategies,
             registry=service.registry,
@@ -1271,8 +1500,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         )
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
-        _upsert_intraday_decision_snapshot(
-            service=service,
+        _queue_intraday_decision_snapshot(
+            state=state,
             session_id=session.id,
             symbol=symbol,
             decision_time=state.decision_time,
@@ -1325,6 +1554,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         ):
             state.reduce_signals.append((symbol, snapshot))
 
+    # P2：本 tick 全部评估完成后一次性批量落库决策快照
+    _flush_intraday_decision_snapshots(state)
     service.db.commit()
 
 
@@ -1347,8 +1578,7 @@ def _step_apply_intraday_time_stop(state: _IntradayTickState) -> dict[str, int]:
     # Phase B-15（差距报告 2.6）：策略级 time_stop_days 覆盖。
     # 即使组级 time_stop_days=0，若任一策略 meta.time_stop_days > 0 也需要评估。
     has_any_strategy_override = any(
-        (getattr(m, "time_stop_days", 0) or 0) > 0
-        for m in service.registry.list_all()
+        (getattr(m, "time_stop_days", 0) or 0) > 0 for m in service.registry.list_all()
     )
     if (time_stop_days > 0 or has_any_strategy_override) and state.in_exit_window:
         time_stop_exits = service.daily.detect_time_stop_exits(
@@ -1423,9 +1653,7 @@ def _step_execute_intraday_exits_and_reduces(
             uncertain_sell_cache,
         ):
             continue
-        priced_snapshot = (
-            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        )
+        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         sellable_summary = analyze_sellable_quantity_from_trade_log(
             service, session.id, symbol, pos.quantity, trade_date
         )
@@ -1492,7 +1720,9 @@ def _step_execute_intraday_exits_and_reduces(
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+            service.snapshot.link_decision_snapshot_to_trade(
+                session.id, trade, trade_date
+            )
 
     reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
     for symbol, snapshot in state.reduce_signals:
@@ -1526,15 +1756,10 @@ def _step_execute_intraday_exits_and_reduces(
             uncertain_sell_cache,
         ):
             continue
-        reduce_qty = (
-            int(pos.quantity * reduce_fraction / _LOT_SIZE)
-            * _LOT_SIZE
-        )
+        reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
         if reduce_qty <= 0:
             continue
-        priced_snapshot = (
-            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        )
+        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         sellable_qty = _estimate_sellable_quantity(
             service, session.id, symbol, pos.quantity, trade_date
         )
@@ -1570,7 +1795,9 @@ def _step_execute_intraday_exits_and_reduces(
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+            service.snapshot.link_decision_snapshot_to_trade(
+                session.id, trade, trade_date
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1594,20 +1821,25 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
     interval_seconds = state.interval_seconds
 
     reconciled_orders = service.reconciler.reconcile_orders(session_id)
+    # 硬约束 1：先读 bridge 现金快照，再读台账 capital_hold
     bridge_snap = service.bridge.get_account_snapshot()
     available_cash = session.current_cash
     if bridge_snap is not None:
         available_cash = float(bridge_snap.get("available_cash", available_cash))
+    from app.services.paper_trading_sweep import read_account_capital_hold
+
+    capital_hold = read_account_capital_hold(service.db)
     open_buy_trade_map = service.reconciler.get_open_buy_trade_map(session_id)
     state.available_cash = available_cash
     state.open_buy_trade_map = open_buy_trade_map
     logger.info(
-        "paper intraday tick: session=%s tick=%s reconciled_orders=%s open_buy_orders=%s available_cash=%.2f",
+        "paper intraday tick: session=%s tick=%s reconciled_orders=%s open_buy_orders=%s available_cash=%.2f capital_hold=%.2f",
         session_id,
         now_cst.isoformat(),
         len(reconciled_orders),
         sum(len(trades) for trades in open_buy_trade_map.values()),
         available_cash,
+        capital_hold,
     )
     active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
 
@@ -1625,7 +1857,8 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             for p in local_positions.values()
             if p.quantity > 0
         )
-        reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
+        effective_portfolio = max(0.0, portfolio_value - capital_hold)
+        reserved_cash = compute_reserved_cash(group.risk_budget, effective_portfolio)
         current_position_value = 0.0
         pos = local_positions.get(symbol)
         if pos is not None and pos.quantity > 0:
@@ -1639,6 +1872,7 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             current_position_value=current_position_value,
             initial_size_fraction=initial_size_fraction,
             lot_size=_LOT_SIZE,
+            capital_hold=capital_hold,
         )
 
     new_entries_enabled = load_guard.should_enable_lane(
@@ -1672,9 +1906,7 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
                 len(existing_open_buys),
             )
             continue
-        priced_snapshot = (
-            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        )
+        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         price = priced_snapshot.best_ask_price or priced_snapshot.last_price
         if price is None or price <= 0:
             continue
@@ -1713,7 +1945,9 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             state.available_cash -= qty * price
             if _is_open_buy_order_status(trade.order_status):
                 open_buy_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+            service.snapshot.link_decision_snapshot_to_trade(
+                session.id, trade, trade_date
+            )
 
     for symbol, _score, trigger_code, snapshot in state.open_signals:
         if symbol in local_positions and local_positions[symbol].quantity > 0:
@@ -1734,9 +1968,7 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
                 len(existing_open_buys),
             )
             continue
-        priced_snapshot = (
-            gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        )
+        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         price = priced_snapshot.best_ask_price or priced_snapshot.last_price
         if price is None or price <= 0:
             continue
@@ -1776,7 +2008,9 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             active_positions += 1
             if _is_open_buy_order_status(trade.order_status):
                 open_buy_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(session.id, trade, trade_date)
+            service.snapshot.link_decision_snapshot_to_trade(
+                session.id, trade, trade_date
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1860,6 +2094,12 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+    # P6：盘中日线构建降级计数（turnover T-1 回退 / 尾行校验重拉）与
+    # P2 快照写入统计，暴露到 manifest 供健康面板 / 巡检消费。
+    manifest["intraday_bars_stats"] = dict(state.intraday_bars_stats)
+    manifest["decision_rows_written"] = state.decision_rows_written
+    manifest["decision_rows_deduped"] = state.decision_rows_deduped
+    manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)
     manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
         state.original_runtime_candidate_count
@@ -1982,6 +2222,9 @@ def _build_intraday_daily_bars(
     trade_date: str,
     snapshot: Any,
     bars_cache: dict[str, pd.DataFrame] | None = None,
+    *,
+    prev_trade_date: str | None = None,
+    stats: dict[str, int] | None = None,
 ) -> pd.DataFrame | None:
     # 盘中阶段当天日线尚未收盘，仅请求至前一天；今天的 bar 由快照数据构造并追加
     from datetime import date as _date
@@ -1990,11 +2233,38 @@ def _build_intraday_daily_bars(
     cached = bars_cache.get(symbol) if bars_cache is not None else None
     if cached is not None:
         df = cached.copy()
+        # P5：缓存尾行必须落在前一交易日，否则 adj_factor（尾 close ÷ 快照
+        # prev_close）会错位（停牌 / 缓存缺尾）。校验失败则弃用缓存回退
+        # provider 重拉，并回写到当日帧缓存（标记 provider_verified 避免重复重拉）。
+        if (
+            prev_trade_date
+            and not df.empty
+            and "date" in df.columns
+            and str(df["date"].iloc[-1])[:10] != prev_trade_date
+            and symbol not in _intraday_bars_day_cache["provider_verified"]
+        ):
+            if stats is not None:
+                stats["stale_tail_refetch"] = stats.get("stale_tail_refetch", 0) + 1
+            daily_result = service.provider.bars.get_daily_bars(
+                symbol, start_date, yesterday
+            )
+            _intraday_bars_day_cache["provider_verified"].add(symbol)
+            if daily_result.available and daily_result.data is not None:
+                df = daily_result.data.copy()
+                _intraday_bars_day_cache["frames"][symbol] = daily_result.data
+            # provider 也拉不到更新数据时保留缓存序列（可能确实停牌）
     else:
-        daily_result = service.provider.bars.get_daily_bars(symbol, start_date, yesterday)
+        daily_result = service.provider.bars.get_daily_bars(
+            symbol, start_date, yesterday
+        )
         if not daily_result.available or daily_result.data is None:
             return None
         df = daily_result.data.copy()
+        # 回写当日帧缓存，后续 tick 不再重复走 provider（P1 增量路径）。
+        if bars_cache is not None:
+            _intraday_bars_day_cache["frames"][symbol] = daily_result.data
+            _intraday_bars_day_cache["db_missing"].discard(symbol)
+            _intraday_bars_day_cache["provider_verified"].add(symbol)
     if df.empty:
         return None
     if "date" not in df.columns:
@@ -2010,6 +2280,18 @@ def _build_intraday_daily_bars(
         and raw_prev_close > 0
     ):
         adj_factor = hfq_prev_close / raw_prev_close
+    # P6：turnover_rate 回退 T-1 时计数，暴露到 manifest 便于观测静默降级面。
+    turnover_fallback = (
+        snapshot.turnover_rate is None
+        and not df.empty
+        and "turnover_rate" in df.columns
+        and pd.notna(df.iloc[-1].get("turnover_rate"))
+    )
+    if stats is not None:
+        if snapshot.turnover_rate is None:
+            stats["turnover_missing"] = stats.get("turnover_missing", 0) + 1
+        if turnover_fallback:
+            stats["turnover_t1_fallback"] = stats.get("turnover_t1_fallback", 0) + 1
     quote_row = {
         "date": trade_date,
         "open": snapshot.open_price * adj_factor if snapshot.open_price else None,
@@ -2024,13 +2306,7 @@ def _build_intraday_daily_bars(
         "amount": snapshot.amount,
         "turnover_rate": snapshot.turnover_rate
         if snapshot.turnover_rate is not None
-        else (
-            float(df.iloc[-1]["turnover_rate"])
-            if not df.empty
-            and "turnover_rate" in df.columns
-            and pd.notna(df.iloc[-1].get("turnover_rate"))
-            else None
-        ),
+        else (float(df.iloc[-1]["turnover_rate"]) if turnover_fallback else None),
     }
     if df["date"].iloc[-1] == trade_date:
         for key, value in quote_row.items():
@@ -2045,6 +2321,49 @@ def _build_intraday_daily_bars(
             )
         df = pd.concat([df, pd.DataFrame([quote_row])], ignore_index=True)
     return df
+
+
+def _get_prev_trade_date_cached(
+    service: "PaperTradingService", trade_date: str
+) -> str | None:
+    """P5：前一交易日按 trade_date 进程内缓存，避免每 tick 重查交易日历。"""
+    cached = _prev_trade_date_cache.get(trade_date)
+    if cached is not None:
+        return cached or None
+    prev_td = _resolve_prev_trade_date(service, trade_date)
+    _prev_trade_date_cache[trade_date] = prev_td or ""
+    return prev_td
+
+
+def _get_intraday_daily_bars_for_tick(
+    service: "PaperTradingService",
+    symbols: list[str],
+    *,
+    start_date: str,
+    end_date: str,
+) -> dict[str, pd.DataFrame]:
+    """P1：按 trade_date 复用盘中 T-1 日线帧缓存。
+
+    - 首 tick：全量 symbol 批量查 daily_bars；
+    - 后续 tick：仅对新出现的 symbol（不在 frames 且未标记 db_missing）增量查库；
+    - `db_missing` 记录当日查过但无覆盖的 symbol，避免每 tick 重复查空；
+      这些 symbol 后续由 `_build_intraday_daily_bars` 走 provider 单票回退。
+    返回 dict 为缓存内部 frames 的引用；消费方只读（copy 后使用）。
+    """
+    frames: dict[str, pd.DataFrame] = _intraday_bars_day_cache["frames"]
+    db_missing: set[str] = _intraday_bars_day_cache["db_missing"]
+    normalized = [str(s).strip().zfill(6) for s in symbols if str(s).strip()]
+    normalized = [s for s in dict.fromkeys(normalized) if len(s) == 6 and s.isdigit()]
+    missing = [s for s in normalized if s not in frames and s not in db_missing]
+    if missing:
+        fetched = _load_intraday_daily_bars_cache(
+            service, missing, start_date=start_date, end_date=end_date
+        )
+        frames.update(fetched)
+        for s in missing:
+            if s not in fetched:
+                db_missing.add(s)
+    return frames
 
 
 def _load_intraday_daily_bars_cache(
@@ -2139,34 +2458,23 @@ def _patch_minute_bars(minute_bars: Any, snapshot: Any) -> Any:
     return df
 
 
-def _upsert_intraday_decision_snapshot(
+def _queue_intraday_decision_snapshot(
     *,
-    service: "PaperTradingService",
+    state: _IntradayTickState,
     session_id: int,
     symbol: str,
     decision_time: datetime,
     hunt_results: list[Any],
     aggregated: Any,
 ) -> None:
-    snap = (
-        service.db.query(DecisionSnapshot)
-        .filter(
-            DecisionSnapshot.context_type == "paper_trading",
-            DecisionSnapshot.context_id == session_id,
-            DecisionSnapshot.symbol == symbol,
-            DecisionSnapshot.decision_time == decision_time,
-        )
-        .first()
-    )
-    if snap is None:
-        snap = DecisionSnapshot(
-            context_type="paper_trading",
-            context_id=session_id,
-            symbol=symbol,
-            decision_time=decision_time,
-        )
-        service.db.add(snap)
-    snap.hunt_signals = [
+    """P2：决策快照先入队，差异去重后由 `_flush_intraday_decision_snapshots`
+    批量落库，替代逐标的 SELECT+upsert。
+
+    去重口径：仅对非 actionable 结论（hold / block_new_entry）做内容指纹去重；
+    actionable 结论（open / add / reduce / exit）每分钟都落库，保证
+    `link_decision_snapshot_to_trade` 总能找到未 link 的新行（同日多笔交易场景）。
+    """
+    hunt_signals = [
         {
             "strategy_code": r.strategy_code,
             "status": r.status.value,
@@ -2176,7 +2484,7 @@ def _upsert_intraday_decision_snapshot(
         }
         for r in hunt_results
     ]
-    snap.avoid_hits = [
+    avoid_hits = [
         {
             "strategy_code": r.strategy_code,
             "status": r.status.value,
@@ -2186,10 +2494,122 @@ def _upsert_intraday_decision_snapshot(
         }
         for r in aggregated.avoid_hits
     ]
-    snap.final_action = aggregated.verdict.value
-    snap.final_score = aggregated.hunt_score
-    snap.reason_summary = aggregated.reason_summary
-    snap.extra = aggregated.detail
+    payload = {
+        "context_type": "paper_trading",
+        "context_id": session_id,
+        "symbol": symbol,
+        "decision_time": decision_time,
+        "hunt_signals": hunt_signals,
+        "avoid_hits": avoid_hits,
+        "final_action": aggregated.verdict.value,
+        "final_score": aggregated.hunt_score,
+        "reason_summary": aggregated.reason_summary,
+        "extra": {
+            **(aggregated.detail or {}),
+            "dragon_tiger_runtime": dict(state.dragon_tiger_runtime),
+        },
+    }
+    actionable = aggregated.verdict in (
+        ActionVerdict.OPEN,
+        ActionVerdict.ADD,
+        ActionVerdict.REDUCE,
+        ActionVerdict.EXIT,
+    )
+    fp_key = (session_id, symbol)
+    if actionable:
+        # actionable 行不去重；清指纹保证其后首个非 actionable 行也能落库
+        _decision_write_fingerprints.pop(fp_key, None)
+        state.pending_decision_rows.append(payload)
+        return
+    try:
+        fingerprint = hash(
+            json.dumps(
+                {k: v for k, v in payload.items() if k != "decision_time"},
+                sort_keys=True,
+                default=str,
+            )
+        )
+    except (TypeError, ValueError):
+        fingerprint = None
+    if (
+        fingerprint is not None
+        and _decision_write_fingerprints.get(fp_key) == fingerprint
+    ):
+        state.decision_rows_deduped += 1
+        return
+    if fingerprint is not None:
+        _decision_write_fingerprints[fp_key] = fingerprint
+    state.pending_decision_rows.append(payload)
+
+
+def _flush_intraday_decision_snapshots(state: _IntradayTickState) -> None:
+    """P2：批量落库本 tick 入队的决策快照。
+
+    Postgres/TimescaleDB 走单条 `INSERT ... ON CONFLICT DO UPDATE`；其他方言
+    （如测试环境 SQLite）回退逐行 ORM upsert，语义与旧实现一致。
+    失败仅 warning，不阻断盘中主链路（快照为可观测性数据，非交易状态）。
+    """
+    rows = state.pending_decision_rows
+    if not rows:
+        return
+    service = state.service
+    try:
+        if service.db.get_bind().dialect.name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            stmt = pg_insert(DecisionSnapshot).values(rows)
+            stmt = stmt.on_conflict_do_update(
+                index_elements=[
+                    "context_type",
+                    "context_id",
+                    "symbol",
+                    "decision_time",
+                ],
+                set_={
+                    "hunt_signals": stmt.excluded.hunt_signals,
+                    "avoid_hits": stmt.excluded.avoid_hits,
+                    "final_action": stmt.excluded.final_action,
+                    "final_score": stmt.excluded.final_score,
+                    "reason_summary": stmt.excluded.reason_summary,
+                    "extra": stmt.excluded.extra,
+                },
+            )
+            service.db.execute(stmt)
+        else:
+            for row in rows:
+                snap = (
+                    service.db.query(DecisionSnapshot)
+                    .filter(
+                        DecisionSnapshot.context_type == row["context_type"],
+                        DecisionSnapshot.context_id == row["context_id"],
+                        DecisionSnapshot.symbol == row["symbol"],
+                        DecisionSnapshot.decision_time == row["decision_time"],
+                    )
+                    .first()
+                )
+                if snap is None:
+                    snap = DecisionSnapshot(
+                        context_type=row["context_type"],
+                        context_id=row["context_id"],
+                        symbol=row["symbol"],
+                        decision_time=row["decision_time"],
+                    )
+                    service.db.add(snap)
+                snap.hunt_signals = row["hunt_signals"]
+                snap.avoid_hits = row["avoid_hits"]
+                snap.final_action = row["final_action"]
+                snap.final_score = row["final_score"]
+                snap.reason_summary = row["reason_summary"]
+                snap.extra = row["extra"]
+        state.decision_rows_written = len(rows)
+    except Exception:
+        service.db.rollback()
+        # 回滚后清掉本轮指纹，下一 tick 重试写入
+        for row in rows:
+            _decision_write_fingerprints.pop((row["context_id"], row["symbol"]), None)
+        logger.warning("盘中决策快照批量落库失败 | rows=%d", len(rows), exc_info=True)
+    finally:
+        state.pending_decision_rows = []
 
 
 def _resolve_window(

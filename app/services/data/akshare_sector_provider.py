@@ -16,7 +16,19 @@ from app.services.data.akshare_provider_base import (
     logger,
     p0_datacenter_breaker,
 )
+from app.core.config import settings
 from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+_stockdb_provider_instance = None
+
+
+def _get_stockdb_provider():
+    global _stockdb_provider_instance
+    if _stockdb_provider_instance is None:
+        from app.services.data.stockdb_provider import StockDBProvider
+
+        _stockdb_provider_instance = StockDBProvider()
+    return _stockdb_provider_instance
 
 
 class SectorProvider(BaseAkshareProvider):
@@ -26,6 +38,95 @@ class SectorProvider(BaseAkshareProvider):
     THS_SECTOR_MAP_EMPTY_TTL_SECONDS = 2 * 60 * 60
     THS_SECTOR_MAP_CONSECUTIVE_FAILURE_THRESHOLD = 3
     THS_SECTOR_MAP_BUILD_TIME_BUDGET_SECONDS = 8.0
+
+    # StockDB 兑底使用独立磁盘键，不污染 akshare 路径的 ths_sector_map_v1，
+    # 保证“映射到底来自哪条链路”可追溯。
+    THS_SECTOR_MAP_STOCKDB_DISK_KEY = "ths_sector_map_stockdb_v1"
+
+    def _ths_sector_map_from_stockdb(
+        self,
+        query: dict[str, Any],
+        cache_key: tuple[Any, ...],
+        *,
+        akshare_reason: str,
+    ) -> ProviderResult | None:
+        """StockDB 板块镜像兑底（source=ths, type=concept）。
+
+        akshare 1.18.53 已移除 `stock_board_concept_cons_ths`，THS 映射无法再从
+        akshare 构建；改用 Windows StockDB 本地镜像（上游同为同花顺）。
+        """
+        if not settings.stockdb_enabled or not settings.stockdb_boards_enabled:
+            return None
+
+        disk_cache = self._get_disk_cache()
+        payload: dict[str, Any] | None = None
+        query_extra: dict[str, Any] = {}
+        cached = disk_cache.get_static(
+            self.THS_SECTOR_MAP_STOCKDB_DISK_KEY,
+            ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+        )
+        if isinstance(cached, dict) and cached.get("sector_to_symbols"):
+            payload = {
+                "symbol_to_sectors": cached.get("symbol_to_sectors") or {},
+                "sector_to_symbols": cached.get("sector_to_symbols") or {},
+            }
+            query_extra = {"source": "stockdb_boards_disk_cache"}
+        else:
+            try:
+                board_result = _get_stockdb_provider().get_boards(
+                    sources=("ths",), types=("concept",)
+                )
+            except Exception:
+                logger.debug("StockDB 板块兑底异常", exc_info=True)
+                return None
+            if not board_result.available or not isinstance(board_result.data, dict):
+                return None
+            candidate = {
+                "symbol_to_sectors": board_result.data.get("symbol_to_sectors") or {},
+                "sector_to_symbols": board_result.data.get("sector_to_symbols") or {},
+            }
+            if not candidate["sector_to_symbols"]:
+                return None
+            payload = candidate
+            query_extra = {
+                "source": "stockdb_boards",
+                "stockdb_query": board_result.query_info,
+            }
+            try:
+                disk_cache.put_static(self.THS_SECTOR_MAP_STOCKDB_DISK_KEY, payload)
+            except Exception:
+                logger.debug(
+                    "THS 板块映射（StockDB 兑底）磁盘缓存写入失败", exc_info=True
+                )
+            logger.warning(
+                "THS 板块映射改由 StockDB 镜像构建 | akshare_reason=%s | sectors=%s symbols=%s",
+                akshare_reason,
+                len(payload["sector_to_symbols"]),
+                len(payload["symbol_to_sectors"]),
+            )
+
+        result = ProviderResult(
+            status=ProviderStatus.DEGRADED,
+            data=payload,
+            query_info={
+                **query,
+                **query_extra,
+                "board_source": "ths",
+                "sector_count": len(payload["sector_to_symbols"]),
+                "symbol_count": len(payload["symbol_to_sectors"]),
+                "akshare_reason": akshare_reason,
+            },
+            degrade_reason=(
+                f"akshare THS 成分股链路不可用（{akshare_reason}），"
+                "已改用 StockDB 本地 THS 板块镜像"
+            ),
+        )
+        self._set_cache(
+            cache_key,
+            ttl_seconds=self.THS_SECTOR_MAP_TTL_SECONDS,
+            result=result,
+        )
+        return result
 
     # ------------------------------------------------------------------
     # THS 概念板块映射
@@ -65,20 +166,33 @@ class SectorProvider(BaseAkshareProvider):
 
         name_api_func = getattr(ak, "stock_board_concept_name_ths", None)
         if not callable(name_api_func):
+            reason = "ak.stock_board_concept_name_ths 不可用"
+            fallback = self._ths_sector_map_from_stockdb(
+                query, cache_key, akshare_reason=reason
+            )
+            if fallback is not None:
+                return fallback
             result = ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query,
-                error_message="ak.stock_board_concept_name_ths 不可用",
+                error_message=reason,
             )
             self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
             return result
 
         cons_api_func = getattr(ak, "stock_board_concept_cons_ths", None)
         if not callable(cons_api_func):
+            # akshare 1.18.53 已移除该接口，这是现网实际命中的分支。
+            reason = "ak.stock_board_concept_cons_ths 不可用"
+            fallback = self._ths_sector_map_from_stockdb(
+                query, cache_key, akshare_reason=reason
+            )
+            if fallback is not None:
+                return fallback
             result = ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info=query,
-                error_message="ak.stock_board_concept_cons_ths 不可用",
+                error_message=reason,
             )
             self._set_cache(cache_key, ttl_seconds=60 * 60, result=result)
             return result
@@ -167,6 +281,11 @@ class SectorProvider(BaseAkshareProvider):
                 reasons = ["未构建出有效 THS 板块映射"]
                 if terminated_reason:
                     reasons.append(terminated_reason)
+                fallback = self._ths_sector_map_from_stockdb(
+                    query, cache_key, akshare_reason=" | ".join(reasons)
+                )
+                if fallback is not None:
+                    return fallback
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info=query,
@@ -220,6 +339,13 @@ class SectorProvider(BaseAkshareProvider):
             )
             return result
         except Exception as e:
+            fallback = self._ths_sector_map_from_stockdb(
+                query,
+                cache_key,
+                akshare_reason=f"{type(e).__name__}: {e}",
+            )
+            if fallback is not None:
+                return fallback
             result = ProviderResult(
                 status=ProviderStatus.ERROR,
                 error_message=self._build_error_message(

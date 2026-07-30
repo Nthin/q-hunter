@@ -1,0 +1,1558 @@
+"""账户级浮盈落袋（Profit Sweep）Phase 1 服务。
+
+覆盖：
+- 日终结算（高水位 / 锁定 / 保留额转正 / 背书告警两分支）
+- 订单静默严格检查（含变现未终态；bridge fail-closed）
+- 启用 / 停用 / 配置变更 / epoch 重置
+- 提现申请—确认—取消—过期
+- 入金调整
+- sizing 用 capital_hold 读取（先现金后占用的读取顺序由调用方保证）
+
+Phase 2 主动变现执行器见 ``paper_trading_realization.py``（默认关闭）。
+本模块字段 ``realized_cash_reserved`` / ``realization_inflight`` /
+``pending_realization`` 参与结算与 capital_hold。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.db.models import (
+    AccountSweepEvent,
+    AccountSweepLedger,
+    AccountWithdrawalRequest,
+    PaperDailySnapshot,
+    PaperTrade,
+    PaperTradingSession,
+    utc_now,
+)
+from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
+from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_helpers import (
+    ORDER_STATUS_SUBMISSION_UNKNOWN,
+    _OPEN_BUY_ORDER_STATUSES,
+)
+
+logger = logging.getLogger(__name__)
+
+_CST = ZoneInfo("Asia/Shanghai")
+_MONEY = Decimal("0.01")
+_ZERO = Decimal("0")
+_SNAPSHOT_BACKFILL_RETRY_DATE_LIMIT = 20
+
+LEDGER_STATUS_DISABLED = "disabled"
+LEDGER_STATUS_ENABLED = "enabled"
+LEDGER_STATUS_ALARM = "alarm_readonly"
+
+WITHDRAWAL_STATUS_REQUESTED = "requested"
+WITHDRAWAL_STATUS_CONFIRMED = "confirmed"
+WITHDRAWAL_STATUS_CANCELLED = "cancelled"
+WITHDRAWAL_STATUS_EXPIRED = "expired"
+
+# 本地未终态订单（与 open buy/sell 集合对齐，含 submission_unknown）
+_LOCAL_OPEN_ORDER_STATUSES = frozenset(_OPEN_BUY_ORDER_STATUSES) | {
+    "accepted",
+    "bridge_error",
+}
+
+# bridge 终态：不在该集合即视为 open（fail-closed，未知枚举不判静默）
+_BRIDGE_TERMINAL_STATUSES = _TERMINAL_STATUSES
+
+
+class SweepError(Exception):
+    """业务可预期错误（映射 HTTP 状态）。"""
+
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class OrderSilenceResult:
+    silent: bool
+    reason: str | None = None
+    local_open_count: int = 0
+    bridge_open_count: int = 0
+    query_error: str | None = None
+
+
+def _d(value: Any) -> Decimal:
+    """安全转 Decimal，金额统一量化到分。"""
+    if value is None:
+        return _ZERO
+    if isinstance(value, Decimal):
+        return value.quantize(_MONEY, rounding=ROUND_DOWN)
+    try:
+        return Decimal(str(value)).quantize(_MONEY, rounding=ROUND_DOWN)
+    except (InvalidOperation, ValueError, TypeError):
+        return _ZERO
+
+
+def _money_to_float(value: Decimal) -> float:
+    return float(value.quantize(_MONEY, rounding=ROUND_DOWN))
+
+
+def _floor_to_step(amount: Decimal, step: Decimal) -> Decimal:
+    if step <= 0:
+        return _ZERO
+    units = (amount / step).to_integral_value(rounding=ROUND_DOWN)
+    return (units * step).quantize(_MONEY, rounding=ROUND_DOWN)
+
+
+def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
+    return {
+        "account_id": ledger.account_id,
+        "status": ledger.status,
+        "principal": str(ledger.principal),
+        "profit_high_water": str(ledger.profit_high_water),
+        "target_swept_high_water": str(ledger.target_swept_high_water),
+        "swept_total": str(ledger.swept_total),
+        "withdrawn_total": str(ledger.withdrawn_total),
+        "pending_withdrawal": str(ledger.pending_withdrawal),
+        "pending_realization": str(ledger.pending_realization),
+        "realization_inflight": str(ledger.realization_inflight),
+        "realized_cash_reserved": str(ledger.realized_cash_reserved),
+        "sweep_ratio": str(ledger.sweep_ratio),
+        "sweep_trigger": str(ledger.sweep_trigger),
+        "sweep_step": str(ledger.sweep_step),
+        "last_settled_trade_date": (
+            ledger.last_settled_trade_date.isoformat()
+            if ledger.last_settled_trade_date
+            else None
+        ),
+    }
+
+
+def locked_in_account(ledger: AccountSweepLedger) -> Decimal:
+    return _d(ledger.swept_total) - _d(ledger.withdrawn_total)
+
+
+def capital_hold_of(ledger: AccountSweepLedger) -> Decimal:
+    """sizing 扣减口径：locked + reserved + inflight。"""
+    return (
+        locked_in_account(ledger)
+        + _d(ledger.realized_cash_reserved)
+        + _d(ledger.realization_inflight)
+    )
+
+
+def backing_required_of(ledger: AccountSweepLedger) -> Decimal:
+    """背书校验口径：不含 inflight。"""
+    return locked_in_account(ledger) + _d(ledger.realized_cash_reserved)
+
+
+def resolve_account_id(account_id: str | None = None) -> str:
+    raw = (account_id or settings.gmtrade_bridge_account_id or "default").strip()
+    return raw or "default"
+
+
+class ProfitSweepService:
+    """账户级利润锁定 / 提现服务。"""
+
+    def __init__(
+        self,
+        db: Session,
+        bridge: BridgeAdapter | None = None,
+    ) -> None:
+        self.db = db
+        self.bridge = bridge or BridgeAdapter(
+            base_url=settings.gmtrade_bridge_base_url,
+            bearer_token=settings.gmtrade_bridge_bearer_token,
+            account_id=settings.gmtrade_bridge_account_id,
+        )
+
+    # ------------------------------------------------------------------
+    # 读取 / 序列化
+    # ------------------------------------------------------------------
+
+    def get_ledger(self, account_id: str | None = None) -> AccountSweepLedger | None:
+        aid = resolve_account_id(account_id)
+        return (
+            self.db.query(AccountSweepLedger)
+            .filter(AccountSweepLedger.account_id == aid)
+            .first()
+        )
+
+    def read_capital_hold(self, account_id: str | None = None) -> float:
+        """返回 float 口径 capital_hold；无台账或字段为 0 时返回 0.0。
+
+        调用方必须先读 bridge 现金，再调用本方法（硬约束 1）。
+        """
+        ledger = self.get_ledger(account_id)
+        if ledger is None:
+            return 0.0
+        return _money_to_float(capital_hold_of(ledger))
+
+    def ledger_to_dict(self, ledger: AccountSweepLedger) -> dict[str, Any]:
+        locked = locked_in_account(ledger)
+        hold = capital_hold_of(ledger)
+        return {
+            **_ledger_snapshot(ledger),
+            "locked_in_account": str(locked),
+            "capital_hold": str(hold),
+            "backing_required": str(backing_required_of(ledger)),
+            "metrics_aggregation": "account_level_not_summable",
+        }
+
+    # ------------------------------------------------------------------
+    # 事件
+    # ------------------------------------------------------------------
+
+    def _append_event(
+        self,
+        *,
+        account_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        trade_date: str | None = None,
+    ) -> AccountSweepEvent:
+        event = AccountSweepEvent(
+            event_uid=str(uuid.uuid4()),
+            account_id=account_id,
+            event_type=event_type,
+            trade_date=trade_date,
+            payload=payload,
+        )
+        self.db.add(event)
+        return event
+
+    # ------------------------------------------------------------------
+    # 订单静默
+    # ------------------------------------------------------------------
+
+    def check_order_silence(self, account_id: str | None = None) -> OrderSilenceResult:
+        """账户订单静默严格检查：本地 open + bridge strict 查询。
+
+        查询失败 → 不判静默。
+        """
+        aid = resolve_account_id(account_id)
+
+        # 本地：所有会话未终态订单
+        local_open = (
+            self.db.query(PaperTrade)
+            .join(
+                PaperTradingSession,
+                PaperTrade.session_id == PaperTradingSession.id,
+            )
+            .filter(PaperTrade.order_status.in_(sorted(_LOCAL_OPEN_ORDER_STATUSES)))
+            .count()
+        )
+        if local_open > 0:
+            return OrderSilenceResult(
+                silent=False,
+                reason="local_open_orders",
+                local_open_count=local_open,
+            )
+
+        # 变现未终态订单同样破坏静默
+        try:
+            from app.services.paper_trading_realization import RealizationExecutor
+
+            open_realize = RealizationExecutor(
+                self.db, bridge=self.bridge
+            ).count_non_terminal(aid)
+            if open_realize > 0:
+                return OrderSilenceResult(
+                    silent=False,
+                    reason="realization_open_orders",
+                    local_open_count=open_realize,
+                )
+        except Exception as exc:
+            return OrderSilenceResult(
+                silent=False,
+                reason="realization_query_failed",
+                query_error=str(exc),
+            )
+
+        query = self.bridge.query_orders_strict()
+        if not query.success:
+            return OrderSilenceResult(
+                silent=False,
+                reason="bridge_query_failed",
+                query_error=query.error,
+            )
+
+        bridge_open = [
+            item
+            for item in query.items
+            if str(item.get("order_status") or "").strip()
+            not in _BRIDGE_TERMINAL_STATUSES
+        ]
+        if bridge_open:
+            return OrderSilenceResult(
+                silent=False,
+                reason="bridge_open_orders",
+                bridge_open_count=len(bridge_open),
+            )
+        return OrderSilenceResult(silent=True, local_open_count=0, bridge_open_count=0)
+
+    def _require_order_silence(self, account_id: str) -> None:
+        silence = self.check_order_silence(account_id)
+        if silence.silent:
+            return
+        if silence.reason == "bridge_query_failed":
+            raise SweepError(
+                f"订单查询失败，无法确认静默: {silence.query_error}",
+                status_code=503,
+            )
+        raise SweepError(
+            f"账户订单未静默: {silence.reason} "
+            f"(local={silence.local_open_count}, bridge={silence.bridge_open_count})",
+            status_code=409,
+        )
+
+    # ------------------------------------------------------------------
+    # 启用 / 停用
+    # ------------------------------------------------------------------
+
+    def enable(
+        self,
+        *,
+        principal: Decimal | float | str | None = None,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """启用台账；首次创建时冻结全局默认配置到行。"""
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is not None and ledger.status == LEDGER_STATUS_ENABLED:
+            return self.ledger_to_dict(ledger)
+
+        snap = self._require_bridge_snapshot()
+        total_assets = _d(snap["total_assets"])
+        if principal is None:
+            principal_d = total_assets if total_assets > 0 else _ZERO
+        else:
+            principal_d = _d(principal)
+        if principal_d < 0:
+            raise SweepError("principal 不能为负", status_code=400)
+
+        ratio = _d(settings.paper_trading_sweep_ratio)
+        trigger_pct = Decimal(str(settings.paper_trading_sweep_trigger_pct))
+        step = _d(settings.paper_trading_sweep_step)
+        if ratio <= 0 or ratio > 1:
+            raise SweepError("paper_trading_sweep_ratio 须在 (0, 1]", status_code=500)
+        if step <= 0:
+            raise SweepError("paper_trading_sweep_step 须 > 0", status_code=500)
+        trigger = (principal_d * trigger_pct).quantize(_MONEY, rounding=ROUND_DOWN)
+
+        if ledger is None:
+            ledger = AccountSweepLedger(
+                account_id=aid,
+                status=LEDGER_STATUS_ENABLED,
+                principal=principal_d,
+                profit_high_water=max(principal_d, total_assets),
+                target_swept_high_water=_ZERO,
+                swept_total=_ZERO,
+                withdrawn_total=_ZERO,
+                pending_withdrawal=_ZERO,
+                pending_realization=_ZERO,
+                realization_inflight=_ZERO,
+                realized_cash_reserved=_ZERO,
+                sweep_ratio=ratio,
+                sweep_trigger=trigger,
+                sweep_step=step,
+            )
+            self.db.add(ledger)
+        else:
+            if capital_hold_of(ledger) > 0 or _d(ledger.pending_withdrawal) > 0:
+                # 允许从 alarm_readonly / disabled 恢复启用，但若仍有在途占用需人工处理
+                if ledger.status == LEDGER_STATUS_ALARM:
+                    pass
+                else:
+                    raise SweepError(
+                        "台账存在在途占用，不能直接启用；请先完成提现/变现或 epoch_reset",
+                        status_code=409,
+                    )
+            ledger.status = LEDGER_STATUS_ENABLED
+            # 已有行不覆写冻结配置与累计字段；仅恢复状态
+            if _d(ledger.principal) <= 0 and principal_d > 0:
+                ledger.principal = principal_d
+                ledger.profit_high_water = max(
+                    _d(ledger.profit_high_water), principal_d
+                )
+                ledger.sweep_trigger = (principal_d * trigger_pct).quantize(
+                    _MONEY, rounding=ROUND_DOWN
+                )
+
+        ledger.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="config_change",
+            payload={
+                "action": "enable",
+                "note": note,
+                "ledger": _ledger_snapshot(ledger),
+                "bridge_total_assets": str(total_assets),
+            },
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+        return self.ledger_to_dict(ledger)
+
+    def disable(
+        self,
+        *,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """停用：仅停止新增结算；已有 capital_hold 仍参与 sizing。"""
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+        if ledger.status == LEDGER_STATUS_DISABLED:
+            return self.ledger_to_dict(ledger)
+        before = _ledger_snapshot(ledger)
+        ledger.status = LEDGER_STATUS_DISABLED
+        ledger.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="config_change",
+            payload={"action": "disable", "note": note, "before": before},
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+        return self.ledger_to_dict(ledger)
+
+    # ------------------------------------------------------------------
+    # 配置变更（§9.2 时窗）
+    # ------------------------------------------------------------------
+
+    def update_config(
+        self,
+        *,
+        sweep_ratio: float | Decimal | None = None,
+        sweep_trigger: float | Decimal | None = None,
+        sweep_step: float | Decimal | None = None,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """仅在当日已结算且订单静默时允许直接写入新配置。"""
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+
+        today = datetime.now(_CST).date()
+        if ledger.last_settled_trade_date != today:
+            raise SweepError(
+                "配置变更仅允许在当日结算完成后执行",
+                status_code=409,
+            )
+        self._require_order_silence(aid)
+
+        before = {
+            "sweep_ratio": str(ledger.sweep_ratio),
+            "sweep_trigger": str(ledger.sweep_trigger),
+            "sweep_step": str(ledger.sweep_step),
+        }
+        if sweep_ratio is not None:
+            ratio = _d(sweep_ratio)
+            if ratio <= 0 or ratio > 1:
+                raise SweepError("sweep_ratio 须在 (0, 1]", status_code=400)
+            ledger.sweep_ratio = ratio
+        if sweep_trigger is not None:
+            trigger = _d(sweep_trigger)
+            if trigger < 0:
+                raise SweepError("sweep_trigger 不能为负", status_code=400)
+            ledger.sweep_trigger = trigger
+        if sweep_step is not None:
+            step = _d(sweep_step)
+            if step <= 0:
+                raise SweepError("sweep_step 须 > 0", status_code=400)
+            ledger.sweep_step = step
+
+        after = {
+            "sweep_ratio": str(ledger.sweep_ratio),
+            "sweep_trigger": str(ledger.sweep_trigger),
+            "sweep_step": str(ledger.sweep_step),
+        }
+        ledger.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="config_change",
+            payload={
+                "action": "update_config",
+                "note": note,
+                "before": before,
+                "after": after,
+            },
+            trade_date=today.isoformat(),
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+        return self.ledger_to_dict(ledger)
+
+    # ------------------------------------------------------------------
+    # epoch 重置（§3.2）
+    # ------------------------------------------------------------------
+
+    def epoch_reset(
+        self,
+        *,
+        note: str,
+        principal: Decimal | float | str | None = None,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        if not note or not str(note).strip():
+            raise SweepError("epoch_reset 必须携带操作备注 note", status_code=400)
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+
+        # 九项前置
+        if ledger.status != LEDGER_STATUS_DISABLED:
+            raise SweepError("epoch_reset 要求 status=disabled", status_code=409)
+        if locked_in_account(ledger) != _ZERO:
+            raise SweepError("epoch_reset 要求 locked_in_account=0", status_code=409)
+        if _d(ledger.pending_withdrawal) != _ZERO:
+            raise SweepError("epoch_reset 要求 pending_withdrawal=0", status_code=409)
+        if _d(ledger.pending_realization) != _ZERO:
+            raise SweepError("epoch_reset 要求 pending_realization=0", status_code=409)
+        if _d(ledger.realization_inflight) != _ZERO:
+            raise SweepError("epoch_reset 要求 realization_inflight=0", status_code=409)
+        if _d(ledger.realized_cash_reserved) != _ZERO:
+            raise SweepError(
+                "epoch_reset 要求 realized_cash_reserved=0", status_code=409
+            )
+
+        active_wd = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.account_id == aid,
+                AccountWithdrawalRequest.status == WITHDRAWAL_STATUS_REQUESTED,
+            )
+            .count()
+        )
+        if active_wd > 0:
+            raise SweepError("epoch_reset 要求无 requested 提现申请", status_code=409)
+
+        # 无非终态变现订单
+        from app.services.paper_trading_realization import RealizationExecutor
+
+        open_realize = RealizationExecutor(
+            self.db, bridge=self.bridge
+        ).count_non_terminal(aid)
+        if open_realize > 0:
+            raise SweepError(
+                f"epoch_reset 要求无非终态变现订单 (count={open_realize})",
+                status_code=409,
+            )
+
+        self._require_order_silence(aid)
+
+        before = _ledger_snapshot(ledger)
+        snap = self._require_bridge_snapshot()
+        total_assets = _d(snap["total_assets"])
+        if principal is None:
+            principal_d = total_assets if total_assets > 0 else _d(ledger.principal)
+        else:
+            principal_d = _d(principal)
+        if principal_d < 0:
+            raise SweepError("principal 不能为负", status_code=400)
+
+        ratio = _d(settings.paper_trading_sweep_ratio)
+        trigger_pct = Decimal(str(settings.paper_trading_sweep_trigger_pct))
+        step = _d(settings.paper_trading_sweep_step)
+        trigger = (principal_d * trigger_pct).quantize(_MONEY, rounding=ROUND_DOWN)
+
+        ledger.principal = principal_d
+        ledger.profit_high_water = max(principal_d, total_assets)
+        ledger.target_swept_high_water = _ZERO
+        ledger.swept_total = _ZERO
+        ledger.withdrawn_total = _ZERO
+        ledger.pending_withdrawal = _ZERO
+        ledger.pending_realization = _ZERO
+        ledger.realization_inflight = _ZERO
+        ledger.realized_cash_reserved = _ZERO
+        ledger.sweep_ratio = ratio
+        ledger.sweep_trigger = trigger
+        ledger.sweep_step = step
+        ledger.last_settled_trade_date = None
+        ledger.status = LEDGER_STATUS_DISABLED
+        ledger.updated_at = utc_now()
+
+        after = _ledger_snapshot(ledger)
+        self._append_event(
+            account_id=aid,
+            event_type="epoch_reset",
+            payload={
+                "before": before,
+                "after": after,
+                "note": str(note).strip(),
+            },
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+        return self.ledger_to_dict(ledger)
+
+    # ------------------------------------------------------------------
+    # 入金调整
+    # ------------------------------------------------------------------
+
+    def deposit_adjust(
+        self,
+        *,
+        amount: Decimal | float | str,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """同额同步 principal 与 profit_high_water。"""
+        aid = resolve_account_id(account_id)
+        delta = _d(amount)
+        if delta == _ZERO:
+            raise SweepError("amount 不能为 0", status_code=400)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+
+        before = {
+            "principal": str(ledger.principal),
+            "profit_high_water": str(ledger.profit_high_water),
+        }
+        new_principal = _d(ledger.principal) + delta
+        if new_principal < 0:
+            raise SweepError("调整后 principal 不能为负", status_code=400)
+        ledger.principal = new_principal
+        ledger.profit_high_water = _d(ledger.profit_high_water) + delta
+        if ledger.profit_high_water < 0:
+            raise SweepError("调整后 profit_high_water 不能为负", status_code=400)
+        # 启用时冻结的 ratio/trigger/step 保持不变；仅同步 principal 与 high_water
+        ledger.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="deposit_adjust",
+            payload={
+                "amount": str(delta),
+                "note": note,
+                "before": before,
+                "after": {
+                    "principal": str(ledger.principal),
+                    "profit_high_water": str(ledger.profit_high_water),
+                },
+            },
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+        return self.ledger_to_dict(ledger)
+
+    # ------------------------------------------------------------------
+    # 结算
+    # ------------------------------------------------------------------
+
+    def settle(
+        self,
+        *,
+        trade_date: str | None = None,
+        account_id: str | None = None,
+        force: bool = False,
+        allow_non_today: bool = False,
+    ) -> dict[str, Any]:
+        """日终结算。force 仅放宽 ≥15:30；交易日/当日/静默护栏仍强制。
+
+        backfill 必须 allow_non_today=False 且拒绝非当日。
+        """
+        aid = resolve_account_id(account_id)
+        now_cst = datetime.now(_CST)
+        today = now_cst.date()
+        settle_date = date.fromisoformat(trade_date) if trade_date else today
+
+        if not allow_non_today and settle_date != today:
+            raise SweepError(
+                f"非当日结算被拒绝: settle_date={settle_date} today={today}",
+                status_code=409,
+            )
+
+        # 幂等短路必须位于交易日历外呼之前；scheduler 同日后续 tick 不再访问上游。
+        preview = self.get_ledger(aid)
+        if preview is None:
+            return {
+                "skipped": True,
+                "reason": "ledger_missing",
+                "account_id": aid,
+            }
+        # 每次进入结算入口先补一个历史缺失投影；重启/跨日后也可最终收敛。
+        backfill_retry = self.retry_pending_snapshot_backfills(account_id=aid)
+        if (
+            preview.last_settled_trade_date is not None
+            and preview.last_settled_trade_date >= settle_date
+        ):
+            return {
+                "skipped": True,
+                "reason": "already_settled",
+                "account_id": aid,
+                "last_settled_trade_date": preview.last_settled_trade_date.isoformat(),
+                "snapshot_backfill_retry": backfill_retry,
+                "ledger": self.ledger_to_dict(preview),
+            }
+
+        # 交易日校验：手工 settle 也不得把幂等日期推进到非交易日
+        if not self._is_trade_date(settle_date.isoformat()):
+            raise SweepError(
+                f"结算日非交易日: {settle_date.isoformat()}",
+                status_code=409,
+            )
+
+        # force 仅跳过 15:30 时窗；当日结算在 force=False 时仍要求 ≥15:30
+        if (
+            not force
+            and settle_date == today
+            and now_cst.hour * 60 + now_cst.minute < 15 * 60 + 30
+        ):
+            raise SweepError(
+                "结算仅允许在 ≥15:30 执行（force=true 可放宽时窗）", status_code=409
+            )
+
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            return {
+                "skipped": True,
+                "reason": "ledger_missing",
+                "account_id": aid,
+            }
+        if ledger.status != LEDGER_STATUS_ENABLED:
+            # disabled / alarm_readonly 停止新增结算；alarm 恢复后可重试
+            if ledger.status == LEDGER_STATUS_ALARM:
+                # 仍允许进入以重试背书恢复路径
+                pass
+            else:
+                return {
+                    "skipped": True,
+                    "reason": f"status_{ledger.status}",
+                    "account_id": aid,
+                    "ledger": self.ledger_to_dict(ledger),
+                }
+
+        if (
+            ledger.last_settled_trade_date is not None
+            and ledger.last_settled_trade_date >= settle_date
+        ):
+            return {
+                "skipped": True,
+                "reason": "already_settled",
+                "account_id": aid,
+                "last_settled_trade_date": ledger.last_settled_trade_date.isoformat(),
+                "ledger": self.ledger_to_dict(ledger),
+            }
+
+        silence = self.check_order_silence(aid)
+        if not silence.silent:
+            return {
+                "skipped": True,
+                "reason": silence.reason or "orders_not_silent",
+                "query_error": silence.query_error,
+                "account_id": aid,
+            }
+
+        snap = self._require_bridge_snapshot()
+        available_cash = _d(snap["available_cash"])
+        total_assets = _d(snap["total_assets"])
+        epsilon = _d(settings.paper_trading_sweep_backing_epsilon)
+
+        # —— 背书判定必须在一切字段修改之前 ——
+        required = backing_required_of(ledger)
+        if available_cash < required - epsilon:
+            gap = required - available_cash
+            if ledger.status != LEDGER_STATUS_ALARM:
+                ledger.status = LEDGER_STATUS_ALARM
+                ledger.updated_at = utc_now()
+            self._append_event(
+                account_id=aid,
+                event_type="backing_alert",
+                payload={
+                    "available_cash": str(available_cash),
+                    "required": str(required),
+                    "gap": str(gap),
+                    "epsilon": str(epsilon),
+                    "total_assets": str(total_assets),
+                },
+                trade_date=settle_date.isoformat(),
+            )
+            # 告警分支直接 COMMIT，不推进幂等日期 / 高水位
+            self.db.commit()
+            self.db.refresh(ledger)
+            return {
+                "alarm": True,
+                "reason": "backing_gap",
+                "available_cash": str(available_cash),
+                "required": str(required),
+                "gap": str(gap),
+                "ledger": self.ledger_to_dict(ledger),
+            }
+
+        # 正常结算分支（若从 alarm 恢复，先回到 enabled）
+        if ledger.status == LEDGER_STATUS_ALARM:
+            ledger.status = LEDGER_STATUS_ENABLED
+
+        before = _ledger_snapshot(ledger)
+        adj_equity = total_assets + _d(ledger.withdrawn_total)
+        ledger.profit_high_water = max(_d(ledger.profit_high_water), adj_equity)
+
+        eligible_profit = max(
+            _ZERO, _d(ledger.profit_high_water) - _d(ledger.principal)
+        )
+        sweep_ratio = _d(ledger.sweep_ratio)
+        sweep_step = _d(ledger.sweep_step)
+        sweep_trigger = _d(ledger.sweep_trigger)
+
+        if eligible_profit >= sweep_trigger:
+            target_swept = _floor_to_step(eligible_profit * sweep_ratio, sweep_step)
+        else:
+            target_swept = _ZERO
+
+        ledger.target_swept_high_water = max(
+            _d(ledger.target_swept_high_water), target_swept
+        )
+        # §5.1：delta 用当日 target_swept，不用历史高水位；调低 ratio 次日不向旧目标补锁
+        delta = max(_ZERO, target_swept - _d(ledger.swept_total))
+        current_profit = max(_ZERO, adj_equity - _d(ledger.principal))
+        supportable_delta = max(_ZERO, current_profit - _d(ledger.swept_total))
+        effective_delta = min(delta, supportable_delta)
+
+        pre_conversion_locked = locked_in_account(ledger)
+        funding_cash = max(_ZERO, available_cash - pre_conversion_locked)
+        lockable_total = _floor_to_step(min(effective_delta, funding_cash), sweep_step)
+
+        reserve_used = min(_d(ledger.realized_cash_reserved), lockable_total)
+        if reserve_used > 0:
+            ledger.realized_cash_reserved = (
+                _d(ledger.realized_cash_reserved) - reserve_used
+            )
+            self._append_event(
+                account_id=aid,
+                event_type="reserve_convert",
+                payload={"amount": str(reserve_used)},
+                trade_date=settle_date.isoformat(),
+            )
+
+        if lockable_total > 0:
+            ledger.swept_total = _d(ledger.swept_total) + lockable_total
+            self._append_event(
+                account_id=aid,
+                event_type="sweep",
+                payload={
+                    "amount": str(lockable_total),
+                    "reserve_used": str(reserve_used),
+                    "from_free_cash": str(lockable_total - reserve_used),
+                },
+                trade_date=settle_date.isoformat(),
+            )
+
+        remaining_delta = max(_ZERO, effective_delta - lockable_total)
+        keep_reserved = min(_d(ledger.realized_cash_reserved), remaining_delta)
+        release = _d(ledger.realized_cash_reserved) - keep_reserved
+        if release > 0:
+            ledger.realized_cash_reserved = keep_reserved
+            self._append_event(
+                account_id=aid,
+                event_type="reserve_release",
+                payload={"amount": str(release)},
+                trade_date=settle_date.isoformat(),
+            )
+        else:
+            ledger.realized_cash_reserved = keep_reserved
+
+        gap = max(_ZERO, remaining_delta - _d(ledger.realized_cash_reserved))
+        ledger.pending_realization = gap if gap >= sweep_step else _ZERO
+
+        ledger.last_settled_trade_date = settle_date
+        ledger.updated_at = utc_now()
+
+        self._append_event(
+            account_id=aid,
+            event_type="settlement",
+            payload={
+                "before": before,
+                "after": _ledger_snapshot(ledger),
+                "total_assets": str(total_assets),
+                "available_cash": str(available_cash),
+                "adj_equity": str(adj_equity),
+                "eligible_profit": str(eligible_profit),
+                "target_swept": str(target_swept),
+                "effective_delta": str(effective_delta),
+                "lockable_total": str(lockable_total),
+                "pending_realization": str(ledger.pending_realization),
+            },
+            trade_date=settle_date.isoformat(),
+        )
+        self.db.commit()
+        self.db.refresh(ledger)
+
+        # Phase 3：结算后回填当日会话快照五列；失败不回滚资金结算，后续 tick 自动补偿。
+        try:
+            self._backfill_session_snapshots(
+                settle_date=settle_date,
+                ledger=ledger,
+                total_assets=total_assets,
+                available_cash=available_cash,
+                sweep_increment=lockable_total,
+            )
+            self.db.commit()
+        except Exception:
+            logger.exception("sweep 结算后快照回填失败（不回滚结算）")
+            self.db.rollback()
+
+        return {
+            "alarm": False,
+            "settled": True,
+            "trade_date": settle_date.isoformat(),
+            "lockable_total": str(lockable_total),
+            "pending_realization": str(ledger.pending_realization),
+            "ledger": self.ledger_to_dict(ledger),
+        }
+
+    def _backfill_session_snapshots(
+        self,
+        *,
+        settle_date: date,
+        ledger: AccountSweepLedger,
+        total_assets: Decimal,
+        available_cash: Decimal,
+        sweep_increment: Decimal,
+    ) -> None:
+        trade_date_str = settle_date.isoformat()
+        locked = locked_in_account(ledger)
+        hold = capital_hold_of(ledger)
+        backing_gap = max(
+            _ZERO, locked + _d(ledger.realized_cash_reserved) - available_cash
+        )
+        self._backfill_session_snapshot_values(
+            trade_date_str=trade_date_str,
+            swept_profit=locked,
+            sweep_increment=sweep_increment,
+            trading_equity=max(_ZERO, total_assets - hold),
+            sweep_backing_gap=backing_gap,
+            sweep_realization_gap=_d(ledger.pending_realization),
+        )
+
+    def _backfill_session_snapshot_values(
+        self,
+        *,
+        trade_date_str: str,
+        swept_profit: Decimal,
+        sweep_increment: Decimal,
+        trading_equity: Decimal,
+        sweep_backing_gap: Decimal,
+        sweep_realization_gap: Decimal,
+    ) -> int:
+        """写入单账户 bridge 架构下当日全部会话的账户级冗余投影。"""
+        rows = (
+            self.db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.trade_date == trade_date_str)
+            .all()
+        )
+        for row in rows:
+            row.swept_profit = _money_to_float(swept_profit)
+            row.sweep_increment = _money_to_float(sweep_increment)
+            row.trading_equity = _money_to_float(trading_equity)
+            row.sweep_backing_gap = _money_to_float(sweep_backing_gap)
+            row.sweep_realization_gap = _money_to_float(sweep_realization_gap)
+        return len(rows)
+
+    def retry_pending_snapshot_backfills(
+        self,
+        *,
+        account_id: str | None = None,
+    ) -> dict[str, Any]:
+        """每次最多检查 20 个缺失投影交易日并补一个，控制调度 tick 开销。"""
+        aid = resolve_account_id(account_id)
+        missing_dates = (
+            self.db.query(PaperDailySnapshot.trade_date)
+            .filter(
+                or_(
+                    PaperDailySnapshot.swept_profit.is_(None),
+                    PaperDailySnapshot.sweep_increment.is_(None),
+                    PaperDailySnapshot.trading_equity.is_(None),
+                    PaperDailySnapshot.sweep_backing_gap.is_(None),
+                    PaperDailySnapshot.sweep_realization_gap.is_(None),
+                )
+            )
+            .distinct()
+            .order_by(PaperDailySnapshot.trade_date.desc())
+            .limit(_SNAPSHOT_BACKFILL_RETRY_DATE_LIMIT)
+            .all()
+        )
+        invalid_payload_dates: list[str] = []
+        for (trade_date_str,) in missing_dates:
+            result = self._retry_snapshot_backfill(
+                account_id=aid,
+                settle_date=date.fromisoformat(trade_date_str),
+            )
+            if result.get("attempted"):
+                return {"trade_date": trade_date_str, **result}
+            if result.get("reason") == "invalid_settlement_payload":
+                invalid_payload_dates.append(trade_date_str)
+        if invalid_payload_dates:
+            return {
+                "attempted": False,
+                "reason": "invalid_settlement_payload",
+                "trade_dates": invalid_payload_dates,
+            }
+        return {"attempted": False, "reason": "no_missing_projection"}
+
+    def _retry_snapshot_backfill(
+        self,
+        *,
+        account_id: str,
+        settle_date: date,
+    ) -> dict[str, Any]:
+        """从当日 settlement 事件重建投影，仅补存在 NULL 投影列的快照。"""
+        trade_date_str = settle_date.isoformat()
+        missing = (
+            self.db.query(PaperDailySnapshot.id)
+            .filter(
+                PaperDailySnapshot.trade_date == trade_date_str,
+                or_(
+                    PaperDailySnapshot.swept_profit.is_(None),
+                    PaperDailySnapshot.sweep_increment.is_(None),
+                    PaperDailySnapshot.trading_equity.is_(None),
+                    PaperDailySnapshot.sweep_backing_gap.is_(None),
+                    PaperDailySnapshot.sweep_realization_gap.is_(None),
+                ),
+            )
+            .first()
+        )
+        if missing is None:
+            return {"attempted": False, "reason": "projection_complete"}
+
+        event = (
+            self.db.query(AccountSweepEvent)
+            .filter(
+                AccountSweepEvent.account_id == account_id,
+                AccountSweepEvent.event_type == "settlement",
+                AccountSweepEvent.trade_date == trade_date_str,
+            )
+            .order_by(AccountSweepEvent.created_at.desc())
+            .first()
+        )
+        if event is None:
+            return {"attempted": False, "reason": "settlement_event_missing"}
+
+        try:
+            payload = event.payload or {}
+            after = payload.get("after") or {}
+            swept_total = _d(after["swept_total"])
+            withdrawn_total = _d(after["withdrawn_total"])
+            realized_reserved = _d(after["realized_cash_reserved"])
+            inflight = _d(after["realization_inflight"])
+            locked = max(_ZERO, swept_total - withdrawn_total)
+            total_assets = _d(payload["total_assets"])
+            available_cash = _d(payload["available_cash"])
+            pending = _d(after["pending_realization"])
+            values = {
+                "swept_profit": locked,
+                "sweep_increment": _d(payload["lockable_total"]),
+                "trading_equity": max(
+                    _ZERO, total_assets - locked - realized_reserved - inflight
+                ),
+                "sweep_backing_gap": max(
+                    _ZERO, locked + realized_reserved - available_cash
+                ),
+                "sweep_realization_gap": pending,
+            }
+        except Exception as exc:
+            logger.exception(
+                "sweep 快照回填 payload 无法解析 trade_date=%s", trade_date_str
+            )
+            # 坏历史 payload 不占住补偿队首，调用方继续尝试更早的缺失日。
+            return {
+                "attempted": False,
+                "reason": "invalid_settlement_payload",
+                "error": str(exc),
+            }
+
+        try:
+            rows = self._backfill_session_snapshot_values(
+                trade_date_str=trade_date_str,
+                **values,
+            )
+            self.db.commit()
+            return {"attempted": True, "rows": rows}
+        except Exception as exc:
+            self.db.rollback()
+            logger.exception("sweep 快照回填重试失败 trade_date=%s", trade_date_str)
+            return {"attempted": True, "error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # 提现状态机
+    # ------------------------------------------------------------------
+
+    def request_withdrawal(
+        self,
+        *,
+        amount: Decimal | float | str,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """六项护栏通过后创建提现申请。"""
+        aid = resolve_account_id(account_id)
+        amount_d = _d(amount)
+        if amount_d <= 0:
+            raise SweepError("提现金额必须 > 0", status_code=400)
+
+        now_cst = datetime.now(_CST)
+        today = now_cst.date()
+        if now_cst.hour * 60 + now_cst.minute < 15 * 60 + 30:
+            raise SweepError("提现申请仅允许在 ≥15:30 提交", status_code=409)
+
+        # daily worker 已结束（硬护栏：状态不可读或仍在运行均拒绝）
+        try:
+            from app.services.paper_trading_scheduler import get_paper_trading_scheduler
+
+            scheduler = get_paper_trading_scheduler()
+            if scheduler is None:
+                raise SweepError(
+                    "调度器不可用，无法确认 daily worker 已结束", status_code=503
+                )
+            status = scheduler.get_runtime_status()
+            daily = status.get("daily_worker") or {}
+            running = bool(daily.get("running") or status.get("daily_worker_running"))
+            stuck = bool(daily.get("stuck") or status.get("daily_worker_stuck"))
+            if running or stuck:
+                raise SweepError("daily worker 未结束，拒绝提现申请", status_code=409)
+        except SweepError:
+            raise
+        except Exception as exc:
+            raise SweepError(
+                f"无法确认 daily worker 状态，拒绝提现申请: {exc}",
+                status_code=503,
+            ) from exc
+
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+        if ledger.last_settled_trade_date != today:
+            raise SweepError(
+                "提现申请要求 last_settled_trade_date == 今日", status_code=409
+            )
+
+        self._require_order_silence(aid)
+
+        if _d(ledger.realization_inflight) > 0 or _d(ledger.pending_realization) > 0:
+            raise SweepError("存在变现在途，拒绝提现申请", status_code=409)
+
+        active = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.account_id == aid,
+                AccountWithdrawalRequest.status == WITHDRAWAL_STATUS_REQUESTED,
+            )
+            .first()
+        )
+        if active is not None:
+            raise SweepError("已存在活跃提现申请", status_code=409)
+
+        locked = locked_in_account(ledger)
+        withdrawable = locked - _d(ledger.pending_withdrawal)
+        if amount_d > withdrawable:
+            raise SweepError(
+                f"提现金额超过可提现锁定利润: {amount_d} > {withdrawable}",
+                status_code=400,
+            )
+
+        snap = self._require_bridge_snapshot()
+        fingerprint = self._position_fingerprint(snap.get("positions") or [])
+
+        req = AccountWithdrawalRequest(
+            request_id=str(uuid.uuid4()),
+            account_id=aid,
+            amount=amount_d,
+            status=WITHDRAWAL_STATUS_REQUESTED,
+            requested_cash=_d(snap["available_cash"]),
+            requested_total_assets=_d(snap["total_assets"]),
+            position_fingerprint=fingerprint,
+            note=note,
+            requested_at=utc_now(),
+        )
+        ledger.pending_withdrawal = _d(ledger.pending_withdrawal) + amount_d
+        ledger.updated_at = utc_now()
+        self.db.add(req)
+        self._append_event(
+            account_id=aid,
+            event_type="withdraw_request",
+            payload={
+                "request_id": req.request_id,
+                "amount": str(amount_d),
+                "requested_cash": str(req.requested_cash),
+                "requested_total_assets": str(req.requested_total_assets),
+                "position_fingerprint": fingerprint,
+                "note": note,
+            },
+            trade_date=today.isoformat(),
+        )
+        try:
+            self.db.commit()
+        except Exception as exc:
+            self.db.rollback()
+            raise SweepError(
+                f"提现申请写入失败（可能并发冲突）: {exc}", status_code=409
+            )
+        self.db.refresh(req)
+        self.db.refresh(ledger)
+        return self._withdrawal_to_dict(req, ledger)
+
+    def confirm_withdrawal(
+        self,
+        *,
+        request_id: str,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """次日 09:30 前确认：指纹一致 + 申请后零新增订单 + 现金差 ≈ amount。"""
+        aid = resolve_account_id(account_id)
+        now_cst = datetime.now(_CST)
+
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+
+        req = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.request_id == request_id,
+                AccountWithdrawalRequest.account_id == aid,
+            )
+            .with_for_update()
+            .first()
+        )
+        if req is None:
+            raise SweepError("提现申请不存在", status_code=404)
+        if req.status != WITHDRAWAL_STATUS_REQUESTED:
+            raise SweepError(f"提现申请状态不可确认: {req.status}", status_code=409)
+
+        # 确认时窗：申请日次日 09:30 前（含申请当日任意时刻）
+        req_at = req.requested_at
+        if req_at.tzinfo is None:
+            req_at = req_at.replace(tzinfo=timezone.utc)
+        req_day = req_at.astimezone(_CST).date()
+        deadline = datetime(
+            req_day.year, req_day.month, req_day.day, 9, 30, tzinfo=_CST
+        ) + timedelta(days=1)
+        if now_cst >= deadline:
+            raise SweepError(
+                f"提现确认已超过次日 09:30 时窗: deadline={deadline.isoformat()}",
+                status_code=409,
+            )
+
+        snap = self._require_bridge_snapshot()
+        fingerprint = self._position_fingerprint(snap.get("positions") or [])
+        if fingerprint != req.position_fingerprint:
+            raise SweepError("持仓指纹不一致，拒绝确认", status_code=409)
+
+        # 申请后零新增订单：本地 + bridge strict
+        local_new = (
+            self.db.query(PaperTrade)
+            .filter(PaperTrade.created_at >= req.requested_at)
+            .count()
+        )
+        if local_new > 0:
+            raise SweepError("申请后存在新增本地订单，拒绝确认", status_code=409)
+
+        bridge_q = self.bridge.query_orders_strict()
+        if not bridge_q.success:
+            raise SweepError(
+                f"bridge 订单查询失败，拒绝确认: {bridge_q.error}",
+                status_code=503,
+            )
+        # 无法可靠过滤 bridge 侧 created_at 时，至少要求当前无 open 单
+        silence = self.check_order_silence(aid)
+        if not silence.silent:
+            raise SweepError(
+                f"确认时订单未静默: {silence.reason}",
+                status_code=409,
+            )
+
+        cash_now = _d(snap["available_cash"])
+        cash_drop = _d(req.requested_cash) - cash_now
+        epsilon = _d(settings.paper_trading_sweep_backing_epsilon)
+        if abs(cash_drop - _d(req.amount)) > epsilon:
+            raise SweepError(
+                f"现金差与提现金额不符: drop={cash_drop} amount={req.amount}",
+                status_code=409,
+            )
+
+        amount_d = _d(req.amount)
+        ledger.pending_withdrawal = max(_ZERO, _d(ledger.pending_withdrawal) - amount_d)
+        ledger.withdrawn_total = _d(ledger.withdrawn_total) + amount_d
+        ledger.updated_at = utc_now()
+        req.status = WITHDRAWAL_STATUS_CONFIRMED
+        req.resolved_at = utc_now()
+        req.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="withdraw_confirm",
+            payload={
+                "request_id": request_id,
+                "amount": str(amount_d),
+                "cash_drop": str(cash_drop),
+                "note": note,
+            },
+        )
+        self.db.commit()
+        self.db.refresh(req)
+        self.db.refresh(ledger)
+        return self._withdrawal_to_dict(req, ledger)
+
+    def cancel_withdrawal(
+        self,
+        *,
+        request_id: str,
+        account_id: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            raise SweepError("台账不存在", status_code=404)
+        req = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.request_id == request_id,
+                AccountWithdrawalRequest.account_id == aid,
+            )
+            .with_for_update()
+            .first()
+        )
+        if req is None:
+            raise SweepError("提现申请不存在", status_code=404)
+        if req.status != WITHDRAWAL_STATUS_REQUESTED:
+            raise SweepError(f"提现申请状态不可取消: {req.status}", status_code=409)
+
+        amount_d = _d(req.amount)
+        ledger.pending_withdrawal = max(_ZERO, _d(ledger.pending_withdrawal) - amount_d)
+        ledger.updated_at = utc_now()
+        req.status = WITHDRAWAL_STATUS_CANCELLED
+        req.resolved_at = utc_now()
+        req.updated_at = utc_now()
+        self._append_event(
+            account_id=aid,
+            event_type="withdraw_cancel",
+            payload={
+                "request_id": request_id,
+                "amount": str(amount_d),
+                "note": note,
+            },
+        )
+        self.db.commit()
+        self.db.refresh(req)
+        self.db.refresh(ledger)
+        return self._withdrawal_to_dict(req, ledger)
+
+    def expire_pending_withdrawals(
+        self, account_id: str | None = None
+    ) -> dict[str, Any]:
+        """盘中窗口首次进入、提交 intraday worker 之前调用。"""
+        aid = resolve_account_id(account_id)
+        ledger = self._lock_ledger(aid)
+        if ledger is None:
+            return {"expired": [], "account_id": aid}
+
+        pending = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.account_id == aid,
+                AccountWithdrawalRequest.status == WITHDRAWAL_STATUS_REQUESTED,
+            )
+            .with_for_update()
+            .all()
+        )
+        expired_ids: list[str] = []
+        for req in pending:
+            amount_d = _d(req.amount)
+            ledger.pending_withdrawal = max(
+                _ZERO, _d(ledger.pending_withdrawal) - amount_d
+            )
+            req.status = WITHDRAWAL_STATUS_EXPIRED
+            req.resolved_at = utc_now()
+            req.updated_at = utc_now()
+            expired_ids.append(req.request_id)
+            self._append_event(
+                account_id=aid,
+                event_type="withdraw_expire",
+                payload={
+                    "request_id": req.request_id,
+                    "amount": str(amount_d),
+                },
+            )
+        if expired_ids:
+            ledger.updated_at = utc_now()
+            self.db.commit()
+        else:
+            self.db.rollback()
+        return {"expired": expired_ids, "account_id": aid}
+
+    # ------------------------------------------------------------------
+    # 事件查询
+    # ------------------------------------------------------------------
+
+    def list_events(
+        self,
+        *,
+        account_id: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        aid = resolve_account_id(account_id)
+        rows = (
+            self.db.query(AccountSweepEvent)
+            .filter(AccountSweepEvent.account_id == aid)
+            .order_by(AccountSweepEvent.created_at.desc())
+            .offset(max(0, offset))
+            .limit(min(max(1, limit), 200))
+            .all()
+        )
+        return [
+            {
+                "event_uid": r.event_uid,
+                "account_id": r.account_id,
+                "event_type": r.event_type,
+                "trade_date": r.trade_date,
+                "payload": r.payload,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in rows
+        ]
+
+    def list_withdrawals(
+        self,
+        *,
+        account_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        aid = resolve_account_id(account_id)
+        rows = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(AccountWithdrawalRequest.account_id == aid)
+            .order_by(AccountWithdrawalRequest.created_at.desc())
+            .limit(min(max(1, limit), 200))
+            .all()
+        )
+        return [
+            {
+                "request_id": r.request_id,
+                "account_id": r.account_id,
+                "amount": str(r.amount),
+                "status": r.status,
+                "requested_cash": str(r.requested_cash),
+                "requested_total_assets": str(r.requested_total_assets),
+                "position_fingerprint": r.position_fingerprint,
+                "note": r.note,
+                "requested_at": r.requested_at.isoformat() if r.requested_at else None,
+                "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+            }
+            for r in rows
+        ]
+
+    def count_events(self, account_id: str | None = None) -> int:
+        aid = resolve_account_id(account_id)
+        return (
+            self.db.query(AccountSweepEvent)
+            .filter(AccountSweepEvent.account_id == aid)
+            .count()
+        )
+
+    def count_withdrawals(self, account_id: str | None = None) -> int:
+        aid = resolve_account_id(account_id)
+        return (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(AccountWithdrawalRequest.account_id == aid)
+            .count()
+        )
+
+    # ------------------------------------------------------------------
+    # 内部工具
+    # ------------------------------------------------------------------
+
+    def _lock_ledger(self, account_id: str) -> AccountSweepLedger | None:
+        return (
+            self.db.query(AccountSweepLedger)
+            .filter(AccountSweepLedger.account_id == account_id)
+            .with_for_update()
+            .first()
+        )
+
+    def _is_trade_date(self, date_str: str) -> bool:
+        """校验 YYYY-MM-DD 是否为 A 股交易日；日历不可用时拒绝（保守）。"""
+        try:
+            from app.services.data.akshare_provider import AkshareProvider
+
+            d = date.fromisoformat(date_str)
+            start = (d - timedelta(days=14)).isoformat()
+            end = (d + timedelta(days=14)).isoformat()
+            result = AkshareProvider().bars.get_trade_calendar(start, end)
+            if result is None or not getattr(result, "available", False):
+                return False
+            data = getattr(result, "data", None) or []
+            dates = {str(x)[:10] for x in data}
+            return date_str in dates
+        except Exception:
+            logger.exception("交易日校验失败 date=%s", date_str)
+            return False
+
+    def _require_bridge_snapshot(self) -> dict[str, Any]:
+        raw = self.bridge.get_account_snapshot()
+        if raw is None:
+            raise SweepError("bridge 账户快照不可用", status_code=503)
+        return normalize_bridge_account_snapshot(raw)
+
+    @staticmethod
+    def _position_fingerprint(positions: list[dict[str, Any]]) -> str:
+        normalized: list[tuple[str, int]] = []
+        for p in positions:
+            if not isinstance(p, dict):
+                continue
+            sym = str(p.get("symbol") or "").strip()
+            qty = int(p.get("quantity") or 0)
+            if sym and qty > 0:
+                normalized.append((sym, qty))
+        normalized.sort()
+        blob = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+    def _withdrawal_to_dict(
+        self,
+        req: AccountWithdrawalRequest,
+        ledger: AccountSweepLedger,
+    ) -> dict[str, Any]:
+        return {
+            "request": {
+                "request_id": req.request_id,
+                "account_id": req.account_id,
+                "amount": str(req.amount),
+                "status": req.status,
+                "requested_cash": str(req.requested_cash),
+                "requested_total_assets": str(req.requested_total_assets),
+                "position_fingerprint": req.position_fingerprint,
+                "note": req.note,
+                "requested_at": (
+                    req.requested_at.isoformat() if req.requested_at else None
+                ),
+                "resolved_at": (
+                    req.resolved_at.isoformat() if req.resolved_at else None
+                ),
+            },
+            "ledger": self.ledger_to_dict(ledger),
+        }
+
+
+def read_account_capital_hold(
+    db: Session,
+    account_id: str | None = None,
+) -> float:
+    """模块级便捷读取；供 daily/intraday 在 bridge 现金之后调用。"""
+    return ProfitSweepService(db).read_capital_hold(account_id)

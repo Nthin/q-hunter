@@ -49,8 +49,8 @@ EXPERIMENTAL）
 | 项目       | 说明                                                                                            |
 |----------|-----------------------------------------------------------------------------------------------|
 | 主数据源     | AkShare`stock_zh_a_daily`（新浪源）                                                                |
-| Fallback | GM Provider（经 gmtrade bridge 获取日线）；StockDB 仅在 GM 日线已返回但非价格字段缺失时补 `turnover_rate` / `amplitude` / `pct_change`。StockDB 日线为**原始 OHLCV + 可安全消费的非价格字段**（`actual_adjust=none`），**不作为**完整价格 fallback，不覆盖 Sina/GM 的 OHLCV（能力与实测见 `free-stockdb-datasource-api.md`） |
-| 缓存层级     | 进程内 TTL → Redis 增量缓存 → API；API 命中后同步写 `daily_bars` 表；StockDB `turnover` 写入前统一除以 100，保持 `turnover_rate` 小数比例契约 |
+| Fallback | GM Provider（经 gmtrade bridge 获取日线）；StockDB 仅在 GM 日线已返回但非价格字段缺失时补 `turnover_rate` / `amplitude` / `pct_change`（`actual_adjust=none`，不覆盖 Sina/GM 的 OHLCV）。**Sina 与 GM 双失败时**才启用 StockDB 整段同源价格兑底（`复权` 因子表 → `hfq=raw×cum`），返回 DEGRADED 且**不写磁盘缓存、不写 `daily_bars`**（能力与实测见 `free-stockdb-datasource-api.md`） |
+| 缓存层级     | 进程内 TTL → Redis 增量缓存 → API；API 命中后同步写 `daily_bars` 表；StockDB `turnover` 写入前统一除以 100，保持 `turnover_rate` 小数比例契约；StockDB hfq 兑底结果仅进程内缓存，不落磁盘/不落库（与 Sina hfq 基准不同，禁止逐日混拼） |
 | 代码入口     | `akshare_bars_provider.py:BarsProvider.get_daily_bars`（facade `provider.bars.get_daily_bars`） |
 | 消费方      | 全部策略因子计算（技术指标、价量、动量等）                                                                         |
 
@@ -155,12 +155,12 @@ EXPERIMENTAL）
 
 | 项目       | 说明                                                                                                                                                                             |
 |----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源     | AkShare`stock_board_concept_name_ths` + `stock_board_concept_cons_ths`                                                                                                         |
-| Fallback | BaoStock 行业映射继续作为`sector_data` 兜底来源                                                                                                                                            |
-| 缓存层级     | 进程内缓存 + Redis 静态缓存（12 小时 TTL）；构建期带时间预算与连续失败阈值                                                                                                                                  |
+| 主数据源     | **StockDB `板块*` 镜像**（bridge `GET /stockdb/boards`，筛 `source=ths` + `type=concept`）。akshare 1.18.53 已移除 `stock_board_concept_cons_ths`，akshare THS 成分股链路在现网恒不可用（2026-07-26 核查） |
+| Fallback | akshare `stock_board_concept_name_ths` + `stock_board_concept_cons_ths`（接口恢复时自动优先）；两条链路均不可用时回退 BaoStock 行业映射                                                              |
+| 缓存层级     | 进程内缓存 + Redis 静态缓存（12 小时 TTL）；akshare 路径用 `ths_sector_map_v1`，StockDB 兜底用独立键 `ths_sector_map_stockdb_v1`，保证来源可追溯；akshare 构建期带时间预算与连续失败阈值                          |
 | 代码入口     | `akshare_sector_provider.py:SectorProvider.get_ths_sector_map/get_ths_sectors_by_symbol`（facade `provider.sector.<method>`） → `strategy_runtime.py:resolve_symbol_sector_data` |
 | 消费方      | `paper_trading_daily.py` 主循环、`paper_trading_intraday.py` 的 `sector_data` 构建；`sector_leader_diffusion`、`leader_strength`、`sector_breadth`                                       |
-| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类                                                                                                                           |
+| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类。StockDB 兜底返回 `DEGRADED`、`query_info.source=stockdb_boards`；上游同为同花顺，`resolve_symbol_sector_data` 仍标记 `ths_concept`，`ths_sector_purity` 因子据此恢复可用 |
 
 ### 10. 板块涨跌幅统计
 

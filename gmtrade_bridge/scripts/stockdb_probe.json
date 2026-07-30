@@ -1,0 +1,2205 @@
+{
+  "generated_at": "2026-07-26T19:43:35.391231+08:00",
+  "stockdb": {
+    "host": "127.0.0.1",
+    "port": 7899
+  },
+  "trade_date": "20260724",
+  "sample_symbols": [
+    "600633",
+    "600000",
+    "000001"
+  ],
+  "trading_window": false,
+  "heavy_probe_allowed": true,
+  "version_probe": {
+    "attempts": [
+      {
+        "url": "http://127.0.0.1:7899/?cmd=ver",
+        "params": {
+          "cmd": "ver"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 45.1
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=version",
+        "params": {
+          "cmd": "version"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 4.7
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=info",
+        "params": {
+          "cmd": "info"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 15.2
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=stat",
+        "params": {
+          "cmd": "stat"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 17.5
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=status",
+        "params": {
+          "cmd": "status"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 15.2
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=ping",
+        "params": {
+          "cmd": "ping"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 16.1
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=help",
+        "params": {
+          "cmd": "help"
+        },
+        "http_status": 400,
+        "error": "HTTPError 400",
+        "elapsed_ms": 20.4
+      }
+    ]
+  },
+  "install_dir": {
+    "path": "C:\\Users\\Xuefe\\Downloads\\stockdb",
+    "entries": [
+      {
+        "name": "data",
+        "is_dir": true,
+        "size": 81920,
+        "mtime": "2026-07-26T19:42:09.792749+08:00"
+      },
+      {
+        "name": "log.txt",
+        "is_dir": false,
+        "size": 0,
+        "mtime": "2026-07-26T19:42:08.031949+08:00"
+      },
+      {
+        "name": "pybao",
+        "is_dir": true,
+        "size": 4096,
+        "mtime": "2026-07-19T18:17:53+08:00"
+      },
+      {
+        "name": "stockdb.conf",
+        "is_dir": false,
+        "size": 446,
+        "mtime": "2026-06-23T06:38:24+08:00"
+      },
+      {
+        "name": "stockdb.exe",
+        "is_dir": false,
+        "size": 2106880,
+        "mtime": "2026-07-11T00:58:16+08:00"
+      },
+      {
+        "name": "sync_url.txt",
+        "is_dir": false,
+        "size": 266,
+        "mtime": "2026-07-19T18:15:50+08:00"
+      },
+      {
+        "name": "先看！这个！！使用说明.txt",
+        "is_dir": false,
+        "size": 979,
+        "mtime": "2026-07-07T17:18:20+08:00"
+      },
+      {
+        "name": "数据更新.exe",
+        "is_dir": false,
+        "size": 1452032,
+        "mtime": "2026-07-26T10:45:01+08:00"
+      },
+      {
+        "name": "数据网页版.html",
+        "is_dir": false,
+        "size": 42021,
+        "mtime": "2026-07-15T00:43:43+08:00"
+      },
+      {
+        "name": "调用方式",
+        "is_dir": true,
+        "size": 0,
+        "mtime": "2026-07-19T18:17:53+08:00"
+      }
+    ]
+  },
+  "tables": {
+    "日k": {
+      "readable": true,
+      "first_hit": {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:600633&k2=fwd:19900101,29991231",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "key:600633",
+          "k2": "fwd:19900101,29991231"
+        },
+        "http_status": 200,
+        "elapsed_ms": 578.7,
+        "bytes": 2605857,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 5400,
+        "sample_row": {
+          "date": 20260724,
+          "code": "600633",
+          "name": "浙数文化",
+          "open": 10.4,
+          "high": 10.43,
+          "low": 10.1,
+          "close": 10.1,
+          "pre_close": 10.61,
+          "volume": 20589400,
+          "amount": 211390000,
+          "turnover": 1.62,
+          "pct_chg": -4.81,
+          "amplitude": 3.11,
+          "is_st": false,
+          "vol_ratio": 0.52,
+          "total_share": 1268074472,
+          "float_share": 1268074472,
+          "total_mv": 12808000000,
+          "float_mv": 12808000000,
+          "pe_ttm": 21.75,
+          "pb": 1.26
+        },
+        "row_fields": [
+          "amount",
+          "amplitude",
+          "close",
+          "code",
+          "date",
+          "float_mv",
+          "float_share",
+          "high",
+          "is_st",
+          "low",
+          "name",
+          "open",
+          "pb",
+          "pct_chg",
+          "pe_ttm",
+          "pre_close",
+          "total_mv",
+          "total_share",
+          "turnover",
+          "vol_ratio",
+          "volume"
+        ]
+      },
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E6%97%A5k",
+          "params": {
+            "cmd": "keys",
+            "t": "日k"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.3,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%97%A5k",
+          "params": {
+            "cmd": "get",
+            "t": "日k"
+          },
+          "http_status": 200,
+          "elapsed_ms": 12.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "日k",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 578.7,
+          "bytes": 2605857,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 5400,
+          "sample_row": {
+            "date": 20260724,
+            "code": "600633",
+            "name": "浙数文化",
+            "open": 10.4,
+            "high": 10.43,
+            "low": 10.1,
+            "close": 10.1,
+            "pre_close": 10.61,
+            "volume": 20589400,
+            "amount": 211390000,
+            "turnover": 1.62,
+            "pct_chg": -4.81,
+            "amplitude": 3.11,
+            "is_st": false,
+            "vol_ratio": 0.52,
+            "total_share": 1268074472,
+            "float_share": 1268074472,
+            "total_mv": 12808000000,
+            "float_mv": 12808000000,
+            "pe_ttm": 21.75,
+            "pb": 1.26
+          },
+          "row_fields": [
+            "amount",
+            "amplitude",
+            "close",
+            "code",
+            "date",
+            "float_mv",
+            "float_share",
+            "high",
+            "is_st",
+            "low",
+            "name",
+            "open",
+            "pb",
+            "pct_chg",
+            "pe_ttm",
+            "pre_close",
+            "total_mv",
+            "total_share",
+            "turnover",
+            "vol_ratio",
+            "volume"
+          ]
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "日k",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 13.1,
+          "bytes": 432,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 1,
+          "sample_row": {
+            "date": 20260724,
+            "code": "600633",
+            "name": "浙数文化",
+            "open": 10.4,
+            "high": 10.43,
+            "low": 10.1,
+            "close": 10.1,
+            "pre_close": 10.61,
+            "volume": 20589400,
+            "amount": 211390000,
+            "turnover": 1.62,
+            "pct_chg": -4.81,
+            "amplitude": 3.11,
+            "is_st": false,
+            "vol_ratio": 0.52,
+            "total_share": 1268074472,
+            "float_share": 1268074472,
+            "total_mv": 12808000000,
+            "float_mv": 12808000000,
+            "pe_ttm": 21.75,
+            "pb": 1.26
+          },
+          "row_fields": [
+            "amount",
+            "amplitude",
+            "close",
+            "code",
+            "date",
+            "float_mv",
+            "float_share",
+            "high",
+            "is_st",
+            "low",
+            "name",
+            "open",
+            "pb",
+            "pct_chg",
+            "pe_ttm",
+            "pre_close",
+            "total_mv",
+            "total_share",
+            "turnover",
+            "vol_ratio",
+            "volume"
+          ]
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%97%A5k:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "日k:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 16.3,
+          "bytes": 430,
+          "json": true,
+          "payload_type": "dict",
+          "row_count": 0,
+          "dict_keys": [
+            "date",
+            "code",
+            "name",
+            "open",
+            "high",
+            "low",
+            "close",
+            "pre_close",
+            "volume",
+            "amount",
+            "turnover",
+            "pct_chg",
+            "amplitude",
+            "is_st",
+            "vol_ratio",
+            "total_share",
+            "float_share",
+            "total_mv",
+            "float_mv",
+            "pe_ttm"
+          ],
+          "dict_size": 21
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E6%97%A5k&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "日k",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.6,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "分钟k": {
+      "readable": true,
+      "first_hit": {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%88%86%E9%92%9Fk&k1=key:600633&k2=fwd:19900101,29991231",
+        "params": {
+          "cmd": "vals",
+          "t": "分钟k",
+          "k1": "key:600633",
+          "k2": "fwd:19900101,29991231"
+        },
+        "http_status": 200,
+        "elapsed_ms": 1318.7,
+        "bytes": 4244081,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 29395,
+        "sample_row": {
+          "code": "600633",
+          "date": 20260724150000,
+          "open": 10.1,
+          "close": 10.1,
+          "high": 10.1,
+          "low": 10.1,
+          "volume": 451300,
+          "amount": 4558130
+        },
+        "row_fields": [
+          "amount",
+          "close",
+          "code",
+          "date",
+          "high",
+          "low",
+          "open",
+          "volume"
+        ]
+      },
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%88%86%E9%92%9Fk",
+          "params": {
+            "cmd": "keys",
+            "t": "分钟k"
+          },
+          "http_status": 200,
+          "elapsed_ms": 26.0,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%88%86%E9%92%9Fk",
+          "params": {
+            "cmd": "get",
+            "t": "分钟k"
+          },
+          "http_status": 200,
+          "elapsed_ms": 23.6,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%88%86%E9%92%9Fk&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "分钟k",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 1318.7,
+          "bytes": 4244081,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 29395,
+          "sample_row": {
+            "code": "600633",
+            "date": 20260724150000,
+            "open": 10.1,
+            "close": 10.1,
+            "high": 10.1,
+            "low": 10.1,
+            "volume": 451300,
+            "amount": 4558130
+          },
+          "row_fields": [
+            "amount",
+            "close",
+            "code",
+            "date",
+            "high",
+            "low",
+            "open",
+            "volume"
+          ]
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%88%86%E9%92%9Fk&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "分钟k",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 35.1,
+          "bytes": 35284,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 241,
+          "sample_row": {
+            "code": "600633",
+            "date": 20260724150000,
+            "open": 10.1,
+            "close": 10.1,
+            "high": 10.1,
+            "low": 10.1,
+            "volume": 451300,
+            "amount": 4558130
+          },
+          "row_fields": [
+            "amount",
+            "close",
+            "code",
+            "date",
+            "high",
+            "low",
+            "open",
+            "volume"
+          ]
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%88%86%E9%92%9Fk:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "分钟k:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.1,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%88%86%E9%92%9Fk&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "分钟k",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 2.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "复权": {
+      "readable": true,
+      "first_hit": {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:19900101,29991231",
+        "params": {
+          "cmd": "vals",
+          "t": "复权",
+          "k1": "key:600633",
+          "k2": "fwd:19900101,29991231"
+        },
+        "http_status": 200,
+        "elapsed_ms": 16.6,
+        "bytes": 2159,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 25,
+        "sample_row": {
+          "div": 0.17,
+          "give": 0,
+          "trans": 0,
+          "mult": 1.016,
+          "cum": 5.649
+        },
+        "row_fields": [
+          "cum",
+          "div",
+          "give",
+          "mult",
+          "trans"
+        ]
+      },
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%A4%8D%E6%9D%83",
+          "params": {
+            "cmd": "keys",
+            "t": "复权"
+          },
+          "http_status": 200,
+          "elapsed_ms": 1.5,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83",
+          "params": {
+            "cmd": "get",
+            "t": "复权"
+          },
+          "http_status": 200,
+          "elapsed_ms": 12.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "复权",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 16.6,
+          "bytes": 2159,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 25,
+          "sample_row": {
+            "div": 0.17,
+            "give": 0,
+            "trans": 0,
+            "mult": 1.016,
+            "cum": 5.649
+          },
+          "row_fields": [
+            "cum",
+            "div",
+            "give",
+            "mult",
+            "trans"
+          ]
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "复权",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 18.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "复权:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.1,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%A4%8D%E6%9D%83&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "复权",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.5,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "板块": {
+      "readable": false,
+      "first_hit": null,
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E6%9D%BF%E5%9D%97",
+          "params": {
+            "cmd": "keys",
+            "t": "板块"
+          },
+          "http_status": 200,
+          "elapsed_ms": 18.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97",
+          "params": {
+            "cmd": "get",
+            "t": "板块"
+          },
+          "http_status": 200,
+          "elapsed_ms": 13.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%9D%BF%E5%9D%97&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "板块",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 17.4,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%9D%BF%E5%9D%97&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "板块",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 35.9,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "板块:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 13.3,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E6%9D%BF%E5%9D%97&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "板块",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.7,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "股票代码": {
+      "readable": true,
+      "first_hit": {
+        "url": "http://127.0.0.1:7899/?cmd=keys&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81",
+        "params": {
+          "cmd": "keys",
+          "t": "股票代码"
+        },
+        "http_status": 200,
+        "elapsed_ms": 18.6,
+        "bytes": 16,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 1,
+        "sample_row": "股票代码"
+      },
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81",
+          "params": {
+            "cmd": "keys",
+            "t": "股票代码"
+          },
+          "http_status": 200,
+          "elapsed_ms": 18.6,
+          "bytes": 16,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 1,
+          "sample_row": "股票代码"
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81",
+          "params": {
+            "cmd": "get",
+            "t": "股票代码"
+          },
+          "http_status": 200,
+          "elapsed_ms": 22.0,
+          "bytes": 68104,
+          "json": true,
+          "payload_type": "dict",
+          "row_count": 7563,
+          "sample_row": "000001"
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "股票代码",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 10.5,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "股票代码",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.9,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "股票代码:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E8%82%A1%E7%A5%A8%E4%BB%A3%E7%A0%81&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "股票代码",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 18.3,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "退市": {
+      "readable": false,
+      "first_hit": null,
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E9%80%80%E5%B8%82",
+          "params": {
+            "cmd": "keys",
+            "t": "退市"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E9%80%80%E5%B8%82",
+          "params": {
+            "cmd": "get",
+            "t": "退市"
+          },
+          "http_status": 200,
+          "elapsed_ms": 18.0,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E9%80%80%E5%B8%82&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "退市",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 17.0,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E9%80%80%E5%B8%82&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "退市",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E9%80%80%E5%B8%82:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "退市:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.0,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E9%80%80%E5%B8%82&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "退市",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.5,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "tick": {
+      "readable": false,
+      "first_hit": null,
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=tick",
+          "params": {
+            "cmd": "keys",
+            "t": "tick"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.1,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=tick",
+          "params": {
+            "cmd": "get",
+            "t": "tick"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=tick&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "tick",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 19.7,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=tick&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "tick",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 12.2,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=tick:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "tick:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 0.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=tick&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "tick",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 0.7,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    },
+    "分时": {
+      "readable": false,
+      "first_hit": null,
+      "attempts": [
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%88%86%E6%97%B6",
+          "params": {
+            "cmd": "keys",
+            "t": "分时"
+          },
+          "http_status": 200,
+          "elapsed_ms": 12.9,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%88%86%E6%97%B6",
+          "params": {
+            "cmd": "get",
+            "t": "分时"
+          },
+          "http_status": 200,
+          "elapsed_ms": 15.7,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%88%86%E6%97%B6&k1=key:600633&k2=fwd:19900101,29991231",
+          "params": {
+            "cmd": "vals",
+            "t": "分时",
+            "k1": "key:600633",
+            "k2": "fwd:19900101,29991231"
+          },
+          "http_status": 200,
+          "elapsed_ms": 16.3,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%88%86%E6%97%B6&k1=key:600633&k2=fwd:20260724,20260724",
+          "params": {
+            "cmd": "vals",
+            "t": "分时",
+            "k1": "key:600633",
+            "k2": "fwd:20260724,20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 14.8,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%88%86%E6%97%B6:600633:20260724",
+          "params": {
+            "cmd": "get",
+            "t": "分时:600633:20260724"
+          },
+          "http_status": 200,
+          "elapsed_ms": 1.9,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        },
+        {
+          "url": "http://127.0.0.1:7899/?cmd=keys&t=%E5%88%86%E6%97%B6&k1=key:*",
+          "params": {
+            "cmd": "keys",
+            "t": "分时",
+            "k1": "key:*"
+          },
+          "http_status": 200,
+          "elapsed_ms": 11.6,
+          "bytes": 2,
+          "json": true,
+          "payload_type": "list",
+          "row_count": 0,
+          "list_size": 0,
+          "sample_row": null
+        }
+      ]
+    }
+  },
+  "adjust_factors": {
+    "start_date": "20250619",
+    "end_date": "20260724",
+    "symbols": {
+      "600633": {
+        "adjust_table": {
+          "hit": {
+            "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:19900101,29991231",
+            "params": {
+              "cmd": "get",
+              "t": "复权",
+              "k1": "key:600633",
+              "k2": "fwd:19900101,29991231"
+            },
+            "http_status": 200,
+            "elapsed_ms": 1.0,
+            "bytes": 2084,
+            "json": true,
+            "payload_type": "list",
+            "row_count": 25,
+            "sample_row": [
+              "复权:600633:20260612",
+              {
+                "div": 0.17,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.016,
+                "cum": 5.649
+              }
+            ]
+          },
+          "attempts": [
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:600633",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 1.0,
+              "bytes": 2084,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 25,
+              "sample_row": [
+                "复权:600633:20260612",
+                {
+                  "div": 0.17,
+                  "give": 0,
+                  "trans": 0,
+                  "mult": 1.016,
+                  "cum": 5.649
+                }
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:600633",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 28.0,
+              "bytes": 2159,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 25,
+              "sample_row": {
+                "div": 0.17,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.016,
+                "cum": 5.649
+              },
+              "row_fields": [
+                "cum",
+                "div",
+                "give",
+                "mult",
+                "trans"
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=mat:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:600633",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 13.4,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600633&k2=mat:*",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:600633",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 18.5,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83:600633:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权:600633:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 17.4,
+              "bytes": 2084,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 25,
+              "sample_row": [
+                "复权:600633:19930705",
+                {
+                  "div": 0,
+                  "give": 0.1,
+                  "trans": 0,
+                  "mult": 1.1,
+                  "cum": 1.1
+                }
+              ]
+            }
+          ]
+        },
+        "daily_rows": 268,
+        "daily_error": null,
+        "factor_count": 0,
+        "factor_sample": []
+      },
+      "600000": {
+        "adjust_table": {
+          "hit": {
+            "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600000&k2=fwd:19900101,29991231",
+            "params": {
+              "cmd": "get",
+              "t": "复权",
+              "k1": "key:600000",
+              "k2": "fwd:19900101,29991231"
+            },
+            "http_status": 200,
+            "elapsed_ms": 14.7,
+            "bytes": 2272,
+            "json": true,
+            "payload_type": "list",
+            "row_count": 27,
+            "sample_row": [
+              "复权:600000:20260716",
+              {
+                "div": 0.42,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.047,
+                "cum": 13.35
+              }
+            ]
+          },
+          "attempts": [
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600000&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:600000",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 14.7,
+              "bytes": 2272,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 27,
+              "sample_row": [
+                "复权:600000:20260716",
+                {
+                  "div": 0.42,
+                  "give": 0,
+                  "trans": 0,
+                  "mult": 1.047,
+                  "cum": 13.35
+                }
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600000&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:600000",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 17.6,
+              "bytes": 2425,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 27,
+              "sample_row": {
+                "div": 0.42,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.047,
+                "cum": 13.35
+              },
+              "row_fields": [
+                "cum",
+                "div",
+                "give",
+                "mult",
+                "trans"
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:600000&k2=mat:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:600000",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 14.5,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:600000&k2=mat:*",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:600000",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 15.9,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83:600000:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权:600000:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 14.7,
+              "bytes": 2272,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 27,
+              "sample_row": [
+                "复权:600000:20000706",
+                {
+                  "div": 0.15,
+                  "give": 0,
+                  "trans": 0,
+                  "mult": 1.007,
+                  "cum": 1.007
+                }
+              ]
+            }
+          ]
+        },
+        "daily_rows": 262,
+        "daily_error": null,
+        "factor_count": 0,
+        "factor_sample": []
+      },
+      "000001": {
+        "adjust_table": {
+          "hit": {
+            "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:000001&k2=fwd:19900101,29991231",
+            "params": {
+              "cmd": "get",
+              "t": "复权",
+              "k1": "key:000001",
+              "k2": "fwd:19900101,29991231"
+            },
+            "http_status": 200,
+            "elapsed_ms": 17.9,
+            "bytes": 2729,
+            "json": true,
+            "payload_type": "list",
+            "row_count": 32,
+            "sample_row": [
+              "复权:000001:20260612",
+              {
+                "div": 0.36,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.033,
+                "cum": 134.934
+              }
+            ]
+          },
+          "attempts": [
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:000001&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:000001",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 17.9,
+              "bytes": 2729,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 32,
+              "sample_row": [
+                "复权:000001:20260612",
+                {
+                  "div": 0.36,
+                  "give": 0,
+                  "trans": 0,
+                  "mult": 1.033,
+                  "cum": 134.934
+                }
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:000001&k2=fwd:19900101,29991231",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:000001",
+                "k2": "fwd:19900101,29991231"
+              },
+              "http_status": 200,
+              "elapsed_ms": 15.6,
+              "bytes": 2832,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 32,
+              "sample_row": {
+                "div": 0.36,
+                "give": 0,
+                "trans": 0,
+                "mult": 1.033,
+                "cum": 134.934
+              },
+              "row_fields": [
+                "cum",
+                "div",
+                "give",
+                "mult",
+                "trans"
+              ]
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83&k1=key:000001&k2=mat:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权",
+                "k1": "key:000001",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 12.6,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=vals&t=%E5%A4%8D%E6%9D%83&k1=key:000001&k2=mat:*",
+              "params": {
+                "cmd": "vals",
+                "t": "复权",
+                "k1": "key:000001",
+                "k2": "mat:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 14.9,
+              "bytes": 2,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 0,
+              "list_size": 0,
+              "sample_row": null
+            },
+            {
+              "url": "http://127.0.0.1:7899/?cmd=get&t=%E5%A4%8D%E6%9D%83:000001:*",
+              "params": {
+                "cmd": "get",
+                "t": "复权:000001:*"
+              },
+              "http_status": 200,
+              "elapsed_ms": 15.2,
+              "bytes": 2729,
+              "json": true,
+              "payload_type": "list",
+              "row_count": 32,
+              "sample_row": [
+                "复权:000001:19910430",
+                {
+                  "div": 0.3,
+                  "give": 0.4,
+                  "trans": 0,
+                  "mult": 1.41,
+                  "cum": 1.41
+                }
+              ]
+            }
+          ]
+        },
+        "daily_rows": 268,
+        "daily_error": null,
+        "factor_count": 0,
+        "factor_sample": []
+      }
+    },
+    "note": "derived_sample 用于在 qh 侧与 Sina/GM hfq 序列比对：同一标的 hfq_stockdb / hfq_sina 若为常数比例，说明复权口径可解释。"
+  },
+  "board_table": {
+    "readable": true,
+    "first_hit": {
+      "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97*",
+      "params": {
+        "cmd": "get",
+        "t": "板块*"
+      },
+      "http_status": 200,
+      "elapsed_ms": 37.7,
+      "bytes": 1082090,
+      "json": true,
+      "payload_type": "list",
+      "row_count": 1337,
+      "sample_row": [
+        "板块:概念_2026一季报预增:309265.TI",
+        {
+          "code": "309265.TI",
+          "name": "2026一季报预增",
+          "source": "ths",
+          "type": "concept",
+          "group": "特色指数列表",
+          "category": "概念",
+          "symbols": [
+            "000061",
+            "000062",
+            "000531",
+            "000570",
+            "000603",
+            "000612",
+            "000626",
+            "000657",
+            "000682",
+            "000722",
+            "000729",
+            "000833",
+            "000933",
+            "000960",
+            "000973",
+            "000975",
+            "000987",
+            "001389",
+            "002033",
+            "002039",
+            "002082",
+            "002132",
+            "002155",
+            "002297",
+            "002299",
+            "002376",
+            "002384",
+            "002439",
+            "002463",
+            "002466",
+            "002468",
+            "002521",
+            "002532",
+            "002538",
+            "002552",
+            "002558",
+            "002560",
+            "002653",
+            "002738",
+            "002810",
+            "002838",
+            "002922",
+            "002961",
+            "300037",
+            "300054",
+            "300233",
+            "300390",
+            "300458",
+            "300475",
+            "300497",
+            "300531",
+            "300620",
+            "300821",
+            "300857",
+            "300919",
+            "300953",
+            "301086",
+            "301110",
+            "301179",
+            "301219",
+            "301265",
+            "301345",
+            "301563",
+            "600111",
+            "600176",
+            "600255",
+            "600259",
+            "600378",
+            "600596",
+            "600655",
+            "600685",
+            "600711",
+            "600727",
+            "600768",
+            "600801",
+            "600973",
+            "601069",
+            "601600",
+            "601995",
+            "603444",
+            "603826",
+            "603893",
+            "603929",
+            "603966",
+            "603992",
+            "605117",
+            "605189",
+            "688059",
+            "688111",
+            "688255",
+            "688257",
+            "688308",
+            "688378",
+            "688388",
+            "688630",
+            "688678",
+            "688690",
+            "688808",
+            "688809",
+            "920156",
+            "920186"
+          ]
+        }
+      ]
+    },
+    "attempts": [
+      {
+        "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97",
+        "params": {
+          "cmd": "get",
+          "t": "板块"
+        },
+        "http_status": 200,
+        "elapsed_ms": 16.9,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=keys&t=%E6%9D%BF%E5%9D%97",
+        "params": {
+          "cmd": "keys",
+          "t": "板块"
+        },
+        "http_status": 200,
+        "elapsed_ms": 13.4,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97&k1=key:*",
+        "params": {
+          "cmd": "get",
+          "t": "板块",
+          "k1": "key:*"
+        },
+        "http_status": 200,
+        "elapsed_ms": 15.6,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%9D%BF%E5%9D%97&k1=key:*",
+        "params": {
+          "cmd": "vals",
+          "t": "板块",
+          "k1": "key:*"
+        },
+        "http_status": 200,
+        "elapsed_ms": 16.1,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%9D%BF%E5%9D%97*",
+        "params": {
+          "cmd": "get",
+          "t": "板块*"
+        },
+        "http_status": 200,
+        "elapsed_ms": 37.7,
+        "bytes": 1082090,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 1337,
+        "sample_row": [
+          "板块:概念_2026一季报预增:309265.TI",
+          {
+            "code": "309265.TI",
+            "name": "2026一季报预增",
+            "source": "ths",
+            "type": "concept",
+            "group": "特色指数列表",
+            "category": "概念",
+            "symbols": [
+              "000061",
+              "000062",
+              "000531",
+              "000570",
+              "000603",
+              "000612",
+              "000626",
+              "000657",
+              "000682",
+              "000722",
+              "000729",
+              "000833",
+              "000933",
+              "000960",
+              "000973",
+              "000975",
+              "000987",
+              "001389",
+              "002033",
+              "002039",
+              "002082",
+              "002132",
+              "002155",
+              "002297",
+              "002299",
+              "002376",
+              "002384",
+              "002439",
+              "002463",
+              "002466",
+              "002468",
+              "002521",
+              "002532",
+              "002538",
+              "002552",
+              "002558",
+              "002560",
+              "002653",
+              "002738",
+              "002810",
+              "002838",
+              "002922",
+              "002961",
+              "300037",
+              "300054",
+              "300233",
+              "300390",
+              "300458",
+              "300475",
+              "300497",
+              "300531",
+              "300620",
+              "300821",
+              "300857",
+              "300919",
+              "300953",
+              "301086",
+              "301110",
+              "301179",
+              "301219",
+              "301265",
+              "301345",
+              "301563",
+              "600111",
+              "600176",
+              "600255",
+              "600259",
+              "600378",
+              "600596",
+              "600655",
+              "600685",
+              "600711",
+              "600727",
+              "600768",
+              "600801",
+              "600973",
+              "601069",
+              "601600",
+              "601995",
+              "603444",
+              "603826",
+              "603893",
+              "603929",
+              "603966",
+              "603992",
+              "605117",
+              "605189",
+              "688059",
+              "688111",
+              "688255",
+              "688257",
+              "688308",
+              "688378",
+              "688388",
+              "688630",
+              "688678",
+              "688690",
+              "688808",
+              "688809",
+              "920156",
+              "920186"
+            ]
+          }
+        ]
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%9D%BF%E5%9D%97&k1=key:600633",
+        "params": {
+          "cmd": "vals",
+          "t": "板块",
+          "k1": "key:600633"
+        },
+        "http_status": 200,
+        "elapsed_ms": 15.0,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null
+      }
+    ]
+  },
+  "wildcard": {
+    "trade_date": "20260724",
+    "best": null,
+    "attempts": [
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:*&k2=fwd:20260724,20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "key:*",
+          "k2": "fwd:20260724,20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 14.5,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_key_star_fwd"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:*&k2=key:20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "key:*",
+          "k2": "key:20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 14.3,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_key_star_single"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=mat:*&k2=mat:20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "mat:*",
+          "k2": "mat:20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 42885.0,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_mat_star"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k:*:20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k:*:20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 9.8,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_flat_key"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=get&t=%E6%97%A5k:*:20260724",
+        "params": {
+          "cmd": "get",
+          "t": "日k:*:20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 15.2,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "get_flat_key"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:6*&k2=fwd:20260724,20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "key:6*",
+          "k2": "fwd:20260724,20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 16.2,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_prefix_6"
+      },
+      {
+        "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:60*&k2=fwd:20260724,20260724",
+        "params": {
+          "cmd": "vals",
+          "t": "日k",
+          "k1": "key:60*",
+          "k2": "fwd:20260724,20260724"
+        },
+        "http_status": 200,
+        "elapsed_ms": 15.0,
+        "bytes": 2,
+        "json": true,
+        "payload_type": "list",
+        "row_count": 0,
+        "list_size": 0,
+        "sample_row": null,
+        "variant": "vals_prefix_60"
+      }
+    ],
+    "field_projection": {
+      "tested": false
+    }
+  },
+  "bridge_impact": {
+    "bridge_url": "http://127.0.0.1:4400",
+    "baseline_health_latency_ms": {
+      "count": 0
+    },
+    "under_load_health_latency_ms": {
+      "count": 0
+    },
+    "heavy_query": {
+      "url": "http://127.0.0.1:7899/?cmd=vals&t=%E6%97%A5k&k1=key:*&k2=fwd:20260724,20260724",
+      "params": {
+        "cmd": "vals",
+        "t": "日k",
+        "k1": "key:*",
+        "k2": "fwd:20260724,20260724"
+      },
+      "http_status": 200,
+      "elapsed_ms": 17.2,
+      "bytes": 2,
+      "json": true,
+      "payload_type": "list",
+      "row_count": 0,
+      "list_size": 0,
+      "sample_row": null
+    },
+    "health_errors": [
+      "URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>",
+      "URLError: <urlopen error [WinError 10061] 由于目标计算机积极拒绝，无法连接。>"
+    ],
+    "health_error_count": 2
+  },
+  "verdict": {
+    "adjust_table_readable": true,
+    "adjust_factor_sample_ok": false,
+    "board_table_readable": true,
+    "wildcard_supported": false,
+    "wildcard_variant": null,
+    "wildcard_rows": null,
+    "wildcard_elapsed_ms": null,
+    "wildcard_bytes": null,
+    "field_projection_param": null,
+    "field_projection_bytes_ratio": null,
+    "bridge_health_p95_delta_ms": null,
+    "bridge_health_error_count": 2
+  }
+}

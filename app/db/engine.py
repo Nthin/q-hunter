@@ -68,6 +68,11 @@ def init_db() -> None:
         )
         conn.execute(
             text(
+                "CREATE INDEX IF NOT EXISTS ix_pds_trade_date ON paper_daily_snapshots (trade_date)"
+            )
+        )
+        conn.execute(
+            text(
                 "SELECT create_hypertable('minute_bars', 'bar_time', if_not_exists => TRUE)"
             )
         )
@@ -186,5 +191,169 @@ def init_db() -> None:
             text(
                 "CREATE INDEX IF NOT EXISTS ix_pta_trade_id "
                 "ON paper_trade_attribution (trade_id)"
+            )
+        )
+        # Profit Sweep Phase 1：账户台账 / 事件 / 提现申请 + 快照投影列
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS account_sweep_ledger (
+                    account_id VARCHAR(64) PRIMARY KEY,
+                    status VARCHAR(16) NOT NULL DEFAULT 'disabled',
+                    principal NUMERIC(18,2) NOT NULL CHECK (principal >= 0),
+                    profit_high_water NUMERIC(18,2) NOT NULL CHECK (profit_high_water >= 0),
+                    target_swept_high_water NUMERIC(18,2) NOT NULL DEFAULT 0
+                        CHECK (target_swept_high_water >= 0),
+                    swept_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (swept_total >= 0),
+                    withdrawn_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (withdrawn_total >= 0),
+                    pending_withdrawal NUMERIC(18,2) NOT NULL DEFAULT 0
+                        CHECK (pending_withdrawal >= 0),
+                    pending_realization NUMERIC(18,2) NOT NULL DEFAULT 0
+                        CHECK (pending_realization >= 0),
+                    realization_inflight NUMERIC(18,2) NOT NULL DEFAULT 0
+                        CHECK (realization_inflight >= 0),
+                    realized_cash_reserved NUMERIC(18,2) NOT NULL DEFAULT 0
+                        CHECK (realized_cash_reserved >= 0),
+                    sweep_ratio NUMERIC(6,4) NOT NULL,
+                    sweep_trigger NUMERIC(18,2) NOT NULL,
+                    sweep_step NUMERIC(18,2) NOT NULL,
+                    last_settled_trade_date DATE NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    CHECK (withdrawn_total <= swept_total),
+                    CHECK (pending_withdrawal <= swept_total - withdrawn_total),
+                    CHECK (swept_total <= target_swept_high_water)
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS account_sweep_events (
+                    id SERIAL PRIMARY KEY,
+                    event_uid VARCHAR(36) NOT NULL,
+                    account_id VARCHAR(64) NOT NULL,
+                    event_type VARCHAR(32) NOT NULL,
+                    trade_date VARCHAR(16) NULL,
+                    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_ase_event_uid "
+                "ON account_sweep_events (event_uid)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_ase_account_created "
+                "ON account_sweep_events (account_id, created_at DESC)"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS account_withdrawal_requests (
+                    request_id VARCHAR(36) PRIMARY KEY,
+                    account_id VARCHAR(64) NOT NULL,
+                    amount NUMERIC(18,2) NOT NULL,
+                    status VARCHAR(16) NOT NULL DEFAULT 'requested',
+                    requested_cash NUMERIC(18,2) NOT NULL,
+                    requested_total_assets NUMERIC(18,2) NOT NULL,
+                    position_fingerprint VARCHAR(64) NOT NULL,
+                    note VARCHAR(512) NULL,
+                    requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    resolved_at TIMESTAMPTZ NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_awr_one_active_per_account "
+                "ON account_withdrawal_requests (account_id) "
+                "WHERE status = 'requested'"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_awr_account_status "
+                "ON account_withdrawal_requests (account_id, status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_awr_account_created "
+                "ON account_withdrawal_requests (account_id, created_at DESC)"
+            )
+        )
+        for col in (
+            "swept_profit",
+            "sweep_increment",
+            "trading_equity",
+            "sweep_backing_gap",
+            "sweep_realization_gap",
+        ):
+            conn.execute(
+                text(
+                    f"ALTER TABLE paper_daily_snapshots "
+                    f"ADD COLUMN IF NOT EXISTS {col} DOUBLE PRECISION NULL"
+                )
+            )
+        # Profit Sweep Phase 2：变现订单表（执行器默认关闭）
+        conn.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS account_realization_orders (
+                    id SERIAL PRIMARY KEY,
+                    account_id VARCHAR(64) NOT NULL,
+                    trade_date VARCHAR(16) NOT NULL,
+                    symbol VARCHAR(32) NOT NULL,
+                    sequence INTEGER NOT NULL DEFAULT 1,
+                    client_order_id VARCHAR(160) NOT NULL,
+                    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+                    quantity INTEGER NOT NULL DEFAULT 0,
+                    filled_quantity INTEGER NOT NULL DEFAULT 0,
+                    limit_price DOUBLE PRECISION NULL,
+                    estimated_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+                    estimated_net_proceeds NUMERIC(18,2) NOT NULL DEFAULT 0,
+                    occupied_amount NUMERIC(18,2) NOT NULL DEFAULT 0,
+                    bridge_order_id VARCHAR(128) NULL,
+                    extra JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    submitted_at TIMESTAMPTZ NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_aro_client_order_id "
+                "ON account_realization_orders (client_order_id)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_aro_account_date_symbol_seq "
+                "ON account_realization_orders (account_id, trade_date, symbol, sequence)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_aro_account_status "
+                "ON account_realization_orders (account_id, status)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_aro_account_trade_date "
+                "ON account_realization_orders (account_id, trade_date)"
             )
         )

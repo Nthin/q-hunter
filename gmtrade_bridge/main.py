@@ -71,6 +71,41 @@ _STOCKDB_PROBE_SYMBOLS = [
     ).split(",")
     if item.strip()
 ]
+# 全市场截面实测：独立进程直读 14.4s，但在 bridge 进程内（uvicorn + gm-api agent
+# 线程竞争 GIL 读 3.5MB）实测 31–55s，且重启 stockdb 后仍为 55s；预留充分余量。
+_STOCKDB_HEAVY_TIMEOUT_SECONDS = float(
+    os.getenv("STOCKDB_HEAVY_TIMEOUT_SECONDS", "150") or "150"
+)
+# 重查询会长时间占住 _STOCKDB_REQUEST_LOCK，默认禁止在交易时段执行。
+_STOCKDB_HEAVY_TRADING_GUARD = (
+    str(os.getenv("STOCKDB_HEAVY_TRADING_GUARD", "true")).strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+# 截面查询代码区间：实测 k1=fwd:000001,999999 可返回全市场 7516 行。
+_STOCKDB_CROSS_SECTION_CODE_START = os.getenv(
+    "STOCKDB_CROSS_SECTION_CODE_START", "000001"
+)
+_STOCKDB_CROSS_SECTION_CODE_END = os.getenv("STOCKDB_CROSS_SECTION_CODE_END", "999999")
+# 引擎忽略字段投影参数，裁剪必须在 bridge 侧完成（3.5MB → 约 1MB）。
+_STOCKDB_CROSS_SECTION_DEFAULT_FIELDS = (
+    "code",
+    "date",
+    "name",
+    "close",
+    "pre_close",
+    "volume",
+    "amount",
+    "turnover",
+    "pct_chg",
+    "amplitude",
+    "is_st",
+    "total_share",
+    "float_share",
+    "total_mv",
+    "float_mv",
+    "pe_ttm",
+    "pb",
+)
 # stockdb-server 在并发查询下可能阻塞整个进程；所有数据请求必须串行。
 _STOCKDB_REQUEST_LOCK = threading.Lock()
 _STOCKDB_BATCH_LOCK = threading.Lock()
@@ -2212,6 +2247,169 @@ def _stockdb_minute_bars_payload(
     }
 
 
+def _extract_stockdb_pairs(payload: Any) -> list[tuple[str, Any]]:
+    """解析 `["表:key1:key2", {...}]` 形态的 KV 返回体。
+
+    `复权` / `板块*` 表与 `日k` 不同，返回的是 [key, value] 对而非扁平 dict。
+    """
+    pairs: list[tuple[str, Any]] = []
+    if not isinstance(payload, list):
+        return pairs
+    for row in payload:
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            pairs.append((str(row[0]), row[1]))
+    return pairs
+
+
+def _stockdb_heavy_guard(route: str, allow_trading_hours: bool) -> None:
+    """重查询交易时段保护：避免长时间占住 stockdb 串行锁影响盘中链路。"""
+    if allow_trading_hours or not _STOCKDB_HEAVY_TRADING_GUARD:
+        return
+    now = datetime.now(timezone(timedelta(hours=8)))
+    if now.weekday() >= 5:
+        return
+    minutes = now.hour * 60 + now.minute
+    if (9 * 60 + 15) <= minutes <= (15 * 60 + 2):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{route} is blocked during trading hours "
+                "(pass allow_trading_hours=true to override)"
+            ),
+        )
+
+
+def _stockdb_cross_section_payload(
+    trade_date: str, fields: tuple[str, ...]
+) -> dict[str, Any]:
+    """全市场单日截面；字段裁剪在 bridge 侧完成。"""
+    started = time.monotonic()
+    payload = _stockdb_get_json(
+        {
+            "cmd": "vals",
+            "t": "日k",
+            "k1": (
+                f"fwd:{_STOCKDB_CROSS_SECTION_CODE_START},"
+                f"{_STOCKDB_CROSS_SECTION_CODE_END}"
+            ),
+            "k2": f"fwd:{trade_date},{trade_date}",
+        },
+        timeout_seconds=_STOCKDB_HEAVY_TIMEOUT_SECONDS,
+    )
+    rows = _extract_stockdb_rows(payload)
+    items: list[dict[str, Any]] = []
+    mismatched_date = 0
+    for row in rows:
+        row_date = str(row.get("date") or row.get("trade_date") or "").replace("-", "")[
+            :8
+        ]
+        if row_date and row_date != trade_date:
+            mismatched_date += 1
+            continue
+        items.append({key: row.get(key) for key in fields if key in row})
+    return {
+        "source": "stockdb",
+        "actual_adjust": "none",
+        "trade_date": trade_date,
+        "rows": len(items),
+        "raw_rows": len(rows),
+        "mismatched_date_rows": mismatched_date,
+        "fields": list(fields),
+        "seconds": round(time.monotonic() - started, 3),
+        "items": items,
+    }
+
+
+def _stockdb_adjust_factors_payload(symbol_6: str) -> dict[str, Any]:
+    """复权因子事件列表；不在 bridge 做任何价格换算。
+
+    上游 SDK 口径：hfq = raw * cum_current，qfq = raw / (cum_latest / cum_current)。
+    """
+    payload = _stockdb_get_json(
+        {
+            "cmd": "get",
+            "t": "复权",
+            "k1": f"key:{symbol_6}",
+            "k2": "fwd:19900101,29991231",
+        }
+    )
+    items: list[dict[str, Any]] = []
+    for key, value in _extract_stockdb_pairs(payload):
+        if not isinstance(value, dict):
+            continue
+        parts = key.split(":")
+        ex_date = parts[-1] if parts else ""
+        digits = "".join(ch for ch in ex_date if ch.isdigit())[:8]
+        if len(digits) != 8:
+            continue
+        items.append(
+            {
+                "date": digits,
+                "cum": value.get("cum"),
+                "mult": value.get("mult"),
+                "div": value.get("div"),
+                "give": value.get("give"),
+                "trans": value.get("trans"),
+            }
+        )
+    items.sort(key=lambda item: str(item.get("date")))
+    return {
+        "source": "stockdb",
+        "symbol": symbol_6,
+        "rows": len(items),
+        "factor_semantics": "hfq=raw*cum_current; qfq=raw/(cum_latest/cum_current)",
+        "items": items,
+    }
+
+
+def _stockdb_boards_payload() -> dict[str, Any]:
+    """全量板块镜像（申万一/二/三级 + 概念，含成分列表）。"""
+    started = time.monotonic()
+    payload = _stockdb_get_json(
+        {"cmd": "get", "t": "板块*"},
+        timeout_seconds=_STOCKDB_HEAVY_TIMEOUT_SECONDS,
+    )
+    items: list[dict[str, Any]] = []
+    sources: dict[str, int] = {}
+    categories: dict[str, int] = {}
+    for key, value in _extract_stockdb_pairs(payload):
+        if not isinstance(value, dict):
+            continue
+        symbols = value.get("symbols")
+        if not isinstance(symbols, list):
+            symbols = []
+        normalized: list[str] = []
+        for raw_symbol in symbols:
+            symbol_6 = _normalize_stockdb_symbol(raw_symbol)
+            if len(symbol_6) == 6 and symbol_6.isdigit():
+                normalized.append(symbol_6)
+        source = str(value.get("source") or "")
+        category = str(value.get("category") or "")
+        sources[source] = sources.get(source, 0) + 1
+        categories[category] = categories.get(category, 0) + 1
+        items.append(
+            {
+                "key": key,
+                "code": value.get("code"),
+                "name": value.get("name"),
+                "source": source,
+                "type": value.get("type"),
+                "group": value.get("group"),
+                "category": category,
+                "symbol_count": len(normalized),
+                "symbols": normalized,
+            }
+        )
+    return {
+        "source": "stockdb",
+        "rows": len(items),
+        "source_counts": sources,
+        "category_counts": categories,
+        "seconds": round(time.monotonic() - started, 3),
+        "items": items,
+    }
+
+
 def _drop_none_values(params: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in params.items() if value is not None}
 
@@ -2458,6 +2656,53 @@ def stockdb_share_info_batch(
     }
 
 
+@app.get("/stockdb/daily-cross-section")
+@_serialize_stockdb_batch
+def stockdb_daily_cross_section(
+    trade_date: str = Query(...),
+    fields: str | None = Query(None),
+    allow_trading_hours: bool = Query(False),
+    authorization: str | None = Header(None),
+):
+    """全市场单日截面（只读）；实测约 7500 行 / 14s，默认仅盘后可用。"""
+    _extract_token(authorization)
+    parsed = _parse_yyyymmdd(trade_date, name="trade_date")
+    _stockdb_heavy_guard("/stockdb/daily-cross-section", allow_trading_hours)
+    if fields:
+        requested = tuple(
+            item.strip() for item in str(fields).split(",") if item.strip()
+        )
+        if not requested:
+            raise HTTPException(status_code=400, detail="fields must not be empty")
+        selected = requested
+    else:
+        selected = _STOCKDB_CROSS_SECTION_DEFAULT_FIELDS
+    _require_stockdb_available()
+    return _stockdb_cross_section_payload(parsed.strftime("%Y%m%d"), selected)
+
+
+@app.get("/stockdb/adjust-factors")
+def stockdb_adjust_factors(
+    symbol: str = Query(...),
+    authorization: str | None = Header(None),
+):
+    """复权因子表（只读）；bridge 不做价格换算，由 q-hunter 侧生成 hfq。"""
+    _extract_token(authorization)
+    symbol_6 = _normalize_stockdb_symbol(symbol)
+    if len(symbol_6) != 6 or not symbol_6.isdigit():
+        raise HTTPException(status_code=400, detail="symbol must contain 6 digits")
+    _require_stockdb_available()
+    return _stockdb_adjust_factors_payload(symbol_6)
+
+
+@app.get("/stockdb/boards")
+def stockdb_boards(authorization: str | None = Header(None)):
+    """板块镜像（只读）；实测 1337 板块 / 1MB / 约 35ms，无需交易时段护栏。"""
+    _extract_token(authorization)
+    _require_stockdb_available()
+    return _stockdb_boards_payload()
+
+
 @app.get("/terminal/health")
 def terminal_health(authorization: str | None = Header(None)):
     token = _extract_token(authorization)
@@ -2519,6 +2764,45 @@ def quotes_snapshot(
     return _ensure_json_serializable(
         quote_snapshot,
         context="/quotes/snapshot",
+    )
+
+
+@app.get("/quotes/snapshots")
+def quotes_snapshots(
+    symbols: str = Query(..., min_length=1),
+    authorization: str | None = Header(None),
+):
+    """批量快照：一次 HTTP 往返返回多标的 flat snapshot。
+
+    - `symbols`：逗号分隔（支持 6 位代码或 GM 格式），上限 50 个；
+    - 单标的失败不阻断整体，失败项记入 `errors`；
+    - 返回 `{"items": {symbol: snapshot}, "errors": {symbol: reason}}`。
+    """
+    request_token = _extract_token(authorization)
+    config, config_error = _load_bridge_runtime_config()
+    if config_error:
+        raise HTTPException(status_code=503, detail=config_error)
+    if _using_gm_api_agent(config):
+        _validate_bridge_auth_token(request_token, config)
+    requested = [s.strip() for s in symbols.split(",") if s.strip()]
+    if not requested:
+        raise HTTPException(status_code=422, detail="symbols is empty")
+    if len(requested) > 50:
+        raise HTTPException(status_code=422, detail="symbols exceeds limit 50")
+    quote_token = _resolve_quote_token(request_token, config)
+    items: dict[str, Any] = {}
+    errors: dict[str, str] = {}
+    for raw_symbol in requested:
+        normalized_symbol = _normalize_gm_symbol(raw_symbol)
+        try:
+            items[raw_symbol] = _fetch_flat_quote_snapshot(
+                quote_token, normalized_symbol, config
+            )
+        except Exception as exc:
+            errors[raw_symbol] = str(exc)
+    return _ensure_json_serializable(
+        {"items": items, "errors": errors},
+        context="/quotes/snapshots",
     )
 
 

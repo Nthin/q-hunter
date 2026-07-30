@@ -115,6 +115,20 @@ class Settings(BaseSettings):
     stockdb_batch_timeout: int = 25
     stockdb_daily_fallback_enabled: bool = True
     stockdb_share_info_enabled: bool = True
+    # P3-A 全市场截面：实测 7516 行 / 约 14s，仅盘后使用（bridge 侧同时有交易时段护栏）。
+    stockdb_cross_section_enabled: bool = True
+    # 截面重查询客户端超时，须大于 bridge STOCKDB_HEAVY_TIMEOUT_SECONDS（默认 150）；
+    # bridge 进程内实测 31–55s（独立进程直读仅 14.4s，GIL 竞争导致）。
+    stockdb_cross_section_timeout: int = 180
+    # 低于该阀值的批量请求仍走逐票 batch，避免为少量标的拉全市场。
+    stockdb_cross_section_min_symbols: int = 50
+    stockdb_cross_section_cache_ttl: int = 1800
+    # P3-B 复权因子：hfq=raw*cum；与 Sina hfq 为每标的常数比例（qh 2026-07-26 实测）。
+    stockdb_adjust_factor_enabled: bool = True
+    # 仅 Sina 与 GM 双失败时整段同源兜底；结果不写磁盘缓存、不写 daily_bars。
+    stockdb_daily_price_fallback_enabled: bool = True
+    # P3-C 板块镜像（source=ths）；用于 akshare THS 成分股接口被移除后的断链修复。
+    stockdb_boards_enabled: bool = True
     stockdb_realtime_turnover_helper_enabled: bool = True
     stockdb_minute_fallback_enabled: bool = True
     # 盘后 warmup 不自动跑 shadow；仅 /free-stockdb-upgrade-observe 或 observe API 手动触发。
@@ -130,6 +144,23 @@ class Settings(BaseSettings):
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5
     paper_trading_max_backfill_days: int = 5
+
+    # ---------- 账户浮盈落袋（Profit Sweep）默认配置；启用时冻结写入台账行 ----------
+    # ratio=0.5 / trigger_pct=0.02 / step=1000（见 profit-sweep-design §9.1）
+    paper_trading_sweep_ratio: float = 0.5
+    paper_trading_sweep_trigger_pct: float = 0.02
+    paper_trading_sweep_step: float = 1000.0
+    # 背书缺口判定容差（元）
+    paper_trading_sweep_backing_epsilon: float = 1.0
+    # Phase 2 主动变现执行器：默认关闭；Phase 1 稳定后方可启用
+    paper_trading_sweep_realization_enabled: bool = False
+    # 单日变现上限（元，0 表示不额外截断，仅受 pending_realization 约束）
+    paper_trading_sweep_realization_daily_cap: float = 0.0
+    # 卖出费用保守估算（无订单级配置时使用；整笔累计口径）
+    paper_trading_sweep_sell_commission_rate: float = 0.0003  # 万三偏高
+    paper_trading_sweep_sell_stamp_tax_rate: float = 0.001  # 千一
+    paper_trading_sweep_sell_transfer_fee_rate: float = 0.00001  # 万分之 0.1
+    paper_trading_sweep_sell_min_commission: float = 5.0
 
     # ---------- 模拟交易盘中执行 ----------
     paper_trading_intraday_interval_seconds: int = 60

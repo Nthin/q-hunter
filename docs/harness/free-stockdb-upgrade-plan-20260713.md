@@ -6,6 +6,8 @@
 > 2026-07-17 观察后 — verdict=pass（D3，无风险）；P0 契约通过（actual_adjust=none、qfq 拒绝、daily 8 行）；P1 批量（5/5,0.016s）/新鲜度（lag=1 fresh，asof=20260716）/交易隔离通过；bridge latency_ms=444；P2 分钟可读冒烟通过（ok=100、coverage_avg=0.994、coverage_min=0.95、duplicate=0、off_session=0）；P1 五日连续观察与 P2 正式验收/写库保持未完成，STOCKDB_MINUTE_WRITE_ENABLED 维持 false  
 > 2026-07-20 观察后 — 10:27 首测 verdict=warn（StockDB 数据层全超时：/stockdb/health 5/5 探针超时、data_asof_date/lag 为 null；daily-bars 与 minute-bars 均 503；share-info/batch 路由 ok 但 hit=0 error=5）；10:37 重测恢复 verdict=pass（freshness lag=1 asof=20260717；daily actual_adjust=none rows=8；batch 5/5 0.016s；minute shadow ok coverage_avg=0.9999 min=0.9958；latency_ms=123）；交易隔离边界正常；07-20 计入连续 pass（D4：07-14/07-16/07-17/07-20），仍缺 1 日；P2 写库保持 false  
 > 2026-07-21 观察后 — 10:29 首测 verdict=warn（StockDB 数据层全超时：/stockdb/health 5/5 探针超时、data_asof_date/lag 为 null；daily-bars 与 minute-bars 均 503；share-info/batch 路由 ok 但 hit=0 error=5）；10:31:59 重测仍 warn（同态，非瞬断）；应用内 /system/stockdb-upgrade-observe 90s 超时；bridge latency_ms=21→39 正常、交易隔离边界正常；StockDB 数据层持续不可用，07-21 不计为第 5 个 pass 日；连续 pass 仍为 4 日（07-14/07-16/07-17/07-20），仍缺 1 日且需排除本日故障；P2 写库保持 false
+> 2026-07-22 观察后 — verdict=pass（D5，无新增风险）；P0 契约（actual_adjust=none、qfq 拒绝、daily 8 行、turnover/100）通过；P1 批量（5/5,0.094s）/新鲜度（lag=1 fresh）/交易隔离通过；P2 可读性冒烟保持通过（quick 路径未执行分钟 shadow，ready_for_minute_write=false）；P1 五日连续观察完成（07-14/07-16/07-17/07-20/07-22），P2 写库保持 false
+> 2026-07-24 观察后 — verdict=pass（D6，无新增风险）；P0 契约（actual_adjust=none、qfq 拒绝、daily 8 行、turnover/100）通过；P1 批量（5/5,0.078s）/新鲜度（lag=1 fresh, asof=20260723）/交易隔离通过；bridge latency_ms=18；P2 可读性冒烟保持通过（quick 路径未执行分钟 shadow，ready_for_minute_write=false）；P1 五日连续观察已完成，P2 写库保持 false
 > 上游仓库：<https://github.com/hello245m/free-stockdb>  
 > 关联现状文档：`docs/harness/free-stockdb-integration-plan.md`、`docs/datasource/free-stockdb-datasource-api.md`  
 > 观察 skill：`.agents/skills/free-stockdb-upgrade-observe/`
@@ -166,6 +168,60 @@ q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使
 - 连续 5 个交易日影子运行无超时扩散、无 bridge 延迟恶化、无盘中 tick 受影响。
 - 任一验收项不满足时保持 `STOCKDB_MINUTE_FALLBACK_ENABLED=false`，不得宣称已启用。
 
+## 5.6 P3：全市场截面 / 复权因子 / 板块镜像（2026-07-26 落地）
+
+### 实测依据
+
+探测脚本 `gmtrade_bridge/scripts/stockdb_capability_probe.py`（Windows 只读，不加载 `stockdb.pyd`），
+报告 `stockdb_probe.json` / `stockdb_probe2.json`：
+
+| 项 | 实测结果 |
+|---|---|
+| 全市场截面 | `k1=fwd:000001,999999` → 7516 行 / 3.5MB / 14.4s；`key:*`、中间通配、`mat:` 正则均 0 行 |
+| 字段投影 | 引擎接受但**忽略** `f/fields/get/sel/cols`（bytes_ratio=1.0），裁剪必须在 bridge 侧 |
+| 复权表 | `复权` 可读，600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` |
+| 复权口径 | StockDB hfq / Sina hfq = 每标的常数（0.667313 / 0.768055 / 0.894983，日间波动 <0.01%） |
+| 板块表 | `cmd=get&t=板块*` → 1337 板块 / 1MB / 31–38ms，含 `source=ths`、申万一二三级 + 概念 + 完整成分 |
+| bridge 影响 | 14s 重查询期间 `/health` p95=26.5ms（基线 411.9ms），0 错误 |
+| 引擎版本 | 无版本命令（`cmd=ver/info/stat/ping` 均 400）；`stockdb.exe` 2026-07-11 构建 |
+
+### P3-C 前置根因（2026-07-26 核查）
+
+qh 现网 akshare 1.18.53 **已移除** `stock_board_concept_cons_ths`，`get_ths_sector_map()` 恒返回
+UNAVAILABLE，Redis 无 `static:ths_sector_map_v1`，`ths_sector_purity` 因子从未真实生效；
+日志/决策快照/`run_query_records` 均无该断链痕迹。行业板块走 BaoStock，独立链路不受影响。
+
+### 已完成任务
+
+- [x] bridge 新增 `GET /stockdb/daily-cross-section`（字段裁剪 + 交易时段 409 护栏 + 与 batch 互斥）。
+- [x] bridge 新增 `GET /stockdb/adjust-factors`（只返回因子，不在 bridge 做价格换算）。
+- [x] bridge 新增 `GET /stockdb/boards`（~35ms，无护栏）。
+- [x] `BridgeAdapter` 三个对应方法；重查询客户端超时 75s。
+- [x] `StockDBProvider.get_daily_cross_section` + `get_cached_daily_cross_section`（成功 30min / 失败 5min 进程缓存）。
+- [x] `batch_get_share_info` 在 ≥50 只且非交易时段时优先走截面，未命中标的回退逐票批量。
+- [x] `get_adjust_factors` / `get_daily_bars_hfq` / `_apply_hfq`（hfq=raw×cum，1/5 开头取 3 位小数）。
+- [x] `_fetch_daily_bars_stockdb_price`：仅全区间拉取路径、仅 Sina+GM 双失败时触发；返回 DEGRADED 且不写磁盘缓存、不写 `daily_bars`。
+- [x] `SectorProvider._ths_sector_map_from_stockdb`：筛 `source=ths` + `type=concept`，独立磁盘键 `ths_sector_map_stockdb_v1`。
+- [x] `StockDBShadowService.probe_cross_section/probe_adjust_factors/probe_boards` + observe API `include_p3_probes` + observe skill P3 判定。
+- [x] 数据源文档与 registry 同步。
+
+### qh 验收结果（2026-07-26，verdict=pass / risks=0）
+
+- [x] Windows bridge 已升级，三条新路由均返回 200。
+- [x] P3-A：截面 7516 行，`total_share/float_share/total_mv/float_mv/pb/turnover/is_st` 覆盖 100%，`pe_ttm` 73%（亏损股无 PE）；`mismatched_date_rows=0`。
+- [x] P3-A 真实消费：120 只请求 → `mode=cross_section+batch`（截面命中 88 + 残差批量 32）；二次调用 0.89s（进程缓存）。
+- [x] P3-B：逐日 `hfq/raw` 对当日 `cum` 最大相对误差 **8.59e-05**（3/3 标的通过）。
+- [x] P3-C：974 个 THS 概念板块 / 5535 只覆盖；`get_ths_sector_map` 返回 DEGRADED + `source=stockdb_boards`。
+- [x] P3-C 因子恢复：`ths_sector_purity` 由**恒 missing** 变为 `OK`（600633=0.0227，`sector_source=ths_concept`）。
+- [x] 板块统计开销：974 板块纯计算 0.083s；日级两张板块图已合并为一次 pytdx 全市场快照。
+
+### 遗留观察项
+
+- 截面耗时 **31–55s**（独立进程直读同一查询仅 14.4s；`fields=code,date` 同样 32s，排除裁剪开销；重启 stockdb 后仍为 55s，与数据层健康无关），定性为 bridge 进程内 GIL 竞争；超时已调为 bridge 150s / 客户端 180s。
+- **2026-07-26 事故**：连续 6 次全市场扫描后 stockdb 数据层假死（端口可达、查询全 503，>25min 不自愈），重启 `stockdb.exe` 后恢复。已固化防护：observe API `include_cross_section` 默认 false，skill 脚本不再直探截面（一次观察只扫一次）。
+- 需观察 5 个交易日：阈值与处理动作已写入 `.agents/skills/free-stockdb-upgrade-observe/SKILL.md` 的「P3 连续观察协议」（价格兑底频次 / purity 分布 / 数据层假死 / 熝断频次 / 截面）。
+- 非题材名单已全部剔除（市场准入 4 项 + 筛选类 5 项），基准 `sector_count=969` / `symbol_count=5531` / 归属数 `p50=11 p90=25`。
+
 ## 6. 明确不做
 
 本计划不包含：
@@ -195,7 +251,7 @@ q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使
 - [x] Windows 启动脚本内置每日 05:00 StockDB 自动更新，并在更新完成后重新启动、验活 7899。
 - [x] SDK adapter 默认不采用；评估清单已文档化。
 - [x] 批量超时：bridge 默认 20s 提前返回 + cancel；客户端 25s。
-- [x] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）：累计 2026-07-14、07-16、07-17、07-20、07-21 五轮有效 pass（07-20 早盘曾瞬断 10:37 重测恢复；07-21 早盘两测 warn——StockDB 数据层 5/5 探针超时、daily/minute 503、batch hit=0 error=5，不计 pass，14:00 第三测恢复 pass：health available、lag=1 fresh、daily actual_adjust=none 8 行、batch 5/5 0.016s、latency_ms=19、qfq 拒绝）；P0 每日 pass、trade_day_lag<=2 五日达标、batch 失败率低、bridge latency 无持续恶化；分钟 shadow 沿用 07-20 重测（avg≈0.9999/min≈0.9958、无重复/盘外 bar），写库仍 false，连续观察达标。
+- [x] qh 连续观察 5 个交易日（运行 `/free-stockdb-upgrade-observe`）：累计 2026-07-14、07-16、07-17、07-20、07-22 五轮有效 pass（07-20 早盘曾瞬断 10:37 重测恢复；07-21 早盘两测 warn——StockDB 数据层 5/5 探针超时、daily/minute 503、batch hit=0 error=5，不计 pass；07-22 quick 路径 pass：health available、lag=1 fresh、daily actual_adjust=none 8 行、batch 5/5 0.094s、latency_ms=38、qfq 拒绝）；P0 每日 pass、trade_day_lag<=2 五日达标、batch 失败率低、bridge latency 无持续恶化；分钟 shadow 沿用 07-20 重测（avg≈0.9999/min≈0.9958、无重复/盘外 bar），写库仍 false，连续观察达标。
 
 ### 阶段三：P2
 
@@ -211,14 +267,14 @@ q-hunter 当前通过 `q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 使
 1. `ready_for_minute_write`：覆盖率 <99%、无 5 日证据、无跨源对齐时必须 false，并输出 `minute_write_blockers`。
 2. 自动 warmup/predownload shadow 已移除；`STOCKDB_CACHE_WARMUP_ENABLED` 默认 false；skill 期望同步为 false。
 3. 批量超时提前返回。
-4. 计划勾选：P0、P1 批量/新鲜度/交易隔离、P2 可读冒烟可勾；五日观察/P2 写库未完成。
+4. 计划勾选：P0、P1 批量/新鲜度/交易隔离、P2 可读冒烟可勾；五日观察已完成，P2 写库未完成。
 
 ## 8. 完成定义
 
 只有同时满足以下条件，才可将本计划标记为完成：
 
 1. P0 复权元数据与实际返回一致，现有价格主链未被 StockDB 覆盖。**（已满足）**
-2. P1 批量读取和新鲜度监控已在 qh 连续稳定运行 5 个交易日。**（接口/隔离已过；五日观察未完成）**
+2. P1 批量读取和新鲜度监控已在 qh 连续稳定运行 5 个交易日。**（接口/隔离已过；五日观察已完成）**
 3. P2 完成影子评估并形成明确结论；允许结论为“不接入”，但必须保留覆盖率、口径、延迟和失败率证据。**（可读初验有；正式验收未过）**
 4. `q-hunter-daily-ops` 无新增 StockDB 阻断风险，execution prefilter 与字段契约不退化。
 5. 相关 datasource registry、架构说明和运维检查项与真实运行状态一致。

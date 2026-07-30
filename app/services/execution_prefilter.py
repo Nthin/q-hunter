@@ -162,7 +162,8 @@ def build_phase_a_execution_candidates(
             AVG(amount) AS avg_amount_10d,
             SUM(CASE WHEN turnover_rate >= :min_avg_turnover_rate THEN 1 ELSE 0 END) AS turnover_pass_days_10d,
             SUM(CASE WHEN amount IS NOT NULL AND amount > 0 THEN 1 ELSE 0 END) AS valid_amount_days_10d,
-            COUNT(*) AS bar_count_10d
+            COUNT(*) AS bar_count_10d,
+            MAX(trade_date) AS latest_bar_date
         FROM ranked
         WHERE rn <= 10
         GROUP BY symbol
@@ -211,6 +212,37 @@ def build_phase_a_execution_candidates(
             list(SELECTION_FILTERS_ONLY_NOTES),
         )
 
+    # ------------------------------------------------------------------
+    # 最新交易日覆盖审计：daily_bars 整体滞后或最新日覆盖塔崩时显式告警。
+    # 2026-07-24 事故：当日仅 15/3191 只有日线，既有契约审计只看"近10日有
+    # 覆盖"完全无感。此处不改变筛选行为，只追加 note + warning 日志供巡检。
+    # ------------------------------------------------------------------
+    notes = list(PHASE_A_EXECUTION_NOTES)
+    latest_dates = [
+        str(row.get("latest_bar_date"))[:10]
+        for row in metrics_by_symbol.values()
+        if row.get("latest_bar_date") is not None
+    ]
+    if latest_dates:
+        overall_latest = max(latest_dates)
+        fresh_count = sum(1 for d in latest_dates if d == overall_latest)
+        base_total = len(symbols)
+        coverage_note: str | None = None
+        if trade_date and overall_latest < str(trade_date)[:10]:
+            coverage_note = (
+                f"daily_bars 最新覆盖告警：目标交易日 {str(trade_date)[:10]} 无数据，"
+                f"最新可用日 {overall_latest}（该日覆盖 {fresh_count}/{base_total} 只），"
+                "近10日窗口已整体后移，请检查日线预热/落库链路。"
+            )
+        elif fresh_count < 0.8 * base_total:
+            coverage_note = (
+                f"daily_bars 最新覆盖告警：最新日 {overall_latest} 仅覆盖 "
+                f"{fresh_count}/{base_total} 只候选（<80%），全市场日线覆盖可能正在衰减。"
+            )
+        if coverage_note:
+            notes.append(coverage_note)
+            logger.warning("execution_prefilter %s", coverage_note)
+
     execution_candidates: list[str] = []
     for symbol in symbols:
         row = metrics_by_symbol.get(symbol)
@@ -235,5 +267,5 @@ def build_phase_a_execution_candidates(
     return (
         list(dict.fromkeys(execution_candidates)),
         PHASE_A_EXECUTION_PREFILTER_STATUS,
-        list(PHASE_A_EXECUTION_NOTES),
+        notes,
     )

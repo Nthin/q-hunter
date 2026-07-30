@@ -45,6 +45,8 @@ class IntradayLoadDecision:
     candidate_budget: int
     candidate_count_before_budget: int = 0
     candidate_count_after_budget: int = 0
+    priority_count_before_budget: int = 0
+    priority_count_after_budget: int = 0
     load_shed_applied: bool = False
     disabled_data_lanes: tuple[str, ...] = ()
     protective_exit_only: bool = False
@@ -190,32 +192,43 @@ class IntradayLoadGuard:
         candidates: Iterable[str],
         local_positions: dict[str, Any],
         decision: IntradayLoadDecision,
+        *,
+        priority_symbols: Iterable[str] = (),
     ) -> list[str]:
-        ordered: list[str] = []
-        seen: set[str] = set()
+        """按持仓、策略优先标的、其余候选的顺序应用运行预算。
 
-        for symbol in local_positions.keys():
-            if symbol not in seen:
-                ordered.append(symbol)
-                seen.add(symbol)
-
-        for symbol in candidates:
-            if symbol not in seen:
-                ordered.append(symbol)
-                seen.add(symbol)
-
+        priority 只能重排已有候选，不会扩大执行候选池；持仓始终优先于新开仓标的。
+        """
+        candidate_order = list(dict.fromkeys(candidates))
+        candidate_set = set(candidate_order)
+        positions = list(dict.fromkeys(local_positions.keys()))
+        position_set = set(positions)
+        priority_set = {
+            symbol for symbol in priority_symbols if symbol in candidate_set
+        }
+        priority = [
+            symbol
+            for symbol in candidate_order
+            if symbol in priority_set and symbol not in position_set
+        ]
+        remainder = [
+            symbol
+            for symbol in candidate_order
+            if symbol not in position_set and symbol not in priority_set
+        ]
+        ordered = positions + priority + remainder
         before_budget = len(ordered)
 
         if decision.mode is IntradayLoadMode.protective_exit_only:
-            sliced = [symbol for symbol in ordered if symbol in local_positions]
+            sliced = positions
         else:
-            budget = max(int(decision.candidate_budget), len(local_positions))
-            positions = [symbol for symbol in ordered if symbol in local_positions]
-            remainder = [symbol for symbol in ordered if symbol not in local_positions]
-            sliced = positions + remainder[: max(budget - len(positions), 0)]
+            budget = max(int(decision.candidate_budget), len(positions))
+            sliced = positions + (priority + remainder)[: max(budget - len(positions), 0)]
 
         decision.candidate_count_before_budget = before_budget
         decision.candidate_count_after_budget = len(sliced)
+        decision.priority_count_before_budget = len(priority_set)
+        decision.priority_count_after_budget = len(priority_set & set(sliced))
         decision.load_shed_applied = (
             decision.load_shed_applied or decision.state is not IntradayLoadState.closed
         )
@@ -368,6 +381,8 @@ class IntradayLoadGuard:
             "next_candidate_budget": self._next_candidate_budget,
             "candidate_count_before_budget": decision.candidate_count_before_budget,
             "candidate_count_after_budget": decision.candidate_count_after_budget,
+            "priority_count_before_budget": decision.priority_count_before_budget,
+            "priority_count_after_budget": decision.priority_count_after_budget,
             "load_shed_applied": decision.load_shed_applied,
             "disabled_data_lanes": list(decision.disabled_data_lanes),
             "partial_evaluation": decision.partial_evaluation,

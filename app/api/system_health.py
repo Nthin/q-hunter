@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as time_type, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.dependencies import get_db
-from app.db.models import DecisionSnapshot, EventScoreSnapshot
+from app.db.models import DecisionSnapshot, EventScoreSnapshot, PaperTradingSession
 from app.services.data.northbound_chain_health import (
     get_northbound_chain_health_tracker,
 )
@@ -66,78 +67,224 @@ def get_northbound_chain_health(
 # ---------------------------------------------------------------------------
 
 
+def _profit_sweep_settlement_health() -> dict[str, Any]:
+    """15:45 后仍被变现未终态阻塞的结算升级为 warning。"""
+    from app.services.paper_trading_scheduler import get_paper_trading_scheduler
+
+    scheduler = get_paper_trading_scheduler()
+    now_cst = datetime.now(ZoneInfo("Asia/Shanghai"))
+    if scheduler is None:
+        return {"status": "unknown", "reason": "scheduler_unavailable"}
+
+    sweep = scheduler.get_runtime_status().get("sweep_settle") or {}
+    result = sweep.get("last_result") or {}
+    same_day = sweep.get("last_attempt_date") == now_cst.date().isoformat()
+    blocked = (
+        now_cst.hour * 60 + now_cst.minute >= 15 * 60 + 45
+        and same_day
+        and result.get("skipped") is True
+        and result.get("reason") == "realization_open_orders"
+    )
+    if blocked:
+        return {
+            "status": "warning",
+            "reason": "realization_open_orders",
+            "message": "15:45 后结算仍被变现未终态订单阻塞；请先 strict 对账，必要时使用 force-close。",
+            "last_attempt_date": sweep.get("last_attempt_date"),
+            "last_reconcile": result.get("realization_reconcile"),
+        }
+    return {
+        "status": "ok",
+        "last_attempt_date": sweep.get("last_attempt_date"),
+        "last_result": result,
+    }
+
+
 def _aggregate_dragon_tiger_triggers(
     db: Session,
     *,
     since_utc: datetime,
 ) -> dict[str, Any]:
-    """统计最近 N 天 decision_snapshots 中 dragon_tiger 的触发分布。
+    """按已完成交易日的唯一标的口径统计龙虎榜策略健康度。
 
-    本接口不建表不加索引，只在现有 ``decision_snapshots`` 上按 JSON 字段
-    扫描聚合；仅用于运维每周自助核查（慢也无妨），不接入决策链路。
-
-    实现约束：
-    - 不用 DB 特定 JSON 算子（SQLite / TimescaleDB / Postgres 都跑得过），
-      改为拉回 Python 后遍历 hunt_signals 数组；
-    - ``since_utc`` 设为 ~7 天窗口足以反映最近一周触发分布；
-    - rows 用 LIMIT 2000 做安全上限，防止运行时窗口过大撑爆内存。
+    ``decision_snapshots`` 同时保存日级和分钟级盘中快照。直接累计所有记录会将
+    同一标的重复数百次，且无排序 ``LIMIT`` 会使结论随执行计划漂移。
     """
-    rows = (
-        db.query(
-            DecisionSnapshot.hunt_signals,
-            DecisionSnapshot.final_action,
-            DecisionSnapshot.final_score,
-        )
-        .filter(DecisionSnapshot.decision_time >= since_utc)
-        .limit(2000)
-        .all()
+    cst = ZoneInfo("Asia/Shanghai")
+    now_cst = datetime.now(cst)
+    active_session = (
+        db.query(PaperTradingSession)
+        .filter(PaperTradingSession.status == "active")
+        .order_by(PaperTradingSession.updated_at.desc())
+        .first()
     )
+    first_day = since_utc.astimezone(cst).date()
+    last_completed_day = now_cst.date() - timedelta(days=1)
+    if active_session is not None and active_session.last_daily_executed_at is not None:
+        completed_today = active_session.last_daily_executed_at.astimezone(cst).date()
+        if completed_today == now_cst.date():
+            last_completed_day = now_cst.date()
 
-    total_evaluations = 0
-    triggered = 0
-    score_method_counts: dict[str, int] = {}
-    coverage_insufficient = 0
-    max_score = 0.0
+    def summarize_rows(
+        rows: list[tuple[str, list[dict[str, Any]] | None, dict[str, Any] | None]],
+        *,
+        trade_date: str,
+        snapshot_time: datetime,
+    ) -> dict[str, Any]:
+        signals_by_symbol: dict[str, dict[str, Any]] = {}
+        runtime_context: dict[str, Any] | None = None
+        for symbol, hunt_signals, extra in rows:
+            signal = next(
+                (
+                    item
+                    for item in (hunt_signals or [])
+                    if isinstance(item, dict)
+                    and item.get("strategy_code") == "dragon_tiger"
+                ),
+                None,
+            )
+            if signal is not None:
+                signals_by_symbol[str(symbol)] = signal
+            if runtime_context is None and isinstance(extra, dict):
+                candidate_context = extra.get("dragon_tiger_runtime")
+                if isinstance(candidate_context, dict):
+                    runtime_context = candidate_context
 
-    for hunt_signals, _final_action, _final_score in rows:
-        signals = hunt_signals or []
-        if not isinstance(signals, list):
-            continue
-        for sig in signals:
-            if not isinstance(sig, dict):
-                continue
-            if sig.get("strategy_code") != "dragon_tiger":
-                continue
-            total_evaluations += 1
-            detail = sig.get("detail") or {}
-            status = sig.get("status")
-            if status == "triggered":
-                triggered += 1
-                score = sig.get("score")
-                if isinstance(score, (int, float)):
-                    max_score = max(max_score, float(score))
+        score_method_counts: dict[str, int] = {}
+        triggered = 0
+        source_sample_insufficient = 0
+        cross_section_applied = 0
+        max_cross_section_sample_count = 0
+        for signal in signals_by_symbol.values():
+            detail = signal.get("detail") or {}
             method = detail.get("score_method")
-            if isinstance(method, str):
-                score_method_counts[method] = score_method_counts.get(method, 0) + 1
-            if detail.get("coverage_insufficient"):
-                coverage_insufficient += 1
+            method_name = method if isinstance(method, str) else "unknown"
+            score_method_counts[method_name] = (
+                score_method_counts.get(method_name, 0) + 1
+            )
+            if signal.get("status") == "triggered":
+                triggered += 1
+            if method_name == "cross_section_pct":
+                cross_section_applied += 1
+            if detail.get(
+                "source_sample_insufficient", detail.get("coverage_insufficient", False)
+            ):
+                source_sample_insufficient += 1
+            try:
+                max_cross_section_sample_count = max(
+                    max_cross_section_sample_count,
+                    int(detail.get("xs_sample_count") or 0),
+                )
+            except (TypeError, ValueError):
+                pass
 
-    triggered_ratio = (
-        triggered / total_evaluations if total_evaluations else 0.0
+        evaluated = len(signals_by_symbol)
+        return {
+            "trade_date": trade_date,
+            "snapshot_time": snapshot_time.astimezone(cst).isoformat(
+                timespec="seconds"
+            ),
+            "unique_evaluated": evaluated,
+            "unique_triggered": triggered,
+            "triggered_ratio": round(triggered / evaluated, 4) if evaluated else 0.0,
+            "cross_section_applied_count": cross_section_applied,
+            "score_method_counts": score_method_counts,
+            "source_sample_insufficient_count": source_sample_insufficient,
+            "max_cross_section_sample_count": max_cross_section_sample_count,
+            "runtime_context": runtime_context,
+        }
+
+    daily: list[dict[str, Any]] = []
+    intraday: list[dict[str, Any]] = []
+    day = first_day
+    while day <= last_completed_day:
+        day_start = datetime.combine(day, time_type.min, tzinfo=cst).astimezone(
+            timezone.utc
+        )
+        daily_start = datetime.combine(day, time_type(15), tzinfo=cst).astimezone(
+            timezone.utc
+        )
+        daily_end = daily_start + timedelta(minutes=1)
+        trade_date = day.isoformat()
+        daily_rows = (
+            db.query(
+                DecisionSnapshot.symbol,
+                DecisionSnapshot.hunt_signals,
+                DecisionSnapshot.extra,
+            )
+            .filter(
+                DecisionSnapshot.decision_time >= daily_start,
+                DecisionSnapshot.decision_time < daily_end,
+            )
+            .all()
+        )
+        if daily_rows:
+            daily.append(
+                summarize_rows(
+                    daily_rows,
+                    trade_date=trade_date,
+                    snapshot_time=daily_start,
+                )
+            )
+
+        latest_intraday_time = (
+            db.query(func.max(DecisionSnapshot.decision_time))
+            .filter(
+                DecisionSnapshot.decision_time >= day_start,
+                DecisionSnapshot.decision_time < daily_start,
+            )
+            .scalar()
+        )
+        if latest_intraday_time is not None:
+            intraday_rows = (
+                db.query(
+                    DecisionSnapshot.symbol,
+                    DecisionSnapshot.hunt_signals,
+                    DecisionSnapshot.extra,
+                )
+                .filter(DecisionSnapshot.decision_time == latest_intraday_time)
+                .all()
+            )
+            intraday.append(
+                summarize_rows(
+                    intraday_rows,
+                    trade_date=trade_date,
+                    snapshot_time=latest_intraday_time,
+                )
+            )
+        day += timedelta(days=1)
+
+    total_evaluations = sum(item["unique_evaluated"] for item in daily)
+    triggered = sum(item["unique_triggered"] for item in daily)
+    score_method_counts: dict[str, int] = {}
+    source_sample_insufficient = 0
+    for item in daily:
+        source_sample_insufficient += item["source_sample_insufficient_count"]
+        for method, count in item["score_method_counts"].items():
+            score_method_counts[method] = score_method_counts.get(method, 0) + count
+
+    manifest = active_session.input_manifest if active_session is not None else {}
+    current_runtime = (
+        manifest.get("dragon_tiger_runtime") if isinstance(manifest, dict) else None
     )
+    triggered_ratio = triggered / total_evaluations if total_evaluations else 0.0
     return {
         "since_utc": since_utc.isoformat(timespec="seconds"),
+        # 兼容旧字段：现在固定为已完成交易日日级唯一标的口径。
         "total_evaluations": total_evaluations,
         "triggered": triggered,
         "triggered_ratio": round(triggered_ratio, 4),
-        "max_triggered_score": round(max_score, 4) if total_evaluations else None,
         "score_method_counts": score_method_counts,
-        "coverage_insufficient_count": coverage_insufficient,
+        "coverage_insufficient_count": source_sample_insufficient,
+        "daily": daily,
+        "latest_intraday_by_day": intraday,
+        "current_runtime": current_runtime
+        if isinstance(current_runtime, dict)
+        else None,
         "runbook": (
-            "差距报告 §2.1 b 验收：triggered_ratio 从 ≈ 0 回到 '每日 top 5 ~ 15 只"
-            "稀缺触发'。若 coverage_insufficient_count 占比高（xs 样本长期 < 30），"
-            "需先修复龙虎榜上游覆盖率；若 triggered_ratio 仍低，可在 strategy group "
-            "配置层下调 min_cross_section_pct 从 0.85 到 0.80 / 0.75。"
+            "先核查 source_sample_insufficient、runtime_priority_recall 与 top_signal_recall；"
+            "仅当这些指标健康且 daily_unique_triggered 连续低于 5 时，才评估"
+            " min_cross_section_pct。"
         ),
     }
 
@@ -222,6 +369,7 @@ def get_runtime_health(
         "window_since_utc": since_utc.isoformat(timespec="seconds"),
         "dragon_tiger": _aggregate_dragon_tiger_triggers(db, since_utc=since_utc),
         "event_score_method": _aggregate_event_score_method(db, since_utc=since_utc),
+        "profit_sweep_settlement": _profit_sweep_settlement_health(),
     }
 
 
@@ -239,6 +387,16 @@ def get_stockdb_upgrade_observe(
     max_days: int | None = Query(
         default=None, ge=1, le=20, description="分钟 shadow 交易日数；默认读配置"
     ),
+    include_p3_probes: bool = Query(
+        True, description="是否跑 P3-B/C 轻量探针（复权因子 / 板块镜像，<1s）"
+    ),
+    include_cross_section: bool = Query(
+        False,
+        description=(
+            "是否跑 P3-A 全市场截面（重查询，31–37s 占住 StockDB 串行锁）；"
+            "默认关闭，不得连续重复调用"
+        ),
+    ),
 ) -> dict[str, Any]:
     """free-stockdb 升级观察端点：配置、契约、批量性能、分钟 shadow 结论。
 
@@ -251,6 +409,8 @@ def get_stockdb_upgrade_observe(
         return service.run_observe(
             include_minute_shadow=include_minute_shadow,
             include_batch_benchmark=include_batch_benchmark,
+            include_p3_probes=include_p3_probes,
+            include_cross_section=include_cross_section,
             max_symbols=max_symbols or settings.stockdb_shadow_max_symbols,
             max_days=max_days or settings.stockdb_shadow_max_days,
         )

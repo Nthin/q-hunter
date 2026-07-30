@@ -7,15 +7,34 @@ bridge 是模拟交易执行与账户状态唯一事实源。
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class OrderQueryResult:
+    """订单查询严格契约：区分成功未找到与查询失败。
+
+    success=False 时不得判订单静默、不得释放占用、不得同幂等键重发。
+    仅 success and not found 允许同幂等键重发。
+    """
+
+    success: bool
+    found: bool
+    items: list[dict[str, Any]] = field(default_factory=list)
+    error: str | None = None
+
+
 _REQUEST_TIMEOUT = 30  # seconds
 _QUOTE_TIMEOUT = 5  # seconds
 _STOCKDB_TIMEOUT = 10  # seconds
+# 全市场截面：bridge 进程内实测 31–55s；客户端超时必须大于 bridge 侧
+# STOCKDB_HEAVY_TIMEOUT_SECONDS（默认 150），否则客户端会先断开而拿不到错误体。
+_STOCKDB_HEAVY_TIMEOUT = 180  # seconds
 
 # 掘金 SDK order status 整数枚举 → 可读字符串
 _GM_ORDER_STATUS_MAP: dict[int, str] = {
@@ -331,6 +350,82 @@ class BridgeAdapter:
             logger.warning("bridge get_order_by_client_order_id failed: %s", exc)
             return None
 
+    def query_orders_strict(self, symbol: str | None = None) -> OrderQueryResult:
+        """GET /orders/query — 严格契约：失败不伪装成空列表。"""
+        params: dict[str, Any] = {"account_id": self.account_id}
+        if symbol:
+            params["symbol"] = _to_gm_symbol(symbol)
+        try:
+            resp = requests.get(
+                f"{self.base_url}/orders/query",
+                params=params,
+                headers=self._headers,
+                timeout=_REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("items", []) if isinstance(data, dict) else []
+            normalized: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item["order_status"] = _normalize_order_status(
+                    item.get("order_status"), item
+                )
+                normalized.append(item)
+            return OrderQueryResult(
+                success=True,
+                found=bool(normalized),
+                items=normalized,
+                error=None,
+            )
+        except Exception as exc:
+            logger.warning("bridge query_orders_strict failed: %s", exc)
+            return OrderQueryResult(
+                success=False, found=False, items=[], error=str(exc)
+            )
+
+    def get_order_by_client_order_id_strict(
+        self, client_order_id: str
+    ) -> OrderQueryResult:
+        """GET /orders/query?client_order_id=X — 严格契约。"""
+        try:
+            resp = requests.get(
+                f"{self.base_url}/orders/query",
+                params={
+                    "account_id": self.account_id,
+                    "client_order_id": client_order_id,
+                },
+                headers=self._headers,
+                timeout=_REQUEST_TIMEOUT,
+            )
+            if resp.status_code == 404:
+                return OrderQueryResult(success=True, found=False, items=[], error=None)
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("items", []) if isinstance(data, dict) else []
+            matched_items = [
+                item
+                for item in items
+                if isinstance(item, dict)
+                and str(item.get("client_order_id") or "").strip() == client_order_id
+            ]
+            for item in matched_items:
+                item["order_status"] = _normalize_order_status(
+                    item.get("order_status"), item
+                )
+            return OrderQueryResult(
+                success=True,
+                found=bool(matched_items),
+                items=matched_items,
+                error=None,
+            )
+        except Exception as exc:
+            logger.warning("bridge get_order_by_client_order_id_strict failed: %s", exc)
+            return OrderQueryResult(
+                success=False, found=False, items=[], error=str(exc)
+            )
+
     def cancel_order(self, provider_order_id: str) -> dict[str, Any]:
         """POST /orders/cancel — 撤销单笔订单。"""
         payload = {
@@ -539,6 +634,36 @@ class BridgeAdapter:
         )
         return data if isinstance(data, dict) else None
 
+    def batch_get_quote_snapshots(
+        self, symbols: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """GET /quotes/snapshots?symbols=a,b,c — 批量快照（单次上限 50）。
+
+        返回 {6位代码: snapshot}；端点不存在（旧 bridge，404）或请求失败时
+        返回空 dict，由调用方回退单标的 get_quote_snapshot。
+        """
+        result: dict[str, dict[str, Any]] = {}
+        codes = [str(s).strip().zfill(6) for s in symbols if str(s).strip()]
+        codes = list(dict.fromkeys(codes))
+        for i in range(0, len(codes), 50):
+            chunk = codes[i : i + 50]
+            data = self._get_json(
+                path="/quotes/snapshots",
+                params={"symbols": ",".join(chunk)},
+                timeout=_QUOTE_TIMEOUT,
+                log_name="batch_get_quote_snapshots",
+                allow_404=True,
+            )
+            if not isinstance(data, dict):
+                continue
+            items = data.get("items")
+            if not isinstance(items, dict):
+                continue
+            for raw_symbol, payload in items.items():
+                if isinstance(payload, dict):
+                    result[str(raw_symbol).strip().zfill(6)] = payload
+        return result
+
     def get_market_current_price(self, symbol: str) -> Any | None:
         """GET /market/current-price?symbol=X — 获取当前价。"""
         return self._get_json(
@@ -655,6 +780,56 @@ class BridgeAdapter:
             payload={"symbols": list(symbols), "trade_date": trade_date},
             timeout=timeout,
             log_name="batch_get_stockdb_share_info",
+            allow_404=True,
+        )
+
+    def get_stockdb_daily_cross_section(
+        self,
+        *,
+        trade_date: str,
+        fields: str | None = None,
+        allow_trading_hours: bool = False,
+        timeout: int = _STOCKDB_HEAVY_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/daily-cross-section — 全市场单日截面（默认仅盘后可用）。"""
+        params: dict[str, Any] = {"trade_date": trade_date}
+        if fields:
+            params["fields"] = fields
+        if allow_trading_hours:
+            params["allow_trading_hours"] = True
+        return self._get_json(
+            path="/stockdb/daily-cross-section",
+            params=params,
+            timeout=timeout,
+            log_name="get_stockdb_daily_cross_section",
+            allow_404=True,
+        )
+
+    def get_stockdb_adjust_factors(
+        self,
+        *,
+        symbol: str,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/adjust-factors — 复权因子事件列表（不含价格换算）。"""
+        return self._get_json(
+            path="/stockdb/adjust-factors",
+            params={"symbol": symbol},
+            timeout=timeout,
+            log_name="get_stockdb_adjust_factors",
+            allow_404=True,
+        )
+
+    def get_stockdb_boards(
+        self,
+        *,
+        timeout: int = _STOCKDB_TIMEOUT,
+    ) -> Any | None:
+        """GET /stockdb/boards — 板块镜像（申万 + 概念，含成分列表）。"""
+        return self._get_json(
+            path="/stockdb/boards",
+            timeout=timeout,
+            log_name="get_stockdb_boards",
             allow_404=True,
         )
 

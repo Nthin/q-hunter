@@ -133,10 +133,10 @@ class NorthboundChainHealthTracker:
             "selected_source_last": obs[-1].selected_source if obs else None,
             "last_observation": asdict(obs[-1]) if obs else None,
             "runbook": (
-                "差距报告 §2.1 a：ready_for_switchback=true 时由运维执行单次 PR"
-                "（app/domain/strategies/registry.py 把 northbound_flow / index_rebalance "
-                "的 status 从 EXPERIMENTAL 改回 ENABLED + group-recommendations.md 三组 JSON "
-                "enabled=true 回切 + architecture.md 止血公告 2 删除）。"
+                "[已退役 @ 2026-07-26] northbound_flow 因双源上游硬下线正式退役"
+                "（雪球 hsgt/top_list 稳定 403 端点下线；EM RPT_MUTUAL_STOCK_NORTHSTA "
+                "报表移除，qh 容器内多轮实测含历史日期均失败），不再存在切回 ENABLED "
+                "路径，本接口仅作历史观测保留；index_rebalance 的恢复取决于调仓事件源，与北向无关。"
             ),
         }
 

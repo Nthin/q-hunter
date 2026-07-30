@@ -40,6 +40,16 @@ from app.schemas.paper_trading import (
     StrategyAttributionDailyRowDTO,
     StrategyAttributionKpiDTO,
     StrategyAttributionResponseDTO,
+    SweepConfigPayload,
+    SweepDepositAdjustPayload,
+    SweepDisablePayload,
+    SweepEnablePayload,
+    SweepEpochResetPayload,
+    SweepRealizationForceClosePayload,
+    SweepSettlePayload,
+    SweepWithdrawCancelPayload,
+    SweepWithdrawConfirmPayload,
+    SweepWithdrawRequestPayload,
 )
 from app.services.decision_snapshot_helper import (
     build_decision_snapshot_payload,
@@ -157,9 +167,7 @@ def _parse_int_csv(raw: str | None, *, field_name: str) -> list[int]:
         try:
             out.append(int(p))
         except ValueError as exc:
-            raise ValueError(
-                f"{field_name} 包含非法整数 {p!r}"
-            ) from exc
+            raise ValueError(f"{field_name} 包含非法整数 {p!r}") from exc
     return out
 
 
@@ -197,9 +205,7 @@ def compare_sessions(
 
 @router.get("/comparison/groups", response_model=ComparisonResponseDTO)
 def compare_groups(
-    group_ids: str = Query(
-        ..., description="逗号分隔的 group_id 列表，例如 '1,2,3'"
-    ),
+    group_ids: str = Query(..., description="逗号分隔的 group_id 列表，例如 '1,2,3'"),
     include_closed: bool = Query(
         False, description="是否包含 closed session（默认 false）"
     ),
@@ -790,3 +796,279 @@ def list_daily_snapshots(
     )
     items = [PaperDailySnapshotDTO.model_validate(r) for r in rows]
     return PaperDailySnapshotListResponse(items=items, total=len(items))
+
+
+# ---------------------------------------------------------------------------
+# 账户级浮盈落袋（Profit Sweep）— 账户级指标不可跨会话加总
+# ---------------------------------------------------------------------------
+
+
+def _sweep_service(db: Session):
+    from app.services.paper_trading_sweep import ProfitSweepService
+
+    return ProfitSweepService(db)
+
+
+def _raise_sweep(exc: Exception) -> None:
+    from app.services.paper_trading_sweep import SweepError
+
+    if isinstance(exc, SweepError):
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    raise exc
+
+
+@router.get("/sweep/ledger")
+def get_sweep_ledger(db: Session = Depends(get_db)) -> dict:
+    """查询账户级利润锁定台账（账户级，非加总）。"""
+    svc = _sweep_service(db)
+    ledger = svc.get_ledger()
+    if ledger is None:
+        return {
+            "exists": False,
+            "account_id": svc.bridge.account_id,
+            "metrics_aggregation": "account_level_not_summable",
+        }
+    return {
+        "exists": True,
+        "metrics_aggregation": "account_level_not_summable",
+        **svc.ledger_to_dict(ledger),
+    }
+
+
+@router.post("/sweep/enable")
+def enable_sweep(
+    payload: SweepEnablePayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).enable(principal=payload.principal, note=payload.note)
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/disable")
+def disable_sweep(
+    payload: SweepDisablePayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).disable(note=payload.note)
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/config")
+def update_sweep_config(
+    payload: SweepConfigPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).update_config(
+            sweep_ratio=payload.sweep_ratio,
+            sweep_trigger=payload.sweep_trigger,
+            sweep_step=payload.sweep_step,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/epoch-reset")
+def epoch_reset_sweep(
+    payload: SweepEpochResetPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).epoch_reset(
+            note=payload.note,
+            principal=payload.principal,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/deposit-adjust")
+def deposit_adjust_sweep(
+    payload: SweepDepositAdjustPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).deposit_adjust(
+            amount=payload.amount,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/settle")
+def settle_sweep(
+    payload: SweepSettlePayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    """手工结算；受时窗/静默/幂等护栏约束。"""
+    try:
+        return _sweep_service(db).settle(
+            trade_date=payload.trade_date,
+            force=payload.force,
+            allow_non_today=False,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.get("/sweep/order-silence")
+def get_sweep_order_silence(db: Session = Depends(get_db)) -> dict:
+    result = _sweep_service(db).check_order_silence()
+    return {
+        "silent": result.silent,
+        "reason": result.reason,
+        "local_open_count": result.local_open_count,
+        "bridge_open_count": result.bridge_open_count,
+        "query_error": result.query_error,
+    }
+
+
+@router.post("/sweep/withdraw/request")
+def request_sweep_withdrawal(
+    payload: SweepWithdrawRequestPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).request_withdrawal(
+            amount=payload.amount,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/withdraw/confirm")
+def confirm_sweep_withdrawal(
+    payload: SweepWithdrawConfirmPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).confirm_withdrawal(
+            request_id=payload.request_id,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/withdraw/cancel")
+def cancel_sweep_withdrawal(
+    payload: SweepWithdrawCancelPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return _sweep_service(db).cancel_withdrawal(
+            request_id=payload.request_id,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.get("/sweep/withdrawals")
+def list_sweep_withdrawals(
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    service = _sweep_service(db)
+    items = service.list_withdrawals(limit=limit)
+    return {
+        "items": items,
+        "total": service.count_withdrawals(),
+        "metrics_aggregation": "account_level_not_summable",
+    }
+
+
+@router.get("/sweep/events")
+def list_sweep_events(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+) -> dict:
+    service = _sweep_service(db)
+    items = service.list_events(limit=limit, offset=offset)
+    return {
+        "items": items,
+        "total": service.count_events(),
+        "metrics_aggregation": "account_level_not_summable",
+    }
+
+
+@router.get("/sweep/realization/orders")
+def list_realization_orders(
+    trade_date: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    """查询变现订单；Phase 2 默认执行器关闭，仅只读观测。"""
+    from app.services.paper_trading_realization import RealizationExecutor
+
+    items = RealizationExecutor(db).list_orders(trade_date=trade_date, limit=limit)
+    return {
+        "items": items,
+        "total": len(items),
+        "enabled": bool(settings.paper_trading_sweep_realization_enabled),
+        "metrics_aggregation": "account_level_not_summable",
+    }
+
+
+@router.post("/sweep/realization/reconcile")
+def reconcile_realization_orders(db: Session = Depends(get_db)) -> dict:
+    """只做 strict 对账，不受变现开关或卖出窗口限制。"""
+    from app.services.paper_trading_realization import RealizationExecutor
+
+    return RealizationExecutor(db).reconcile_open_orders()
+
+
+@router.post("/sweep/realization/force-close")
+def force_close_realization_order(
+    payload: SweepRealizationForceClosePayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    """人工关闭不可恢复订单；必须写入操作备注和 force_close 事件。"""
+    from app.services.paper_trading_realization import RealizationExecutor
+
+    try:
+        return RealizationExecutor(db).force_close(
+            client_order_id=payload.client_order_id,
+            note=payload.note,
+        )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/realization/run-once")
+def run_realization_once(
+    db: Session = Depends(get_db),
+) -> dict:
+    """手工触发一轮变现；受启用开关与卖出窗口双重门禁。"""
+    from app.services.paper_trading_realization import RealizationExecutor
+
+    if not settings.paper_trading_sweep_realization_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="变现执行器未启用（paper_trading_sweep_realization_enabled=false）",
+        )
+    if not RealizationExecutor.is_in_sell_window():
+        raise HTTPException(status_code=409, detail="当前不在变现卖出窗口")
+    try:
+        return RealizationExecutor(db).run_once()
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise

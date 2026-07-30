@@ -1,19 +1,22 @@
 """策略注册表：17 个内置策略的完整元数据目录。
 
-状态冻结：11 个 enabled，6 个 experimental。
+状态冻结：11 个 enabled，5 个 experimental，1 个 disabled（northbound_flow 退役）。
+
+2026-07-26 退役（northbound_source_retired）：
+- ``northbound_flow`` 由 ``EXPERIMENTAL`` 改为 ``DISABLED``（正式退役）：
+  qh 容器内多轮实测确认北向双源均为上游硬下线、不可恢复：
+  * 雪球 ``hsgt/top_list.json`` 稳定 403（同 session 其它端点正常 → 端点已下线）；
+  * EM ``RPT_MUTUAL_STOCK_NORTHSTA`` 对含历史日期在内的所有查询返回
+    success=false（报表已从 EM 数据中心移除）。
+  运行时北向因子链保留优雅降级（sector_leader_diffusion 缺失计 0）。
 
 2026-05-08 整改（data_source_unavailable）：
-- ``northbound_flow`` 与 ``index_rebalance`` 因数据源长期不可用降级为 ``EXPERIMENTAL``：
-  * northbound_flow：AkShare ``stock_hsgt_hold_stock_em`` 长期返回 2024-08-16 历史快照，
-    provider 7 天 lag 阈值始终触发降级 → 因子链 100% MISSING_DATA；
-  * index_rebalance：缺稳定指数调仓事件源（仅有当前成分快照，无 diff 事件） → 100% NOT_TRIGGERED 0 分。
-- 这两个策略仍保留在 ``_ENABLED_STRATEGY_FACTORIES`` 中（实现类完整、可即时复用），
-  但 ``meta.status`` 由 ``ENABLED`` 改为 ``EXPERIMENTAL``，因此：
-  * ``paper_trading_daily._step_load_strategies`` / ``paper_trading_intraday._load_intraday_strategies``
-    通过 ``meta.status == StrategyStatus.ENABLED`` 自动跳过加载；
-  * 即使在策略组 ``members`` 中残留也不再占用组合权重；
-  * ``signal_aggregator`` 不会接收到这两个策略的结果。
-- 恢复条件：见 ``docs/common/architecture.md`` 13.3.2 节。
+- ``index_rebalance`` 因缺稳定指数调仓事件源（仅有当前成分快照，无 diff 事件）
+  降级为 ``EXPERIMENTAL``（100% NOT_TRIGGERED 0 分），恢复取决于调仓事件源，
+  与北向退役无关；恢复条件见 ``docs/common/architecture.md`` 13.3.2 节。
+- 非 ENABLED 策略仍保留在 ``_ENABLED_STRATEGY_FACTORIES`` 中（实现类完整），
+  但 loader 通过 ``meta.status == StrategyStatus.ENABLED`` 自动跳过加载，
+  ``signal_aggregator`` 不会接收到它们的结果。
 """
 
 from __future__ import annotations
@@ -168,14 +171,13 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="northbound_flow",
         name="北向资金跟踪",
         category=StrategyCategory.HUNT,
-        # 2026-05-08 整改：data_source_unavailable，从 ENABLED 降级为 EXPERIMENTAL。
-        # 原因：AkShare stock_hsgt_hold_stock_em 长期返回 2024-08-16 历史快照，
-        # provider 7 天 lag 阈值始终触发降级 → 因子链 100% MISSING_DATA。
-        # 恢复条件：见 docs/common/architecture.md 13.3.2 节。
-        status=StrategyStatus.EXPERIMENTAL,
+        # 2026-07-26 退役：northbound_source_retired，从 EXPERIMENTAL 改为 DISABLED。
+        # qh 实测双源均上游硬下线：雪球 hsgt/top_list 403（端点下线）；
+        # EM RPT_MUTUAL_STOCK_NORTHSTA 全日期 success=false（报表移除）。不可恢复。
+        status=StrategyStatus.DISABLED,
         description=(
-            "[data_source_unavailable @ 2026-05-08] 跟踪北向资金标的级持股变动，识别持续净流入标的。"
-            "当前 AkShare 北向主链长期 stale，已从 ENABLED 降级为 EXPERIMENTAL，不参与策略组加载。"
+            "[northbound_source_retired @ 2026-07-26] 跟踪北向资金标的级持股变动，识别持续净流入标的。"
+            "北向双源（雪球 top_list / EM 北向排行）均已上游下线且实测不可恢复，正式退役。"
         ),
         factor_dependencies=["northbound_flow", "ret_20", "ma_20"],
         data_dependencies=["daily_bars", "northbound"],
@@ -294,8 +296,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
     # 当前 experimental 4 个：impact_sweep_recovery / liquidity_crash_recovery
     #   / intraday_execution_follow / liquidity_toxicity_alert（依赖 tick/L2 数据）。
     # 注：sector_leader_diffusion 实际为 ENABLED，仅历史位置在此区；勿误改 status。
-    # 注：northbound_flow / index_rebalance 也是 EXPERIMENTAL（2026-05-08 整改 data_source_unavailable），
-    #   但保留在 Hunt 主区原位置以方便恢复时改回 ENABLED。
+    # 注：index_rebalance 是 EXPERIMENTAL（2026-05-08 整改 data_source_unavailable），
+    #   保留在 Hunt 主区原位置以方便恢复时改回 ENABLED；
+    #   northbound_flow 已于 2026-07-26 退役（DISABLED，双源上游下线不可恢复）。
     # -----------------------------------------------------------------------
     StrategyMeta(
         code="impact_sweep_recovery",

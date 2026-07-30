@@ -62,6 +62,14 @@ class PaperTradingScheduler:
         self._daily_worker_completed_at: datetime | None = None
         self._daily_worker_last_error: str | None = None
 
+        # 账户级 profit sweep 结算 / 提现过期 / Phase2 变现
+        self._last_sweep_settle_attempt_date: str = ""
+        self._last_sweep_settle_result: dict[str, Any] | None = None
+        self._withdrawal_expired_dates: set[str] = set()
+        self._realization_lock = Lock()
+        self._last_realization_result: dict[str, Any] | None = None
+        self._last_realization_at: datetime | None = None
+
         # 缓存 phase，避免 get_runtime_status 触发外部 IO
         self._cached_phase: str = "standby_market_closed"
 
@@ -191,9 +199,20 @@ class PaperTradingScheduler:
                 if recovery_thread.is_alive():
                     logger.warning("每日恢复检查超时（120s），跳过本轮")
 
+            # 提现申请过期：交易日盘中窗口首次进入即执行，不依赖 intraday_runtime 开关
+            if self._is_in_intraday_session(now_cst):
+                self._expire_pending_withdrawals_once(trade_date)
+
             # 判断是否在执行窗口
             if self._intraday_runtime_enabled and self._is_in_intraday_session(now_cst):
                 self._execute_active_sessions_intraday(now_cst)
+
+            # 账户级 profit sweep 结算：独立步骤，不依赖 active 会话
+            # 交易日、≥15:30、daily worker 空闲、同日持续重试
+            self._maybe_run_sweep_settlement(trade_date, now_cst)
+
+            # Phase 2 变现执行器：仅配置启用时在卖出窗口运行（默认关闭）
+            self._maybe_run_realization_executor(trade_date, now_cst)
 
             if not self._is_in_execute_window(now_cst):
                 return
@@ -322,6 +341,127 @@ class PaperTradingScheduler:
     # 每日执行
     # ------------------------------------------------------------------
 
+    def _expire_pending_withdrawals_once(self, trade_date: str) -> None:
+        """每个交易日盘中窗口首次进入时过期未确认提现申请。"""
+        if trade_date in self._withdrawal_expired_dates:
+            return
+        db = SessionLocal()
+        try:
+            from app.services.paper_trading_sweep import ProfitSweepService
+
+            result = ProfitSweepService(db).expire_pending_withdrawals()
+            self._withdrawal_expired_dates.add(trade_date)
+            expired = result.get("expired") or []
+            if expired:
+                logger.info(
+                    "profit sweep 提现申请已过期: trade_date=%s count=%d ids=%s",
+                    trade_date,
+                    len(expired),
+                    expired,
+                )
+        except Exception:
+            logger.exception("profit sweep 提现过期处理失败 trade_date=%s", trade_date)
+        finally:
+            db.close()
+
+    def _maybe_run_sweep_settlement(self, trade_date: str, now_cst: datetime) -> None:
+        """独立结算步骤：≥15:30 且 daily worker 空闲时尝试账户级结算。
+
+        不依赖 active 会话；订单静默 / 幂等由 ProfitSweepService.settle 内部处理。
+        同日未成功则持续重试（不把 attempt 记为已结算）。
+        """
+        current_minutes = now_cst.hour * 60 + now_cst.minute
+        if current_minutes < 15 * 60 + 30:
+            return
+
+        self._refresh_daily_worker_state(now_cst)
+        with self._daily_lock:
+            daily_busy = (
+                self._daily_future is not None and not self._daily_future.done()
+            )
+        if daily_busy:
+            return
+
+        # 避免同一分钟内疯狂重试：仅记录最近结果，仍允许后续 tick 重试
+        db = SessionLocal()
+        try:
+            from app.services.paper_trading_realization import RealizationExecutor
+            from app.services.paper_trading_sweep import ProfitSweepService
+
+            # 对账不受 Phase 2 开关/卖出窗口影响；必须先收敛收盘终态订单再判静默。
+            reconciliation = RealizationExecutor(db).reconcile_open_orders()
+            result = ProfitSweepService(db).settle(trade_date=trade_date)
+            result["realization_reconcile"] = reconciliation
+            self._last_sweep_settle_attempt_date = trade_date
+            self._last_sweep_settle_result = result
+            if result.get("settled"):
+                logger.info(
+                    "profit sweep 结算完成: trade_date=%s lockable=%s",
+                    trade_date,
+                    result.get("lockable_total"),
+                )
+            elif result.get("alarm"):
+                logger.warning(
+                    "profit sweep 背书告警: trade_date=%s gap=%s",
+                    trade_date,
+                    result.get("gap"),
+                )
+            elif not result.get("skipped"):
+                logger.info(
+                    "profit sweep 结算返回: trade_date=%s result=%s",
+                    trade_date,
+                    {k: result.get(k) for k in ("reason", "alarm", "settled")},
+                )
+        except Exception as exc:
+            self._last_sweep_settle_attempt_date = trade_date
+            self._last_sweep_settle_result = {"error": str(exc)}
+            logger.exception("profit sweep 结算异常 trade_date=%s", trade_date)
+        finally:
+            db.close()
+
+    def _maybe_run_realization_executor(
+        self, trade_date: str, now_cst: datetime
+    ) -> None:
+        """Phase 2 变现执行器钩子：默认配置关闭，启用后在卖出窗口周期运行。"""
+        if not settings.paper_trading_sweep_realization_enabled:
+            return
+        from app.services.paper_trading_realization import RealizationExecutor
+
+        if not RealizationExecutor.is_in_sell_window(now_cst):
+            return
+
+        # 简单节流：与 intraday 间隔对齐，避免每 tick 狂打
+        if self._last_realization_at is not None:
+            elapsed = (now_cst - self._last_realization_at).total_seconds()
+            if elapsed < max(30, settings.paper_trading_intraday_interval_seconds):
+                return
+
+        if not self._realization_lock.acquire(blocking=False):
+            return
+        try:
+            db = SessionLocal()
+            try:
+                result = RealizationExecutor(db).run_once(
+                    trade_date=trade_date,
+                    trade_date_confirmed=True,
+                )
+                self._last_realization_result = result
+                self._last_realization_at = now_cst
+                if result.get("placed"):
+                    logger.info(
+                        "profit sweep 变现轮次: trade_date=%s placed=%s",
+                        trade_date,
+                        len(result.get("placed") or []),
+                    )
+            except Exception as exc:
+                self._last_realization_result = {"error": str(exc)}
+                self._last_realization_at = now_cst
+                logger.exception("profit sweep 变现执行异常 trade_date=%s", trade_date)
+            finally:
+                db.close()
+        finally:
+            self._realization_lock.release()
+
     def _execute_active_sessions_intraday(self, now_cst: datetime) -> None:
         """提交盘中评估到独立执行通道。"""
         self._refresh_intraday_worker_state(now_cst)
@@ -350,51 +490,87 @@ class PaperTradingScheduler:
     def _run_active_sessions_intraday(
         self, now_cst: datetime, future: Future[None]
     ) -> None:
-        """盘中评估的实际执行体，在独立线程中运行。"""
-        db = SessionLocal()
+        """盘中评估的实际执行体，在独立线程中运行。
+
+        P4：多会话时每个会话独立线程 + 独立 DB session 并行执行，
+        避免单会话超时吃掉整个 60s slot 导致后续会话错过 tick；
+        单会话时保持当前线程直接执行（无额外线程开销）。
+        """
         try:
-            active_sessions = (
-                db.query(PaperTradingSession)
-                .filter(PaperTradingSession.status == "active")
-                .order_by(PaperTradingSession.created_at.asc())
-                .all()
-            )
-            active_sessions = self._select_runnable_sessions(active_sessions)
-            if not active_sessions:
+            db = SessionLocal()
+            try:
+                active_sessions = (
+                    db.query(PaperTradingSession)
+                    .filter(PaperTradingSession.status == "active")
+                    .order_by(PaperTradingSession.created_at.asc())
+                    .all()
+                )
+                active_sessions = self._select_runnable_sessions(active_sessions)
+                session_ids = [s.id for s in active_sessions]
+            finally:
+                db.close()
+            if not session_ids:
                 return
 
-            svc = PaperTradingService(db)
             slot = now_cst.strftime("%Y-%m-%dT%H:%M")
-            for session in active_sessions:
-                key = (session.id, slot)
-                with self._executed_lock:
-                    if key in self._intraday_executed:
-                        continue
-                try:
-                    svc.daily.execute_intraday(session.id, now_cst=now_cst)
-                    with self._executed_lock:
-                        self._intraday_executed.add(key)
-                except ValueError as exc:
-                    db.rollback()
-                    self._intraday_worker_last_error = str(exc)
-                    logger.warning(
-                        "会话 %d 盘中执行 ValueError: %s",
-                        session.id,
-                        slot,
-                        exc_info=True,
-                    )
-                except Exception as exc:
-                    db.rollback()
-                    self._intraday_worker_last_error = str(exc)
-                    logger.exception("会话 %d 盘中执行 %s 失败", session.id, slot)
+            runnable_ids: list[int] = []
+            with self._executed_lock:
+                for session_id in session_ids:
+                    if (session_id, slot) not in self._intraday_executed:
+                        runnable_ids.append(session_id)
+            if not runnable_ids:
+                return
+
+            if len(runnable_ids) == 1:
+                self._execute_one_session_intraday(runnable_ids[0], slot, now_cst)
+                return
+
+            threads = [
+                Thread(
+                    target=self._execute_one_session_intraday,
+                    args=(session_id, slot, now_cst),
+                    name=f"paper-trading-intraday-session-{session_id}",
+                    daemon=True,
+                )
+                for session_id in runnable_ids
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
         finally:
-            db.close()
             with self._intraday_lock:
                 if self._intraday_future is future:
                     self._intraday_worker_completed_at = datetime.now(_CST)
                     self._intraday_future = None
             if not future.done():
                 future.set_result(None)
+
+    def _execute_one_session_intraday(
+        self, session_id: int, slot: str, now_cst: datetime
+    ) -> None:
+        """单会话盘中 tick：独立 DB session，异常不外溢。"""
+        db = SessionLocal()
+        try:
+            svc = PaperTradingService(db)
+            svc.daily.execute_intraday(session_id, now_cst=now_cst)
+            with self._executed_lock:
+                self._intraday_executed.add((session_id, slot))
+        except ValueError as exc:
+            db.rollback()
+            self._intraday_worker_last_error = str(exc)
+            logger.warning(
+                "会话 %d 盘中执行 ValueError: %s",
+                session_id,
+                slot,
+                exc_info=True,
+            )
+        except Exception as exc:
+            db.rollback()
+            self._intraday_worker_last_error = str(exc)
+            logger.exception("会话 %d 盘中执行 %s 失败", session_id, slot)
+        finally:
+            db.close()
 
     # ------------------------------------------------------------------
     # 日级执行异步通道（避免阻塞主调度循环）
@@ -852,6 +1028,24 @@ class PaperTradingScheduler:
             "daily_worker_running": daily_worker_running,
             "daily_worker_stuck": daily_worker_stuck,
             "last_daily_worker_error": self._daily_worker_last_error,
+            "daily_worker": {
+                "running": daily_worker_running,
+                "stuck": daily_worker_stuck,
+                "last_error": self._daily_worker_last_error,
+            },
+            "sweep_settle": {
+                "last_attempt_date": self._last_sweep_settle_attempt_date or None,
+                "last_result": self._last_sweep_settle_result,
+            },
+            "sweep_realization": {
+                "enabled": bool(settings.paper_trading_sweep_realization_enabled),
+                "last_at": (
+                    self._last_realization_at.isoformat()
+                    if self._last_realization_at
+                    else None
+                ),
+                "last_result": self._last_realization_result,
+            },
         }
 
     def _sleep_interval_seconds(self, now_cst: datetime | None = None) -> int:

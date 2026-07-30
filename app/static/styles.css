@@ -2583,3 +2583,17 @@ body.is-drawer-open {
 .attribution-drilldown-panel {
     margin-top: var(--space-sm);
 }
+
+
+/* Profit Sweep Phase 3：账户级投影与事件流（禁止跨会话加总） */
+.comparison-sweep-chart {
+    height: 280px;
+}
+.comparison-sweep-events td:nth-child(1),
+.comparison-sweep-events td:nth-child(2),
+.comparison-sweep-events td:nth-child(3) {
+    white-space: nowrap;
+}
+.comparison-sweep-events td:last-child {
+    color: var(--text-secondary);
+}

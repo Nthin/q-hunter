@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from typing import Any
 
+from decimal import Decimal
+
 from sqlalchemy import (
     BigInteger,
     Boolean,
@@ -20,6 +22,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    Numeric,
     PrimaryKeyConstraint,
     String,
     Text,
@@ -369,6 +372,7 @@ class PaperDailySnapshot(Base):
         PrimaryKeyConstraint("id", "time"),  # TimescaleDB hypertable 要求主键包含分区列
         UniqueConstraint("session_id", "trade_date", "time"),
         Index("ix_pds_session_date", "session_id", "trade_date"),
+        Index("ix_pds_trade_date", "trade_date"),
     )
 
     id: Mapped[int] = mapped_column(Integer, autoincrement=True)
@@ -385,6 +389,12 @@ class PaperDailySnapshot(Base):
     position_snapshot: Mapped[dict[str, Any]] = mapped_column(
         JSON, nullable=False, default=dict
     )
+    # 账户级冗余投影（非加总；结算后回填，见 profit-sweep-design）
+    swept_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sweep_increment: Mapped[float | None] = mapped_column(Float, nullable=True)
+    trading_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sweep_backing_gap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sweep_realization_gap: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -596,4 +606,170 @@ class MinuteBar(Base):
     amount: Mapped[float | None] = mapped_column(Float, nullable=True)
     cached_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+# ---------------------------------------------------------------------------
+# 账户级浮盈落袋（Profit Sweep）
+# ---------------------------------------------------------------------------
+
+
+class AccountSweepLedger(Base):
+    """账户级利润锁定台账（非账本；bridge 仍为资金事实源）。"""
+
+    __tablename__ = "account_sweep_ledger"
+
+    account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="disabled"
+    )  # disabled | enabled | alarm_readonly
+    principal: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    profit_high_water: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    target_swept_high_water: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    swept_total: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    withdrawn_total: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    pending_withdrawal: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    pending_realization: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    realization_inflight: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    realized_cash_reserved: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    sweep_ratio: Mapped[Decimal] = mapped_column(Numeric(6, 4), nullable=False)
+    sweep_trigger: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    sweep_step: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    last_settled_trade_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class AccountSweepEvent(Base):
+    """账户级利润锁定/提现/配置事件流。"""
+
+    __tablename__ = "account_sweep_events"
+    __table_args__ = (
+        Index("ix_ase_account_created", "account_id", "created_at"),
+        UniqueConstraint("event_uid", name="uq_ase_event_uid"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_uid: Mapped[str] = mapped_column(String(36), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    trade_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class AccountWithdrawalRequest(Base):
+    """提现申请实体（申请—真实出金—确认核销）。"""
+
+    __tablename__ = "account_withdrawal_requests"
+    __table_args__ = (
+        Index("ix_awr_account_status", "account_id", "status"),
+        Index("ix_awr_account_created", "account_id", "created_at"),
+    )
+
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="requested", index=True
+    )  # requested | confirmed | cancelled | expired
+    requested_cash: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
+    requested_total_assets: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False
+    )
+    position_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    note: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+
+class AccountRealizationOrder(Base):
+    """账户级浮盈主动变现订单（Phase 2；默认执行器关闭）。"""
+
+    __tablename__ = "account_realization_orders"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id",
+            "trade_date",
+            "symbol",
+            "sequence",
+            name="uq_aro_account_date_symbol_seq",
+        ),
+        UniqueConstraint("client_order_id", name="uq_aro_client_order_id"),
+        Index("ix_aro_account_status", "account_id", "status"),
+        Index("ix_aro_account_trade_date", "account_id", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    trade_date: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    client_order_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="pending", index=True
+    )
+    # pending / submitted / accepted / partially_filled / filled / cancelled /
+    # partially_cancelled / rejected / submission_unknown / reconcile_pending_price
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    filled_quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    limit_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    estimated_amount: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    estimated_net_proceeds: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    occupied_amount: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    bridge_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
     )

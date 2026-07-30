@@ -133,6 +133,12 @@ class PaperDailySnapshotDTO(BaseModel):
     daily_return: float | None = None
     drawdown: float | None = None
     position_snapshot: dict = Field(default_factory=dict)
+    # 账户级冗余投影，API/前端不可跨会话加总
+    swept_profit: float | None = None
+    sweep_increment: float | None = None
+    trading_equity: float | None = None
+    sweep_backing_gap: float | None = None
+    sweep_realization_gap: float | None = None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -214,6 +220,24 @@ class ComparisonKPIRowDTO(BaseModel):
     point_count: int = 0
 
 
+class AccountSweepProjectionPointDTO(BaseModel):
+    """账户级利润锁定投影点；禁止跨 session 聚合。"""
+
+    trade_date: str
+    swept_profit: float | None = None
+    trading_equity: float | None = None
+    sweep_increment: float | None = None
+    sweep_backing_gap: float | None = None
+    sweep_realization_gap: float | None = None
+
+
+class AccountSweepProjectionDTO(BaseModel):
+    """comparison 页面使用的账户级双线投影。"""
+
+    metrics_aggregation: str = "account_level_not_summable"
+    points: list[AccountSweepProjectionPointDTO] = Field(default_factory=list)
+
+
 class ComparisonResponseDTO(BaseModel):
     """多策略组对比响应。"""
 
@@ -222,6 +246,9 @@ class ComparisonResponseDTO(BaseModel):
     normalize: str = "relative"
     series: list[ComparisonSessionSeriesDTO] = Field(default_factory=list)
     kpis: list[ComparisonKPIRowDTO] = Field(default_factory=list)
+    sweep_projection: AccountSweepProjectionDTO = Field(
+        default_factory=AccountSweepProjectionDTO
+    )
     excluded_session_ids: list[int] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -270,3 +297,59 @@ class StrategyAttributionDailyResponseDTO(BaseModel):
 
     session_id: int
     rows: list[StrategyAttributionDailyRowDTO] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 账户级浮盈落袋（Profit Sweep）
+# ---------------------------------------------------------------------------
+
+
+class SweepEnablePayload(BaseModel):
+    principal: float | None = None
+    note: str | None = None
+
+
+class SweepDisablePayload(BaseModel):
+    note: str | None = None
+
+
+class SweepConfigPayload(BaseModel):
+    sweep_ratio: float | None = None
+    sweep_trigger: float | None = None
+    sweep_step: float | None = None
+    note: str | None = None
+
+
+class SweepEpochResetPayload(BaseModel):
+    note: str
+    principal: float | None = None
+
+
+class SweepDepositAdjustPayload(BaseModel):
+    amount: float
+    note: str | None = None
+
+
+class SweepSettlePayload(BaseModel):
+    trade_date: str | None = None
+    force: bool = False
+
+
+class SweepWithdrawRequestPayload(BaseModel):
+    amount: float
+    note: str | None = None
+
+
+class SweepWithdrawConfirmPayload(BaseModel):
+    request_id: str
+    note: str | None = None
+
+
+class SweepWithdrawCancelPayload(BaseModel):
+    request_id: str
+    note: str | None = None
+
+
+class SweepRealizationForceClosePayload(BaseModel):
+    client_order_id: str
+    note: str

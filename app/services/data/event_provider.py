@@ -385,12 +385,39 @@ def _llm_priority_rank(event_type: str) -> int:
         return len(_LLM_PRIORITY_ORDER)
 
 
+def _normalize_event_title(title: str) -> str:
+    """公告标题同义归一化，提升 v2 关键词命中率。
+
+    设计原则：
+    - 只做语义同义/近似同义的替换，不改变方向；
+    - 避免把语义不同的概念映射到同一词（例：不把"现金管理"映射到"回购"，
+      两者虽然都涉及资金，但一个是日常资金管理、一个是股票回购，方向和强度都不同）；
+    - v2 词表已直接覆盖大部分变体（利润分配、权益分派、批准通知书、获批文、共同投资等），
+      归一化主要服务于 v1 兜底路径和未来词表精简。
+    """
+    if not title:
+        return title
+    normalized = title
+    replacements = [
+        ("利润分配", "分红"),
+        ("权益分派", "分红"),
+        ("批准通知书", "获批"),
+        ("获批文", "获批"),
+        ("共同投资", "战略合作"),
+    ]
+    for old, new in replacements:
+        if old in normalized:
+            normalized = normalized.replace(old, new)
+    return normalized
+
+
 def _classify_event(title: str) -> tuple[str, float, bool]:
     """基于关键词分类事件，返回 (event_type, score, risk_flag)。
 
     优先走 v2 字典（``event_keywords.json``）；v2 无加载 / 无命中时回落到本函数
     的 v1 硬编码列表，保证 JSON 损坏或词未覆盖时仍有兜底。v2 返回 4 元组
     （含 sub_category）时这里只取前三元以兼容调用方。"""
+    title = _normalize_event_title(title)
     v2_hit = _classify_event_v2(title)
     if v2_hit is not None:
         event_type, score, risk_flag, _sub = v2_hit

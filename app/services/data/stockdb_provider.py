@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +27,40 @@ _SUPPORTED_DAILY_ADJUSTS = {"", "none", "raw", "n", "no", "unadjusted"}
 _STOCKDB_CIRCUIT_LOCK = threading.Lock()
 _STOCKDB_CIRCUIT_OPEN_UNTIL = 0.0
 _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
+
+# 全市场截面单次约 14s；同一交易日的多个补源消费方共用进程级缓存。
+_CROSS_SECTION_LOCK = threading.Lock()
+_CROSS_SECTION_CACHE: dict[str, tuple[float, ProviderResult]] = {}
+
+# THS “概念”里混有市场准入 / 指数成分类名单（非题材），会拉高每只票的
+# 板块归属数并压低 ths_sector_purity；按名称剔除，不用成分数阈值
+# （阈值会连带剔除人工智能/芯片概念等真实热点题材）。
+_NON_THEMATIC_BOARD_NAMES = frozenset(
+    {
+        "融资融券",
+        "沪股通",
+        "深股通",
+        "富时罗素概念",
+        # 以下当前未出现在上游板块表，保留以防后续新增
+        "MSCI概念",
+        "MSCI中国",
+        "标普道琼斯A股",
+        "标普道琼斯指数",
+    }
+)
+
+# 周期性筛选名单（业绩预告、上市时长），同样不是题材；
+# 用正则而非枚举，因为名称带年份（如 2026中报预增）逐年变化。
+_NON_THEMATIC_BOARD_PATTERNS = (
+    re.compile(r"(预增|预减|预亏|预盈|扭亏|减亏)$"),
+    re.compile(r"次新股$"),
+)
+
+
+def _is_non_thematic_board(name: str, blocked: frozenset[str]) -> bool:
+    if name in blocked:
+        return True
+    return any(pattern.search(name) for pattern in _NON_THEMATIC_BOARD_PATTERNS)
 
 
 def _stockdb_circuit_cooldown_seconds() -> float:
@@ -101,6 +136,15 @@ def _make_bridge() -> BridgeAdapter:
 
 def _is_enabled() -> bool:
     return settings.stockdb_enabled and bool(settings.gmtrade_bridge_base_url)
+
+
+def _in_trading_window() -> bool:
+    """交易时段（含集合竞价），与 bridge 侧重查询护栏保持一致。"""
+    now = datetime.now(_CST)
+    if now.weekday() >= 5:
+        return False
+    minutes = now.hour * 60 + now.minute
+    return (9 * 60 + 15) <= minutes <= (15 * 60 + 2)
 
 
 def _normalize_symbol(symbol: Any) -> str:
@@ -408,6 +452,36 @@ class StockDBProvider:
             self.last_batch_metrics["mode"] = "disabled"
             return {}
 
+        # P3-A：大批量请求优先走全市场截面（单次请求覆盖全市场）。
+        cross_results = self._share_info_from_cross_section(symbol_list, trade_date)
+        if cross_results is not None:
+            missing_symbols = [
+                symbol for symbol in symbol_list if symbol not in cross_results
+            ]
+            cross_metrics = dict(self.last_batch_metrics)
+            if not missing_symbols:
+                return cross_results
+            # 截面未命中的标的回退到逐票批量（bridge 侧有 31 天回看）。
+            residual = self.batch_get_share_info(missing_symbols, trade_date)
+            merged = {**cross_results, **residual}
+            residual_metrics = dict(self.last_batch_metrics)
+            self.last_batch_metrics = {
+                "requested": len(symbol_list),
+                "hit": len(merged),
+                "missing": len(symbol_list) - len(merged),
+                "error": _metric_int(residual_metrics.get("error"), 0),
+                "seconds": round(
+                    _metric_float(cross_metrics.get("seconds"), 0.0)
+                    + _metric_float(residual_metrics.get("seconds"), 0.0),
+                    3,
+                ),
+                "mode": "cross_section+" + str(residual_metrics.get("mode") or "batch"),
+                "cross_section_hit": len(cross_results),
+                "cross_section_cache_hit": cross_metrics.get("cross_section_cache_hit"),
+                "residual_requested": len(missing_symbols),
+            }
+            return merged
+
         allowed, half_open_probe, retry_after = _begin_stockdb_request()
         if not allowed:
             self.last_batch_metrics = {
@@ -513,6 +587,74 @@ class StockDBProvider:
 
         # 仅旧 bridge 明确没有批量路由时回退逐票并发。
         return self._batch_get_share_info_legacy(symbol_list, compact_trade_date, started)
+
+    def _share_info_from_cross_section(
+        self, symbol_list: list[str], trade_date: str
+    ) -> dict[str, dict[str, Any]] | None:
+        """用全市场截面满足批量股本/估值请求；不适用时返回 None。"""
+        if not settings.stockdb_cross_section_enabled:
+            return None
+        if len(symbol_list) < max(1, settings.stockdb_cross_section_min_symbols):
+            return None
+        if _in_trading_window():
+            # bridge 侧同样有交易时段护栏；本地直接跳过，不发无效重请求。
+            return None
+        started = time.monotonic()
+        result = self.get_cached_daily_cross_section(trade_date)
+        if result.status != ProviderStatus.OK or not isinstance(result.data, dict):
+            return None
+        picked = {
+            symbol: result.data[symbol]
+            for symbol in symbol_list
+            if symbol in result.data
+        }
+        if not picked:
+            return None
+        self.last_batch_metrics = {
+            "requested": len(symbol_list),
+            "hit": len(picked),
+            "missing": len(symbol_list) - len(picked),
+            "error": 0,
+            "seconds": round(time.monotonic() - started, 3),
+            "mode": "cross_section",
+            "cross_section_symbols": len(result.data),
+            "cross_section_cache_hit": bool(
+                (result.query_info or {}).get("cross_section_cache_hit")
+            ),
+        }
+        return picked
+
+    def get_cached_daily_cross_section(self, trade_date: str) -> ProviderResult:
+        """进程级截面缓存：同一日的多个补源消费方共用一次全市场请求。
+
+        失败结果也短时缓存，避免非交易日反复发起 14s 量级的全市场扫描。
+        """
+        compact = _compact_date(trade_date)
+        now = time.monotonic()
+        ok_ttl = max(0.0, float(settings.stockdb_cross_section_cache_ttl))
+        fail_ttl = min(ok_ttl, 300.0)
+        with _CROSS_SECTION_LOCK:
+            cached = _CROSS_SECTION_CACHE.get(compact)
+            if cached is not None:
+                cached_at, result = cached
+                ttl = ok_ttl if result.status == ProviderStatus.OK else fail_ttl
+                if now - float(cached_at) <= ttl:
+                    return ProviderResult(
+                        status=result.status,
+                        data=result.data,
+                        query_info={
+                            **(result.query_info or {}),
+                            "cross_section_cache_hit": True,
+                        },
+                        degrade_reason=result.degrade_reason,
+                        error_message=result.error_message,
+                    )
+
+        result = self.get_daily_cross_section(compact)
+        with _CROSS_SECTION_LOCK:
+            _CROSS_SECTION_CACHE.clear()
+            _CROSS_SECTION_CACHE[compact] = (now, result)
+        return result
 
     def _batch_get_share_info_legacy(
         self,
@@ -676,6 +818,396 @@ class StockDBProvider:
                 status=ProviderStatus.ERROR,
                 query_info=query,
                 error_message=f"stockdb get_minute_bars 异常: {exc}",
+            )
+
+    # ------------------------------------------------------------------
+    # P3-B 复权因子与 hfq 日线
+    # ------------------------------------------------------------------
+
+    def get_adjust_factors(self, symbol: str) -> ProviderResult:
+        """复权因子事件列表（按 date 升序）。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "get_adjust_factors",
+            "symbol": symbol,
+        }
+        if not _is_enabled() or not settings.stockdb_adjust_factor_enabled:
+            return self._unavailable("get_adjust_factors")
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
+        symbol_6 = _normalize_symbol(symbol)
+        try:
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_adjust_factors(
+                symbol=symbol_6,
+                timeout=settings.stockdb_bridge_timeout,
+            )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe, status_code=status
+            )
+            if payload is None:
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE
+                    if status == 503
+                    else ProviderStatus.ERROR,
+                    query_info=query,
+                    error_message="stockdb get_adjust_factors: bridge 返回 None",
+                )
+            factors: list[dict[str, Any]] = []
+            for row in _extract_rows(payload):
+                raw_date = str(row.get("date") or "")
+                digits = "".join(ch for ch in raw_date if ch.isdigit())[:8]
+                cum = _to_float(row.get("cum"))
+                if len(digits) != 8 or cum is None or cum <= 0:
+                    continue
+                factors.append({"date": digits, "cum": cum})
+            factors.sort(key=lambda item: str(item["date"]))
+            if not factors:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stockdb get_adjust_factors: 无有效复权因子",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=factors,
+                query_info={
+                    **query,
+                    "source": self.provider_name,
+                    "rows": len(factors),
+                    "latest_cum": factors[-1]["cum"],
+                },
+            )
+        except Exception as exc:
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=None)
+            logger.debug("stockdb get_adjust_factors 失败: %s", exc)
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=f"stockdb get_adjust_factors 异常: {exc}",
+            )
+
+    def get_daily_bars_hfq(
+        self, symbol: str, start_date: str, end_date: str
+    ) -> ProviderResult:
+        """整段同源 hfq 日线（raw \xd7 cum）。
+
+        与 Sina hfq 仅差一个每标的常数基准（qh 实测 2026-07-26），因此：
+        只能整段替代，绝不能与 Sina/GM 序列逐日混拼，也不得写入持久化缓存。
+        """
+        query = {
+            "provider": self.provider_name,
+            "operation": "get_daily_bars_hfq",
+            "symbol": symbol,
+            "start_date": start_date,
+            "end_date": end_date,
+        }
+        if not _is_enabled() or not settings.stockdb_daily_price_fallback_enabled:
+            return self._unavailable("get_daily_bars_hfq")
+
+        raw_result = self.get_daily_bars(symbol, start_date, end_date, adjust="none")
+        if raw_result.status != ProviderStatus.OK or not isinstance(
+            raw_result.data, pd.DataFrame
+        ):
+            return ProviderResult(
+                status=raw_result.status,
+                query_info={**query, "raw_stage": raw_result.query_info},
+                degrade_reason=raw_result.degrade_reason
+                or "stockdb get_daily_bars_hfq: 原始日线不可用",
+                error_message=raw_result.error_message,
+            )
+
+        factor_result = self.get_adjust_factors(symbol)
+        if factor_result.status != ProviderStatus.OK or not isinstance(
+            factor_result.data, list
+        ):
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info={**query, "factor_stage": factor_result.query_info},
+                degrade_reason=(
+                    "stockdb get_daily_bars_hfq: 复权因子不可用，不伪造 hfq 价格"
+                ),
+            )
+
+        df = self._apply_hfq(
+            raw_result.data, factor_result.data, _normalize_symbol(symbol)
+        )
+        if df.empty:
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="stockdb get_daily_bars_hfq: 复权后为空",
+            )
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=df,
+            query_info={
+                **query,
+                "source": self.provider_name,
+                "rows": len(df),
+                "actual_adjust": "hfq",
+                "adjust_semantics": "hfq=raw*cum_current",
+                "factor_rows": len(factor_result.data),
+                "persist_blocked": True,
+            },
+        )
+
+    @staticmethod
+    def _apply_hfq(
+        raw_df: pd.DataFrame, factors: list[dict[str, Any]], symbol_6: str
+    ) -> pd.DataFrame:
+        """按上游 SDK 口径内存复权：hfq = raw \xd7 cum_current。"""
+        import bisect
+
+        if raw_df.empty or not factors:
+            return pd.DataFrame()
+        factor_dates = [str(item["date"]) for item in factors]
+        factor_cums = [float(item["cum"]) for item in factors]
+        # 上游 SDK 对 1/5 开头的基金取 3 位小数，其余取 2 位。
+        decimals = 3 if symbol_6.startswith(("1", "5")) else 2
+
+        df = raw_df.copy()
+        date_keys = (
+            df["date"].astype(str).str.replace("-", "", regex=False).str.slice(0, 8)
+        )
+        cum_series = [
+            factor_cums[bisect.bisect_right(factor_dates, key) - 1]
+            if bisect.bisect_right(factor_dates, key) > 0
+            else 1.0
+            for key in date_keys.tolist()
+        ]
+        cum_values = pd.Series(cum_series, index=df.index, dtype="float64")
+        for column in ("open", "high", "low", "close", "pre_close"):
+            if column not in df.columns:
+                continue
+            values = pd.to_numeric(df[column], errors="coerce")
+            df[column] = (values * cum_values).round(decimals)
+        if "close" in df.columns and "pre_close" in df.columns:
+            df["change"] = pd.to_numeric(df["close"], errors="coerce") - pd.to_numeric(
+                df["pre_close"], errors="coerce"
+            )
+        df["adjust_cum"] = cum_values
+        return df
+
+    # ------------------------------------------------------------------
+    # P3-A 全市场截面
+    # ------------------------------------------------------------------
+
+    def get_daily_cross_section(
+        self, trade_date: str, *, allow_trading_hours: bool = False
+    ) -> ProviderResult:
+        """全市场单日截面；返回 {symbol: share_info 风格 dict}。"""
+        query = {
+            "provider": self.provider_name,
+            "operation": "get_daily_cross_section",
+            "trade_date": trade_date,
+        }
+        if not _is_enabled() or not settings.stockdb_cross_section_enabled:
+            return self._unavailable("get_daily_cross_section")
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
+        compact = _compact_date(trade_date)
+        started = time.monotonic()
+        try:
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_daily_cross_section(
+                trade_date=compact,
+                allow_trading_hours=allow_trading_hours,
+                timeout=settings.stockdb_cross_section_timeout,
+            )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe, status_code=status
+            )
+            if payload is None:
+                degrade = (
+                    "stockdb 截面：交易时段被 bridge 拒绝"
+                    if status == 409
+                    else "stockdb 截面：bridge 返回 None"
+                )
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE
+                    if status in (503, 409, 429)
+                    else ProviderStatus.ERROR,
+                    query_info={**query, "http_status": status},
+                    degrade_reason=degrade,
+                )
+            meta = _payload_meta(payload)
+            if isinstance(payload, dict):
+                meta = {
+                    **meta,
+                    "bridge_seconds": payload.get("seconds"),
+                    "raw_rows": payload.get("raw_rows"),
+                    "mismatched_date_rows": payload.get("mismatched_date_rows"),
+                    "bridge_fields": payload.get("fields"),
+                }
+            rows = _extract_rows(payload)
+            if not rows:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, **meta},
+                    degrade_reason="stockdb 截面：无数据",
+                )
+            items: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                symbol_6 = _normalize_symbol(row.get("code") or row.get("symbol"))
+                if len(symbol_6) != 6 or not symbol_6.isdigit():
+                    continue
+                items[symbol_6] = self._row_to_share_info(row, symbol_6)
+            if not items:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, **meta},
+                    degrade_reason="stockdb 截面：未提取到有效标的",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=items,
+                query_info={
+                    **query,
+                    **meta,
+                    "source": self.provider_name,
+                    "symbols": len(items),
+                    "client_seconds": round(time.monotonic() - started, 3),
+                },
+            )
+        except Exception as exc:
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=None)
+            logger.debug("stockdb get_daily_cross_section 失败: %s", exc)
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=f"stockdb get_daily_cross_section 异常: {exc}",
+            )
+
+    # ------------------------------------------------------------------
+    # P3-C 板块镜像
+    # ------------------------------------------------------------------
+
+    def get_boards(
+        self,
+        *,
+        sources: tuple[str, ...] | None = None,
+        types: tuple[str, ...] | None = None,
+        exclude_names: frozenset[str] | None = None,
+    ) -> ProviderResult:
+        """板块镜像；返回 {sector_to_symbols, symbol_to_sectors}。
+
+        `sources` / `types` 给定时只保留对应上游口径的板块（如 THS 概念）。
+        `exclude_names` 默认剔除市场准入 / 指数成分类非题材名单。
+        """
+        blocked = (
+            _NON_THEMATIC_BOARD_NAMES if exclude_names is None else exclude_names
+        )
+        query = {
+            "provider": self.provider_name,
+            "operation": "get_boards",
+            "sources": list(sources) if sources else None,
+            "types": list(types) if types else None,
+            "excluded_names": sorted(blocked),
+            "excluded_patterns": [p.pattern for p in _NON_THEMATIC_BOARD_PATTERNS],
+        }
+        if not _is_enabled() or not settings.stockdb_boards_enabled:
+            return self._unavailable("get_boards")
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
+        started = time.monotonic()
+        try:
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_boards(
+                timeout=settings.stockdb_bridge_timeout,
+            )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(
+                half_open_probe=half_open_probe, status_code=status
+            )
+            if payload is None:
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE
+                    if status in (503, 409, 429)
+                    else ProviderStatus.ERROR,
+                    query_info={**query, "http_status": status},
+                    degrade_reason="stockdb 板块：bridge 返回 None",
+                )
+            rows = _extract_rows(payload)
+            sector_to_symbols: dict[str, list[str]] = {}
+            symbol_to_sectors: dict[str, list[str]] = {}
+            source_counts: dict[str, int] = {}
+            type_counts: dict[str, int] = {}
+            allowed_sources = (
+                {item.strip().lower() for item in sources} if sources else None
+            )
+            allowed_types = (
+                {item.strip().lower() for item in types} if types else None
+            )
+            excluded_hit: list[str] = []
+            for row in rows:
+                name = str(row.get("name") or "").strip()
+                if not name:
+                    continue
+                source = str(row.get("source") or "").strip().lower()
+                board_type = str(row.get("type") or "").strip().lower()
+                source_counts[source] = source_counts.get(source, 0) + 1
+                type_counts[board_type] = type_counts.get(board_type, 0) + 1
+                if allowed_sources is not None and source not in allowed_sources:
+                    continue
+                if allowed_types is not None and board_type not in allowed_types:
+                    continue
+                if _is_non_thematic_board(name, blocked):
+                    excluded_hit.append(name)
+                    continue
+                symbols: list[str] = []
+                for raw_symbol in row.get("symbols") or []:
+                    symbol_6 = _normalize_symbol(raw_symbol)
+                    if len(symbol_6) != 6 or not symbol_6.isdigit():
+                        continue
+                    symbols.append(symbol_6)
+                    bucket = symbol_to_sectors.setdefault(symbol_6, [])
+                    if name not in bucket:
+                        bucket.append(name)
+                if symbols:
+                    sector_to_symbols[name] = list(dict.fromkeys(symbols))
+            if not sector_to_symbols:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={
+                        **query,
+                        "source_counts": source_counts,
+                        "type_counts": type_counts,
+                    },
+                    degrade_reason="stockdb 板块：未构建出有效映射",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data={
+                    "sector_to_symbols": sector_to_symbols,
+                    "symbol_to_sectors": symbol_to_sectors,
+                },
+                query_info={
+                    **query,
+                    "source": self.provider_name,
+                    "sector_count": len(sector_to_symbols),
+                    "symbol_count": len(symbol_to_sectors),
+                    "source_counts": source_counts,
+                    "type_counts": type_counts,
+                    "excluded_board_hits": sorted(set(excluded_hit)),
+                    "client_seconds": round(time.monotonic() - started, 3),
+                },
+            )
+        except Exception as exc:
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=None)
+            logger.debug("stockdb get_boards 失败: %s", exc)
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=f"stockdb get_boards 异常: {exc}",
             )
 
     @staticmethod

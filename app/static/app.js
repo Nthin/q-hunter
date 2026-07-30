@@ -876,6 +876,8 @@ const COMPARISON_FETCH_DEBOUNCE_MS = 200;
 let _comparisonInitialized = false;
 
 async function loadComparisonPage() {
+	// 事件流独立于勾选会话，进入 comparison 视图即加载。
+	loadSweepEventStream();
 	// 一次性初始化（保持监听器只注册一次）
 	if (!_comparisonInitialized) {
 		const includeClosedEl = document.getElementById(
@@ -965,9 +967,8 @@ function renderComparisonChecklist(sessions) {
 
 	// 清理已不存在的 session_id
 	const validIds = new Set(filtered.map((s) => s.id));
-	state.comparisonSelectedSessionIds = state.comparisonSelectedSessionIds.filter(
-		(sid) => validIds.has(sid),
-	);
+	state.comparisonSelectedSessionIds =
+		state.comparisonSelectedSessionIds.filter((sid) => validIds.has(sid));
 
 	// 按 group_name 分组
 	const groups = new Map();
@@ -1062,6 +1063,8 @@ async function fetchComparison() {
 	if (ids.length === 0) {
 		state.comparisonLastResponse = null;
 		clearComparisonChart();
+		clearSweepProjectionChart();
+		loadSweepEventStream();
 		document.getElementById("comparison-kpi-body").innerHTML =
 			'<tr><td class="empty-row" colspan="10">勾选左侧会话以查看对比</td></tr>';
 		document.getElementById("comparison-align-window").textContent = "-";
@@ -1077,7 +1080,9 @@ async function fetchComparison() {
 		state.comparisonLastResponse = resp;
 		renderComparisonWarnings(resp.warnings || []);
 		renderComparisonChart(resp);
+		renderSweepProjectionChart(resp.sweep_projection);
 		renderComparisonKpiTable(resp);
+		loadSweepEventStream();
 		const alignWindow =
 			resp.align_start && resp.align_end
 				? `${resp.align_start} → ${resp.align_end}`
@@ -1109,6 +1114,146 @@ function clearComparisonChart() {
 	if (!container || !window.echarts) return;
 	const chart = echarts.getInstanceByDom(container);
 	if (chart) chart.clear();
+}
+
+function clearSweepProjectionChart() {
+	const container = document.getElementById("comparison-sweep-chart");
+	if (!container || !window.echarts) return;
+	const chart = echarts.getInstanceByDom(container);
+	if (chart) chart.clear();
+}
+
+function renderSweepProjectionChart(projection) {
+	const container = document.getElementById("comparison-sweep-chart");
+	const scopeEl = document.getElementById("comparison-sweep-scope");
+	if (scopeEl) {
+		scopeEl.textContent = "账户级，禁止跨会话加总";
+	}
+	if (!container || !window.echarts) return;
+	const points = projection?.points || [];
+	const chart = echarts.getInstanceByDom(container) || echarts.init(container);
+	if (!points.length) {
+		chart.clear();
+		return;
+	}
+	const dates = points.map((point) => point.trade_date);
+	const line = (name, key, color) => ({
+		name,
+		type: "line",
+		data: points.map((point) => point[key] ?? null),
+		smooth: true,
+		connectNulls: false,
+		showSymbol: false,
+		lineStyle: { color, width: 2 },
+		itemStyle: { color },
+	});
+	chart.setOption(
+		{
+			tooltip: {
+				trigger: "axis",
+				formatter(params) {
+					if (!params?.length) return "-";
+					return [params[0].axisValue]
+						.concat(
+							params.map(
+								(p) =>
+									`${p.marker}${p.seriesName}: ${p.value == null ? "-" : fmtCurrency(p.value)}`,
+							),
+						)
+						.join("<br/>");
+				},
+			},
+			legend: { top: 0, textStyle: { fontSize: 11 } },
+			grid: { left: 78, right: 82, top: 40, bottom: 30 },
+			xAxis: { type: "category", data: dates, axisLabel: { fontSize: 11 } },
+			yAxis: [
+				{
+					type: "value",
+					scale: true,
+					name: "可交易权益",
+					axisLabel: {
+						fontSize: 11,
+						formatter: (value) => Number(value).toLocaleString("zh-CN"),
+					},
+				},
+				{
+					type: "value",
+					scale: true,
+					name: "锁定额 / 风险缺口",
+					axisLabel: {
+						fontSize: 11,
+						formatter: (value) => Number(value).toLocaleString("zh-CN"),
+					},
+				},
+			],
+			series: [
+				{ ...line("可交易权益", "trading_equity", "#2563eb"), yAxisIndex: 0 },
+				{ ...line("在账锁定额", "swept_profit", "#f59e0b"), yAxisIndex: 1 },
+				{
+					...line("背书缺口", "sweep_backing_gap", "#dc2626"),
+					yAxisIndex: 1,
+					lineStyle: { color: "#dc2626", width: 2, type: "dashed" },
+				},
+				{
+					...line("变现缺口", "sweep_realization_gap", "#7c3aed"),
+					yAxisIndex: 1,
+					lineStyle: { color: "#7c3aed", width: 2, type: "dashed" },
+				},
+			],
+		},
+		true,
+	);
+	requestAnimationFrame(() => chart.resize());
+}
+
+function escapeSweepHtml(value) {
+	return String(value ?? "")
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll(">", "&gt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("'", "&#039;");
+}
+
+function summarizeSweepEvent(event) {
+	const payload = event.payload || {};
+	if (payload.lockable_total != null) {
+		return `新增锁定 ${fmtCurrency(payload.lockable_total)}；待变现 ${fmtCurrency(payload.pending_realization)}`;
+	}
+	if (payload.amount != null) return `金额 ${fmtCurrency(payload.amount)}`;
+	if (payload.released_occupied_amount != null) {
+		return `释放占用 ${fmtCurrency(payload.released_occupied_amount)}；${fmt(payload.reason)}`;
+	}
+	if (payload.note) return `备注：${payload.note}`;
+	return "-";
+}
+
+async function loadSweepEventStream() {
+	const tbody = document.getElementById("comparison-sweep-events-body");
+	if (!tbody) return;
+	try {
+		const response = await API.get("/paper-trading/sweep/events?limit=30");
+		const items = response.items || [];
+		if (!items.length) {
+			tbody.innerHTML =
+				'<tr><td class="empty-row" colspan="4">暂无账户利润锁定事件</td></tr>';
+			return;
+		}
+		tbody.innerHTML = items
+			.map(
+				(event) => `<tr>
+					<td>${escapeSweepHtml(fmtDateTime(event.created_at))}</td>
+					<td>${escapeSweepHtml(fmt(event.trade_date))}</td>
+					<td><code>${escapeSweepHtml(event.event_type)}</code></td>
+					<td>${escapeSweepHtml(summarizeSweepEvent(event))}</td>
+				</tr>`,
+			)
+			.join("");
+	} catch (err) {
+		console.error("Sweep event stream fetch error:", err);
+		tbody.innerHTML =
+			'<tr><td class="empty-row" colspan="4">事件流加载失败</td></tr>';
+	}
 }
 
 function renderComparisonChart(resp) {
@@ -2453,7 +2598,9 @@ async function loadSessionAttribution(sessionId) {
 		if (statusEl) {
 			const n = (kpi.rows || []).length;
 			statusEl.textContent =
-				n === 0 ? "暂无归因数据" : `${n} 个策略 · 方法 ${kpi.attribution_method}`;
+				n === 0
+					? "暂无归因数据"
+					: `${n} 个策略 · 方法 ${kpi.attribution_method}`;
 		}
 	} catch (err) {
 		console.error("Attribution load error:", err);
@@ -2467,7 +2614,8 @@ async function loadSessionAttribution(sessionId) {
 	if (closeBtn && !closeBtn._bound) {
 		closeBtn._bound = true;
 		closeBtn.addEventListener("click", () => {
-			document.getElementById("pt-attribution-drilldown").style.display = "none";
+			document.getElementById("pt-attribution-drilldown").style.display =
+				"none";
 		});
 	}
 }
@@ -2523,7 +2671,8 @@ function renderAttributionStackedBar(daily) {
 	const dates = Array.from(new Set(daily.map((d) => d.trade_date))).sort();
 	const codes = Array.from(new Set(daily.map((d) => d.strategy_code))).sort();
 	const map = new Map();
-	for (const r of daily) map.set(`${r.trade_date}::${r.strategy_code}`, r.net_pnl);
+	for (const r of daily)
+		map.set(`${r.trade_date}::${r.strategy_code}`, r.net_pnl);
 
 	const series = codes.map((code, idx) => ({
 		name: code,
@@ -2549,9 +2698,7 @@ function renderAttributionStackedBar(daily) {
 					let total = 0;
 					for (const p of params) {
 						if (p.value === 0) continue;
-						lines.push(
-							`${p.marker}${p.seriesName}: ${fmtCurrency(p.value)}`,
-						);
+						lines.push(`${p.marker}${p.seriesName}: ${fmtCurrency(p.value)}`);
 						total += Number(p.value || 0);
 					}
 					lines.push(`<b>合计</b>: ${fmtCurrency(total)}`);
@@ -2584,8 +2731,7 @@ async function loadAttributionDrilldown(sessionId, strategyCode) {
 	if (!panel || !tbody) return;
 	panel.style.display = "";
 	titleEl.textContent = `策略 ${strategyCode} 的 trade 列表`;
-	tbody.innerHTML =
-		'<tr><td class="empty-row" colspan="8">加载中…</td></tr>';
+	tbody.innerHTML = '<tr><td class="empty-row" colspan="8">加载中…</td></tr>';
 	try {
 		const params = new URLSearchParams({ strategy_code: strategyCode });
 		const data = await API.get(

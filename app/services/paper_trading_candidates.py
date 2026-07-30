@@ -870,8 +870,13 @@ class CandidatePoolService(BasePaperSubService):
         day_northbound: dict[str, float],
         day_dragon_tiger: list[dict[str, Any]],
         realtime_returns: dict[str, float] | None = None,
+        sym_ret_out: dict[str, float] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        """简化版板块统计：通过 pytdx 或传入的涨跌幅计算。"""
+        """简化版板块统计：通过 pytdx 或传入的涨跌幅计算。
+
+        ``sym_ret_out`` 给定时回写本次取到的涨跌幅，供同一轮第二张板块图
+        （如 THS 概念）复用，避免重复发起全市场 pytdx 批量快照。
+        """
         sym_ret: dict[str, float] = {}
         if realtime_returns is not None:
             sym_ret = dict(realtime_returns)
@@ -902,6 +907,9 @@ class CandidatePoolService(BasePaperSubService):
             except Exception:
                 logger.debug("板块统计获取 pytdx 涨跌幅失败", exc_info=True)
                 return {}
+
+        if sym_ret_out is not None:
+            sym_ret_out.update(sym_ret)
 
         if not sym_ret:
             return {}

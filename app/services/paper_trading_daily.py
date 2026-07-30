@@ -369,9 +369,7 @@ class DailyRunService(BasePaperSubService):
                 skipped_intraday_only,
             )
         if not strategies:
-            raise RuntimeError(
-                f"策略组 {group_id} 当前没有可执行的正式模拟盘策略"
-            )
+            raise RuntimeError(f"策略组 {group_id} 当前没有可执行的正式模拟盘策略")
 
         weights = {m.strategy_code: m.weight for m in members}
         params_overrides = {m.strategy_code: (m.params_override or {}) for m in members}
@@ -517,13 +515,21 @@ class DailyRunService(BasePaperSubService):
                 "模拟盘北向资金加载失败 | trade_date=%s", trade_date, exc_info=True
             )
 
-        # 龙虎榜
+        # 龙虎榜（T-1）：龙虎榜当日盘后约 17:30 才发布，15:05 日级执行拉当日
+        # 榜单必然为空（历史上导致横向分位 100% 冷启动回退）。与盘中 dragon_tiger
+        # lane 口径对齐，固定使用前一交易日榜单；策略语义即"上榜后次日跟踪"。
         try:
-            dt_result = self._service.provider.market_flow.get_dragon_tiger_standardized(
-                trade_date
-            )
-            if dt_result.available and dt_result.data:
-                day_dragon_tiger = dt_result.data
+            from app.services.paper_trading_intraday import _resolve_prev_trade_date
+
+            dt_trade_date = _resolve_prev_trade_date(self._service, trade_date)
+            if dt_trade_date:
+                dt_result = (
+                    self._service.provider.market_flow.get_dragon_tiger_standardized(
+                        dt_trade_date
+                    )
+                )
+                if dt_result.available and dt_result.data:
+                    day_dragon_tiger = dt_result.data
         except Exception:
             logger.debug(
                 "模拟盘龙虎榜加载失败 | trade_date=%s", trade_date, exc_info=True
@@ -540,7 +546,9 @@ class DailyRunService(BasePaperSubService):
         day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
         if need_sector:
             try:
-                board_result = self._service.provider.market_flow.get_industry_board_map()
+                board_result = (
+                    self._service.provider.market_flow.get_industry_board_map()
+                )
                 if board_result.available and board_result.data:
                     industry_map = board_result.data
             except Exception:
@@ -556,11 +564,14 @@ class DailyRunService(BasePaperSubService):
                 )
 
         # 板块统计预计算（需要候选股当日涨跌幅）
+        # 两张板块图覆盖的标的基本重合，涨跌幅只拉一次并复用。
+        sector_sym_ret: dict[str, float] = {}
         if need_sector and industry_map is not None:
             day_sector_stats = self._service.candidates.compute_sector_stats_simple(
                 industry_map=industry_map,
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
+                sym_ret_out=sector_sym_ret,
             )
         if need_sector and ths_sector_map is not None:
             day_ths_sector_stats = self._service.candidates.compute_sector_stats_simple(
@@ -569,6 +580,7 @@ class DailyRunService(BasePaperSubService):
                 },
                 day_northbound=day_northbound,
                 day_dragon_tiger=day_dragon_tiger,
+                realtime_returns=sector_sym_ret or None,
             )
 
         need_minute = requirements.need_minute_bars
@@ -964,10 +976,14 @@ class DailyRunService(BasePaperSubService):
         open_count = 0
 
         # 获取可用资金（从 bridge 或本地）
+        # 硬约束 1：先读 bridge 现金快照，再读台账 capital_hold
         bridge_snap = self._service.bridge.get_account_snapshot()
         available_cash = session.current_cash
         if bridge_snap is not None:
             available_cash = float(bridge_snap.get("available_cash", available_cash))
+        from app.services.paper_trading_sweep import read_account_capital_hold
+
+        capital_hold = read_account_capital_hold(self._service.db)
         active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
         open_buy_trade_map = self._service.reconciler.get_open_buy_trade_map(session.id)
         # Phase B-15（差距报告 2.5 "分批入场"止血）：从 action_policy 读取
@@ -983,7 +999,10 @@ class DailyRunService(BasePaperSubService):
                 for p in local_positions.values()
                 if p.quantity > 0
             )
-            reserved_cash = compute_reserved_cash(group.risk_budget, portfolio_value)
+            effective_portfolio = max(0.0, portfolio_value - capital_hold)
+            reserved_cash = compute_reserved_cash(
+                group.risk_budget, effective_portfolio
+            )
             current_position_value = 0.0
             if symbol in local_positions and local_positions[symbol].quantity > 0:
                 current_position_value = local_positions[symbol].quantity * price
@@ -996,6 +1015,7 @@ class DailyRunService(BasePaperSubService):
                 current_position_value=current_position_value,
                 initial_size_fraction=initial_size_fraction,
                 lot_size=_LOT_SIZE,
+                capital_hold=capital_hold,
             )
             return int(result["qty"])
 
@@ -1091,7 +1111,9 @@ class DailyRunService(BasePaperSubService):
         self._service.reconciler.reconcile_orders(session_id)
 
         # 7. 保存 PaperDailySnapshot
-        snapshot_data = self._service.snapshot.create_daily_snapshot(session, trade_date)
+        snapshot_data = self._service.snapshot.create_daily_snapshot(
+            session, trade_date
+        )
 
         # 写入 trade_date 对应的收盘时间（15:00 CST → UTC），而非当前墙钟时间
         # 这确保 last_daily_executed_at 语义上代表"已执行到的最新交易日"
@@ -1126,8 +1148,7 @@ class DailyRunService(BasePaperSubService):
         # 是否有任何 enabled 策略声明了 time_stop_days > 0；若组级 & 策略级都为 0，直接跳过。
         registry = self._service.registry
         has_any_strategy_override = any(
-            (getattr(m, "time_stop_days", 0) or 0) > 0
-            for m in registry.list_all()
+            (getattr(m, "time_stop_days", 0) or 0) > 0 for m in registry.list_all()
         )
         if time_stop_days <= 0 and not has_any_strategy_override:
             return {}
@@ -1177,9 +1198,7 @@ class DailyRunService(BasePaperSubService):
             if trigger_code:
                 meta = registry.get_meta(trigger_code)
                 if meta is not None:
-                    strategy_stop_days = int(
-                        getattr(meta, "time_stop_days", 0) or 0
-                    )
+                    strategy_stop_days = int(getattr(meta, "time_stop_days", 0) or 0)
             effective_stop_days = (
                 strategy_stop_days if strategy_stop_days > 0 else time_stop_days
             )

@@ -133,15 +133,21 @@ RETRY_BACKOFF_SECONDS: tuple[int, ...] = (60, 180, 540)
 # 子 retry trade 的 idempotency_key 后缀格式：parent_key + _retry{N}。
 RETRY_IDEMPOTENCY_KEY_SUFFIX_FORMAT = "_retry{n}"
 # extra 字段命名（保持 snake_case 与 paper_trading 现有命名一致）。
-RETRY_ATTEMPT_KEY = "retry_attempt"  # int: 当前 trade 是第几次重试 (1..3)；首单为 0/缺省
+RETRY_ATTEMPT_KEY = (
+    "retry_attempt"  # int: 当前 trade 是第几次重试 (1..3)；首单为 0/缺省
+)
 RETRY_PARENT_TRADE_ID_KEY = "retry_of_trade_id"  # int: 上一笔失败 trade.id
 RETRY_ROOT_TRADE_ID_KEY = "retry_root_trade_id"  # int: 链路最早的失败 trade.id
 RETRY_LAST_ATTEMPT_AT_KEY = "retry_last_attempt_at"  # ISO8601: 最近一次重试发起时间
-RETRY_TERMINATED_BY_CHILD_KEY = "retry_terminated_by_child_trade_id"  # int: 父 trade 被某 child 接管
+RETRY_TERMINATED_BY_CHILD_KEY = (
+    "retry_terminated_by_child_trade_id"  # int: 父 trade 被某 child 接管
+)
 RETRY_TERMINATED_AT_KEY = "retry_terminated_at"  # ISO8601: 父 trade 标记被接管时间
 RETRY_FINAL_FAILED_KEY = "retry_final_failed"  # bool: 链路达到上限不再重试
 RETRY_FINAL_FAILED_AT_KEY = "retry_final_failed_at"  # ISO8601
-RETRY_TRIGGER_REASON_KEY = "retry_trigger_reason"  # 字符串：retry_later / submission_unknown
+RETRY_TRIGGER_REASON_KEY = (
+    "retry_trigger_reason"  # 字符串：retry_later / submission_unknown
+)
 
 
 def make_trade_idempotency_prefix(session_id: int, trade_date: str, symbol: str) -> str:
@@ -664,9 +670,7 @@ def _resolve_retry_last_attempt_at(trade: Any) -> datetime | None:
     return None
 
 
-def _is_retry_backoff_satisfied(
-    trade: Any, now: datetime, next_attempt_n: int
-) -> bool:
+def _is_retry_backoff_satisfied(trade: Any, now: datetime, next_attempt_n: int) -> bool:
     """退避时间是否已到。next_attempt_n 是即将发起的"第 N 次重试"（1..RETRY_MAX_ATTEMPTS）。"""
     if next_attempt_n <= 0 or next_attempt_n > RETRY_MAX_ATTEMPTS:
         return False
@@ -941,6 +945,7 @@ def compute_buy_quantity(
     current_position_value: float,
     initial_size_fraction: float,
     lot_size: int,
+    capital_hold: float = 0.0,
 ) -> dict[str, Any]:
     """Phase B-15 共享 helper：统一 daily / intraday 的买入 qty 计算，纳入
     ``action_policy.initial_size_fraction`` 分批入场语义（差距报告 2.5 止血）。
@@ -952,30 +957,36 @@ def compute_buy_quantity(
       计算 ``remaining_invest`` 逐步补足到满仓（既有 ADD 行为保持不变，
       与 ``max_position_pct`` 仓位上限对齐）；
     - ``initial_size_fraction=1.0``（默认）完全等价于 Phase B-15 前的历史行为。
+    - ``capital_hold``：账户级利润锁定 + 保留额 + 在途变现占用（Profit Sweep）；
+      从 portfolio 与 spendable_cash 中扣除，默认 0 保持历史行为。
 
     Args:
         price: 当前单价（> 0）。
         portfolio_value: 当前总资产口径（cash + 所有持仓市值）。
         available_cash: 可用现金。
         max_position_pct: group.max_position_pct（单票最大仓位）。
-        reserved_cash: 已被 risk_budget 锁定的现金。
+        reserved_cash: 已被 risk_budget 锁定的现金（基于 effective_portfolio）。
         current_position_value: 当前标的持仓市值（ADD 时 >0，OPEN 时 ~0）。
         initial_size_fraction: 0 < x <= 1，1.0 表示不生效；调用方应已通过
             ``_coerce_initial_size_fraction`` 归一化。
         lot_size: 最小下单单位（A 股默认 100）。
+        capital_hold: 账户级 sizing 扣减（locked_in_account + reserved + inflight）。
 
     Returns:
         包含以下键的 dict（便于上层记入日志 / decision snapshot）：
         - qty: 最终下单数量（lot_size 对齐后，可能为 0）
         - is_open: 本次是否为 OPEN（``current_position_value <= 0``）
         - applied_fraction: 实际生效的分数（OPEN 时 = initial_size_fraction，ADD 时 = 1.0）
-        - base_max_invest: ``max_position_pct × portfolio_value``
+        - base_max_invest: ``max_position_pct × effective_portfolio``
         - scaled_max_invest: 应用分数后用于首次 OPEN 的上限（OPEN 时 = base × fraction，ADD 时 = base）
         - remaining_invest: 最终用于计算 max_by_pct 的金额
         - max_by_pct: 按仓位上限换算的最大股数
         - max_by_cash: 按现金上限换算的最大股数
+        - capital_hold / effective_portfolio: 扣减口径可观测字段
     """
-    base_max_invest = max_position_pct * portfolio_value
+    hold = max(0.0, float(capital_hold or 0.0))
+    effective_portfolio = max(0.0, float(portfolio_value) - hold)
+    base_max_invest = max_position_pct * effective_portfolio
     is_open = current_position_value <= 0
     fraction = initial_size_fraction if is_open else 1.0
     if is_open:
@@ -997,10 +1008,12 @@ def compute_buy_quantity(
             "remaining_invest": remaining_invest,
             "max_by_pct": 0,
             "max_by_cash": 0,
+            "capital_hold": hold,
+            "effective_portfolio": effective_portfolio,
         }
 
     max_by_pct = int(remaining_invest / price / lot_size) * lot_size
-    spendable_cash = max(0.0, available_cash - reserved_cash)
+    spendable_cash = max(0.0, float(available_cash) - float(reserved_cash) - hold)
     max_by_cash = int(spendable_cash / price / lot_size) * lot_size
     qty = max(0, min(max_by_pct, max_by_cash))
     return {
@@ -1012,4 +1025,6 @@ def compute_buy_quantity(
         "remaining_invest": remaining_invest,
         "max_by_pct": max_by_pct,
         "max_by_cash": max_by_cash,
+        "capital_hold": hold,
+        "effective_portfolio": effective_portfolio,
     }

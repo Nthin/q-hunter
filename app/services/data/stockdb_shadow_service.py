@@ -143,6 +143,15 @@ class StockDBShadowService:
             ),
             "stockdb_shadow_max_symbols": settings.stockdb_shadow_max_symbols,
             "stockdb_shadow_max_days": settings.stockdb_shadow_max_days,
+            "stockdb_cross_section_enabled": settings.stockdb_cross_section_enabled,
+            "stockdb_cross_section_min_symbols": (
+                settings.stockdb_cross_section_min_symbols
+            ),
+            "stockdb_adjust_factor_enabled": settings.stockdb_adjust_factor_enabled,
+            "stockdb_daily_price_fallback_enabled": (
+                settings.stockdb_daily_price_fallback_enabled
+            ),
+            "stockdb_boards_enabled": settings.stockdb_boards_enabled,
             "gmtrade_bridge_configured": bool(settings.gmtrade_bridge_base_url),
             "lane": "experimental/shadow"
             if not settings.stockdb_minute_write_enabled
@@ -448,11 +457,201 @@ class StockDBShadowService:
             "samples_truncated": max(0, len(samples) - 50),
         }
 
+    # ------------------------------------------------------------------
+    # P3-A / P3-B / P3-C 探针
+    # ------------------------------------------------------------------
+
+    def probe_cross_section(self) -> dict[str, Any]:
+        """P3-A：全市场单日截面可用性与字段覆盖。"""
+        trade_dates = _completed_trade_dates(3)
+        if not trade_dates:
+            return {"ok": False, "skipped": True, "reason": "无已完成交易日"}
+        trade_date = trade_dates[-1]
+        started = time.perf_counter()
+        result = self._provider.get_daily_cross_section(trade_date)
+        seconds = round(time.perf_counter() - started, 3)
+        query_info = result.query_info or {}
+        rows = result.data if isinstance(result.data, dict) else {}
+        coverage: dict[str, int] = {}
+        for field in (
+            "total_shares",
+            "float_shares",
+            "pe_ttm",
+            "pb",
+            "total_mv",
+            "float_mv",
+        ):
+            coverage[field] = sum(
+                1 for row in rows.values() if row.get(field) is not None
+            )
+        sample_symbol = next(iter(rows), None)
+        return {
+            "ok": result.status == ProviderStatus.OK,
+            "status": str(result.status),
+            "trade_date": trade_date,
+            "seconds": seconds,
+            "symbols": len(rows),
+            "bridge_seconds": query_info.get("bridge_seconds"),
+            "raw_rows": query_info.get("raw_rows"),
+            "mismatched_date_rows": query_info.get("mismatched_date_rows"),
+            "field_coverage": coverage,
+            "sample": rows.get(sample_symbol) if sample_symbol else None,
+            "http_status": query_info.get("http_status"),
+            "degrade_reason": result.degrade_reason or result.error_message,
+        }
+
+    def probe_adjust_factors(
+        self, symbols: list[str] | None = None
+    ) -> dict[str, Any]:
+        """P3-B：复权因子可读性 + hfq/raw 比例一致性。
+
+        同一标的的 hfq/raw 应等于该日 cum；若比例在无除权区间内飘移，说明口径异常。
+        """
+        targets = symbols or ["600633", "600000", "000001"]
+        end = datetime.now(_CST).date()
+        start = end - timedelta(days=30)
+        items: list[dict[str, Any]] = []
+        ok_count = 0
+        for symbol in targets:
+            entry: dict[str, Any] = {"symbol": symbol}
+            factor_result = self._provider.get_adjust_factors(symbol)
+            entry["factor_status"] = str(factor_result.status)
+            factors = (
+                factor_result.data if isinstance(factor_result.data, list) else []
+            )
+            entry["factor_rows"] = len(factors)
+            entry["latest_cum"] = (factor_result.query_info or {}).get("latest_cum")
+
+            hfq_result = self._provider.get_daily_bars_hfq(
+                symbol, start.isoformat(), end.isoformat()
+            )
+            entry["hfq_status"] = str(hfq_result.status)
+            if hfq_result.status == ProviderStatus.OK and hfq_result.data is not None:
+                hfq_df = hfq_result.data
+                raw_result = self._provider.get_daily_bars(
+                    symbol, start.isoformat(), end.isoformat(), adjust="none"
+                )
+                import bisect
+
+                factor_dates = [str(item["date"]) for item in factors]
+                factor_cums = [float(item["cum"]) for item in factors]
+                ratios: list[float] = []
+                rel_errors: list[float] = []
+                if raw_result.status == ProviderStatus.OK and raw_result.data is not None:
+                    raw_by_date = {
+                        str(row["date"]): row["close"]
+                        for _, row in raw_result.data.iterrows()
+                        if row.get("close")
+                    }
+                    for _, row in hfq_df.iterrows():
+                        raw_close = raw_by_date.get(str(row.get("date")))
+                        hfq_close = row.get("close")
+                        if not raw_close or not hfq_close:
+                            continue
+                        try:
+                            ratio = float(hfq_close) / float(raw_close)
+                        except (TypeError, ValueError, ZeroDivisionError):
+                            continue
+                        ratios.append(ratio)
+                        # 区间内发生除权时比例本就会换档，因此逐日对照当日 cum，
+                        # 而不是要求整段恒定。
+                        date_key = str(row.get("date")).replace("-", "")[:8]
+                        idx = bisect.bisect_right(factor_dates, date_key) - 1
+                        expected = factor_cums[idx] if idx >= 0 else 1.0
+                        if expected:
+                            rel_errors.append(abs(ratio / expected - 1.0))
+                entry["rows"] = int(len(hfq_df))
+                entry["actual_adjust"] = (hfq_result.query_info or {}).get(
+                    "actual_adjust"
+                )
+                if ratios:
+                    entry["ratio_min"] = round(min(ratios), 6)
+                    entry["ratio_max"] = round(max(ratios), 6)
+                    entry["ratio_spread"] = round(max(ratios) - min(ratios), 6)
+                    entry["distinct_ratio_levels"] = len(
+                        {round(value, 4) for value in ratios}
+                    )
+                if rel_errors:
+                    # 唯一正确性指标：每日 hfq/raw 是否等于当日 cum（容二位小数舍入误差）。
+                    entry["max_cum_rel_error"] = round(max(rel_errors), 8)
+                    entry["cum_mapping_ok"] = max(rel_errors) <= 0.005
+                ok_count += 1
+            else:
+                entry["degrade_reason"] = (
+                    hfq_result.degrade_reason or hfq_result.error_message
+                )
+            items.append(entry)
+        return {
+            "ok": ok_count > 0,
+            "requested": len(targets),
+            "hit": ok_count,
+            "items": items,
+        }
+
+    def probe_boards(self) -> dict[str, Any]:
+        """P3-C：THS 板块镜像可用性，以及 akshare THS 成分股链路当前状态。"""
+        import akshare as ak
+
+        started = time.perf_counter()
+        result = self._provider.get_boards(sources=("ths",), types=("concept",))
+        seconds = round(time.perf_counter() - started, 3)
+        query_info = result.query_info or {}
+        data = result.data if isinstance(result.data, dict) else {}
+        sector_to_symbols = data.get("sector_to_symbols") or {}
+        symbol_to_sectors = data.get("symbol_to_sectors") or {}
+        sizes = sorted(len(v) for v in sector_to_symbols.values())
+        # 每只股票的板块归属数；ths_sector_purity = 1 / 候选板块数，
+        # 因此这组分位数直接决定因子取值分布。
+        candidate_counts = sorted(len(v) for v in symbol_to_sectors.values())
+
+        def _pct(values: list[int], pct: float) -> int | None:
+            if not values:
+                return None
+            return values[min(len(values) - 1, int(len(values) * pct))]
+
+        return {
+            "ok": result.status == ProviderStatus.OK,
+            "status": str(result.status),
+            "seconds": seconds,
+            "sector_count": len(sector_to_symbols),
+            "symbol_count": len(data.get("symbol_to_sectors") or {}),
+            "source_counts": query_info.get("source_counts"),
+            "type_counts": query_info.get("type_counts"),
+            "members_min": sizes[0] if sizes else None,
+            "members_p50": sizes[len(sizes) // 2] if sizes else None,
+            "members_max": sizes[-1] if sizes else None,
+            "excluded_board_hits": query_info.get("excluded_board_hits"),
+            "symbol_board_count_p50": _pct(candidate_counts, 0.5),
+            "symbol_board_count_p90": _pct(candidate_counts, 0.9),
+            "symbol_board_count_max": candidate_counts[-1] if candidate_counts else None,
+            "purity_p50": (
+                round(1.0 / _pct(candidate_counts, 0.5), 4)
+                if _pct(candidate_counts, 0.5)
+                else None
+            ),
+            "purity_p10": (
+                round(1.0 / _pct(candidate_counts, 0.9), 4)
+                if _pct(candidate_counts, 0.9)
+                else None
+            ),
+            "sample_sectors": list(sector_to_symbols.keys())[:5],
+            "akshare_name_api_available": callable(
+                getattr(ak, "stock_board_concept_name_ths", None)
+            ),
+            "akshare_cons_api_available": callable(
+                getattr(ak, "stock_board_concept_cons_ths", None)
+            ),
+            "akshare_version": getattr(ak, "__version__", None),
+            "degrade_reason": result.degrade_reason or result.error_message,
+        }
+
     def run_observe(
         self,
         *,
         include_minute_shadow: bool = True,
         include_batch_benchmark: bool = True,
+        include_p3_probes: bool = True,
+        include_cross_section: bool = False,
         max_symbols: int | None = None,
         max_days: int | None = None,
     ) -> dict[str, Any]:
@@ -460,11 +659,18 @@ class StockDBShadowService:
         started = time.perf_counter()
         health = None
         try:
+            # 数据层假死时 /stockdb/health 会跑满 5 个探针超时（约 10s+），
+            # 用默认 10s 客户端超时会把“假死证据”自己超掉，故单独放宽。
             health = self._provider._get_bridge().get_stockdb_health(
-                timeout=settings.stockdb_bridge_timeout
+                timeout=max(settings.stockdb_bridge_timeout, 25)
             )
         except Exception as exc:
             health = {"error": str(exc)}
+        if not isinstance(health, dict):
+            health = {
+                "available": None,
+                "error": "bridge /stockdb/health 无响应或超时",
+            }
 
         payload: dict[str, Any] = {
             "observed_at": datetime.now(_CST).isoformat(),
@@ -485,6 +691,26 @@ class StockDBShadowService:
                 )
             except Exception as exc:
                 payload["minute_shadow"] = {"ok": False, "error": str(exc)}
+        if include_p3_probes:
+            probes: list[tuple[str, Any]] = [
+                ("adjust_factors", self.probe_adjust_factors),
+                ("boards", self.probe_boards),
+            ]
+            if include_cross_section:
+                # 全市场扫描是最重的 StockDB 操作（实测 31–37s，占住串行锁），
+                # 且已观察到连续重扫后 stockdb 数据层假死；默认不自动跑。
+                probes.insert(0, ("cross_section", self.probe_cross_section))
+            else:
+                payload["cross_section"] = {
+                    "ok": None,
+                    "skipped": True,
+                    "reason": "默认不跑全市场扫描（重查询）；需传 include_cross_section=true",
+                }
+            for key, probe in probes:
+                try:
+                    payload[key] = probe()
+                except Exception as exc:
+                    payload[key] = {"ok": False, "error": str(exc)}
 
         payload["seconds"] = round(time.perf_counter() - started, 3)
         payload["verdict"] = self._build_verdict(payload)
@@ -501,11 +727,32 @@ class StockDBShadowService:
         daily = payload.get("daily_contract") or {}
         batch = payload.get("batch_benchmark") or {}
         minute = payload.get("minute_shadow") or {}
+        cross_section = payload.get("cross_section") or {}
+        adjust_factors = payload.get("adjust_factors") or {}
+        boards = payload.get("boards") or {}
 
         if not config.get("stockdb_enabled"):
             risks.append("STOCKDB_ENABLED=false，主补源未启用")
         else:
             passes.append("StockDB 总开关已启用")
+
+        # 端口可达但所有探针查询超时 = 数据层假死（已于 2026-07-21 / 07-26 两次观察到），
+        # 与“进程未启动”不同，必须单独识别并提示重启 stockdb.exe。
+        probe_results = health.get("probe_results")
+        if health.get("available") is None and health.get("error"):
+            risks.append(f"StockDB 健康探针不可读：{health.get('error')}")
+        if isinstance(probe_results, list) and probe_results:
+            failed = [
+                item
+                for item in probe_results
+                if isinstance(item, dict) and item.get("status") != "ok"
+            ]
+            if len(failed) == len(probe_results):
+                risks.append(
+                    "StockDB 数据层假死：端口可达但 "
+                    f"{len(failed)}/{len(probe_results)} 探针全部超时，"
+                    "data_asof_date 为空；需在 Windows 重启 stockdb.exe（不影响交易链路）"
+                )
 
         if health.get("available") is True:
             passes.append("StockDB 服务可达")
@@ -611,6 +858,113 @@ class StockDBShadowService:
                 + ("…" if len(minute_write_blockers) > 3 else "")
             )
         incomplete.append("P1 连续 5 个交易日观察未完成（须每日手动 skill）")
+
+        # ---------------- P3-A 全市场截面 ----------------
+        if cross_section:
+            if cross_section.get("skipped"):
+                incomplete.append("P3-A 截面未执行：" + str(cross_section.get("reason")))
+            elif cross_section.get("ok") is None:
+                incomplete.append("P3-A 截面未执行")
+            elif cross_section.get("ok"):
+                symbols = int(cross_section.get("symbols") or 0)
+                if symbols < 4000:
+                    risks.append(f"P3-A 截面标的数偏少 symbols={symbols}")
+                else:
+                    passes.append(
+                        f"P3-A 全市场截面可用 symbols={symbols} "
+                        f"seconds={cross_section.get('seconds')}"
+                    )
+                coverage = cross_section.get("field_coverage") or {}
+                for field in ("total_shares", "float_shares", "total_mv"):
+                    hit = int(coverage.get(field) or 0)
+                    if symbols > 0 and hit / symbols < 0.9:
+                        risks.append(
+                            f"P3-A 字段覆盖不足 {field}={hit}/{symbols}"
+                        )
+            elif cross_section.get("http_status") == 409:
+                incomplete.append("P3-A 截面处于交易时段护栏，本次未执行")
+            else:
+                risks.append(
+                    f"P3-A 截面不可用 status={cross_section.get('status')} "
+                    f"reason={cross_section.get('degrade_reason')}"
+                )
+
+        # ---------------- P3-B 复权因子 ----------------
+        if adjust_factors:
+            if adjust_factors.get("ok"):
+                bad = [
+                    (item.get("symbol"), item.get("max_cum_rel_error"))
+                    for item in adjust_factors.get("items") or []
+                    if item.get("cum_mapping_ok") is False
+                ]
+                unchecked = [
+                    item.get("symbol")
+                    for item in adjust_factors.get("items") or []
+                    if item.get("cum_mapping_ok") is None
+                ]
+                if bad:
+                    risks.append(f"P3-B hfq/raw 与当日 cum 不一致 {bad}")
+                else:
+                    max_err = max(
+                        [
+                            float(item.get("max_cum_rel_error") or 0)
+                            for item in adjust_factors.get("items") or []
+                            if item.get("max_cum_rel_error") is not None
+                        ]
+                        or [0.0]
+                    )
+                    passes.append(
+                        "P3-B 复权因子可用且逐日 hfq/raw 匹配当日 cum "
+                        f"max_rel_error={max_err:.2e} "
+                        f"hit={adjust_factors.get('hit')}/{adjust_factors.get('requested')}"
+                    )
+                if unchecked:
+                    incomplete.append(f"P3-B 未能校验 cum 映射的标的：{unchecked}")
+            else:
+                risks.append("P3-B 复权因子或 hfq 日线不可用")
+            if config.get("stockdb_daily_price_fallback_enabled"):
+                passes.append(
+                    "P3-B 价格兜底已启用（仅 Sina+GM 双失败、不写缓存不落库）"
+                )
+
+        # ---------------- P3-C 板块镜像 ----------------
+        if boards:
+            if boards.get("ok"):
+                sector_count = int(boards.get("sector_count") or 0)
+                if sector_count < 100:
+                    risks.append(f"P3-C THS 板块数偏少 sector_count={sector_count}")
+                else:
+                    passes.append(
+                        f"P3-C THS 板块镜像可用 sectors={sector_count} "
+                        f"symbols={boards.get('symbol_count')}"
+                    )
+            else:
+                risks.append(
+                    f"P3-C 板块镜像不可用 status={boards.get('status')}"
+                )
+            # ths_sector_purity = 1 / 候选板块数；归属数过大会把因子压到无区分度
+            board_p90 = boards.get("symbol_board_count_p90")
+            try:
+                if board_p90 is not None and int(board_p90) > 40:
+                    risks.append(
+                        f"P3-C 板块归属数 p90={board_p90} > 40，"
+                        "ths_sector_purity 失去区分度，检查非题材名单是否漏剔"
+                    )
+                elif board_p90 is not None:
+                    passes.append(
+                        f"P3-C 板块归属数 p50={boards.get('symbol_board_count_p50')} "
+                        f"p90={board_p90}（purity p50={boards.get('purity_p50')}）"
+                    )
+            except (TypeError, ValueError):
+                pass
+            if boards.get("akshare_cons_api_available"):
+                incomplete.append(
+                    "akshare THS 成分股接口已恢复，需重新确认主备优先级"
+                )
+            else:
+                passes.append(
+                    "akshare THS 成分股接口仍不可用，StockDB 镜像为唯一 THS 来源"
+                )
 
         status = "pass" if not risks else ("warn" if passes else "fail")
         if risks and passes:

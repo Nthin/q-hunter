@@ -157,9 +157,61 @@ class CacheWarmupService:
     # 单日增量缓存（调度器用）
     # ------------------------------------------------------------------
 
-    def run_daily_incremental(self, trade_date: str) -> dict[str, Any]:
-        """缓存单个交易日的增量数据。返回执行摘要。"""
-        summary: dict[str, Any] = {"trade_date": trade_date, "errors": []}
+    def run_daily_incremental(
+        self,
+        trade_date: str,
+        *,
+        retry_dragon_tiger_only: bool = False,
+    ) -> dict[str, Any]:
+        """缓存单个交易日的增量数据；关键榜单失败时仅重试该轻量步骤。"""
+        summary: dict[str, Any] = {
+            "trade_date": trade_date, "errors": [], "retryable_errors": []
+        }
+
+        def record_dragon_tiger() -> None:
+            try:
+                dragon_tiger_result = (
+                    self._akshare.market_flow.get_dragon_tiger_standardized(trade_date)
+                )
+                rows = (
+                    dragon_tiger_result.data
+                    if isinstance(dragon_tiger_result.data, list)
+                    else []
+                )
+                unique_symbols = {
+                    str(item.get("symbol", item.get("code", ""))).strip()
+                    for item in rows
+                    if isinstance(item, dict)
+                    and str(item.get("symbol", item.get("code", ""))).strip()
+                }
+                provider_status = getattr(
+                    dragon_tiger_result.status, "value", dragon_tiger_result.status
+                )
+                summary["dragon_tiger"] = {
+                    "status": str(provider_status),
+                    "available": bool(dragon_tiger_result.available),
+                    "rows": len(rows),
+                    "unique_symbols": len(unique_symbols),
+                    "source": (dragon_tiger_result.query_info or {}).get("source"),
+                    "degrade_reason": dragon_tiger_result.degrade_reason,
+                }
+                if not dragon_tiger_result.available:
+                    message = (
+                        "dragon_tiger unavailable: "
+                        f"status={provider_status} error={dragon_tiger_result.error_message or ''}"
+                    )
+                    summary["errors"].append(message)
+                    summary["retryable_errors"].append(message)
+            except Exception as exc:
+                summary["dragon_tiger"] = {"status": "exception", "available": False}
+                message = f"dragon_tiger exception: {exc}"
+                summary["errors"].append(message)
+                summary["retryable_errors"].append(message)
+
+        if retry_dragon_tiger_only:
+            record_dragon_tiger()
+            summary["retry_mode"] = "dragon_tiger_only"
+            return summary
 
         symbols = self._get_sh_sz_symbols()
         if not symbols:
@@ -188,21 +240,12 @@ class CacheWarmupService:
                 f.result()
         summary["daily_bars"] = done
 
-        # 北向资金
-        try:
-            self._akshare.market_flow.get_northbound_holdings_today_rank()
-            summary["northbound"] = "ok"
-        except Exception as e:
-            summary["northbound"] = "failed"
-            summary["errors"].append(f"northbound: {e}")
+        # 北向预热已移除（2026-07-26 退役）：雪球 hsgt/top_list 端点下线（403）、
+        # EM RPT_MUTUAL_STOCK_NORTHSTA 报表移除，双源均不可恢复；运行时链路保留
+        # 优雅降级（短熔断 + 因子缺失计 0），不再浪费预热调用。
 
         # 龙虎榜
-        try:
-            self._akshare.market_flow.get_dragon_tiger_standardized(trade_date)
-            summary["dragon_tiger"] = "ok"
-        except Exception as e:
-            summary["dragon_tiger"] = "failed"
-            summary["errors"].append(f"dragon_tiger: {e}")
+        record_dragon_tiger()
 
         # 行业板块映射（刷新）
         try:
@@ -350,13 +393,8 @@ class CacheWarmupService:
         _update_state(progress_pct=32.0, daily_bars_done=total)
 
     def _warmup_market_daily_data(self, trade_dates: list[str]) -> None:
-        """逐交易日拉取龙虎榜；北向今日排行接口仅支持当前快照，统一只调 1 次。"""
+        """逐交易日拉取龙虎榜；北向预热已移除（2026-07-26 双源退役）。"""
         _update_state(stage="market_daily", progress_pct=32.0)
-        # 北向：今日排行接口无法按历史日期回溯，调一次即可（仅内存 4h）
-        try:
-            self._akshare.market_flow.get_northbound_holdings_today_rank()
-        except Exception:
-            logger.debug("北向今日排行预缓存失败", exc_info=True)
         total = len(trade_dates)
         for idx, td in enumerate(trade_dates, 1):
             try:
@@ -463,6 +501,8 @@ class CacheScheduler:
         self._thread: Thread | None = None
         self._today_done: str = ""
         self._daily_worker_wait_logged_date: str = ""
+        self._calendar_fail_logged_date: str = ""
+        self._daily_incremental_started_date: str = ""
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -503,12 +543,15 @@ class CacheScheduler:
         if self._today_done == today_str:
             return
 
-        # 判断是否在执行窗口（配置时间起 30 分钟内）
+        # 判断是否到达执行时间。历史版本限定 [target, target+30min) 窗口，
+        # 若窗口内日级 Worker 未结束则当日静默跳过，导致全市场日线覆盖持续
+        # 衰减（2026-07-21~24 实测事故）。现改为：当日 target 时间之后任意
+        # 时刻未执行则重试，直到成功或跨天。
         target_minutes = (
             settings.cache_scheduler_hour * 60 + settings.cache_scheduler_minute
         )
         current_minutes = now_cst.hour * 60 + now_cst.minute
-        if not (target_minutes <= current_minutes < target_minutes + 30):
+        if current_minutes < target_minutes:
             return
 
         # 判断今天是否交易日
@@ -516,7 +559,15 @@ class CacheScheduler:
 
         provider = AkshareProvider()
         cal_result = provider.bars.get_trade_calendar(today_str, today_str)
-        if not cal_result.ok or not cal_result.data or today_str not in cal_result.data:
+        if not cal_result.ok:
+            # 日历源失败不标记完成，下个 poll 重试（历史版本误标完成 → 当日永久跳过）
+            if self._calendar_fail_logged_date != today_str:
+                logger.warning(
+                    "缓存增量调度器：交易日历获取失败，稍后重试 | date=%s", today_str
+                )
+                self._calendar_fail_logged_date = today_str
+            return
+        if not cal_result.data or today_str not in cal_result.data:
             # 非交易日，标记为已完成避免重复检查
             self._today_done = today_str
             return
@@ -541,8 +592,32 @@ class CacheScheduler:
 
         logger.info("缓存增量调度器开始执行 | trade_date=%s", today_str)
         svc = CacheWarmupService()
-        summary = svc.run_daily_incremental(today_str)
-        self._today_done = today_str
+        retry_dragon_tiger_only = self._daily_incremental_started_date == today_str
+        summary = svc.run_daily_incremental(
+            today_str,
+            retry_dragon_tiger_only=retry_dragon_tiger_only,
+        )
+        self._daily_incremental_started_date = today_str
+        summary["finished_at"] = datetime.now(_CST).isoformat(timespec="seconds")
+        retryable_errors = summary.get("retryable_errors") or []
+        if not retryable_errors:
+            self._today_done = today_str
+        else:
+            logger.warning(
+                "缓存增量调度器存在可重试关键失败，保留当日重试 | trade_date=%s errors=%s",
+                today_str,
+                retryable_errors,
+            )
+        # 持久化执行摘要到 Redis（容器重建后可追溯）+ 内存状态（API 可见）
+        try:
+            from app.services.data.cache import get_market_cache
+
+            get_market_cache().put_static(
+                f"warmup_daily_summary:{today_str}", summary
+            )
+        except Exception:
+            logger.debug("warmup 日级摘要持久化失败", exc_info=True)
+        _update_state(daily_incremental=summary)
         logger.info(
             "缓存增量调度器执行完成 | trade_date=%s symbols=%s errors=%d",
             today_str,

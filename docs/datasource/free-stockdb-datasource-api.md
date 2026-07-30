@@ -1,6 +1,6 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-07-13
+> 更新时间：2026-07-26（P3-A/B/C 落地：全市场截面 / 复权因子 / 板块镜像）
 > 测试位置：qh 现网容器 `q_hunter_app` → Windows `gmtrade_bridge` → Windows 本机 `stockdb.exe`  
 > 结论口径：q-hunter 不直接加载 `stockdb.pyd`；所有可用性以 bridge `/stockdb/*` 路由和 qh 容器端到端实测为准。
 > 关联升级计划：`docs/harness/free-stockdb-upgrade-plan-20260713.md`
@@ -15,6 +15,9 @@
 | bridge `GET /stockdb/daily-bars` | 查询 free-stockdb **原始未复权**日线 | ✅ 样例 `600633` 返回日线；响应元数据 `source=stockdb`、`actual_adjust=none` | 已接入 `StockDBProvider.get_daily_bars()`；**仅补** GM 日线缺失的非价格字段 |
 | bridge `GET /stockdb/share-info` | 从最近可用日K提取股本、估值、市值字段 | ✅ 样例 `600633` 返回 `total_share`、`float_share`、`pe_ttm`、`pb`、`total_mv`、`float_mv` | 单票诊断与兼容接口；批量补源优先走 batch |
 | bridge `POST /stockdb/share-info/batch` | 批量股本/估值（≤200） | 代码已落地；按 symbol 返回 `ok/missing/error` 与 `requested/hit/missing/error/seconds` | `StockDBProvider.batch_get_share_info()` 默认一次批量请求；旧 bridge 自动回退 4 并发逐票 |
+| bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
+| bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
+| bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 修复 akshare THS 成分股断链；筛 `source=ths` + `type=concept` |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -22,17 +25,19 @@
 |---|---|---|
 | 1 分钟线历史数据 | 底层表 `分钟k`；bridge `GET /stockdb/minute-bars` 原始 1m | **可读初验通过、正式验收未过**：`MINUTE_FALLBACK=true` / `MINUTE_WRITE=false`；shadow **仅手动** observe skill/API；覆盖率 <99% 时不得写库 |
 | 股票代码列表 / 退市股票 | `股票代码`、`退市*` 可查询完整股票列表与退市标的 | 当前主 universe 严格限定沪深主板，且上市日期不来自 StockDB；暂不接入主筛选链 |
-| 完整日线价格 fallback | 日线含原始 `open/high/low/close/volume/amount` | **不接入**；StockDB 日线为原始 OHLCV，不得覆盖 Sina/GM 价格序列 |
-| 官方 SDK 内存 qfq/hfq | SDK 读原始 `日k` 后按 `fq` 在内存复权 | 不得加载到交易 bridge 进程；独立 adapter 评估前不切换 |
+| 官方 SDK 内存 qfq/hfq | SDK 读原始 `日k` 后按 `fq` 在内存复权 | 不得加载 `stockdb.pyd` 到交易 bridge 进程；但复权**算法**已由 bridge/q-hunter 纯 Python 实现（见 2.7） |
+| `zb` 技术指标计算 | 依赖本地二进制扩展 `zb_core` | **不接入**；无法跨机调用，q-hunter 已有自算逻辑 |
 | 实时换手率辅助 | 可通过 `float_share` 辅助计算 | 当前未证明实时链路真实消费；不作为已启用效果宣传 |
 
 ### 1.3 总体判断
 
 1. free-stockdb 适合作为 Windows 本地、低成本、可隔离的历史行情与基础字段补源。
 2. q-hunter 当前只消费三类已验证能力：日线非价格字段补全、`security_instruments` 股本补空、`daily_basic_snapshots` PE/PB/股本补源。
-3. StockDB 不替代实时行情主链路，不替代 gmtrade 交易事实源，不作为完整 OHLCV 价格 fallback。
+3. StockDB 不替代实时行情主链路，不替代 gmtrade 交易事实源；价格仅在 Sina+GM 双失败时作为整段同源兑底。
 4. **StockDB 日线是原始未复权 OHLCV + 可安全消费的非价格字段**（`turnover_rate` / `amplitude` / `pct_change`）；接口元数据固定 `actual_adjust=none`。`turnover` 原始值是百分数，q-hunter 写入 `turnover_rate` 前必须除以 100。
 5. free-stockdb 不提供已验证的 `listed_date` 字段，不能用于 `exclude_new_listing_days_lt`。
+6. 引擎无版本查询命令（`cmd=ver/info/stat/ping` 均 400）；能力探测只能靠表可读性实测，脚本见 `gmtrade_bridge/scripts/stockdb_capability_probe.py`。
+7. 通配仅支持**尾部前缀**（如 `板块*`、`复权:600633:*`）；`key:*`、中间通配、`mat:` 正则均返回 0 行，全市场只能用 `k1=fwd:代码区间`。
 
 ---
 
@@ -276,12 +281,96 @@ GET http://127.0.0.1:7899/?cmd=vals&t=分钟k&k1=key:600633&k2=fwd:2026071000000
 
 ---
 
+### 2.6 全市场单日截面 `/stockdb/daily-cross-section`（P3-A）
+
+```http
+GET http://<gmtrade_bridge_host>:4400/stockdb/daily-cross-section?trade_date=20260724
+```
+
+bridge 内部：
+
+```text
+GET http://127.0.0.1:7899/?cmd=vals&t=日k&k1=fwd:000001,999999&k2=fwd:20260724,20260724
+```
+
+| 项 | 说明 |
+|---|---|
+| 实测规模 | 7516 行 / 3493408 bytes / 14.4s（2026-07-26） |
+| 字段裁剪 | 引擎**忽略**字段投影参数（`f/fields/get/sel/cols` 均返回全量，bytes_ratio=1.0），因此裁剪在 bridge 侧完成 |
+| 交易时段护栏 | 默认拒绝 09:15–15:02 CST 请求（409），`allow_trading_hours=true` 可覆盖；`STOCKDB_HEAVY_TRADING_GUARD=false` 关闭 |
+| 并发 | 与 batch 共用 `_STOCKDB_BATCH_LOCK`，并发请求返回 429 |
+| 客户端 | `StockDBProvider.get_cached_daily_cross_section()` 进程级缓存（成功 30min / 失败 5min） |
+
+实测证据：bridge `/health` p95 在 14s 重查询期间为 26.5ms（基线 411.9ms），无错误，交易进程未受影响。
+
+---
+
+### 2.7 复权因子 `/stockdb/adjust-factors`（P3-B）
+
+```http
+GET http://<gmtrade_bridge_host>:4400/stockdb/adjust-factors?symbol=600633
+```
+
+bridge 内部：`cmd=get&t=复权&k1=key:600633&k2=fwd:19900101,29991231`，返回
+`["复权:600633:20260612", {div, give, trans, mult, cum}]` 形态的事件列表。
+
+**口径（与上游 SDK `_apply_fq_in_memory` 一致）**：
+
+```text
+hfq = raw × cum_current
+qfq = raw ÷ (cum_latest / cum_current)
+cum_current = 最后一个 date ≤ 当前交易日的 cum（无则 1.0）
+四舍五入：1/5 开头取 3 位，其余取 2 位
+```
+
+**跨源验证（2026-07-26 qh 容器内）**：StockDB hfq / Sina hfq 为每标的常数：
+
+| symbol | 20250619 | 20250620 | 20250623 |
+|---|---|---|---|
+| 600633 | 0.667313 | 0.667365 | 0.667330 |
+| 600000 | 0.768055 | 0.768083 | 0.768098 |
+| 000001 | 0.894983 | 0.894984 | 0.894985 |
+
+结论：口径可解释（收益率序列一致），但**绝对基准不同**。因此：
+
+1. 仅在 Sina 与 GM 双失败时整段同源兑底（`allow_price_fallback=True` 只在全区间拉取路径传入）。
+2. 增量补洞路径**不**开启兑底，避免与已缓存的 Sina 序列逐日混拼。
+3. 兑底结果返回 `DEGRADED` 且 `query_info.stockdb_price_fallback=True`，**不写磁盘缓存、不写 `daily_bars`**。
+
+---
+
+### 2.8 板块镜像 `/stockdb/boards`（P3-C）
+
+```http
+GET http://<gmtrade_bridge_host>:4400/stockdb/boards
+```
+
+bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块 / 1082090 bytes / 31–38ms。
+
+单板块结构：
+
+```json
+["板块:概念_2026一季报预增:309265.TI",
+ {"code": "309265.TI", "name": "2026一季报预增", "source": "ths",
+  "type": "concept", "group": "特色指数列表", "category": "概念",
+  "symbols": ["000061", "000062", "..."]}]
+```
+
+| 项 | 说明 |
+|---|---|
+| 接入原因 | akshare 1.18.53 已移除 `stock_board_concept_cons_ths`，`get_ths_sector_map()` 现网恒返回 UNAVAILABLE |
+| 过滤 | 只保留 `source=ths` + `type=concept`（978 个），不把申万行业板块（359 个，`sw_1/2/3`）混入 `ths_concept` 语义；再按名称剔除市场准入/指数成分类非题材名单（`融资融券`/`沪股通`/`深股通`/`富时罗素概念`）→ **974 个**。不用成分数阈值，因为 >500 阈值会连带剔除人工智能/芯片概念/军工等真实题材 |
+| 缓存 | 独立静态键 `ths_sector_map_stockdb_v1`，不污染 akshare 路径的 `ths_sector_map_v1` |
+| 护栏 | 不受交易时段护栏限制（约 35ms，不会长时间占住串行锁） |
+
+---
+
 ## 3. 对 q_hunter 的接入建议
 
 ### 3.1 不建议替换的主链路
 
 - 实时快照：继续使用 bridge `/quotes/snapshot` → PyTDX → 新浪 → 腾讯。
-- 完整日线价格：继续使用 AkShare/Sina → GM fallback；StockDB 只补非价格字段。
+- 完整日线价格：继续使用 AkShare/Sina → GM fallback；StockDB 只在双失败时整段兑底（见 2.7）。
 - 分钟线：盘中继续使用 GM → PyTDX → BaoStock；StockDB 1m 仅 shadow 观察，默认关闭。
 - 上市日期：继续使用 GM 股票列表 / 现有单标的补空链路；StockDB 不作为 `listed_date` 来源。
 
@@ -294,7 +383,7 @@ GET http://127.0.0.1:7899/?cmd=vals&t=分钟k&k1=key:600633&k2=fwd:2026071000000
 ### 3.3 明确不得误接的路径
 
 1. 不得把 StockDB 标成实时行情源。
-2. 不得把 StockDB 日线作为完整 OHLCV fallback，除非后续单独完成复权口径一致性方案。
+2. 不得把 StockDB hfq 与 Sina/GM 序列逐日混拼，也不得写入磁盘缓存或 `daily_bars`（两者 hfq 基准不同）。
 3. 不得把 StockDB 当作 `listed_date` 来源。
 4. 不得把 `turnover` 百分数直接写成 q-hunter 的小数比例字段。
 5. 不得绕过 `gmtrade_bridge` 从 Linux 容器直接依赖 `stockdb.pyd`。

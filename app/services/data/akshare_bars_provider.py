@@ -308,6 +308,72 @@ class BarsProvider(BaseAkshareProvider):
                 ),
             )
 
+    @staticmethod
+    def _is_stockdb_price_fallback(result: ProviderResult | None) -> bool:
+        """StockDB 整段同源价格兜底结果：禁止写磁盘缓存与 daily_bars。"""
+        if result is None:
+            return False
+        return bool((result.query_info or {}).get("stockdb_price_fallback"))
+
+    def _fetch_daily_bars_stockdb_price(
+        self,
+        symbol_6: str,
+        start_date: str,
+        end_date: str,
+        adjust: str,
+        query: dict[str, Any],
+    ) -> ProviderResult | None:
+        """Sina + GM 双失败时的整段同源价格兜底。
+
+        只支持 hfq 与 none/raw；StockDB hfq 与 Sina hfq 基准不同（每标的常数比例），
+        所以结果只能整段使用，不得与已有序列逐日混拼，也不得落磁盘缓存或 daily_bars。
+        """
+        if (
+            not settings.stockdb_enabled
+            or not settings.stockdb_daily_price_fallback_enabled
+        ):
+            return None
+        normalized = str(adjust or "").strip().lower()
+        provider = _get_stockdb_provider()
+        if normalized == "hfq":
+            result = provider.get_daily_bars_hfq(symbol_6, start_date, end_date)
+        elif normalized in ("", "none", "raw"):
+            result = provider.get_daily_bars(
+                symbol_6, start_date, end_date, adjust="none"
+            )
+        else:
+            # qfq 基准随最新因子滑动，未做跨源验证，不兜底。
+            return None
+        if not result.available or not isinstance(result.data, pd.DataFrame):
+            return None
+        prepared = self._prepare_daily_bars_df(result.data)
+        if prepared.empty:
+            return None
+        logger.warning(
+            "日线 Sina/GM 双失败，已用 StockDB 整段同源兜底 | query=%s | adjust=%s | rows=%s",
+            self._format_query(query),
+            normalized or "none",
+            len(prepared),
+        )
+        return ProviderResult(
+            status=ProviderStatus.DEGRADED,
+            data=prepared,
+            query_info={
+                **query,
+                **{
+                    key: value
+                    for key, value in (result.query_info or {}).items()
+                    if key in ("actual_adjust", "adjust_semantics", "factor_rows")
+                },
+                "source": "stockdb",
+                "stockdb_price_fallback": True,
+            },
+            degrade_reason=(
+                "Sina 与 GM 日线均失败，已用 StockDB 整段同源价格兜底；"
+                "基准与主链不同，本次结果不写缓存也不落库"
+            ),
+        )
+
     def _fetch_daily_bars_with_fallbacks(
         self,
         symbol_6: str,
@@ -315,6 +381,8 @@ class BarsProvider(BaseAkshareProvider):
         end_date: str,
         adjust: str,
         query: dict[str, Any],
+        *,
+        allow_price_fallback: bool = False,
     ) -> ProviderResult:
         """历史日线优先走新浪源、GM fallback，StockDB 仅补非价格字段。"""
         sina_result = self._fetch_daily_bars_sina(
@@ -373,6 +441,13 @@ class BarsProvider(BaseAkshareProvider):
                 )
             return gm_result
 
+        if allow_price_fallback:
+            stockdb_result = self._fetch_daily_bars_stockdb_price(
+                symbol_6, start_date, end_date, adjust, query
+            )
+            if stockdb_result is not None:
+                return stockdb_result
+
         if sina_result.status == ProviderStatus.MISSING_DATA:
             return sina_result
         if gm_result.status == ProviderStatus.MISSING_DATA:
@@ -421,6 +496,7 @@ class BarsProvider(BaseAkshareProvider):
                 and cached.available
                 and cached.data is not None
                 and not cached.data.empty
+                and not self._is_stockdb_price_fallback(cached)
             ):
                 self._persist_daily_bars_to_db(symbol_6, cached.data)
             return cached
@@ -568,12 +644,15 @@ class BarsProvider(BaseAkshareProvider):
             end_date,
             adjust,
             query,
+            # 全区间拉取才允许 StockDB 整段同源兜底；增量补洞路径不开，避免逐日混拼。
+            allow_price_fallback=True,
         )
         # 写入磁盘缓存（仅成功或降级时）
         if result.available and result.data is not None and not result.data.empty:
             prepared = self._prepare_daily_bars_df(result.data)
             if not prepared.empty:
-                if persist_to_db:
+                stockdb_price_fallback = self._is_stockdb_price_fallback(result)
+                if persist_to_db and not stockdb_price_fallback:
                     self._persist_daily_bars_to_db(symbol_6, prepared)
                 final_result = ProviderResult(
                     status=result.status,
@@ -583,6 +662,9 @@ class BarsProvider(BaseAkshareProvider):
                     error_message=result.error_message,
                 )
                 self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=final_result)
+                if stockdb_price_fallback:
+                    # 基准与 Sina/GM 不同，写磁盘缓存会在后续增量合并时造成混拼。
+                    return final_result
                 try:
                     disk_cache.put_daily_bars(symbol_6, adjust, prepared)
                 except Exception:

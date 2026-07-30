@@ -25,12 +25,16 @@ import math
 from datetime import date as _date
 from typing import Iterable
 
+from sqlalchemy import or_
+
 from app.db.models import (
     PaperDailySnapshot,
     PaperTradingSession,
     StrategyGroup,
 )
 from app.schemas.paper_trading import (
+    AccountSweepProjectionDTO,
+    AccountSweepProjectionPointDTO,
     ComparisonKPIRowDTO,
     ComparisonResponseDTO,
     ComparisonSessionPointDTO,
@@ -79,7 +83,7 @@ def compute_annualized_return(
     cumulative = compute_cumulative_return(values)
     if cumulative is None:
         return None
-    n = (trading_days if trading_days is not None else (len(values) - 1))
+    n = trading_days if trading_days is not None else (len(values) - 1)
     if n <= 0:
         return None
     if 1.0 + cumulative <= 0:
@@ -221,9 +225,7 @@ class ComparisonService(BasePaperSubService):
         sessions_map: dict[int, PaperTradingSession] = {s.id: s for s in sessions}
         missing_ids = [sid for sid in deduped_ids if sid not in sessions_map]
         if missing_ids:
-            warnings.append(
-                f"部分 session 不存在并被忽略：{missing_ids}"
-            )
+            warnings.append(f"部分 session 不存在并被忽略：{missing_ids}")
 
         # 2) closed 过滤
         excluded_closed: list[int] = []
@@ -249,13 +251,11 @@ class ComparisonService(BasePaperSubService):
         # 3) 加载 group 名称
         group_ids = sorted({s.group_id for s in kept_sessions})
         groups = (
-            self.db.query(StrategyGroup)
-            .filter(StrategyGroup.id.in_(group_ids))
-            .all()
+            self.db.query(StrategyGroup).filter(StrategyGroup.id.in_(group_ids)).all()
         )
         group_name_map: dict[int, str] = {g.id: g.name for g in groups}
 
-        # 4) 加载每个 session 的日级 snapshot（按 trade_date 升序）
+        # 4) 加载每个选中 session 的日级 snapshot（同日多行按 time 确定排序）
         kept_ids = [s.id for s in kept_sessions]
         all_snaps = (
             self.db.query(PaperDailySnapshot)
@@ -263,6 +263,7 @@ class ComparisonService(BasePaperSubService):
             .order_by(
                 PaperDailySnapshot.session_id.asc(),
                 PaperDailySnapshot.trade_date.asc(),
+                PaperDailySnapshot.time.asc(),
             )
             .all()
         )
@@ -277,7 +278,32 @@ class ComparisonService(BasePaperSubService):
             kept_sessions, snaps_by_session, warnings=warnings
         )
 
-        # 6) 构建 series + KPI
+        # 6) 账户级投影不受勾选会话限制；以 comparison 对齐起点约束 hypertable 扫描范围。
+        account_sweep_query = self.db.query(PaperDailySnapshot).filter(
+            or_(
+                PaperDailySnapshot.swept_profit.isnot(None),
+                PaperDailySnapshot.sweep_increment.isnot(None),
+                PaperDailySnapshot.trading_equity.isnot(None),
+                PaperDailySnapshot.sweep_backing_gap.isnot(None),
+                PaperDailySnapshot.sweep_realization_gap.isnot(None),
+            )
+        )
+        if align_start is not None:
+            account_sweep_query = account_sweep_query.filter(
+                PaperDailySnapshot.trade_date >= align_start.isoformat()
+            )
+        account_sweep_snaps = account_sweep_query.order_by(
+            PaperDailySnapshot.session_id.asc(),
+            PaperDailySnapshot.trade_date.asc(),
+            PaperDailySnapshot.time.asc(),
+        ).all()
+        # 同日各会话的冗余值仅取一份，禁止求和。
+        sweep_projection, sweep_warnings = self._build_sweep_projection(
+            account_sweep_snaps
+        )
+        warnings.extend(sweep_warnings)
+
+        # 7) 构建 series + KPI
         series_list: list[ComparisonSessionSeriesDTO] = []
         kpi_rows: list[ComparisonKPIRowDTO] = []
         for sess in kept_sessions:
@@ -320,6 +346,7 @@ class ComparisonService(BasePaperSubService):
             normalize=normalize,
             series=series_list,
             kpis=kpi_rows,
+            sweep_projection=sweep_projection,
             excluded_session_ids=excluded_closed,
             warnings=warnings,
         )
@@ -393,6 +420,63 @@ class ComparisonService(BasePaperSubService):
         return out
 
     @staticmethod
+    def _build_sweep_projection(
+        snapshots: list[PaperDailySnapshot],
+    ) -> tuple[AccountSweepProjectionDTO, list[str]]:
+        """按最小 session_id、最早 time 去重账户级冗余快照并生成警告。"""
+        snapshots = sorted(
+            snapshots,
+            key=lambda snap: (snap.session_id, snap.trade_date, snap.time),
+        )
+        by_date: dict[str, AccountSweepProjectionPointDTO] = {}
+        warned_dates: set[str] = set()
+        warnings: list[str] = []
+        fields = (
+            "swept_profit",
+            "trading_equity",
+            "sweep_increment",
+            "sweep_backing_gap",
+            "sweep_realization_gap",
+        )
+        for snap in snapshots:
+            values = {field: getattr(snap, field) for field in fields}
+            if all(value is None for value in values.values()):
+                continue
+            candidate = AccountSweepProjectionPointDTO(
+                trade_date=snap.trade_date,
+                **{
+                    field: float(value) if value is not None else None
+                    for field, value in values.items()
+                },
+            )
+            existing = by_date.get(snap.trade_date)
+            if existing is None:
+                by_date[snap.trade_date] = candidate
+                continue
+
+            def differs(field: str) -> bool:
+                left = getattr(existing, field)
+                right = getattr(candidate, field)
+                if left is None or right is None:
+                    return left != right
+                return not math.isclose(left, right, rel_tol=0.0, abs_tol=1e-6)
+
+            if (
+                any(differs(field) for field in fields)
+                and snap.trade_date not in warned_dates
+            ):
+                warned_dates.add(snap.trade_date)
+                warnings.append(
+                    f"trade_date={snap.trade_date} 的账户级 sweep 投影在多个会话快照中不一致，已按最小 session_id、最早 time 保留首条；禁止加总。"
+                )
+        return (
+            AccountSweepProjectionDTO(
+                points=[by_date[key] for key in sorted(by_date)],
+            ),
+            warnings,
+        )
+
+    @staticmethod
     def _compute_alignment_window(
         sessions: list[PaperTradingSession],
         snaps_by_session: dict[int, list[PaperDailySnapshot]],
@@ -455,9 +539,7 @@ class ComparisonService(BasePaperSubService):
             if fallback > 0:
                 baseline = fallback
                 baseline_used_label = "initial_cash"
-                baseline_warning = (
-                    f"session_id={session.id} baseline_equity<=0，已使用 initial_cash={fallback} 作为归一化基准"
-                )
+                baseline_warning = f"session_id={session.id} baseline_equity<=0，已使用 initial_cash={fallback} 作为归一化基准"
             else:
                 baseline = 0.0
                 baseline_used_label = "absolute"
@@ -514,7 +596,9 @@ class ComparisonService(BasePaperSubService):
         cur_dd = compute_current_drawdown(normalized_values) if n >= 2 else None
         sharpe = compute_sharpe(normalized_values) if n >= 3 else None
         win_rate = compute_win_day_rate(normalized_values) if n >= 2 else None
-        calmar = compute_calmar(normalized_values, trading_days=n - 1) if n >= 2 else None
+        calmar = (
+            compute_calmar(normalized_values, trading_days=n - 1) if n >= 2 else None
+        )
         return ComparisonKPIRowDTO(
             session_id=session_id,
             group_id=group_id,

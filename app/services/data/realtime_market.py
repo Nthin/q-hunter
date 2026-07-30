@@ -193,6 +193,8 @@ class RealtimeMarketDataProvider:
         self._pytdx_cache: dict[str, dict[str, Any]] = {}
         self._sina_cache: dict[str, dict[str, Any]] = {}
         self._tencent_cache: dict[str, dict[str, Any]] = {}
+        self._bridge_cache: dict[str, dict[str, Any]] = {}
+        self._bridge_prefetched_codes: set[str] = set()
         self._prefetched_codes: set[str] = set()
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
@@ -226,20 +228,45 @@ class RealtimeMarketDataProvider:
     def pytdx_enabled(self) -> bool:
         return self._can_attempt_pytdx()
 
-    def prefetch_snapshots(self, symbols: list[str]) -> None:
-        """批量预加载行情到缓存；优先走 HTTP 批量源，不阻断盘中执行。"""
+    def prefetch_snapshots(
+        self, symbols: list[str], *, bridge_symbols: list[str] | None = None
+    ) -> None:
+        """批量预加载行情到缓存；优先走 HTTP 批量源，不阻断盘中执行。
+
+        `bridge_symbols`：需要 bridge 口径快照的标的（通常为持仓），走
+        bridge 批量端点一次拉回；旧 bridge 无批量端点时自然回退单标的。
+        """
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
+        self._bridge_cache.clear()
+        self._bridge_prefetched_codes.clear()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
+
+        # 持仓标的 bridge 批量预取（P3）：失败 / 旧 bridge 无端点时保持空缓存，
+        # get_snapshot 仍会逐只回退，行为不变。
+        bridge_codes = [
+            str(s).strip().zfill(6) for s in (bridge_symbols or []) if str(s).strip()
+        ]
+        if bridge_codes and not bridge_quote_breaker.is_open:
+            try:
+                self._bridge_cache = self._bridge.batch_get_quote_snapshots(
+                    bridge_codes
+                )
+                if self._bridge_cache:
+                    bridge_quote_breaker.record_success()
+                    self._bridge_prefetched_codes = set(self._bridge_cache.keys())
+            except Exception:
+                logger.debug("bridge 批量快照预取失败", exc_info=True)
+
         if not codes:
             return
 
         # qh 现网中 PyTDX 批量 quote 在 50-symbol chunk 下可能长时间阻塞，
         # 即使设置了 prefetch deadline 也会在单次 RPC 内卡满整轮 tick。
         # 盘中主路径改为 HTTP 批量预取：新浪优先、腾讯补齐；PyTDX 仅保留
-        # 单标的兜底读取与分钟线回退，不再参与候选池批量预取。
+        # 单标的兑底读取与分钟线回退，不再参与候选池批量预取。
         self._sina_cache = self._sina.batch_get_quote_snapshots(codes)
         missing_codes = [
             code
@@ -254,6 +281,8 @@ class RealtimeMarketDataProvider:
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
+        self._bridge_cache.clear()
+        self._bridge_prefetched_codes.clear()
         self._prefetched_codes.clear()
         self._sina.clear_prefetch_cache()
         self._tencent.clear_prefetch_cache()
@@ -265,7 +294,13 @@ class RealtimeMarketDataProvider:
         snapshot = RealtimeMarketSnapshot(symbol=code)
 
         if include_bridge:
-            if not bridge_quote_breaker.is_open:
+            cached_bridge = self._bridge_cache.get(code)
+            if cached_bridge:
+                snapshot.merge(cached_bridge, "bridge")
+            elif (
+                code not in self._bridge_prefetched_codes
+                and not bridge_quote_breaker.is_open
+            ):
                 bridge_payload = self._bridge.get_quote_snapshot(code)
                 if bridge_payload:
                     bridge_quote_breaker.record_success()
@@ -348,6 +383,11 @@ class RealtimeMarketDataProvider:
         # daily/warmup 路径直接调用 BaostockProvider.get_minute_bars，不受影响。
         return ProviderResult(
             status=ProviderStatus.MISSING_DATA,
-            query_info={"provider": "realtime_market", "symbol": code, "trade_date": trade_date, "freq": freq},
+            query_info={
+                "provider": "realtime_market",
+                "symbol": code,
+                "trade_date": trade_date,
+                "freq": freq,
+            },
             degrade_reason="intraday skip baostock minute bars fallback",
         )

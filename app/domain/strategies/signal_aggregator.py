@@ -119,6 +119,10 @@ _SCORE_METHOD_CLASS_MAP: dict[str, str] = {
     # 冷启动 fallback：percentile_preferred 策略在样本不足时退化
     "legacy_fallback": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
     "legacy_no_cross_section": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
+    "legacy_source_sample_insufficient": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
+    "legacy_cross_section_unavailable": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
+    # 未上榜是龙虎榜策略的正常无信号，不应污染数据降级比例。
+    "not_listed": SCORE_METHOD_CLASS_RULE_BASED,
     # Phase c（差距报告 §2.1 c）：event LLM 链路审计。
     # `llm` 本身就是"规则驱动 [0,1] 评分"的最佳形态（LLM 产出经 event_provider 归一化）。
     "llm": SCORE_METHOD_CLASS_RULE_BASED,
