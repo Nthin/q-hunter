@@ -1484,22 +1484,6 @@ async function loadStrategyGroups(options = {}) {
 	}
 }
 
-function _getGroupPnl(groupId) {
-	// 找该策略组最新的会话，计算收益率
-	const sess = state.sessions
-		.filter((s) => s.group_id === groupId)
-		.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-	if (sess.length === 0) return null;
-	const latest = sess[0];
-	const base =
-		latest.baseline_equity != null && latest.baseline_equity > 0
-			? latest.baseline_equity
-			: latest.initial_cash;
-	const cur = latest.current_equity;
-	if (!base || cur == null) return null;
-	return { ret: (cur - base) / base, equity: cur, status: latest.status };
-}
-
 function renderGroupCards(groups) {
 	const grid = document.getElementById("group-cards-grid");
 	if (groups.length === 0) {
@@ -1507,21 +1491,9 @@ function renderGroupCards(groups) {
 			'<div class="empty-state">暂无策略组，点击上方按钮创建</div>';
 		return;
 	}
+	// 策略组卡片只展示配置与是否模拟中；金额/收益归属会话，见模拟交易页
 	grid.innerHTML = groups
 		.map((g) => {
-			const pnl = _getGroupPnl(g.id);
-			let pnlHtml = "";
-			let borderClass = "";
-			if (pnl !== null) {
-				const isUp = pnl.ret >= 0;
-				const tone = isUp ? "profit" : "loss";
-				borderClass = ` group-card--${tone}`;
-				pnlHtml = `
-					<div class="group-pnl-strip group-pnl-strip--${tone}">
-						<span class="group-pnl-value">${isUp ? "+" : ""}${(pnl.ret * 100).toFixed(2)}%</span>
-						<span class="group-pnl-label">${fmtCurrency(pnl.equity)}</span>
-					</div>`;
-			}
 			const hasActiveSession = state.sessions.some(
 				(s) => s.group_id === g.id && s.status === "active",
 			);
@@ -1529,12 +1501,11 @@ function renderGroupCards(groups) {
 				? '<span class="badge badge--active">模拟中</span>'
 				: "";
 			return `
-    <div class="strategy-card${borderClass}" data-group-id="${g.id}" onclick="showGroupDetail(${g.id})">
+    <div class="strategy-card" data-group-id="${g.id}" onclick="showGroupDetail(${g.id})">
       <div class="strategy-card-header">
         <h4>${fmt(g.name)}</h4>
         ${badgeHtml}
       </div>
-      ${pnlHtml}
       <p class="strategy-card-desc">${fmt(g.description)}</p>
       <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-muted)">
         <span>成员: ${fmt(g.member_count || g.member_codes?.length || 0)}</span>
