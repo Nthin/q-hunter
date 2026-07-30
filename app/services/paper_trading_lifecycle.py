@@ -178,32 +178,25 @@ class LifecycleService(BasePaperSubService):
         session.status = "closed"
         session.closed_at = _utc_now()
 
-        # 计算 total_return（基于 baseline_equity）
+        # 计算 total_return（基于 baseline_equity）；跳过 portfolio_value<=0 的异常快照
         baseline = session.baseline_equity
-        if baseline > 0:
-            # 尝试从最新快照获取总资产
-            latest_snap = (
-                self.db.query(PaperDailySnapshot)
-                .filter(PaperDailySnapshot.session_id == session_id)
-                .order_by(PaperDailySnapshot.trade_date.desc())
-                .first()
-            )
-            if latest_snap is not None:
-                session.total_return = (
-                    latest_snap.portfolio_value - baseline
-                ) / baseline
-
-        # 计算 max_drawdown
         snapshots = (
             self.db.query(PaperDailySnapshot)
             .filter(PaperDailySnapshot.session_id == session_id)
             .order_by(PaperDailySnapshot.trade_date)
             .all()
         )
-        if snapshots:
-            peak = baseline if baseline > 0 else snapshots[0].portfolio_value
+        valid_snapshots = [s for s in snapshots if (s.portfolio_value or 0) > 0]
+        if baseline > 0 and valid_snapshots:
+            session.total_return = (
+                valid_snapshots[-1].portfolio_value - baseline
+            ) / baseline
+
+        # 计算 max_drawdown
+        if valid_snapshots:
+            peak = baseline if baseline > 0 else valid_snapshots[0].portfolio_value
             max_dd = 0.0
-            for s in snapshots:
+            for s in valid_snapshots:
                 if s.portfolio_value > peak:
                     peak = s.portfolio_value
                 dd = (peak - s.portfolio_value) / peak if peak > 0 else 0.0

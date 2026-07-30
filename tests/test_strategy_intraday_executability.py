@@ -62,11 +62,14 @@ _LEGACY_INTRADAY_UNION = (
     | _LEGACY_SECTOR
 )
 
-# 2026-05-08 整改：northbound_flow / index_rebalance 因数据源长期不可用，
-# status 由 ENABLED 降级为 EXPERIMENTAL（详见 app/domain/strategies/registry.py 顶部 docstring）。
-# 这两个策略仍保留 intraday_executable=True / intraday_required_lanes 注解，便于恢复时一行回滚；
+# 2026-05-08 整改：index_rebalance 因数据源长期不可用，status 由 ENABLED 降级为
+# EXPERIMENTAL；2026-07-26 northbound_flow 因双源上游硬下线正式退役为 DISABLED
+# （详见 app/domain/strategies/registry.py 顶部 docstring）。
+# 两者均保留 intraday_executable=True / intraday_required_lanes 注解，便于恢复时一行回滚；
 # 但当前 enabled 集合需要从 _LEGACY_INTRADAY_UNION 中减去 _LEGACY_NORTHBOUND。
 _DATA_SOURCE_UNAVAILABLE_INTRADAY = _LEGACY_NORTHBOUND
+_RETIRED_INTRADAY = {"northbound_flow"}
+_DEGRADED_INTRADAY = _DATA_SOURCE_UNAVAILABLE_INTRADAY - _RETIRED_INTRADAY
 _CURRENT_ENABLED_INTRADAY_UNION = _LEGACY_INTRADAY_UNION - _DATA_SOURCE_UNAVAILABLE_INTRADAY
 
 
@@ -109,10 +112,15 @@ def test_intraday_executable_set_matches_legacy_union():
 
 
 def test_data_source_unavailable_strategies_are_experimental():
-    """2026-05-08 整改回归测试：northbound_flow / index_rebalance 必须保持 EXPERIMENTAL 状态，
-    避免误改回 ENABLED 重新引入"以 ENABLED 形态占用策略组合权重"的回归。
+    """回归测试：northbound_flow / index_rebalance 都不得回到 ENABLED，
+    避免重新引入"以 ENABLED 形态占用策略组合权重"的回归。
 
-    若主链恢复或替代源接入并且决定恢复 ENABLED：
+    - index_rebalance：2026-05-08 整改降级为 EXPERIMENTAL（data_source_unavailable），
+      主链恢复后可恢复 ENABLED；
+    - northbound_flow：2026-07-26 正式退役为 DISABLED（northbound_source_retired，
+      雪球 / EM 双源均上游硬下线，实测不可恢复）。
+
+    若数据源恢复并且决定恢复 ENABLED：
     1. 在 app/domain/strategies/registry.py 中将 status 改回 ENABLED；
     2. 同步更新 docs/common/architecture.md 顶部止血公告 2 / 13.2 节 / 6.1 节；
     3. 更新 docs/common/group-recommendations.md 三组 JSON 入参；
@@ -123,14 +131,25 @@ def test_data_source_unavailable_strategies_are_experimental():
     for code in _DATA_SOURCE_UNAVAILABLE_INTRADAY:
         meta = reg.get_meta(code)
         assert meta is not None, f"{code} 必须在注册表中"
-        assert meta.status == StrategyStatus.EXPERIMENTAL, (
-            f"{code} 必须保持 EXPERIMENTAL 状态（2026-05-08 整改：data_source_unavailable）；"
+        assert meta.status != StrategyStatus.ENABLED, (
+            f"{code} 不得回到 ENABLED 状态；"
             f"恢复 ENABLED 前请按本测试 docstring 的 5 步同步全部上下游文档。"
         )
-        # description 必须明确标记 data_source_unavailable，避免被静默改回。
-        assert "data_source_unavailable" in meta.description.lower(), (
-            f"{code} description 必须包含 'data_source_unavailable' 字样以标注下架原因。"
-        )
+        if code in _RETIRED_INTRADAY:
+            assert meta.status == StrategyStatus.DISABLED, (
+                f"{code} 已正式退役，必须保持 DISABLED 状态。"
+            )
+            # description 必须明确标记退役原因，避免被静默改回。
+            assert "northbound_source_retired" in meta.description.lower(), (
+                f"{code} description 必须包含 'northbound_source_retired' 字样以标注退役原因。"
+            )
+        else:
+            assert meta.status == StrategyStatus.EXPERIMENTAL, (
+                f"{code} 必须保持 EXPERIMENTAL 状态（2026-05-08 整改：data_source_unavailable）。"
+            )
+            assert "data_source_unavailable" in meta.description.lower(), (
+                f"{code} description 必须包含 'data_source_unavailable' 字样以标注下架原因。"
+            )
 
 
 def test_required_lane_annotation_matches_legacy_drop_semantics():

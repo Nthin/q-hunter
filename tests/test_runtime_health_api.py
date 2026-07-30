@@ -1,8 +1,10 @@
 """单元测试：``GET /api/system/runtime-health``（差距报告 §2.1 b/c 自助核查）。
 
 聚合口径：
-- dragon_tiger：`decision_snapshots.hunt_signals[*]` 中 ``strategy_code=dragon_tiger``
-  的 `status` / `detail.score_method` / `detail.coverage_insufficient`；
+- dragon_tiger：仅统计**已完成交易日的日级快照**（CST 15:00 那一分钟）中
+  ``hunt_signals[*]`` 里 ``strategy_code=dragon_tiger`` 的 `status` /
+  `detail.score_method` / `detail.coverage_insufficient`，按唯一标的去重
+  （decision_snapshots 同时存日级与分钟级快照，直接累计会把同一标的重复数百次）；
 - event score_method：`event_score_snapshots.llm_response.score_method`。
 
 注：FastAPI TestClient 会在独立线程里执行请求，因此这里**不复用** conftest 的
@@ -13,7 +15,8 @@ SQLite engine（``StaticPool`` + ``check_same_thread=False``），并通过
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,9 +28,20 @@ from app.core.dependencies import get_db
 from app.db.models import Base, DecisionSnapshot, EventScoreSnapshot
 from app.main import app
 
+_CST = ZoneInfo("Asia/Shanghai")
+
 
 def _utcnow():
     return datetime.now(timezone.utc)
+
+
+def _last_daily_snapshot_time():
+    """上一个已完成交易日的日级快照时刻（CST 15:00）转 UTC。
+
+    聚合只认这一分钟的快照，且当日未收盘时不计入，因此取昨天。
+    """
+    day = datetime.now(_CST).date() - timedelta(days=1)
+    return datetime.combine(day, time(15), tzinfo=_CST).astimezone(timezone.utc)
 
 
 @pytest.fixture()
@@ -77,7 +91,7 @@ class TestDragonTigerAggregation:
         assert body["dragon_tiger"]["score_method_counts"] == {}
 
     def test_aggregates_triggered_vs_not_triggered(self, db, client):
-        now = _utcnow()
+        snapshot_time = _last_daily_snapshot_time()
         # 2 triggered (cross_section_pct) + 1 not_triggered (legacy)
         for i, (status, method) in enumerate(
             [
@@ -91,7 +105,7 @@ class TestDragonTigerAggregation:
                     context_type="paper_trading",
                     context_id=1,
                     symbol=f"60000{i}",
-                    decision_time=now,
+                    decision_time=snapshot_time,
                     hunt_signals=[
                         {
                             "strategy_code": "dragon_tiger",
@@ -131,7 +145,7 @@ class TestDragonTigerAggregation:
                 context_type="paper_trading",
                 context_id=1,
                 symbol="600000",
-                decision_time=_utcnow(),
+                decision_time=_last_daily_snapshot_time(),
                 hunt_signals=[
                     {"strategy_code": "opening_auction_continuation", "status": "triggered"},
                     {

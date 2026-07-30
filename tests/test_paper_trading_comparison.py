@@ -50,6 +50,14 @@ class TestKPIPureFunctions:
         # 1.0 → 1.2 (peak) → 0.9 → 1.1：max_dd = (1.2 - 0.9) / 1.2 = 0.25
         assert compute_max_drawdown([1.0, 1.2, 0.9, 1.1]) == pytest.approx(0.25)
 
+    def test_max_drawdown_zero_point_yields_full_drawdown(self):
+        # 序列中混入 0 会直接产出 100% 回撤——上游必须过滤异常点
+        assert compute_max_drawdown([1.0, 0.0, 1.0]) == pytest.approx(1.0)
+
+    def test_max_drawdown_tiny_anomaly_point(self):
+        # 0.113×peak 的异常点 → 0.887 回撤（session3 失真场景复现）
+        assert compute_max_drawdown([1.0, 0.113, 0.954]) == pytest.approx(0.887)
+
     def test_current_drawdown_basic(self):
         # peak=1.2, last=1.1 → cur_dd = (1.2-1.1)/1.2
         assert compute_current_drawdown([1.0, 1.2, 0.9, 1.1]) == pytest.approx(
@@ -176,6 +184,30 @@ def test_compare_sessions_kpis_match_manual(in_memory_db, make_session, make_dai
     assert kpi.win_day_rate == pytest.approx(0.5)
     assert kpi.point_count == 5
     assert kpi.sharpe is not None  # 有变动序列，可计算
+
+
+def test_zero_portfolio_value_snapshot_skipped_with_warning(
+    in_memory_db, make_session, make_daily_snapshots
+):
+    s = make_session(initial_cash=100_000.0)
+    make_daily_snapshots(
+        s,
+        [
+            ("2026-01-05", 100_000),
+            ("2026-01-06", 0),  # bridge 退化写入的异常快照
+            ("2026-01-07", 98_000),
+            ("2026-01-08", 95_400),
+        ],
+    )
+    svc = _service_with_db(in_memory_db)
+    resp = svc.compare_sessions([s.id])
+    kpi = resp.kpis[0]
+    series = resp.series[0]
+    # 异常点被跳过：3 个有效点，max_dd 按有效序列计算而非 1.0
+    assert kpi.point_count == 3
+    assert len(series.points) == 3
+    assert kpi.max_drawdown == pytest.approx((1.0 - 0.954) / 1.0)
+    assert any("portfolio_value<=0" in w for w in resp.warnings)
 
 
 def test_baseline_equity_zero_fallback_to_initial_cash(

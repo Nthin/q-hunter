@@ -56,29 +56,64 @@ class DecisionSnapshotService(BasePaperSubService):
         # 从 bridge 获取最新状态
         bridge_snap = self._service.bridge.get_account_snapshot()
 
+        prev_snap = (
+            self.db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .order_by(PaperDailySnapshot.trade_date.desc())
+            .first()
+        )
+        prev_value = prev_snap.portfolio_value if prev_snap else session.baseline_equity
+
         cash = session.current_cash
         positions_value = 0.0
         portfolio_value = 0.0
         pos_snapshot: dict[str, Any] = {}
+        use_local_estimate = bridge_snap is None
 
-        if bridge_snap is not None:
+        if not use_local_estimate:
             normalized_account = normalize_bridge_account_snapshot(bridge_snap)
-            cash = float(normalized_account.get("available_cash", cash))
-            positions_value = float(
-                normalized_account.get("holding_market_value", positions_value)
+            bridge_cash = float(normalized_account.get("available_cash", cash))
+            bridge_positions_value = float(
+                normalized_account.get("holding_market_value", 0.0)
             )
-            portfolio_value = float(
-                normalized_account.get("total_assets", cash + positions_value)
+            bridge_portfolio_value = float(
+                normalized_account.get(
+                    "total_assets", bridge_cash + bridge_positions_value
+                )
             )
-            for bp in normalized_account.get("positions", []):
-                sym = str(bp.get("symbol", "")).strip()
-                if sym:
-                    pos_snapshot[sym] = {
-                        "qty": int(bp.get("quantity") or 0),
-                        "avg_cost": bp.get("avg_cost"),
-                    }
-        else:
-            # bridge 不可用，从本地持仓估算
+            # bridge 返回退化数据（HTTP 200 但空/缺字段 dict）会被 normalize 成
+            # total_assets≈0 或"只剩现金"，直接落库会污染回撤/收益序列。
+            degraded = bridge_portfolio_value <= 0 or (
+                prev_value is not None
+                and prev_value > 0
+                and abs(bridge_portfolio_value - prev_value) / prev_value > 0.5
+            )
+            if degraded:
+                logger.warning(
+                    "bridge 账户快照疑似退化，回退本地估值 | session_id=%s trade_date=%s "
+                    "bridge_portfolio_value=%s prev_value=%s",
+                    session.id,
+                    trade_date,
+                    bridge_portfolio_value,
+                    prev_value,
+                )
+                use_local_estimate = True
+            else:
+                cash = bridge_cash
+                positions_value = bridge_positions_value
+                portfolio_value = bridge_portfolio_value
+                for bp in normalized_account.get("positions", []):
+                    sym = str(bp.get("symbol", "")).strip()
+                    if sym:
+                        pos_snapshot[sym] = {
+                            "qty": int(bp.get("quantity") or 0),
+                            "avg_cost": bp.get("avg_cost"),
+                        }
+
+        if use_local_estimate:
+            # bridge 不可用或数据退化，从本地持仓估算
+            pos_snapshot = {}
+            positions_value = 0.0
             local_pos = self._service.reconciler.load_local_positions(session.id)
             for sym, p in local_pos.items():
                 close_px = self._service.orders.get_close_price(sym, trade_date)
@@ -89,15 +124,14 @@ class DecisionSnapshotService(BasePaperSubService):
                     "avg_cost": p.avg_cost,
                 }
             portfolio_value = cash + positions_value
+            if portfolio_value <= 0 and prev_value is not None and prev_value > 0:
+                logger.warning(
+                    "本地估值 portfolio_value<=0，快照可能异常 | session_id=%s trade_date=%s",
+                    session.id,
+                    trade_date,
+                )
 
         # 计算日收益率
-        prev_snap = (
-            self.db.query(PaperDailySnapshot)
-            .filter(PaperDailySnapshot.session_id == session.id)
-            .order_by(PaperDailySnapshot.trade_date.desc())
-            .first()
-        )
-        prev_value = prev_snap.portfolio_value if prev_snap else session.baseline_equity
         daily_return = (
             (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
         )

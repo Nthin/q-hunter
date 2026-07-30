@@ -61,6 +61,20 @@ check_prerequisites() {
     if ! ssh "${SSH_OPTS[@]}" "$REMOTE_HOST" "command -v docker >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v tar >/dev/null 2>&1 && (docker network inspect '$NETWORK_NAME' >/dev/null 2>&1 || docker network create '$NETWORK_NAME' >/dev/null 2>&1)"; then
         fail "远端主机 $REMOTE_HOST 缺少 docker/curl/tar，或网络 $NETWORK_NAME 创建失败"
     fi
+
+    # 构建上下文用 cp -R 打包工作区（非 git 提交）：脏工作区会把未提交的
+    # 中间态代码带上线（曾导致盘中 AttributeError）。默认要求确认。
+    if git -C "$ROOT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        if ! git -C "$ROOT_DIR" diff --quiet HEAD -- app 2>/dev/null; then
+            log '警告：app/ 存在未提交改动，将部署脏工作区代码'
+            if [[ "${ALLOW_DIRTY:-0}" != "1" ]]; then
+                read -r -p '[deploy] 确认继续部署未提交代码？(yes/N) ' answer
+                if [[ "$answer" != "yes" ]]; then
+                    fail "已取消：请先提交改动，或设置 ALLOW_DIRTY=1 显式允许"
+                fi
+            fi
+        fi
+    fi
 }
 
 prepare_build_context() {
@@ -86,10 +100,15 @@ create_build_archive() {
 }
 
 build_tag() {
-    local timestamp sha
+    local timestamp sha dirty
     timestamp="$(date +%Y%m%d-%H%M%S)"
     sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'nogit')"
-    printf '%s-%s\n' "$timestamp" "$sha"
+    dirty=""
+    if git -C "$ROOT_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+        && ! git -C "$ROOT_DIR" diff --quiet HEAD -- app 2>/dev/null; then
+        dirty="-dirty"
+    fi
+    printf '%s-%s%s\n' "$timestamp" "$sha" "$dirty"
 }
 
 main() {

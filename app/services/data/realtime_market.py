@@ -239,8 +239,9 @@ class RealtimeMarketDataProvider:
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
-        self._bridge_cache.clear()
-        self._bridge_prefetched_codes.clear()
+        # 用赋值而非 .clear()：对缺失属性（旧实例/半初始化）也能自愈。
+        self._bridge_cache = {}
+        self._bridge_prefetched_codes = set()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
 
@@ -281,8 +282,8 @@ class RealtimeMarketDataProvider:
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
-        self._bridge_cache.clear()
-        self._bridge_prefetched_codes.clear()
+        self._bridge_cache = {}
+        self._bridge_prefetched_codes = set()
         self._prefetched_codes.clear()
         self._sina.clear_prefetch_cache()
         self._tencent.clear_prefetch_cache()
@@ -294,11 +295,11 @@ class RealtimeMarketDataProvider:
         snapshot = RealtimeMarketSnapshot(symbol=code)
 
         if include_bridge:
-            cached_bridge = self._bridge_cache.get(code)
+            cached_bridge = getattr(self, "_bridge_cache", {}).get(code)
             if cached_bridge:
                 snapshot.merge(cached_bridge, "bridge")
             elif (
-                code not in self._bridge_prefetched_codes
+                code not in getattr(self, "_bridge_prefetched_codes", set())
                 and not bridge_quote_breaker.is_open
             ):
                 bridge_payload = self._bridge.get_quote_snapshot(code)

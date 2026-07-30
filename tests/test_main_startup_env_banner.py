@@ -25,6 +25,11 @@ class _FakeSettings:
         llm_api_key: str | None = "sk-test",
         northbound_provider_chain: str = "xueqiu,akshare",
         gmtrade_bridge_base_url: str = "http://127.0.0.1:47001",
+        stockdb_enabled: bool = False,
+        stockdb_daily_fallback_enabled: bool = False,
+        stockdb_share_info_enabled: bool = False,
+        stockdb_minute_fallback_enabled: bool = False,
+        stockdb_minute_write_enabled: bool = False,
     ) -> None:
         self.env = env
         self.llm_enabled = llm_enabled
@@ -34,6 +39,11 @@ class _FakeSettings:
         self.llm_api_key = llm_api_key
         self.northbound_provider_chain = northbound_provider_chain
         self.gmtrade_bridge_base_url = gmtrade_bridge_base_url
+        self.stockdb_enabled = stockdb_enabled
+        self.stockdb_daily_fallback_enabled = stockdb_daily_fallback_enabled
+        self.stockdb_share_info_enabled = stockdb_share_info_enabled
+        self.stockdb_minute_fallback_enabled = stockdb_minute_fallback_enabled
+        self.stockdb_minute_write_enabled = stockdb_minute_write_enabled
 
 
 def _patch_settings(s):

@@ -38,6 +38,7 @@ dist/
 .blackboxcli/
 .codex/
 .kiro/
+.qoder/
 
 ### Data cache ###
 .pytest_cache/

@@ -171,8 +171,11 @@ unavailable，相关策略横向分位 fallback 到 legacy_score。后续 plan �
 - provider 侧已增加 **30 分钟短熔断**，避免 qh 近期异常或空结果反复命中不稳定接口
 - 2026-05-09 阈值改造为横向分位为主：`default_params={"min_net_buy_m":3000, "min_cross_section_pct":0.85}`，TRIGGERED
   判定由同日横向分位 `min_cross_section_pct` 主导（只保留当日候选池龙虎榜净买入前 15%）；冷启动（xs 样本 < 30 或 symbol
-  未在候选池）回退绝对阈值 `min_net_buy_m`。`detail.score_method ∈ {cross_section_pct, legacy_no_cross_section}`，
-  `detail.coverage_insufficient` 标记冷启动路径，与 B-16 `_SCORE_METHOD_CLASS_MAP` 契约一致。
+  未在候选池）回退绝对阈值 `min_net_buy_m`（口径 `min_strength = min(1.0, min_net_buy_m/5000)`，与因子满分口径
+  5000 万元一致 → 默认 0.6）。`detail.score_method ∈ {cross_section_pct, not_listed,
+  legacy_source_sample_insufficient, legacy_cross_section_unavailable}`，
+  `detail.source_sample_insufficient`（兼容别名 `coverage_insufficient`）标记真正的源样本不足路径，
+  与 B-16 `_SCORE_METHOD_CLASS_MAP` 契约一致。
 
 ### Wave 6：行业板块成分 + 策略实现 — `sector_leader_diffusion` ✅
 

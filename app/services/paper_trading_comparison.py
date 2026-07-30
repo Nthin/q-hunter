@@ -308,7 +308,7 @@ class ComparisonService(BasePaperSubService):
         kpi_rows: list[ComparisonKPIRowDTO] = []
         for sess in kept_sessions:
             snaps = snaps_by_session.get(sess.id, [])
-            normalized_values, points, baseline_used, baseline_warning = (
+            normalized_values, points, baseline_used, point_warnings = (
                 self._build_session_points(
                     sess,
                     snaps,
@@ -317,8 +317,7 @@ class ComparisonService(BasePaperSubService):
                     normalize=normalize,
                 )
             )
-            if baseline_warning:
-                warnings.append(baseline_warning)
+            warnings.extend(point_warnings)
 
             series = ComparisonSessionSeriesDTO(
                 session_id=sess.id,
@@ -526,12 +525,12 @@ class ComparisonService(BasePaperSubService):
         align_start: _date | None,
         align_end: _date | None,
         normalize: str,
-    ) -> tuple[list[float], list[ComparisonSessionPointDTO], float, str | None]:
+    ) -> tuple[list[float], list[ComparisonSessionPointDTO], float, list[str]]:
         """根据共同期窗口截取点 + 归一化。
 
-        返回：(normalized_value 序列, ComparisonSessionPointDTO 序列, baseline_used, warning)
+        返回：(normalized_value 序列, ComparisonSessionPointDTO 序列, baseline_used, warnings)
         """
-        baseline_warning: str | None = None
+        point_warnings: list[str] = []
         baseline = float(session.baseline_equity or 0.0)
         baseline_used_label = "baseline_equity"
         if baseline <= 0:
@@ -539,17 +538,20 @@ class ComparisonService(BasePaperSubService):
             if fallback > 0:
                 baseline = fallback
                 baseline_used_label = "initial_cash"
-                baseline_warning = f"session_id={session.id} baseline_equity<=0，已使用 initial_cash={fallback} 作为归一化基准"
+                point_warnings.append(
+                    f"session_id={session.id} baseline_equity<=0，已使用 initial_cash={fallback} 作为归一化基准"
+                )
             else:
                 baseline = 0.0
                 baseline_used_label = "absolute"
-                baseline_warning = (
+                point_warnings.append(
                     f"session_id={session.id} baseline_equity 与 initial_cash 都不可用，"
                     "归一化退化为绝对值"
                 )
 
         points: list[ComparisonSessionPointDTO] = []
         normalized_values: list[float] = []
+        skipped_invalid = 0
         for snap in snaps:
             d = _parse_iso_date(snap.trade_date)
             if d is None:
@@ -559,6 +561,11 @@ class ComparisonService(BasePaperSubService):
             if align_end is not None and d > align_end:
                 continue
             pv = float(snap.portfolio_value or 0.0)
+            if pv <= 0:
+                # 异常快照点（bridge 退化写入的 0/负值）会把 max_drawdown 等
+                # KPI 拉到失真水平，跳过并告警。
+                skipped_invalid += 1
+                continue
             if normalize == "absolute" or baseline <= 0:
                 norm = pv
             else:
@@ -571,10 +578,14 @@ class ComparisonService(BasePaperSubService):
                     normalized_value=norm,
                 )
             )
+        if skipped_invalid:
+            point_warnings.append(
+                f"session_id={session.id} 跳过 {skipped_invalid} 个 portfolio_value<=0 的异常快照点"
+            )
 
         # baseline_used_label 当前未在 DTO 中暴露，仅作为内部标记驱动 warning。
         del baseline_used_label
-        return normalized_values, points, baseline, baseline_warning
+        return normalized_values, points, baseline, point_warnings
 
     @staticmethod
     def _build_kpi_row(

@@ -409,7 +409,7 @@ class TestDragonTiger:
         assert result.status == StrategyResultStatus.MISSING_DATA
 
     def test_not_triggered_below_strength(self):
-        """dragon_tiger_strength < min_strength（默认阈值 min_net_buy_m=3000 → min_strength=0.06）。"""
+        """dragon_tiger_strength < min_strength（默认阈值 min_net_buy_m=3000 → min_strength=0.6）。"""
         ctx = _build_ctx(
             factors={"dragon_tiger_strength": 0.02, "turnover_rate": 0.02, "dev_vwap": 0.0}
         )
@@ -420,16 +420,16 @@ class TestDragonTiger:
     def test_triggered_with_volume_and_price_boost(self):
         ctx = _build_ctx(
             factors={
-                "dragon_tiger_strength": 0.3,
+                "dragon_tiger_strength": 0.7,  # >= min_strength=0.6
                 "turnover_rate": 0.05,  # >=0.03 → +0.1
                 "dev_vwap": 0.002,  # >=0 → +0.05
             }
         )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.TRIGGERED
-        # legacy: 0.3 + 0.1 + 0.05 = 0.45
-        assert abs((result.score or 0) - 0.45) < 1e-6
-        assert result.detail["score_method"] == "legacy_no_cross_section"
+        # legacy: 0.7 + 0.1 + 0.05 = 0.85
+        assert abs((result.score or 0) - 0.85) < 1e-6
+        assert result.detail["score_method"] == "legacy_source_sample_insufficient"
 
     # ---------------- 2026-05-09 横向分位改造新增 case ----------------
 
@@ -497,13 +497,13 @@ class TestDragonTiger:
         assert abs(result.detail["dt_pct_xs"] - 0.2875) < 1e-6
 
     def test_dragon_tiger_cold_start_fallback_to_absolute(self):
-        """xs 样本 10 只（< 30）→ 走绝对阈值；dt_strength=0.08 > 0.06 → TRIGGERED,
-        score_method=legacy_no_cross_section, coverage_insufficient=True。
+        """xs 样本 10 只（< 30）→ 走绝对阈值；dt_strength=0.7 > 0.6 → TRIGGERED,
+        score_method=legacy_source_sample_insufficient, coverage_insufficient=True。
         """
         xs_factors = self._build_xs_factors(sample_count=10, target_rank=5)
         ctx = _build_ctx(
             factors={
-                "dragon_tiger_strength": 0.08,
+                "dragon_tiger_strength": 0.7,
                 "turnover_rate": 0.04,
                 "dev_vwap": 0.001,
             },
@@ -511,14 +511,14 @@ class TestDragonTiger:
         )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.TRIGGERED
-        assert result.detail["score_method"] == "legacy_no_cross_section"
+        assert result.detail["score_method"] == "legacy_source_sample_insufficient"
         assert result.detail["coverage_insufficient"] is True
         assert result.detail["xs_sample_count"] == 10
-        # legacy_score = min(1.0, 0.08 + 0.10 + 0.05) = 0.23
-        assert abs((result.score or 0) - 0.23) < 1e-6
+        # legacy_score = min(1.0, 0.7 + 0.10 + 0.05) = 0.85
+        assert abs((result.score or 0) - 0.85) < 1e-6
 
     def test_dragon_tiger_cold_start_not_triggered(self):
-        """冷启动 + dt_strength=0.03 < 0.06 → NOT_TRIGGERED，detail.coverage_insufficient=True。"""
+        """冷启动 + dt_strength=0.03 < 0.6 → NOT_TRIGGERED，detail.coverage_insufficient=True。"""
         xs_factors = self._build_xs_factors(sample_count=5, target_rank=2)
         ctx = _build_ctx(
             factors={
@@ -530,10 +530,10 @@ class TestDragonTiger:
         )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
-        assert result.detail["score_method"] == "legacy_no_cross_section"
+        assert result.detail["score_method"] == "legacy_source_sample_insufficient"
         assert result.detail["coverage_insufficient"] is True
         assert result.detail["xs_sample_count"] == 5
-        assert "冷启动" in (result.reason or "") or "绝对阈值" in (result.reason or "")
+        assert "样本不足" in (result.reason or "") or "绝对阈值" in (result.reason or "")
 
     def test_dragon_tiger_custom_min_cross_section_pct_override(self):
         """params 覆盖 min_cross_section_pct=0.50 时，pct=0.60 的 symbol 应触发。"""
