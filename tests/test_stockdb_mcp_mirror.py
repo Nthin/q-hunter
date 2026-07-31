@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.services.data import stockdb_mcp_mirror_store as store
 from app.services.data.provider_base import ProviderResult, ProviderStatus
+import app.services.stockdb_mcp_mirror_service as mirror_service_module
 from app.services.stockdb_mcp_mirror_service import (
     StockDBMcpMirrorScheduler,
     StockDBMcpMirrorService,
@@ -501,6 +502,9 @@ class _FakeProvider:
     def get_all_securities(self, types=None):
         return self._resolve("all_securities", types)
 
+    def get_security_info(self, symbol):
+        return self._resolve("security_info", symbol)
+
     def get_billboard_list(self, start, end):
         return self._resolve("billboard", start, end)
 
@@ -749,6 +753,40 @@ def test_mirror_listed_dates_fills_only_gaps(
     assert summary["missing_before"] == 1
     assert summary["updated"] == 1
     assert summary["missing_after"] == 0
+
+
+def test_mirror_listed_dates_runs_once_per_session(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """同一业务夜内重复调用不得再打全量接口（宽窗重试反复全量 ≈ 批量扫描）。"""
+    mirror_db.execute(
+        text(
+            "INSERT INTO security_instruments (symbol, listed_date) "
+            "VALUES ('600633', NULL), ('999999', NULL)"
+        )
+    )
+    mirror_db.commit()
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(
+        mirror_service_module, "mirror_session_key", lambda _now: "2026-07-30"
+    )
+    # 全量接口不覆盖 999999 → 留下永久空洞，兜底也补不上
+    provider = _FakeProvider(
+        all_securities=lambda *_: _ok(
+            [{"code": "600633.XSHG", "start_date": "1993-03-04"}]
+        )
+    )
+    service = StockDBMcpMirrorService(provider=provider)
+
+    first = service.mirror_listed_dates()
+    second = service.mirror_listed_dates()
+
+    assert first["status"] == "ok"
+    assert first["missing_after"] == 1
+    assert second["status"] == "skipped"
+    assert "本业务夜" in second["reason"]
+    assert sum(1 for key, _ in provider.calls if key == "all_securities") == 1
 
 
 def test_mirror_index_generates_rebalance_events(

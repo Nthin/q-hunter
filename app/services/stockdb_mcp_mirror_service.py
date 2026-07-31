@@ -49,6 +49,24 @@ def in_trading_window(now: datetime | None = None) -> bool:
     return _TRADING_WINDOW_START_MINUTES <= minutes <= _TRADING_WINDOW_END_MINUTES
 
 
+def mirror_session_key(current: datetime) -> str | None:
+    """当前时刻所属的镜像业务夜（YYYY-MM-DD），窗口外返回 None。"""
+    start_minutes = (
+        settings.stockdb_mcp_mirror_start_hour * 60
+        + settings.stockdb_mcp_mirror_start_minute
+    )
+    deadline_minutes = (
+        settings.stockdb_mcp_mirror_deadline_hour * 60
+        + settings.stockdb_mcp_mirror_deadline_minute
+    )
+    minutes = current.hour * 60 + current.minute
+    if minutes >= start_minutes:
+        return current.date().isoformat()
+    if minutes < deadline_minutes:
+        return (current.date() - timedelta(days=1)).isoformat()
+    return None
+
+
 def _compact(value: date | str) -> str:
     if isinstance(value, date):
         return value.strftime("%Y%m%d")
@@ -67,6 +85,9 @@ class StockDBMcpMirrorService:
 
     def __init__(self, provider: StockDBMcpProvider | None = None) -> None:
         self._provider = provider or get_stockdb_mcp_provider()
+        # 全量拉取每业务夜只跑一次：宽窗重试期间其他步骤 retryable 会整套重跑，
+        # 若残余空洞永久存在，每轮都会重复 1 次全量 + ≤50 次单票兜底
+        self._listed_date_done_session = ""
 
     # ------------------------------------------------------------------
     # 编排入口
@@ -223,8 +244,17 @@ class StockDBMcpMirrorService:
         if not settings.stockdb_mcp_listed_date_enabled:
             return {"status": "skipped", "reason": "listed_date 子开关关闭"}
 
+        session = mirror_session_key(datetime.now(_CST))
+        if session and self._listed_date_done_session == session:
+            return {
+                "status": "skipped",
+                "reason": "本业务夜 listed_date 已完成，跳过重复全量拉取",
+            }
+
         missing_before = store.count_missing_listed_dates()
         if missing_before == 0:
+            if session:
+                self._listed_date_done_session = session
             return {
                 "status": "ok",
                 "missing_before": 0,
@@ -281,6 +311,10 @@ class StockDBMcpMirrorService:
                     )
             missing_after = store.count_missing_listed_dates()
 
+        # 残余空洞多为全量接口永久不覆盖的代码：本业务夜不再重试，
+        # 避免宽窗重试期间反复全量拉取（形似对全量 API 的批量扫描）
+        if session:
+            self._listed_date_done_session = session
         return {
             "status": "ok",
             "securities": len(listed_dates),
@@ -741,20 +775,7 @@ class StockDBMcpMirrorScheduler:
     @staticmethod
     def _session_key(current: datetime) -> str | None:
         """当前时刻所属的镜像业务夜（YYYY-MM-DD），窗口外返回 None。"""
-        start_minutes = (
-            settings.stockdb_mcp_mirror_start_hour * 60
-            + settings.stockdb_mcp_mirror_start_minute
-        )
-        deadline_minutes = (
-            settings.stockdb_mcp_mirror_deadline_hour * 60
-            + settings.stockdb_mcp_mirror_deadline_minute
-        )
-        minutes = current.hour * 60 + current.minute
-        if minutes >= start_minutes:
-            return current.date().isoformat()
-        if minutes < deadline_minutes:
-            return (current.date() - timedelta(days=1)).isoformat()
-        return None
+        return mirror_session_key(current)
 
     @staticmethod
     def _persist_summary(session_key: str, summary: dict[str, Any]) -> None:

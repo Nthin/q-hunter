@@ -11,8 +11,9 @@
 - 不经 gmtrade_bridge、不动现有 StockDBProvider、不改任何 base_url。
 
 协议：MCP Streamable HTTP（JSON-RPC 2.0 over POST），自管 ``Mcp-Session-Id``。
-参数契约（qh 2026-07-30 实测）：
-- ``security`` / ``security_list`` / ``stock_list`` 必须为 list（字符串 → -32602）；
+参数契约（qh 2026-07-31 以 ``tools/list`` 实测）：
+- 工具名统一带 ``stockdb_`` 前缀；
+- 参数类型必须逐工具遵循 ``inputSchema``，如 security_info 使用 ``code``、ticks 使用字符串 ``security``；
 - ``security_list`` 类工具事实上限 1 代码/次（≥2 报"宽带限制批量请求"）；
 - ``get_fundamentals(table=valuation)`` 的 code 必须带 ``.XSHE``/``.XSHG`` 后缀；
 - 估值批量/历史一律走 ``get_fundamentals``，``get_valuation`` 退化不接。
@@ -20,6 +21,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import threading
@@ -336,10 +338,17 @@ class StockDBMcpClient:
             return result["structuredContent"]
         if not joined:
             return None
+        if "测试期超2000次" in joined:
+            raise StockDBMcpError(joined[:300], retryable=True)
+        if joined.startswith("调用") and "失败:" in joined:
+            raise StockDBMcpError(joined[:300], retryable=False)
         try:
             return json.loads(joined)
         except (ValueError, TypeError):
-            return joined
+            try:
+                return ast.literal_eval(joined)
+            except (ValueError, SyntaxError):
+                return joined
 
 
 class StockDBMcpProvider:
@@ -382,6 +391,7 @@ class StockDBMcpProvider:
         if not self._is_enabled():
             return self._unavailable(query, "stockdb_mcp_enabled=false")
 
+        resolved_tool = tool if tool.startswith("stockdb_") else f"stockdb_{tool}"
         circuit_open, retry_after = _circuit_state()
         if circuit_open:
             return ProviderResult(
@@ -411,7 +421,7 @@ class StockDBMcpProvider:
             _respect_min_interval()
             started = time.monotonic()
             try:
-                data = self._client.call_tool(tool, arguments)
+                data = self._client.call_tool(resolved_tool, arguments)
             except StockDBMcpError as e:
                 last_error = e
                 if e.retryable:
@@ -427,14 +437,14 @@ class StockDBMcpProvider:
                     query_info={
                         "provider": "stockdb_mcp",
                         "query": query,
-                        "tool": tool,
+                        "tool": resolved_tool,
                     },
                     error_message=str(e),
                 )
             _record_success()
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.last_call_info = {
-                "tool": tool,
+                "tool": resolved_tool,
                 "elapsed_ms": elapsed_ms,
                 **_budget_snapshot(),
             }
@@ -445,7 +455,7 @@ class StockDBMcpProvider:
                     query_info={
                         "provider": "stockdb_mcp",
                         "query": query,
-                        "tool": tool,
+                        "tool": resolved_tool,
                         "elapsed_ms": elapsed_ms,
                     },
                     degrade_reason="MCP 返回空数据",
@@ -456,14 +466,14 @@ class StockDBMcpProvider:
                 query_info={
                     "provider": "stockdb_mcp",
                     "query": query,
-                    "tool": tool,
+                    "tool": resolved_tool,
                     "elapsed_ms": elapsed_ms,
                 },
             )
 
         return ProviderResult(
             status=ProviderStatus.ERROR,
-            query_info={"provider": "stockdb_mcp", "query": query, "tool": tool},
+            query_info={"provider": "stockdb_mcp", "query": query, "tool": resolved_tool},
             error_message=str(last_error) if last_error else "MCP 调用失败",
         )
 
@@ -543,7 +553,7 @@ class StockDBMcpProvider:
         result = self._call(
             "security_info",
             "get_security_info",
-            {"security": [_to_jq_code(symbol)]},
+            {"code": _to_jq_code(symbol)},
         )
         if not result.ok:
             return result
@@ -691,12 +701,12 @@ class StockDBMcpProvider:
     ) -> ProviderResult:
         """历史逐笔快照（盘后 15:00 更新，非实时；仅研究用途）。
 
-        ``security`` 必须为 list：MCP 层对字符串直接返回 -32602。
+        ``security`` 按当前 inputSchema 必须为字符串。
         """
         return self._call(
             "ticks",
             "get_ticks",
-            {"security": [str(symbol)], "count": int(count), "end_dt": str(end_dt)},
+            {"security": str(symbol), "count": int(count), "end_dt": str(end_dt)},
         )
 
     def get_call_auction(

@@ -155,7 +155,7 @@ def test_valuation_uses_fundamentals_with_suffixed_codes():
     result = provider.get_valuation_fundamentals(["600633", "000001"], "2026-07-30")
 
     call = fake.requests[2]["json"]["params"]
-    assert call["name"] == "get_fundamentals"
+    assert call["name"] == "stockdb_get_fundamentals"
     assert call["arguments"]["table"] == "valuation"
     assert call["arguments"]["filters"][0]["values"] == ["600633.XSHG", "000001.XSHE"]
     assert result.data[0]["symbol"] == "600633"
@@ -346,8 +346,8 @@ def test_jq_code_mapping():
     assert mcp._from_jq_code("600633.XSHG") == "600633"
 
 
-def test_ticks_passes_security_as_list():
-    """P2 研究通道同样受 list 参数契约约束（字符串 → -32602）。"""
+def test_ticks_passes_security_as_string():
+    """ticks 的 inputSchema 要求 security 为字符串（2026-07-31 tools/list 实测）。"""
     provider, fake = _build_provider(
         [*_initialize_responses(), _tool_response([{"time": "2026-07-30 15:00:00"}])]
     )
@@ -355,7 +355,7 @@ def test_ticks_passes_security_as_list():
     provider.get_ticks("000001", "2026-07-30 15:00:00", 3)
 
     arguments = fake.requests[2]["json"]["params"]["arguments"]
-    assert arguments["security"] == ["000001"]
+    assert arguments["security"] == "000001"
 
 
 def test_probe_tools_respects_budget(monkeypatch: pytest.MonkeyPatch):
