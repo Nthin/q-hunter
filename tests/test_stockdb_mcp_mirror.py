@@ -1,0 +1,785 @@
+"""StockDB MCP 镜像写入、新鲜度降级与批任务编排测试（离线，SQLite）。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.services.data import stockdb_mcp_mirror_store as store
+from app.services.data.provider_base import ProviderResult, ProviderStatus
+from app.services.stockdb_mcp_mirror_service import (
+    StockDBMcpMirrorScheduler,
+    StockDBMcpMirrorService,
+)
+
+_TRADE_DATE = date(2026, 7, 30)
+
+
+@pytest.fixture()
+def mirror_db(in_memory_db: Session) -> Session:
+    """补建 raw DDL 表（security_instruments / daily_bars 不在 ORM metadata 中）。"""
+    in_memory_db.execute(
+        text(
+            """
+            CREATE TABLE security_instruments (
+                symbol VARCHAR(16) NOT NULL PRIMARY KEY,
+                name VARCHAR(128) NULL,
+                exchange VARCHAR(16) NULL,
+                board VARCHAR(32) NULL,
+                listed_date VARCHAR(16) NULL,
+                total_shares DOUBLE PRECISION NULL,
+                float_shares DOUBLE PRECISION NULL,
+                source VARCHAR(32) NULL,
+                cached_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+    )
+    in_memory_db.execute(
+        text(
+            """
+            CREATE TABLE daily_bars (
+                symbol VARCHAR(16) NOT NULL,
+                trade_date DATE NOT NULL,
+                close DOUBLE PRECISION NULL,
+                PRIMARY KEY (symbol, trade_date)
+            )
+            """
+        )
+    )
+    in_memory_db.commit()
+    return in_memory_db
+
+
+def _seed_trade_days(db: Session, days: list[date]) -> None:
+    for day in days:
+        db.execute(
+            text(
+                "INSERT INTO daily_bars (symbol, trade_date, close) "
+                "VALUES ('000001', :d, 10.0)"
+            ),
+            {"d": day},
+        )
+    db.commit()
+
+
+# ---------------------------------------------------------------------------
+# 资金流镜像 + 新鲜度降级
+# ---------------------------------------------------------------------------
+
+
+def test_money_flow_row_normalized_with_data_asof_date():
+    row = {
+        "date": "2026-07-29",
+        "sec_code": "000001.XSHE",
+        "net_amount_main": "1234.5",
+        "net_pct_main": "3.21",
+        "net_amount_xl": None,
+    }
+
+    record = store.normalize_money_flow_row(row, "000001")
+
+    assert record is not None
+    assert record["symbol"] == "000001"
+    assert record["trade_date"] == date(2026, 7, 29)
+    assert record["data_asof_date"] == date(2026, 7, 29)
+    assert record["net_amount_main"] == 1234.5
+    assert record["net_pct_main"] == 3.21
+    assert record["net_amount_xl"] is None
+    assert record["source"] == "stockdb_mcp"
+
+
+def test_money_flow_row_without_date_is_dropped():
+    assert store.normalize_money_flow_row({"net_amount_main": 1.0}, "000001") is None
+
+
+def test_load_money_flow_latest_ok_when_fresh(mirror_db: Session):
+    _seed_trade_days(mirror_db, [_TRADE_DATE])
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": "2026-07-30", "net_amount_main": 900.0, "net_pct_main": 1.5},
+                "000001",
+            )
+        ],
+        db=mirror_db,
+    )
+
+    result = store.load_money_flow_latest(
+        "000001", ref_date=_TRADE_DATE, db=mirror_db
+    )
+
+    assert result.status == ProviderStatus.OK
+    assert result.data["latest"]["main_net_inflow"] == 900.0
+    assert result.data["latest"]["ts"] == "2026-07-30"
+    # M2 单位契约：万元（聚宽口径），与东财旧源"元"差 1e4 倍
+    assert result.data["unit"] == "万元"
+    assert result.data["latest"]["unit"] == "万元"
+    assert result.query_info["lag_days"] == 0
+
+
+def test_load_money_flow_latest_missing_data_when_stale(mirror_db: Session):
+    stale_date = date(2026, 7, 20)
+    trade_days = [
+        stale_date + timedelta(days=offset)
+        for offset in range(1, 11)
+        if (stale_date + timedelta(days=offset)).weekday() < 5
+    ]
+    _seed_trade_days(mirror_db, trade_days)
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": stale_date.isoformat(), "net_amount_main": 900.0}, "000001"
+            )
+        ],
+        db=mirror_db,
+    )
+
+    result = store.load_money_flow_latest(
+        "000001", ref_date=_TRADE_DATE, max_lag_days=2, db=mirror_db
+    )
+
+    assert result.status == ProviderStatus.MISSING_DATA
+    assert result.query_info["degrade_stage"] == "mirror_lag_too_large"
+    assert result.query_info["lag_days"] > 2
+    assert "陈旧" in (result.degrade_reason or "")
+
+
+def test_load_money_flow_latest_missing_when_symbol_absent(mirror_db: Session):
+    result = store.load_money_flow_latest("000001", db=mirror_db)
+
+    assert result.status == ProviderStatus.MISSING_DATA
+    assert "无该标的记录" in (result.degrade_reason or "")
+
+
+def test_money_flow_upsert_is_idempotent(mirror_db: Session):
+    record = store.normalize_money_flow_row(
+        {"date": "2026-07-30", "net_amount_main": 1.0}, "000001"
+    )
+    updated = store.normalize_money_flow_row(
+        {"date": "2026-07-30", "net_amount_main": 2.0}, "000001"
+    )
+
+    store.upsert_money_flow_rows([record], db=mirror_db)
+    store.upsert_money_flow_rows([updated], db=mirror_db)
+
+    rows = mirror_db.execute(
+        text("SELECT net_amount_main FROM money_flow_daily WHERE symbol = '000001'")
+    ).mappings().all()
+    assert len(rows) == 1
+    assert rows[0]["net_amount_main"] == 2.0
+
+
+def test_trade_day_lag_falls_back_to_weekdays_without_daily_bars(mirror_db: Session):
+    mirror_db.execute(text("DROP TABLE daily_bars"))
+    mirror_db.commit()
+
+    # 2026-07-24(五) → 2026-07-30(四)：工作日 27/28/29/30 共 4 个
+    lag = store.trade_day_lag(date(2026, 7, 24), date(2026, 7, 30), db=mirror_db)
+
+    assert lag == 4
+
+
+def test_trade_day_lag_does_not_report_zero_on_empty_daily_bars(mirror_db: Session):
+    """daily_bars 无覆盖时 COUNT=0 与"零 lag"不可区分，必须回退工作日近似。
+
+    否则半年前的镜像会被判为新鲜，新鲜度护栏静默失效。
+    """
+    lag = store.trade_day_lag(date(2026, 1, 2), date(2026, 7, 30), db=mirror_db)
+
+    assert lag > 2
+
+
+def test_stale_mirror_still_degrades_when_daily_bars_empty(mirror_db: Session):
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": "2026-01-02", "net_amount_main": 900.0}, "000001"
+            )
+        ],
+        db=mirror_db,
+    )
+
+    result = store.load_money_flow_latest(
+        "000001", ref_date=_TRADE_DATE, max_lag_days=2, db=mirror_db
+    )
+
+    assert result.status == ProviderStatus.MISSING_DATA
+    assert result.query_info["degrade_stage"] == "mirror_lag_too_large"
+
+
+# ---------------------------------------------------------------------------
+# listed_date 只补空不覆盖
+# ---------------------------------------------------------------------------
+
+
+def test_fill_missing_listed_dates_never_overwrites(mirror_db: Session):
+    mirror_db.execute(
+        text(
+            "INSERT INTO security_instruments (symbol, listed_date) "
+            "VALUES ('600000', '2000-01-01'), ('600633', NULL)"
+        )
+    )
+    mirror_db.commit()
+
+    updated = store.fill_missing_listed_dates(
+        {"600000": "1999-11-10", "600633": "1993-03-04"}, db=mirror_db
+    )
+
+    rows = dict(
+        mirror_db.execute(
+            text("SELECT symbol, listed_date FROM security_instruments")
+        ).all()
+    )
+    assert updated == 1
+    assert rows["600000"] == "2000-01-01"  # GM 主源值不被覆盖
+    assert rows["600633"] == "1993-03-04"
+    assert store.count_missing_listed_dates(db=mirror_db) == 0
+
+
+# ---------------------------------------------------------------------------
+# 龙虎榜镜像
+# ---------------------------------------------------------------------------
+
+
+def test_billboard_replace_is_idempotent_and_dedupes(mirror_db: Session):
+    raw = [
+        {
+            "day": "2026-07-30",
+            "code": "600633.XSHG",
+            "abnormal_code": "1001",
+            "abnormal_name": "日涨幅偏离值达7%",
+            "sales_depart_name": "某营业部",
+            "direction": "buy",
+            "rank": "1",
+            "buy_value": 100.0,
+            "sell_value": 20.0,
+        },
+        {
+            "day": "2026-07-30",
+            "code": "600633.XSHG",
+            "abnormal_code": "1001",
+            "abnormal_name": "日涨幅偏离值达7%",
+            "sales_depart_name": "某营业部",
+            "direction": "buy",
+            "rank": "1",
+            "buy_value": 100.0,
+        },
+    ]
+    records = [store.normalize_billboard_row(row) for row in raw]
+
+    first = store.replace_billboard_rows(_TRADE_DATE, records, db=mirror_db)
+    second = store.replace_billboard_rows(_TRADE_DATE, records, db=mirror_db)
+
+    count = mirror_db.execute(
+        text("SELECT COUNT(*) FROM billboard_daily")
+    ).scalar_one()
+    assert first == 1
+    assert second == 1
+    assert count == 1
+
+
+# ---------------------------------------------------------------------------
+# 指数权重 / 成分 diff
+# ---------------------------------------------------------------------------
+
+
+def test_diff_index_constituents_produces_add_and_remove():
+    events = store.diff_index_constituents(
+        ["600000.XSHG", "600519.XSHG"], ["600519.XSHG", "000001.XSHE"]
+    )
+
+    assert events == [("000001", "add"), ("600000", "remove")]
+
+
+def test_replace_index_constituent_events_idempotent(mirror_db: Session):
+    events = [("000001", "add"), ("600000", "remove")]
+    prev = date(2026, 6, 30)
+
+    store.replace_index_constituent_events("000300", prev, _TRADE_DATE, events, db=mirror_db)
+    store.replace_index_constituent_events("000300", prev, _TRADE_DATE, events, db=mirror_db)
+
+    rows = mirror_db.execute(
+        text("SELECT symbol, action, data_asof_date FROM index_constituent_events")
+    ).mappings().all()
+    assert len(rows) == 2
+    assert {row["action"] for row in rows} == {"add", "remove"}
+
+
+def test_replace_index_weights_dedupes(mirror_db: Session):
+    rows = [
+        {"code": "600519.XSHG", "weight": 5.0, "display_name": "贵州茅台"},
+        {"code": "600519.XSHG", "weight": 5.0},
+        {"code": "000001.XSHE", "weight": 1.0},
+    ]
+
+    written = store.replace_index_weights("000300", _TRADE_DATE, rows, db=mirror_db)
+
+    assert written == 2
+
+
+# ---------------------------------------------------------------------------
+# 估值补源：只补空不覆盖
+# ---------------------------------------------------------------------------
+
+
+def test_valuation_upsert_fills_only_missing_fields(mirror_db: Session):
+    mirror_db.execute(
+        text(
+            """
+            INSERT INTO daily_basic_snapshots
+                (symbol, trade_date, pe_ttm, pb, ps_ttm, source, fetched_at)
+            VALUES ('600633', :d, 30.0, NULL, NULL, 'xueqiu_screener',
+                    CURRENT_TIMESTAMP)
+            """
+        ),
+        {"d": _TRADE_DATE},
+    )
+    mirror_db.commit()
+
+    counts = store.upsert_valuation_rows(
+        _TRADE_DATE,
+        [
+            {
+                "symbol": "600633",
+                "pe_ratio": 99.0,
+                "pb_ratio": 3.0,
+                "ps_ratio": 2.5,
+                # 聚宽单位为万股，写入应换算为股
+                "capitalization": 100.0,
+            },
+            # 无基础行 → 不插新行（避免抢占 daily_basic 雪球补源链路）
+            {"symbol": "000001", "pe_ratio": 5.0, "ps_ratio": 1.1},
+        ],
+        db=mirror_db,
+    )
+
+    rows = {
+        row["symbol"]: row
+        for row in mirror_db.execute(
+            text(
+                "SELECT symbol, pe_ttm, pb, ps_ttm, total_shares, source "
+                "FROM daily_basic_snapshots"
+            )
+        ).mappings()
+    }
+    assert counts == {"updated": 1, "skipped_no_base_row": 1}
+    assert set(rows) == {"600633"}
+    # 已有 pe_ttm 保留雪球值；缺失的 pb/ps_ttm 由 MCP 补齐
+    assert rows["600633"]["pe_ttm"] == 30.0
+    assert rows["600633"]["pb"] == 3.0
+    assert rows["600633"]["ps_ttm"] == 2.5
+    assert rows["600633"]["total_shares"] == 1_000_000.0
+    assert rows["600633"]["source"] == "xueqiu_screener"
+
+
+# ---------------------------------------------------------------------------
+# 批任务编排
+# ---------------------------------------------------------------------------
+
+
+class _FakeProvider:
+    def __init__(self, **responses: Any) -> None:
+        self._responses = responses
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    def _resolve(self, key: str, *args: Any) -> ProviderResult:
+        self.calls.append((key, args))
+        value = self._responses.get(key)
+        if callable(value):
+            return value(*args)
+        if value is None:
+            return ProviderResult(
+                status=ProviderStatus.UNAVAILABLE, degrade_reason=f"{key} 未配置"
+            )
+        return value
+
+    def get_money_flow(self, symbol, start, end):
+        return self._resolve("money_flow", symbol, start, end)
+
+    def get_all_securities(self, types=None):
+        return self._resolve("all_securities", types)
+
+    def get_billboard_list(self, start, end):
+        return self._resolve("billboard", start, end)
+
+    def get_valuation_fundamentals(self, symbols, trade_date):
+        return self._resolve("valuation", tuple(symbols), trade_date)
+
+    def get_index_weights(self, index_code, trade_date):
+        return self._resolve("index_weights", index_code, trade_date)
+
+    def get_index_stocks(self, index_code, trade_date):
+        return self._resolve("index_stocks", index_code, trade_date)
+
+
+def _ok(data: Any) -> ProviderResult:
+    return ProviderResult(status=ProviderStatus.OK, data=data, query_info={})
+
+
+def test_mirror_money_flow_writes_rows(monkeypatch: pytest.MonkeyPatch, mirror_db: Session):
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001"], "test_pool")),
+    )
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    provider = _FakeProvider(
+        money_flow=lambda *_: _ok(
+            [{"date": "2026-07-30", "net_amount_main": 500.0, "net_pct_main": 2.0}]
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["status"] == "ok"
+    assert summary["ok"] == 1
+    assert summary["rows_written"] == 1
+    assert summary["resolve_rate"] == 1.0
+    assert summary["retryable"] is False
+
+
+def test_mirror_money_flow_skips_already_mirrored_symbols(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """宽窗重试增量：已镜像标的不再重复调用，避免整夜重刷把预算烧光。"""
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001", "000002"], "test_pool")),
+    )
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": "2026-07-30", "net_amount_main": 1.0}, "000001"
+            )
+        ],
+        db=mirror_db,
+    )
+    provider = _FakeProvider(
+        money_flow=lambda *_: _ok(
+            [{"date": "2026-07-30", "net_amount_main": 2.0}]
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["already_mirrored"] == 1
+    assert summary["attempted"] == 1
+    assert [call[1][0] for call in provider.calls] == ["000002"]
+    assert summary["resolve_rate"] == 1.0
+
+
+def test_mirror_money_flow_resolve_rate_ignores_out_of_pool_symbols(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """M1 回归：池外已镜像标的不得抬高 resolve_rate 导致提前停止重试。"""
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001", "000002"], "test_pool")),
+    )
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    # 池外标的（如上一轮候选池成员）已镜像
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": "2026-07-30", "net_amount_main": 1.0}, "600000"
+            )
+        ],
+        db=mirror_db,
+    )
+    provider = _FakeProvider(
+        money_flow=lambda *_: ProviderResult(
+            status=ProviderStatus.ERROR, query_info={}, error_message="boom"
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["already_mirrored"] == 0
+    assert summary["resolve_rate"] == 0.0
+    assert summary["retryable"] is True
+
+
+def test_mirror_money_flow_never_scans_full_market(monkeypatch: pytest.MonkeyPatch):
+    """候选池缺失时必须跳过（plan §4.8 禁止全市场逐票扫描），不得回落全量。"""
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: ([], "test_pool")),
+    )
+    provider = _FakeProvider()
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["status"] == "skipped"
+    assert summary["retryable"] is True
+    assert provider.calls == []
+
+
+def test_mirror_money_flow_stops_on_circuit_open(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001", "000002", "000003"], "test_pool")),
+    )
+    monkeypatch.setattr(store, "load_mirrored_money_flow_symbols", lambda *_, **__: set())
+    provider = _FakeProvider(
+        money_flow=lambda *_: ProviderResult(
+            status=ProviderStatus.UNAVAILABLE,
+            query_info={"circuit_open": True},
+            degrade_reason="MCP 熔断冷却中",
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["circuit_or_budget_stop"] is True
+    assert summary["retryable"] is True
+    # 熔断后立刻停止，不继续逐票打点
+    assert len(provider.calls) == 1
+
+
+def test_mirror_listed_dates_fills_only_gaps(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    mirror_db.execute(
+        text(
+            "INSERT INTO security_instruments (symbol, listed_date) "
+            "VALUES ('600633', NULL), ('600000', '2000-01-01')"
+        )
+    )
+    mirror_db.commit()
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    provider = _FakeProvider(
+        all_securities=lambda *_: _ok(
+            [
+                {"code": "600633.XSHG", "start_date": "1993-03-04"},
+                {"code": "600000.XSHG", "start_date": "1999-11-10"},
+            ]
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_listed_dates()
+
+    assert summary["status"] == "ok"
+    assert summary["missing_before"] == 1
+    assert summary["updated"] == 1
+    assert summary["missing_after"] == 0
+
+
+def test_mirror_index_generates_rebalance_events(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_codes", "000300")
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+
+    # 权重与成分都按月末取：2026-07-30 → 本月末 2026-06-30、上月末 2026-05-31
+    def _stocks(index_code: str, trade_date: str) -> ProviderResult:
+        if trade_date == "2026-06-30":
+            return _ok(["600519", "000001"])
+        return _ok(["600519", "600000"])
+
+    provider = _FakeProvider(
+        index_weights=lambda *_: _ok([{"code": "600519.XSHG", "weight": 5.0}]),
+        index_stocks=lambda index_code, trade_date: _stocks(index_code, trade_date),
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+
+    assert summary["status"] == "ok"
+    assert summary["current_month_end"] == "2026-06-30"
+    assert summary["prev_month_end"] == "2026-05-31"
+    entry = summary["indexes"]["000300"]
+    assert entry["weights_written"] == 1
+    assert entry["adds"] == 1
+    assert entry["removes"] == 1
+
+
+def test_mirror_index_skips_diff_when_one_side_empty(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """空成分列表做 diff 会产出整指数规模的虚假调仓事件，必须跳过。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_codes", "000300")
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+
+    def _stocks(index_code: str, trade_date: str) -> ProviderResult:
+        if trade_date == "2026-06-30":
+            return _ok(["600519", "000001"])
+        return _ok([])
+
+    provider = _FakeProvider(
+        index_weights=lambda *_: _ok([{"code": "600519.XSHG", "weight": 5.0}]),
+        index_stocks=lambda index_code, trade_date: _stocks(index_code, trade_date),
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+
+    entry = summary["indexes"]["000300"]
+    assert "events_written" not in entry
+    assert "constituents_status" in entry
+    count = mirror_db.execute(
+        text("SELECT COUNT(*) FROM index_constituent_events")
+    ).scalar_one()
+    assert count == 0
+
+
+def test_run_daily_mirror_skips_when_switch_off(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", False)
+    provider = _FakeProvider()
+
+    summary = StockDBMcpMirrorService(provider=provider).run_daily_mirror(_TRADE_DATE)
+
+    assert summary["skipped"] == "stockdb_mcp_enabled=false"
+    assert summary["steps"] == {}
+    assert provider.calls == []
+
+
+# ---------------------------------------------------------------------------
+# 宽窗调度窗口
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "moment,expected",
+    [
+        (datetime(2026, 7, 30, 19, 29), None),
+        (datetime(2026, 7, 30, 19, 30), "2026-07-30"),
+        (datetime(2026, 7, 30, 23, 59), "2026-07-30"),
+        (datetime(2026, 7, 31, 0, 5), "2026-07-30"),
+        (datetime(2026, 7, 31, 8, 29), "2026-07-30"),
+        (datetime(2026, 7, 31, 8, 30), None),
+        (datetime(2026, 7, 31, 15, 0), None),
+    ],
+)
+def test_mirror_window_session_key(moment: datetime, expected: str | None):
+    assert StockDBMcpMirrorScheduler._session_key(moment) == expected
+
+
+def test_scheduler_retries_while_steps_retryable(monkeypatch: pytest.MonkeyPatch):
+    calls: list[str] = []
+
+    class _Service:
+        def run_daily_mirror(self, trade_date=None):
+            calls.append("run")
+            return {"retryable_steps": ["money_flow"]}
+
+    scheduler = StockDBMcpMirrorScheduler(service=_Service())
+    monkeypatch.setattr(settings, "stockdb_mcp_mirror_retry_interval_minutes", 30)
+
+    scheduler._tick(datetime(2026, 7, 30, 19, 30))
+    scheduler._tick(datetime(2026, 7, 30, 19, 45))  # 未到重试间隔
+    scheduler._tick(datetime(2026, 7, 30, 20, 15))  # 到间隔，继续重试
+
+    assert calls == ["run", "run"]
+    assert scheduler._session_done == ""
+
+
+def test_scheduler_marks_done_when_no_retryable_steps():
+    class _Service:
+        def __init__(self) -> None:
+            self.runs = 0
+
+        def run_daily_mirror(self, trade_date=None):
+            self.runs += 1
+            return {"retryable_steps": []}
+
+    service = _Service()
+    scheduler = StockDBMcpMirrorScheduler(service=service)
+
+    scheduler._tick(datetime(2026, 7, 30, 19, 30))
+    scheduler._tick(datetime(2026, 7, 30, 21, 30))
+
+    assert service.runs == 1
+    assert scheduler._session_done == "2026-07-30"
+
+
+# ---------------------------------------------------------------------------
+# 消费端接线：money_flow_loader 注入与因子降级
+# ---------------------------------------------------------------------------
+
+
+def test_money_flow_loader_not_injected_when_disabled(monkeypatch: pytest.MonkeyPatch):
+    from app.services.strategy_runtime import _with_money_flow_loader
+
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", False)
+
+    extra = _with_money_flow_loader({}, "000001")
+
+    assert "money_flow_loader" not in extra
+
+
+def test_money_flow_loader_injected_when_enabled(monkeypatch: pytest.MonkeyPatch):
+    from app.services.strategy_runtime import _with_money_flow_loader
+
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+
+    extra = _with_money_flow_loader({}, "000001")
+
+    assert callable(extra["money_flow_loader"])
+
+
+def test_factor_returns_missing_data_on_stale_mirror():
+    from app.domain.factors.base import FactorContext, FactorStatus
+    from app.domain.factors.order_flow import compute_money_flow_main
+
+    def _loader() -> ProviderResult:
+        return ProviderResult(
+            status=ProviderStatus.MISSING_DATA,
+            query_info={"degrade_stage": "mirror_lag_too_large"},
+            degrade_reason="资金流镜像陈旧：lag=5 > 2 交易日",
+        )
+
+    ctx = FactorContext(
+        symbol="000001",
+        trade_date="2026-07-30",
+        extra={"money_flow_loader": _loader},
+    )
+
+    result = compute_money_flow_main(ctx)
+
+    assert result.status == FactorStatus.MISSING_DATA
+    assert "陈旧" in (result.reason or "")
+
+
+def test_factor_ok_on_fresh_mirror():
+    from app.domain.factors.base import FactorContext, FactorStatus
+    from app.domain.factors.order_flow import compute_money_flow_main
+
+    def _loader() -> ProviderResult:
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data={
+                "symbol": "000001",
+                "source": "stockdb_mcp",
+                "latest": {"main_net_inflow": 1234.5, "ts": "2026-07-30"},
+            },
+        )
+
+    ctx = FactorContext(
+        symbol="000001",
+        trade_date="2026-07-30",
+        extra={"money_flow_loader": _loader},
+    )
+
+    result = compute_money_flow_main(ctx)
+
+    assert result.status == FactorStatus.OK
+    assert result.value == 1234.5

@@ -27,7 +27,7 @@
 | Fallback | 无                                                                                                                                                                           |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_stock_money_flow_daily` / `get_stock_money_flow`（facade `provider.market_flow.<method>`）仅保留兼容签名，直接返回 `MISSING_DATA` |
 | 消费方      | `money_flow_main` 因子将按缺失处理；不得用 0 或旧缓存伪造贡献                                                                                                                                   |
-| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约                                                                                                           |
+| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约。**2026-07-30 更新**：候选替代源 StockDB 在线 MCP `get_money_flow` 实测可用（T-1 日频、主力/超大/大/中/小单净额与净占比 11 字段、单票 ~280ms；限单代码/次），接入须按 `docs/harness/stockdb-mcp-integration-plan-20260730.md` P0 方案重写字段契约并通过 5 日影子验收。**已实施（代码落地，待 5 日验收）**：新源 `stockdb_mcp_provider.py:StockDBMcpProvider.get_money_flow` → 盘后镜像表 `money_flow_daily`；因子只读镜像（`stockdb_mcp_mirror_store.load_money_flow_latest`，lag>2 交易日 → MISSING_DATA），登记见 `data-source-registry.md` §17；`STOCKDB_MCP_ENABLED` 默认 false |
 
 ### 1.2 概念资金流向（已下线）
 
@@ -71,7 +71,7 @@
 
 | 收口数据源                                                                  | 底层接口                                 | 当前采用路径                                    | 收口时间                    | 影响范围                                                                  |
 |------------------------------------------------------------------------|--------------------------------------|-------------------------------------------|-------------------------|-----------------------------------------------------------------------|
-| AkShare`stock_board_industry_name_em` + `stock_board_industry_cons_em` | 东财`clist/get`                        | BaoStock`query_stock_industry`（证监会行业分类）   | 2026-04-10              | `get_industry_board_map` → sector_leader_diffusion 策略                 |
+| AkShare`stock_board_industry_name_em` + `stock_board_industry_cons_em` | 东财`clist/get`                        | StockDB`板块*`镜像申万一级（`type=sw_1`，无兜底）   | 2026-04-10（东财下线）／2026-07-30（BaoStock 兜底移除）        | `get_industry_board_map` → sector_leader_diffusion 策略                 |
 | AkShare`stock_zh_a_spot_em`（日线板块统计 / 实时行情补字段）                          | 东财`clist/get`                        | bridge`/quotes/snapshot` + pytdx 批量/单标的快照 | 2026-04-10 ~ 2026-04-14 | 实时快照链路、`_compute_sector_stats_simple`、`prefetch_snapshots`            |
 | Eastmoney`ulist.np/get` 批量行情                                           | 东财`ulist.np/get`                     | bridge`/quotes/snapshot` + pytdx + 新浪/腾讯  | 2026-04-29              | `prefetch_snapshots()` / `get_snapshot()` 不再调用东财尾端补缺                  |
 | Eastmoney push2/push2his 资金流与宽度接口                                      | 东财`fflow` / `clist/get`              | 下线为 `MISSING_DATA` 兼容返回                   | 2026-04-29              | `get_stock_money_flow*`、`get_concept_money_flow`、`get_market_breadth` |
@@ -79,13 +79,15 @@
 
 ### 2.2 qh 验证说明
 
-**行业板块映射 → BaoStock 证监会行业分类**
+**行业板块映射 → StockDB 申万一级（2014 版）**
 
-- 东财版本按东方财富自定义行业分类（约 100+ 行业），BaoStock 版本按证监会行业分类标准（84 个行业）
-- 分类粒度略有差异，但 `symbol → industry` 双向映射的数据结构完全一致
-- BaoStock 数据每日更新，通过 `bs.query_stock_industry()` 获取
-- qh 当前 `stock_board_industry_name_em` 与 `stock_board_industry_cons_em` 返回 `RemoteDisconnected`，东财行业板块路径已从代码中移除并收口到
-  BaoStock
+- 东财版本按东方财富自定义行业分类（约 100+ 行业）；2026-04-10 曾收口到 BaoStock 证监会分类（84 个行业）
+- 2026-07-30 再次收口到 StockDB `板块*` 镜像的申万一级（`type=sw_1`，28 个行业，2014 版口径），与 THS 概念板块共用同一次
+  `GET /stockdb/boards` 响应，不额外增加上游请求
+- 三套口径的 `symbol → industry` 双向映射数据结构一致，下游消费方无需改动；载荷内带 `source` / `taxonomy` 标记，
+  决策快照的 `symbol_sector_source` 可回溯当次用的是哪套分类
+- BaoStock 兜底已于同日从代码移除（原因见第三节：单次失败耗 131s，且本方法在盘中链路被调用）
+- qh 当前 `stock_board_industry_name_em` 与 `stock_board_industry_cons_em` 返回 `RemoteDisconnected`，东财行业板块路径已从代码中移除
 
 **实时快照 / 板块涨跌幅统计 → bridge + pytdx + HTTP 尾端补齐**
 
@@ -117,7 +119,8 @@
 |-------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | AkShare`stock_zh_a_spot_em`                                                         | qh `RemoteDisconnected`                                                                 | 已从实时快照与 A 股列表降级路径移除                                                                                                                                                                                  |
 | Eastmoney`ulist.np/get` 批量行情 / PE-PB 字段                                             | qh 2026-04-29 盘中 `RemoteDisconnected`；`82.push2`、`push2`、HTTP/HTTPS、UA/Referer/CB 变体均失败 | 已从实时快照尾端 fallback、`EastmoneyRealtimeProvider`、`daily_basic` 东财 PE/PB 链路移除；不得重新接入生产链路                                                                                                                 |
-| AkShare`stock_board_industry_name_em` / `stock_board_industry_cons_em`              | qh `RemoteDisconnected`                                                                 | 已从行业映射路径移除，统一收口到 BaoStock                                                                                                                                                                            |
+| AkShare`stock_board_industry_name_em` / `stock_board_industry_cons_em`              | qh `RemoteDisconnected`                                                                 | 已从行业映射路径移除；行业映射现由 StockDB 申万一级独占，无兜底源                                                                                                                                                          |
+| BaoStock`query_stock_industry`（证监会行业分类）                                             | qh 2026-07-30 实测失败：`bs.login()` 约 **131s** 后返回"服务器连接失败 / Broken pipe"，`_get_industry_board_map_baostock()` 返回 `None`，连测 2 次一致 | **已于 2026-07-30 从代码移除**：行业映射由 StockDB 申万一级独占，不再保留该兜底。移除原因是单次失败要耗 131s，而 `get_industry_board_map()` 也在盘中逐票链路被调用（`paper_trading_intraday.py`），兜底的阻塞风险大于收益。现失败即 `MISSING_DATA` + 30 分钟短负缓存，行业维度按缺失处理。后续若要恢复任何行业兜底源，必须先在 qh 复测并带超时/熔断，不得裸调 `bs.login()` |
 | AkShare`stock_hsgt_stock_statistics_em`（旧主链）                                        | qh 2026-05-06 起从代码移除                                                                    | 旧主链所有签名（`北向持股`、`北向资金增持/减持排行` 旧参数）均不再可用；provider 方法、熔断器、调用方已全部删除                                                                                                                                      |
 | AkShare`stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")`（新主链）               | qh 实测可拉但 snapshot 长期滞后                                                                  | 接口可返回 2767 行 16 列、字段含 `代码 / 日期 / 今日增持估计-市值`；但 2026-05-06 实测仍固定返回 2024-08-16 快照（lag_days≈628），provider 内置 7 天阈值降级 `MISSING_DATA(snapshot_lag_too_large)`，northbound_flow 因子事实上不可用，等待 AkShare 恢复或替代源接入 |
 | Eastmoney`datacenter-web` / `RPT_MUTUAL_STOCK_NORTHSTA`                             | qh 可请求但样本陈旧                                                                             | `columns=ALL` 成功，字段含 `SECURITY_CODE`、`TRADE_DATE`、`HOLD_MARKET_CAP` 等，但最新样本停在 2024-08-16，不得直接进入盘中决策                                                                                                  |
@@ -126,7 +129,7 @@
 | 巨潮新参数`column=szse_main;sse` + `securitiesCode/startDate/endDate`                    | qh HTTP 500                                                                             | 不接入；继续使用 qh 已验证可用的旧参数`column=szse` / `sse` + `stock` + `seDate`                                                                                                                                      |
 | HKEX 猜测页面                                                                           | qh 返回 HTML 页面                                                                           | 不是可直接消费 CSV/API，不作为北向替代源                                                                                                                                                                             |
 | 中证`query-index-item`                                                                | qh HTTP 200 但业务 `code=500`、`success=false`                                              | 不作为指数调仓替代源                                                                                                                                                                                           |
-| AkShare`index_stock_cons_csindex`                                                   | qh 可用但仅快照                                                                               | 能取当前成分，不能产生历史调入/调出事件；后续需单独设计快照 diff 或公告解析                                                                                                                                                            |
+| AkShare`index_stock_cons_csindex`                                                   | qh 可用但仅快照                                                                               | 能取当前成分，不能产生历史调入/调出事件；后续需单独设计快照 diff 或公告解析。2026-07-30：StockDB 在线 MCP `get_index_stocks(index, date)` 实测可取历史成分、`get_index_weights` 可取月度权重，月末快照 diff 生成调仓事件的候选路径见 `stockdb-mcp-integration-plan-20260730.md` P1 |
 | AkShare`stock_lhb_detail_em(20260424)`                                              | qh 可用 85 行                                                                              | 源可用但属 T-1 / 低频静态源，且缺少稳定事实表 / 覆盖统计；不建议放入高频热路径                                                                                                                                                         |
 | Eastmoney`FundMNewApi/FundMNFInfo`                                                  | qh HTTP 200 但 `ErrCode=61136`、`Success=false`                                           | 当前未接入系统，后续也不应作为生产链路候选                                                                                                                                                                                |
 | Tushare`daily_basic` / `stk_premarket` / `trade_cal` / `index_weight` / `moneyflow` | Token 已可用但关键接口权限不足，均返回 `code=40203`                                                     | 不能用于股本、市值、换手率、盘前字段、交易日历、指数权重 / 调仓或主力资金，不能接回生产主链                                                                                                                                                      |

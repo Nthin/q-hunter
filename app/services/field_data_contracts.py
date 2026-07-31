@@ -63,7 +63,10 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "security_instruments.listed_date": FieldDataContract(
         field_key="security_instruments.listed_date",
-        source="gm_provider.get_stock_list -> security_instruments / stock_list cache",
+        source=(
+            "gm_provider.get_stock_list -> security_instruments / stock_list cache；"
+            "空洞由 stockdb_mcp get_all_securities.start_date 只补空不覆盖"
+        ),
         update_frequency="daily",
         freshness_requirement="24h",
         coverage_scope="A股股票列表；主板基础池过滤前可直接使用",
@@ -193,13 +196,16 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "daily_basic.ps_ttm": FieldDataContract(
         field_key="daily_basic.ps_ttm",
-        source="xueqiu_screener -> daily_basic_snapshots",
+        source=(
+            "xueqiu_screener / stockdb_mcp get_fundamentals(valuation).ps_ratio "
+            "-> daily_basic_snapshots"
+        ),
         update_frequency="daily",
         freshness_requirement="当日盘后到次日开盘",
         coverage_scope="daily_basic 估值辅助信号",
         missing_behavior="缺失时保持空值，不进入硬过滤",
         hard_filter_ready=False,
-        description="市销率(TTM)；仅雪球 Screener 提供",
+        description="市销率(TTM)；雪球 Screener 与 StockDB MCP 估值并列主源（5 日比对后择优）",
     ),
     "daily_basic.total_shares": FieldDataContract(
         field_key="daily_basic.total_shares",
@@ -220,6 +226,50 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         missing_behavior="缺失时保持空值，不进入硬过滤",
         hard_filter_ready=False,
         description="流通股本（股）；雪球 Screener 为主，baostock 为补充",
+    ),
+    "money_flow_daily.net_amount_main": FieldDataContract(
+        field_key="money_flow_daily.net_amount_main",
+        source="stockdb_mcp get_money_flow -> money_flow_daily（镜像消费模式）",
+        update_frequency="daily_after_close",
+        freshness_requirement="T-1；data_asof_date 交易日 lag<=2，超阈值按 MISSING_DATA",
+        coverage_scope="候选池个股主力净额；money_flow_main 因子低频确认信号",
+        missing_behavior="镜像缺失或陈旧时因子返回 MISSING_DATA，不用陈旧值冒充新值",
+        hard_filter_ready=False,
+        description=(
+            "东财源 2026-04-29 下线后的唯一源；消费方只读镜像，绝不直连 MCP。"
+            "单位为万元（聚宽口径），与东财旧源的元口径差 1e4 倍，"
+            "消费方阈值（如 money_flow_confirm_min）必须按万元设定"
+        ),
+    ),
+    "billboard_daily.stockdb_mcp": FieldDataContract(
+        field_key="billboard_daily.stockdb_mcp",
+        source="stockdb_mcp get_billboard_list -> billboard_daily",
+        update_frequency="daily_after_close",
+        freshness_requirement="T-1 全市场单次；data_asof_date=交易日",
+        coverage_scope="龙虎榜含营业部明细；与 AkShare 并行比对 5 个交易日",
+        missing_behavior="镜像缺失时龙虎榜维度仍走 AkShare 主源",
+        hard_filter_ready=False,
+        description="比对达标后可反转为主源、AkShare 降兜底（plan §3 P1）",
+    ),
+    "index_weight_snapshots.stockdb_mcp": FieldDataContract(
+        field_key="index_weight_snapshots.stockdb_mcp",
+        source="stockdb_mcp get_index_weights -> index_weight_snapshots",
+        update_frequency="monthly",
+        freshness_requirement="月度权重快照；无历史源可比对",
+        coverage_scope="指数权重（唯一源=主源；Tushare 40203 / csindex 仅快照均不可用）",
+        missing_behavior="缺失时该维度不可用，与接入前现状一致",
+        hard_filter_ready=False,
+        description="指数权重镜像；无消费方硬过滤依赖",
+    ),
+    "index_constituent_events.stockdb_mcp": FieldDataContract(
+        field_key="index_constituent_events.stockdb_mcp",
+        source="stockdb_mcp get_index_stocks(date) 跨期 diff -> index_constituent_events",
+        update_frequency="monthly",
+        freshness_requirement="月末成分 diff；effective_date 为快照日",
+        coverage_scope="指数调仓事件（add/remove）；index_rebalance 解冻评估输入",
+        missing_behavior="无事件时不产出行，策略保持 not_triggered",
+        hard_filter_ready=False,
+        description="唯一可得的调仓事件源；解冻需 index_rebalance_score 非零分布",
     ),
 }
 

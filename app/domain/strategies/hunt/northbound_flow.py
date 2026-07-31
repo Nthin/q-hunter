@@ -20,6 +20,9 @@ class NorthboundFlowStrategy:
     def evaluate(self, ctx: StrategyContext, symbol: str) -> StrategyResult:
         params = {**self.meta.default_params, **ctx.params}
         flow_threshold_m = float(params.get("flow_threshold_m", 500))  # 万元
+        # 口径变更（2026-07-31）：money_flow_main 现由 StockDB MCP 镜像提供，
+        # 单位为万元（聚宽口径）；东财旧源为元，差 1e4 倍。
+        # 恢复本策略（转正）前 money_flow_confirm_min 必须按万元口径重新调参。
         money_flow_confirm_min = params.get("money_flow_confirm_min")
         trade_date = ctx.factor_ctx.trade_date
 

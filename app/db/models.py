@@ -773,3 +773,141 @@ class AccountRealizationOrder(Base):
         default=utc_now,
         onupdate=utc_now,
     )
+
+
+# ---------------------------------------------------------------------------
+# StockDB MCP 镜像表（stockdb-mcp-integration-plan-20260730 §4）
+# 镜像消费模式：仅盘后批任务写入；消费方只读镜像并按 data_asof_date 判新鲜度。
+# ---------------------------------------------------------------------------
+
+
+class MoneyFlowDaily(Base):
+    """个股资金流镜像（MCP get_money_flow，T-1；money_flow_main 唯一源）。"""
+
+    __tablename__ = "money_flow_daily"
+    __table_args__ = (
+        UniqueConstraint("symbol", "trade_date", name="uq_money_flow_symbol_date"),
+        Index("ix_money_flow_trade_date", "trade_date"),
+        Index("ix_money_flow_symbol_date_desc", "symbol", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    net_amount_main: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pct_main: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_amount_xl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pct_xl: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_amount_l: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pct_l: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_amount_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pct_m: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_amount_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_pct_s: Mapped[float | None] = mapped_column(Float, nullable=True)
+    change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    data_asof_date: Mapped[date] = mapped_column(Date, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="stockdb_mcp"
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class BillboardDaily(Base):
+    """龙虎榜镜像（MCP get_billboard_list，含营业部明细；与 AkShare 影子比对）。"""
+
+    __tablename__ = "billboard_daily"
+    __table_args__ = (
+        UniqueConstraint(
+            "symbol",
+            "trade_date",
+            "abnormal_code",
+            "sales_depart_name",
+            "direction",
+            name="uq_billboard_row",
+        ),
+        Index("ix_billboard_trade_date", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # 异动类型代码/名称（聚宽 abnormal_code/abnormal_name 口径）
+    abnormal_code: Mapped[str] = mapped_column(String(32), nullable=False, default="")
+    abnormal_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 营业部维度（汇总行为空串）
+    sales_depart_name: Mapped[str] = mapped_column(
+        String(256), nullable=False, default=""
+    )
+    # ALL / buy / sell（rank 行方向）
+    direction: Mapped[str] = mapped_column(String(8), nullable=False, default="ALL")
+    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    buy_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    buy_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sell_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sell_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    amount: Mapped[float | None] = mapped_column(Float, nullable=True)
+    data_asof_date: Mapped[date] = mapped_column(Date, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="stockdb_mcp"
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class IndexWeightSnapshot(Base):
+    """指数权重镜像（MCP get_index_weights，月度；唯一源=主源）。"""
+
+    __tablename__ = "index_weight_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "index_code", "trade_date", "symbol", name="uq_index_weight_row"
+        ),
+        Index("ix_index_weight_index_date", "index_code", "trade_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    index_code: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    trade_date: Mapped[date] = mapped_column(Date, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(10), nullable=False)
+    weight: Mapped[float | None] = mapped_column(Float, nullable=True)
+    display_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    data_asof_date: Mapped[date] = mapped_column(Date, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="stockdb_mcp"
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class IndexConstituentEvent(Base):
+    """指数成分调仓事件（get_index_stocks 跨期 diff 产出；index_rebalance 解冻评估）。"""
+
+    __tablename__ = "index_constituent_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "index_code", "effective_date", "symbol", "action",
+            name="uq_index_cons_event",
+        ),
+        Index("ix_index_cons_event_index_date", "index_code", "effective_date"),
+        Index("ix_index_cons_event_symbol", "symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    index_code: Mapped[str] = mapped_column(String(16), nullable=False)
+    # diff 区间：prev_date 成分 vs effective_date 成分
+    prev_date: Mapped[date] = mapped_column(Date, nullable=False)
+    effective_date: Mapped[date] = mapped_column(Date, nullable=False)
+    symbol: Mapped[str] = mapped_column(String(10), nullable=False)
+    action: Mapped[str] = mapped_column(String(8), nullable=False)  # add / remove
+    data_asof_date: Mapped[date] = mapped_column(Date, nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="stockdb_mcp"
+    )
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )

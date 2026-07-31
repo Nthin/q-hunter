@@ -18,6 +18,10 @@ from app.services.paper_trading_scheduler import (
     shutdown_paper_trading_scheduler,
     start_paper_trading_scheduler,
 )
+from app.services.stockdb_mcp_mirror_service import (
+    shutdown_stockdb_mcp_mirror_scheduler,
+    start_stockdb_mcp_mirror_scheduler,
+)
 
 
 def _configure_logging() -> None:
@@ -50,9 +54,11 @@ async def lifespan(_app: FastAPI):
     _log_startup_env_banner()
     start_paper_trading_scheduler()
     start_cache_scheduler()
+    start_stockdb_mcp_mirror_scheduler()
     try:
         yield
     finally:
+        shutdown_stockdb_mcp_mirror_scheduler()
         shutdown_cache_scheduler()
         shutdown_paper_trading_scheduler()
 

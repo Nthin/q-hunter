@@ -140,6 +140,45 @@ class Settings(BaseSettings):
     stockdb_shadow_max_days: int = 5
     stockdb_shadow_expected_1m_bars: int = 240
 
+    # ---------- StockDB 在线 MCP（stockdb-mcp-integration-plan-20260730）----------
+    # 镜像消费模式：仅盘后批任务直连 MCP，消费方只读本地镜像表；盘中一律不调用。
+    stockdb_mcp_enabled: bool = False
+    stockdb_mcp_base_url: str = "http://8.138.149.215:7898/mcp"
+    stockdb_mcp_timeout: int = 30
+    # 每日调用预算（plan §4.4 建议 ≤2000 次/日）
+    stockdb_mcp_daily_budget: int = 2000
+    # 单代码串行 + 请求间隔 ≥0.5s
+    stockdb_mcp_min_interval_seconds: float = 0.5
+    # 单次任务内部对 500/超时退避重试次数
+    stockdb_mcp_max_retries: int = 3
+    # 熔断：连续 5 次 500/超时 → 冷却 30 分钟（plan §4.5，针对实测 23 分钟中断）
+    stockdb_mcp_circuit_failure_threshold: int = 5
+    stockdb_mcp_circuit_cooldown_seconds: int = 1800
+    # 宽窗重试：盘后 19:30 首跑，失败每 30 分钟重试，次日 08:30 截止（plan §4.2）
+    stockdb_mcp_mirror_start_hour: int = 19
+    stockdb_mcp_mirror_start_minute: int = 30
+    stockdb_mcp_mirror_retry_interval_minutes: int = 30
+    stockdb_mcp_mirror_deadline_hour: int = 8
+    stockdb_mcp_mirror_deadline_minute: int = 30
+    # 新鲜度降级阈值（交易日 lag，超阈值按 MISSING_DATA 处理，不用陈旧值冒充新值）
+    stockdb_mcp_money_flow_max_lag_days: int = 2
+    stockdb_mcp_valuation_max_lag_days: int = 3
+    # P0 维度子开关（Phase 1 落地项）
+    stockdb_mcp_money_flow_enabled: bool = True
+    stockdb_mcp_listed_date_enabled: bool = True
+    # P1 维度子开关：属 Phase 2「按消费方优先级逐个评估接入」，默认关闭，
+    # 逐项完成 5 日比对验收后再单独开启（plan §4.7「验收通过才写正式表」）。
+    stockdb_mcp_billboard_enabled: bool = False
+    stockdb_mcp_valuation_enabled: bool = False
+    stockdb_mcp_index_enabled: bool = False
+    # 低频抽查/诊断类（ST 辅助校验、行业三套分类），仅观测入口显式请求时调用
+    stockdb_mcp_st_check_enabled: bool = True
+    stockdb_mcp_industry_diag_enabled: bool = True
+    # 指数权重/成分镜像的目标指数（逗号分隔）
+    stockdb_mcp_index_codes: str = "000300,000905"
+    # money_flow 候选池单代码串行拉取上限（预算护栏，全预算 2000 的一半以内）
+    stockdb_mcp_money_flow_max_symbols: int = 800
+
     # ---------- 模拟交易调度器 ----------
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5

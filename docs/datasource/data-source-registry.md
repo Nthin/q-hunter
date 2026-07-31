@@ -105,7 +105,7 @@ EXPERIMENTAL）
 | 缓存层级     | 进程内缓存 → Redis 静态缓存（7 天 TTL）/ 盘中按 trade_date 缓存（T-1 静态数据）/ 30 分钟短熔断                                                                                                                                 |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_dragon_tiger_standardized`（facade `provider.market_flow.get_dragon_tiger_standardized`），熔断器`akshare_provider_base.py:dragon_tiger_breaker` |
 | 消费方      | dragon_tiger 策略、板块统计龙头评分                                                                                                                                                                           |
-| 备注       | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计 |
+| 备注       | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计。**2026-07-30 起并行比对**：StockDB 在线 MCP `get_billboard_list` 单次返回全市场（289KB）且含营业部明细，已落镜像表 `billboard_daily`（见 §17）；连续 5 个交易日比对达标后允许反转为主源、AkShare 降兜底 |
 
 ### 7. 公告事件
 
@@ -144,23 +144,24 @@ EXPERIMENTAL）
 
 | 项目       | 说明                                                                                                                                                                                      |
 |----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源     | BaoStock`query_stock_industry`（证监会行业分类）                                                                                                                                                 |
-| Fallback | 无                                                                                                                                                                                       |
-| 缓存层级     | 进程内缓存 → Redis 静态缓存（24 小时 TTL）                                                                                                                                                           |
-| 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_industry_board_map`（facade `provider.market_flow.get_industry_board_map`） → 内部走 BaoStock 主路径 `_get_industry_board_map_baostock` |
+| 主数据源     | **StockDB `板块*` 镜像的申万一级**（bridge `GET /stockdb/boards`，筛 `type=sw_1`）。与 THS 概念共用同一次响应，不额外增加上游请求                                                                                       |
+| Fallback | **无（兜底已移除）**。BaoStock`query_stock_industry` 2026-07-30 qh 实测单次失败要耗 131s 才返回 `None`，而本方法也在盘中逐票链路被调用，兜底带来的阻塞风险大于其收益，已从代码删除。不可用时返回 `MISSING_DATA`，行业维度按缺失处理，不伪造归属 |
+| qh 验收（2026-07-30） | 28 个申万一级板块（**2014 版口径**，非 2021 版 31 个）／覆盖 5011 只／占生产票池 5546 的 90.3%（剔除 330 只北交所后约 96%）／15 只多归属按板块名排序取首个（`multi_assigned_count` 可观测）／抽样 `600633→传媒`、`000001→银行`、`600519→食品饮料` 正确；首拉约 0.77s，进程内缓存 0.000s，磁盘缓存 0.005s |
+| 缓存层级     | 进程内缓存 → Redis 静态缓存（成功 24 小时 TTL，键 `industry_board_map_stockdb_sw_l1_v1`，键名带口径标记）；失败结果进程内短负缓存 30 分钟（`INDUSTRY_BOARD_MAP_EMPTY_TTL_SECONDS`），避免故障期盘中逐票重打 bridge |
+| 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_industry_board_map`（facade `provider.market_flow.get_industry_board_map`） → `_get_industry_board_map_stockdb`（唯一来源）                            |
 | 消费方      | sector_leader_diffusion 策略                                                                                                                                                              |
-| 备注       | 东财`stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除，历史原因与收口时点见 `data-source-blocklist.md` 第二节                                                                      |
+| 备注       | 映射载荷内带 `source=stockdb_sw_l1` 与 `taxonomy=sw_l1`，经 `resolve_symbol_sector_data` 透传为决策快照的 `symbol_sector_source`，"这次用的是哪套分类"可从快照直接回溯；东财`stock_board_industry_name_em` / `stock_board_industry_cons_em` 与 BaoStock 行业兜底均已从代码移除，历史原因见 `data-source-blocklist.md` 第二、三节 |
 
 ### 9.1 THS 概念板块映射与语义增强
 
 | 项目       | 说明                                                                                                                                                                             |
 |----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 主数据源     | **StockDB `板块*` 镜像**（bridge `GET /stockdb/boards`，筛 `source=ths` + `type=concept`）。akshare 1.18.53 已移除 `stock_board_concept_cons_ths`，akshare THS 成分股链路在现网恒不可用（2026-07-26 核查） |
-| Fallback | akshare `stock_board_concept_name_ths` + `stock_board_concept_cons_ths`（接口恢复时自动优先）；两条链路均不可用时回退 BaoStock 行业映射                                                              |
+| Fallback | akshare `stock_board_concept_name_ths` + `stock_board_concept_cons_ths`（接口恢复时自动优先）；两条链路均不可用时由 `resolve_symbol_sector_data` 回退申万一级行业映射（§9）                                                              |
 | 缓存层级     | 进程内缓存 + Redis 静态缓存（12 小时 TTL）；akshare 路径用 `ths_sector_map_v1`，StockDB 兜底用独立键 `ths_sector_map_stockdb_v1`，保证来源可追溯；akshare 构建期带时间预算与连续失败阈值                          |
 | 代码入口     | `akshare_sector_provider.py:SectorProvider.get_ths_sector_map/get_ths_sectors_by_symbol`（facade `provider.sector.<method>`） → `strategy_runtime.py:resolve_symbol_sector_data` |
 | 消费方      | `paper_trading_daily.py` 主循环、`paper_trading_intraday.py` 的 `sector_data` 构建；`sector_leader_diffusion`、`leader_strength`、`sector_breadth`                                       |
-| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退 BaoStock 行业分类。StockDB 兜底返回 `DEGRADED`、`query_info.source=stockdb_boards`；上游同为同花顺，`resolve_symbol_sector_data` 仍标记 `ths_concept`，`ths_sector_purity` 因子据此恢复可用 |
+| 备注       | THS 优先用于更细粒度题材语义；若 THS 映射缺失或无统计结果，自动回退申万一级行业分类（§9）。StockDB 兜底返回 `DEGRADED`、`query_info.source=stockdb_boards`；上游同为同花顺，`resolve_symbol_sector_data` 仍标记 `ths_concept`，`ths_sector_purity` 因子据此恢复可用 |
 
 ### 10. 板块涨跌幅统计
 
@@ -224,7 +225,7 @@ EXPERIMENTAL）
 | 缓存层级     | 进程内缓存（24 小时）                                                                                                                                                                                         |
 | 代码入口     | `akshare_bars_provider.py:BarsProvider.get_index_constituents_change`（facade `provider.bars.get_index_constituents_change`）                                                                          |
 | 消费方      | 当前无生产策略 / 候选源消费；模拟盘候选池统一走全 A 股主板筛选路径（`_get_execution_candidates` 已在 2026-05-07 清理掉 hs300 死代码，不再存在指数成分股候选源分支），不再消费指数成分作候选源；`index_rebalance` 策略本身不直接消费该接口（仅消费公告事件链路中 `event_type=index_rebalance` 事件） |
-| 备注       | qh 实测仅能得到当前成分快照（如`000300` 返回 2026-04-24 成分 300 行），不提供历史调入/调出事件；接口本身保留作为后续指数级因子的潜在数据来源                                                                                                                |
+| 备注       | qh 实测仅能得到当前成分快照（如`000300` 返回 2026-04-24 成分 300 行），不提供历史调入/调出事件；接口本身保留作为后续指数级因子的潜在数据来源。**2026-07-30 起指数权重 / 历史成分改由 StockDB 在线 MCP 提供（唯一源=主源，见 §17）**：`get_index_stocks(index, date)` 可取任意历史日成分、`get_index_weights` 月度权重；跨期 diff 落 `index_constituent_events`，作为 `index_rebalance` 解冻评估输入 |
 
 ### 14. 掘金账户 / 持仓 / 订单执行
 
@@ -258,6 +259,57 @@ EXPERIMENTAL）
 
 > 已下线 / 已评估不接入的数据源子条目（原 §15 个股资金流向、§15.1 概念资金流向、§15.2 市场宽度、§15.5 新浪 WebSocket
 > 实时行情推送）集中迁移到 `data-source-blocklist.md` 第一节，便于与验真失败清单同处一栏阅读。
+
+### 17. StockDB 在线 MCP 镜像源（2026-07-30 接入）
+
+方案与实测证据见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`；协议与限制见
+`free-stockdb-datasource-api.md` §1.5/§3.3.6。
+
+**核心架构约束（镜像消费模式）**：消费方（因子/策略/筛选）永远只读本地镜像表，绝不直连 MCP；
+MCP 只被盘后批任务调用。MCP 中断被转化为"镜像更新延迟"而非链路故障。
+
+| 项目       | 说明                                                                                                                                                                                                          |
+|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 主数据源     | 在线 MCP `8.138.149.215:7898/mcp`（JSON-RPC over HTTP，自管 `Mcp-Session-Id`）；**不经 gmtrade_bridge**，不改任何现有 provider base_url                                                                                       |
+| Fallback | 无（各维度见下表；镜像陈旧时按 MISSING_DATA 降级，不用陈旧值冒充新值）                                                                                                                                                                   |
+| 缓存层级     | PostgreSQL 镜像表（`money_flow_daily` / `billboard_daily` / `index_weight_snapshots` / `index_constituent_events`，均带 `data_asof_date`）+ `daily_basic_snapshots` 估值补源（无 `data_asof_date` 列，改为写入前 lag 门控）+ `security_instruments.listed_date` 补空 |
+| 代码入口     | `stockdb_mcp_provider.py:StockDBMcpProvider`（在线调用）、`stockdb_mcp_mirror_store.py`（镜像读写 + 新鲜度）、`stockdb_mcp_mirror_service.py:StockDBMcpMirrorService/StockDBMcpMirrorScheduler`（盘后批任务 + 宽窗调度）                  |
+| 消费方      | `money_flow_main` 因子（经 `strategy_runtime._with_money_flow_loader` 注入镜像 loader）——**注意：该因子当前无 ENABLED 消费策略**，唯一读者 `northbound_flow` 已于 2026-07-26 退役（DISABLED），镜像有数据 ≠ 因子有贡献，观测端点会把此缺口列为显式 blocker；`exclude_new_listing_days_lt` 选股过滤（listed_date 空洞补全）；`daily_basic.ps_ttm` 估值辅助信号 |
+| 观测入口     | `GET /api/system/stockdb-mcp-observe`（默认只读镜像；`include_probe` / `include_st_check` / `include_industry_diag` 才发起在线调用，盘中一律 409）、`POST /api/system/stockdb-mcp-mirror-run`（手动补跑：开关开启时后台执行并返回 202，进度经 observe 端点查询；与夜间调度共享运行锁）、`scripts/stockdb_mcp_probe.py`（Phase 0 探测）、`scripts/stockdb_mcp_tick_research.py`（P2 研究） |
+| 护栏       | `STOCKDB_MCP_ENABLED` 默认 **false**；P1 子开关（billboard/valuation/index）默认 **false**（Phase 2 逐项验收后开启）；每日预算 ≤2000 次（按 CST 日界）、请求间隔 ≥0.5s、单代码串行、单次任务 3 次退避重试、连续 5 次 500/超时熔断 30 分钟（冷却到期复位计数）；仅盘后/盘前窗口调用，手动入口在 09:15–15:30 强制拒绝 |
+| 宽窗重试     | 19:30 首跑 → 每 30 分钟重试 → 次日 08:30 截止（13 小时窗口跨越实测 23 分钟级中断）；重试为**增量**（跳过已镜像标的），步骤级 `retryable` 未清空则保留重试 |
+
+#### 17.1 各维度角色定位（按维度对比事实可靠性，不默认 MCP 只做兜底）
+
+| 维度                | MCP 工具                            | 角色                     | 镜像/落库                                             | 现有源近期表现                                            |
+|-------------------|-----------------------------------|------------------------|---------------------------------------------------|----------------------------------------------------|
+| 个股资金流             | `get_money_flow`                  | **主源=唯一源**             | `money_flow_daily`（11 字段，T-1；`net_amount_*` 单位为万元） | 可用率 0（东财 2026-04-29 下线，`money_flow_main` 恒 MISSING） |
+| listed_date / 退市日 | `get_all_securities` + `get_security_info`（单票兜底 ≤50/轮） | 补强（GM 仍主源，**只补空不覆盖**）  | `security_instruments.listed_date`                | GM 基本可用但存在覆盖空洞，导致误剔                                |
+| 龙虎榜               | `get_billboard_list`              | 并行比对中（达标可反转为主源）        | `billboard_daily`（含营业部明细）                         | AkShare 可用但 T-1 静态、缺营业部明细                          |
+| PE/PB/**ps_ttm**/市值 | `get_fundamentals(table=valuation)` | 并列主源（5 日比对后择优）         | `daily_basic_snapshots`（**只 UPDATE 补空、不 INSERT**，股本由万股换算为股） | 仅雪球 screener（WAF 风险、低频）                            |
+| 指数权重 / 历史成分       | `get_index_weights` / `get_index_stocks` | **主源=唯一源**             | `index_weight_snapshots` / `index_constituent_events`（按月末取、月度 diff） | 可用率 0（Tushare 40203、csindex 仅快照）                    |
+| ST 状态             | `get_extras(is_st)`               | 辅助校验（单票低频抽查，不替换主过滤）    | 不落表；经观测端点 `include_st_check=true` 返回              | 名称过滤为主，口径正常                                        |
+| 行业三套分类            | `get_industry`                    | 单票诊断（校验本地申万 2014 口径缺口） | 不落表；经观测端点 `include_industry_diag=true` 返回         | StockDB 本地申万 L1 覆盖 90.3%                           |
+| 历史 tick / 竞价 / 两融 | `get_ticks` / `get_call_auction` / `get_mtss` | 研究用途唯一源（**不进生产链路**）    | 仅 `data/research/stockdb_mcp/`（已 gitignore）        | 无源                                                 |
+
+#### 17.2 明确不接
+
+- `get_valuation`：退化可用（仅 `count=1` 单日、多代码丢行），估值统一走 `get_fundamentals(table=valuation)`。
+- `get_last_tick` 作实时源：单票、无 SLA、有 23 分钟级中断前科，不得进入盘中链路。
+- `get_locked_shares`：未证实有效返回，且无消费方。
+- alpha101/191、因子看板、期货类：无当前消费方。
+
+#### 17.3 字段契约与降级
+
+| field_key                                | 新鲜度要求                          | missing_behavior                    |
+|------------------------------------------|--------------------------------|-------------------------------------|
+| `money_flow_daily.net_amount_main`       | T-1；`data_asof_date` 交易日 lag≤2 | 缺失或陈旧 → 因子 MISSING_DATA（不用陈旧值冒充新值）  |
+| `billboard_daily.stockdb_mcp`            | T-1 全市场单次（P1 开关默认 false）      | 缺失时龙虎榜维度仍走 AkShare 主源               |
+| `index_weight_snapshots.stockdb_mcp`     | 月末（P1 开关默认 false）             | 缺失时该维度不可用，与接入前现状一致                  |
+| `index_constituent_events.stockdb_mcp`   | 月末 diff（相邻两个月末快照比对）           | 任一侧快照为空则不产出 diff；无事件时策略保持 not_triggered |
+| `daily_basic.ps_ttm`（MCP `ps_ratio` 补源）   | 无 `data_asof_date` 列，改为写入前交易日 lag≤3 门控 | 只 UPDATE 补空、不 INSERT（避免抢占雪球 screener 路由）；缺失保持空值，`hard_filter_ready=False` |
+| `security_instruments.listed_date`（MCP 补空） | 24h                           | 字段整体不可用时降级跳过上市天数过滤；单标的缺失时剔除该标的       |
+
 
 ---
 
@@ -322,7 +374,7 @@ EXPERIMENTAL）
 |----------------------------|-------------------------------------|-------------------|------------------|
 | `daily_basic.pe_ttm`       | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
 | `daily_basic.pb`           | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
-| `daily_basic.ps_ttm`       | `xueqiu_screener`                   | `False`           | skip             |
+| `daily_basic.ps_ttm`       | `xueqiu_screener` / `stockdb_mcp`（只补空） | `False`           | skip             |
 | `daily_basic.total_shares` | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
 | `daily_basic.float_shares` | `stockdb` / `xueqiu_screener`       | `False`           | skip             |
 
@@ -387,12 +439,17 @@ EXPERIMENTAL）
 │   ├── 标的级今日净买入 ← AkShare stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")（snapshot_date 长期滞后，provider 7 天 lag 阈值降级 MISSING_DATA，因子事实不可用）
 │   └── 个股资金流向 Eastmoney fflow 已下线；不再作为辅助确认源（详见 `data-source-blocklist.md` §1.1）
 │
+├── money_flow_main（2026-07-30 恢复：StockDB 在线 MCP 镜像消费模式，见 §17）
+│   ├── 盘后批任务 ← MCP get_money_flow（单代码串行、预算/熔断/宽窗重试）→ money_flow_daily 镜像表
+│   └── 因子读取 ← money_flow_daily（只读镜像；data_asof_date lag>2 交易日 → MISSING_DATA）
+│
 ├── dragon_tiger
 │   └── 龙虎榜 ← AkShare stock_lhb_detail_em（qh 源可用；T-1 / 低频静态源，短熔断）
+│       └── [并行比对] MCP get_billboard_list → billboard_daily 镜像（含营业部明细；达标后可反转主源）
 │
 ├── sector_leader_diffusion
 │   ├── 题材语义 ← THS concept map
-│   ├── [fallback] 行业映射 ← BaoStock query_stock_industry
+│   ├── 行业映射 ← StockDB 板块镜像申万一级（type=sw_1） → [fallback] BaoStock query_stock_industry
 │   └── 板块涨跌幅 ← 盘中 PyTDX / 新浪 / 腾讯预取缓存（不调用 bridge）；日级模拟盘仅 PyTDX 可用时计算
 │
 ├── index_rebalance

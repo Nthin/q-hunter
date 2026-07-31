@@ -15,6 +15,7 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyResult
 from app.domain.strategies.registry import StrategyRegistry
@@ -908,6 +909,26 @@ def _collect_hard_exit_avoid_codes(
     return frozenset(codes)
 
 
+def _with_money_flow_loader(extra: dict[str, Any], symbol: str) -> dict[str, Any]:
+    """为 money_flow_main 注入镜像只读 loader（消费方绝不直连 MCP）。
+
+    镜像陈旧（lag 超阈值）时 loader 返回 MISSING_DATA，因子按缺失处理，
+    与关闭 ``stockdb_mcp_enabled`` 时的行为一致。
+    """
+    if "money_flow" in extra or "money_flow_loader" in extra:
+        return extra
+    if not (settings.stockdb_mcp_enabled and settings.stockdb_mcp_money_flow_enabled):
+        return extra
+
+    def _loader() -> Any:
+        from app.services.data.stockdb_mcp_mirror_store import load_money_flow_latest
+
+        return load_money_flow_latest(symbol)
+
+    extra["money_flow_loader"] = _loader
+    return extra
+
+
 def evaluate_symbol_strategies(
     *,
     symbol: str,
@@ -942,7 +963,7 @@ def evaluate_symbol_strategies(
         events=events,
         event_scores=event_scores,
         sector_data=sector_data,
-        extra=dict(extra_context or {}),
+        extra=_with_money_flow_loader(dict(extra_context or {}), symbol),
         now=now,
     )
     factor_cache = FactorCache()

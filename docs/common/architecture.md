@@ -1554,12 +1554,44 @@ experimental** 的方案（2026-05-08 起从 13 enabled / 4 experimental 调整�
 - 实现 `abr`（主动买入比）因子
 - 编写 4 个策略评估逻辑
 
+> 2026-07-30 更新：StockDB 在线 MCP `get_ticks`/`get_call_auction` 复测可用（盘后更新的历史 tick + 五档竞价，非实时流），可先行支撑 `abr` 因子的**离线可行性研究**；盘中实时逐笔仍缺源，转正条件不变。见 `docs/harness/stockdb-mcp-integration-plan-20260730.md` P2。
+> 2026-07-31 更新：研究通道已落地为 `scripts/stockdb_mcp_tick_research.py`（样本只落 `data/research/stockdb_mcp/`，不写生产表），输出 `abr` 离线可计算性判定；**实时源缺口仍是硬阻塞**，4 个策略维持 EXPERIMENTAL。
+
 #### 13.3.2 数据源不可用类（2 个，2026-05-08 整改）
 
 - `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 主链恢复实时快照（不再返回 2024-08-16 历史值），**或** 接入雪球 /
   东财 / 港交所替代源；满足后通过 7 天 lag 阈值即可在 registry.py 中改回 ENABLED；
 - `index_rebalance`：接入指数调仓事件源（成分 diff 公告解析或交易所定期发布事件流），并能产出 `index_rebalance_score > 0`
   的非零分布；满足后改回 ENABLED。
+  > 2026-07-31 更新：调仓事件源已具备——StockDB 在线 MCP `get_index_stocks(index, date)` 月末成分 diff 落
+  > `index_constituent_events` 表（`stockdb_mcp_mirror_service.mirror_index`）。**尚未解冻**：策略当前只消费公告事件
+  > 链路中的 `event_type=index_rebalance`，需先把镜像事件接入事件链路或改写策略输入，并验证
+  > `index_rebalance_score` 非零分布。
+
+### 13.4 StockDB 在线 MCP 镜像消费模式（2026-07-31 接入）
+
+在线 MCP 无 SLA（实测出现 23 分钟全工具 500 后自愈），因此**架构上不允许任何消费方直连**：
+
+```
+盘后 19:30–次日 08:30 宽窗重试
+  StockDBMcpMirrorScheduler → StockDBMcpMirrorService → StockDBMcpProvider → 在线 MCP
+                                        ↓ 写入
+     镜像表（money_flow_daily / billboard_daily / index_weight_snapshots /
+             index_constituent_events / daily_basic_snapshots / security_instruments）
+                                        ↓ 只读（带 data_asof_date 新鲜度门控）
+     因子 / 策略 / 选股过滤（盘中链路完全不触达 MCP）
+```
+
+三条不可让渡的约束：
+
+1. **消费方只读镜像**：MCP 中断只会表现为"镜像更新延迟"，不会成为链路故障；
+2. **陈旧即缺失**：`data_asof_date` 交易日 lag 超阈值（资金流 >2、估值 >3）一律按 MISSING_DATA 处理，
+   不用陈旧值冒充新值——降级后的行为与关闭 `STOCKDB_MCP_ENABLED` 完全一致；
+3. **不与本地 StockDB 混线**：MCP provider 独立于 `StockDBProvider`，不经 gmtrade_bridge，
+   不修改任何既有 base_url（bridge 只服务本地 stockdb.exe）。
+
+维度角色定位、护栏参数与验收判定见 `docs/datasource/data-source-registry.md` §17 与
+`docs/harness/stockdb-mcp-integration-plan-20260730.md` §8。
 
 ---
 

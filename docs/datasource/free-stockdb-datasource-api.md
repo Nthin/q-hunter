@@ -14,10 +14,10 @@
 | bridge `GET /stockdb/health` | 探测 `stockdb.exe` 可用性 + 数据新鲜度 | ✅ 返回 `available` / `data_asof_date` / `trade_day_lag` / `freshness_status` | 已接入 bridge health 子状态与 daily-ops；只影响 StockDB 补源，不影响交易链路健康判断 |
 | bridge `GET /stockdb/daily-bars` | 查询 free-stockdb **原始未复权**日线 | ✅ 样例 `600633` 返回日线；响应元数据 `source=stockdb`、`actual_adjust=none` | 已接入 `StockDBProvider.get_daily_bars()`；**仅补** GM 日线缺失的非价格字段 |
 | bridge `GET /stockdb/share-info` | 从最近可用日K提取股本、估值、市值字段 | ✅ 样例 `600633` 返回 `total_share`、`float_share`、`pe_ttm`、`pb`、`total_mv`、`float_mv` | 单票诊断与兼容接口；批量补源优先走 batch |
-| bridge `POST /stockdb/share-info/batch` | 批量股本/估值（≤200） | 代码已落地；按 symbol 返回 `ok/missing/error` 与 `requested/hit/missing/error/seconds` | `StockDBProvider.batch_get_share_info()` 默认一次批量请求；旧 bridge 自动回退 4 并发逐票 |
+| bridge `POST /stockdb/share-info/batch` | 批量股本/估值（≤200） | 代码已落地；按 symbol 返回 `ok/missing/error` 与 `requested/hit/missing/error/seconds` | `StockDBProvider.batch_get_share_info()` 默认一次批量请求；旧 bridge 自动回退**串行**逐票（`max_workers=1`） |
 | bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
 | bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
-| bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 修复 akshare THS 成分股断链；筛 `source=ths` + `type=concept` |
+| bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 一次响应两个消费方：筛 `source=ths`+`type=concept` 修复 akshare THS 成分股断链；筛 `type=sw_1` 作为 `get_industry_board_map()` 申万一级主路径 |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -38,6 +38,27 @@
 5. free-stockdb 不提供已验证的 `listed_date` 字段，不能用于 `exclude_new_listing_days_lt`。
 6. 引擎无版本查询命令（`cmd=ver/info/stat/ping` 均 400）；能力探测只能靠表可读性实测，脚本见 `gmtrade_bridge/scripts/stockdb_capability_probe.py`。
 7. 通配仅支持**尾部前缀**（如 `板块*`、`复权:600633:*`）；`key:*`、中间通配、`mat:` 正则均返回 0 行，全市场只能用 `k1=fwd:代码区间`。
+
+### 1.4 v0.2.1"全量数据"升级核查（2026-07-30，qh + Windows 双端实测）
+
+> 背景：上游 07-23 宣称"重大功能更新：支持全量数据——行情,财务,期货,指数,因子,ticks,实时"（47 个 JoinQuant 风格 API，文档 `a.123128.xyz/docs`）。本节记录实测结论，防止误判为本地新增数据。
+> ⚠️ 本节第 3、4 条（tick 不可用 / 额度秒穿 / 在线 API 全面禁入）已被 §1.5 晚间复测**部分推翻**，最新口径以 §1.5 与 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 为准。
+
+1. **本地库无任何新表**。Windows 侧 22 张候选表探测（含 `tick/资金流/龙虎榜/竞价/估值/指数权重/融资融券` 等）：可读表仍只有 `日k/分钟k/复权/板块/股票代码/退市`。v0.2.1 更新只改了 `stockdb.pyd`，`数据更新.exe` 同步范围不变。
+2. **47 个新 API 全部是 `stockdb.pyd` 内置的在线转发**（目标 `a.123128.xyz` / MCP `8.138.149.215:7898`）。官方示例 `sdk_test.py` 明确把 tick、财务标注为"(在线)"。
+3. qh 容器直测在线 MCP（36 工具）：`get_money_flow`（日频资金流，T-1 新鲜）、`get_billboard_list`（T 日龙虎榜）、`get_index_weights`（月度权重）、`get_call_auction`（竞价含五档）真实可用、延迟 <1.3s；但 `get_ticks`/`get_last_tick`/`get_valuation` 用文档自带示例参数也一律返回"请求参数错误"（tick 事实不可用）；探测约 15 次后即命中"测试期超2000次"共享额度。
+4. **结论：在线 47 API 不得接入生产**（额度共享秒穿 + 维护者禁止批量 + §3.3.6 既有禁令）；tick/L2 数据缺口本次升级没有解决，`impact_sweep_recovery` 等 4 个 tick 策略维持 EXPERIMENTAL 冻结。
+5. 升级操作本身有暂时性回归：解压覆盖后引擎处于重同步/压实期，qh 经 bridge 全部查询 503 约 15 分钟，随后自愈（daily-bars 70ms、5 探针 ok、lag=0、1337 板块）。后续升级应在盘后执行并预留恢复窗口。
+
+### 1.5 在线 MCP 晚间复测（2026-07-30 22:10–23:15，mac 直连初测 + qh 容器复测确认）
+
+> 上游 07-27 公告"全功能 mcp 免费使用"后重测。关键结论（tick 可用、valuation 仅单日快照、`get_fundamentals(valuation)` 多代码可用、money_flow/security_info 可用）已在 qh 容器（`q_hunter_app` 直连 MCP）逐项复测一致，满足"数据源状态以 qh 实测为准"约定。完整实测矩阵与落地方案见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`。
+
+1. **tick 已可用**（推翻 §1.4 第 3 条）：`get_last_tick('000001')` 返回 20260730 15:30 收盘快照；`get_ticks(count=3, end_dt=...)` 返回真实历史逐笔快照。tick 为盘后 15:00 更新的历史数据，不是盘中实时流。
+2. MCP 工具数 36 → **40**（新增 `stockdb_run_query`/`stockdb_list_query_tables` 等）；`get_money_flow`/`get_mtss`/`get_billboard_list`/`get_call_auction`/`get_index_weights`/`get_index_stocks`/`get_security_info`（含真实 `start_date` 上市日期）/`get_all_securities`（全市场 622KB 单次）/`get_industry`（聚宽+申万三级+证监会）/`get_extras(is_st)` 均实测可用。
+3. 仍受限：`get_valuation` 为"退化可用"——仅 `count=1` 单日快照可返回 9 字段，`count≥2`/日期区间报"请求参数错误"、多代码丢行；估值批量/历史的**正确路径是 `get_fundamentals(table=valuation)`**（多代码 `in_` + `date`，14 字段含 `ps_ratio`/`turnover_ratio`/`pe_ratio_lyr`，code 必须带 `.XSHE/.XSHG` 后缀，裸代码返回空）。`security_list` ≥2 个代码触发"宽带限制批量请求"（事实单代码/次，`get_fundamentals` 的 `in_` 过滤不受此限）；MCP 参数校验要求 list 形态。
+4. **稳定性警示**：22:14–22:37 全部工具持续 500 约 23 分钟后自愈；本轮约 45 次调用未再触发 2000 次额度报错。
+5. **口径修订**：在线 MCP 由"全面禁入"改为"**有限度接入**"——仅限盘后低频补源与离线研究，禁止盘中依赖、全市场逐票扫描、替换现有 provider base_url；接入护栏与分级见落地方案。
 
 ---
 
@@ -240,7 +261,7 @@ Content-Type: application/json
 | 约束 | 说明 |
 |---|---|
 | 单次上限 | 200 只（`STOCKDB_BATCH_MAX_SYMBOLS`） |
-| 并发 | bridge 内有界线程池读本机 HTTP（默认 8），**不**加载 `stockdb.pyd` |
+| 并发 | 串行：`STOCKDB_BATCH_MAX_WORKERS` 默认 **1**，且所有 stockdb 请求共用一把进程级锁（`_STOCKDB_REQUEST_LOCK`）。原生 `stockdb.exe` 在并发查询下可能阻塞整个进程，因此不放大并发；**不**加载 `stockdb.pyd` |
 | 失败语义 | 单票 `missing/error` 不使整批失败 |
 
 #### 返回摘要字段
@@ -249,7 +270,7 @@ Content-Type: application/json
 
 #### 接入建议
 
-- `StockDBProvider.batch_get_share_info()` 一次 HTTP 批量请求；若旧 bridge 无该路由则回退 4 并发逐票。
+- `StockDBProvider.batch_get_share_info()` 一次 HTTP 批量请求；若旧 bridge 无该路由（404/405）则回退逐票，且回退路径同样强制 `max_workers=1`。
 - backfill 摘要记录 `stockdb_requested/hit/missing/error/seconds/mode`。
 
 ---
@@ -359,8 +380,13 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 | 项 | 说明 |
 |---|---|
 | 接入原因 | akshare 1.18.53 已移除 `stock_board_concept_cons_ths`，`get_ths_sector_map()` 现网恒返回 UNAVAILABLE |
-| 过滤 | 只保留 `source=ths` + `type=concept`（978 个），不把申万行业板块（359 个，`sw_1/2/3`）混入 `ths_concept` 语义；再按名称剔除市场准入/指数成分类非题材名单（`融资融券`/`沪股通`/`深股通`/`富时罗素概念`）→ **974 个**。不用成分数阈值，因为 >500 阈值会连带剔除人工智能/芯片概念/军工等真实题材 |
-| 缓存 | 独立静态键 `ths_sector_map_stockdb_v1`，不污染 akshare 路径的 `ths_sector_map_v1` |
+| 双消费方 | 同一份响应服务两个互不混用的口径：概念（`source=ths` + `type=concept`）与申万一级（`type=sw_1`）。一次请求，两套映射 |
+| 过滤（概念口径） | 只保留 `source=ths` + `type=concept`（978 个），不把申万行业板块（359 个，`sw_1/2/3`）混入 `ths_concept` 语义；再按名称剔除市场准入/指数成分类非题材名单（`融资融券`/`沪股通`/`深股通`/`富时罗素概念`）→ **974 个**。不用成分数阈值，因为 >500 阈值会连带剔除人工智能/芯片概念/军工等真实题材 |
+| 过滤（申万口径） | `get_industry_board_map()` 取 `type=sw_1`，并传 `exclude_names=frozenset()`——非题材名单是概念口径的过滤器，行业口径不适用 |
+| 申万实测（2026-07-30 qh） | `type` 分布 `sw_1=28 / sw_2=104 / sw_3=227`（合计 359）。**一级为 28 个，属 2014 版申万口径**，不是 2021 版的 31 个一级行业（缺 环保 / 美容护理 / 煤炭石油石化拆分等）。覆盖 5011 只，占生产票池 5546 的 **90.3%** |
+| 申万覆盖缺口 | 未覆盖 537 只：**330 只为北交所**（`920xxx`，上游申万板块不含北交所）；其余 207 只为主板/创业板/科创板，含退市与 `*ST`，以及被 2021 版申万改归到新一级行业的环保类标的（中原环保 / 兴蓉环境 / 渤海股份 等）。剔除北交所后覆盖率约 **96%** |
+| 申万多归属 | 实测 15 只票同挂两个一级板块（均涉及`采掘`，如 `000629 ['采掘','钢铁']`）。`symbol_to_industry` 按板块名排序取首个，保证同一份镜像多次构建可复现；只数记入 `query_info.multi_assigned_count` |
+| 缓存 | 概念用静态键 `ths_sector_map_stockdb_v1`；申万用 `industry_board_map_stockdb_sw_l1_v1`（TTL 24h）。两者与 BaoStock 口径的 `industry_board_map` 各自独立，保证"映射出自哪套分类"可追溯 |
 | 护栏 | 不受交易时段护栏限制（约 35ms，不会长时间占住串行锁） |
 
 ---
@@ -384,9 +410,11 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 
 1. 不得把 StockDB 标成实时行情源。
 2. 不得把 StockDB hfq 与 Sina/GM 序列逐日混拼，也不得写入磁盘缓存或 `daily_bars`（两者 hfq 基准不同）。
-3. 不得把 StockDB 当作 `listed_date` 来源。
+3. 不得把 StockDB **本地库**当作 `listed_date` 来源（日k 首日≠上市日）。在线 MCP 是唯一例外且仅限补空：`get_all_securities.start_date` / `get_security_info.start_date` 为真实上市日期，按 `stockdb-mcp-integration-plan-20260730.md` P0 只填充 `security_instruments.listed_date` 为 NULL 的行，GM 主源值不得被覆盖。
 4. 不得把 `turnover` 百分数直接写成 q-hunter 的小数比例字段。
 5. 不得绕过 `gmtrade_bridge` 从 Linux 容器直接依赖 `stockdb.pyd`。
+6. 不得把现有 StockDB 请求（provider / bridge 的 base_url 或 `_STOCKDB_HOST`）改指维护者在线 API（`a.123128.xyz` 等）；本项目所有批量类调用（share-info batch、全市场截面、分钟 shadow）之所以合规，前提是只打本机 `127.0.0.1:7899` 的 `stockdb.exe` 本地库。在线 MCP（`8.138.149.215:7898`）自 2026-07-30 §1.5 复测后允许**有限度接入**：仅限盘后低频补源与离线研究、单代码串行、带日调用预算与熔断，禁止盘中依赖与全市场逐票扫描；具体以 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 护栏为准。
+   > 2026-07-31：接入已落地为独立 provider `app/services/data/stockdb_mcp_provider.py` + 盘后镜像批任务，**未改动任何既有 base_url / `_STOCKDB_HOST`**；消费方只读镜像表。`STOCKDB_MCP_ENABLED` 默认 false。落地映射见方案 §8。
 
 ---
 

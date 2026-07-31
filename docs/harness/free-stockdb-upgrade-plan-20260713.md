@@ -229,8 +229,8 @@ UNAVAILABLE，Redis 无 `static:ths_sector_map_v1`，`ths_sector_purity` 因子�
 1. StockDB 替换实时快照、交易事实源或账户事实源。
 2. P0/P1 阶段把 StockDB 接成完整日线价格 fallback。
 3. 使用 StockDB 股票列表替换主 universe，或把 ETF、退市股票引入模拟盘。
-4. 接入 MCP、Excel、HTML、周K、月K等没有当前消费方的能力。
-5. 使用 StockDB 提供 `listed_date`。
+4. 接入 MCP、Excel、HTML、周K、月K等没有当前消费方的能力。（2026-07-30 更新：在线 MCP 复测可用，已单独立项有限度接入，见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`；本计划范围不变。2026-07-31：该立项代码已全量落地，默认关闭，仍不影响本计划范围）
+5. 使用 StockDB 提供 `listed_date`。（2026-07-31 更新：仍适用于**本地库**；在线 MCP `get_all_securities.start_date` 只补 `security_instruments.listed_date` 的 NULL 空洞、不覆盖 GM 值，由 MCP 立项单独授权，本计划范围不变）
 6. 在没有 qh 影子数据和口径验收前启用分钟线真实写库。
 
 ## 7. 推荐执行顺序与总任务清单

@@ -74,7 +74,12 @@ def compute_northbound_flow(ctx: FactorContext) -> FactorResult:
 
 
 def compute_money_flow_main(ctx: FactorContext) -> FactorResult:
-    """个股主力净流入（当前无稳定生产数据源，通常返回 unavailable）。"""
+    """个股主力净流入。
+
+    数据源：StockDB MCP 盘后镜像表 ``money_flow_daily``（东财源 2026-04-29 下线后的唯一源）。
+    ``money_flow_loader`` 由 ``strategy_runtime`` 注入，只读镜像；镜像陈旧时返回
+    MISSING_DATA，因子随之降级，不用陈旧值冒充新值。
+    """
     money_flow = ctx.extra.get("money_flow")
     if money_flow is None:
         loader = ctx.extra.get("money_flow_loader")
@@ -90,6 +95,9 @@ def compute_money_flow_main(ctx: FactorContext) -> FactorResult:
             reason = (
                 result.degrade_reason or result.error_message or "money_flow 数据不可用"
             )
+            # 镜像存在但陈旧/无该标的 → MISSING_DATA 语义；provider 未接入 → unavailable
+            if result.status == ProviderStatus.MISSING_DATA:
+                return missing("money_flow_main", reason)
             return unavailable("money_flow_main", reason)
         money_flow = result.data
         ctx.extra["money_flow"] = money_flow
