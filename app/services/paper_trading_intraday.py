@@ -1451,8 +1451,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         sector_data = resolve_symbol_sector_data(
             symbol=symbol,
-            baostock_map=state.industry_map,
-            baostock_stats=state.day_sector_stats,
+            industry_map=state.industry_map,
+            industry_stats=state.day_sector_stats,
             ths_sector_map=state.ths_sector_map,
             ths_sector_stats=state.day_ths_sector_stats,
         )

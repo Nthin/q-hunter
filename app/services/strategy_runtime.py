@@ -1160,12 +1160,12 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
 def resolve_symbol_sector_data(
     *,
     symbol: str,
-    baostock_map: Mapping[str, Any] | None,
-    baostock_stats: Mapping[str, dict[str, Any]] | None,
+    industry_map: Mapping[str, Any] | None,
+    industry_stats: Mapping[str, dict[str, Any]] | None,
     ths_sector_map: Mapping[str, Any] | None = None,
     ths_sector_stats: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """按 THS 优先、BaoStock 兜底规则解析 symbol 的板块语义。"""
+    """按 THS 优先、行业分类兜底规则解析 symbol 的板块语义。"""
     candidates: list[dict[str, Any]] = []
     selected_sector: str | None = None
     selected_source: str | None = None
@@ -1211,23 +1211,25 @@ def resolve_symbol_sector_data(
         _, selected_sector, selected_stats = ths_stat_candidates[0]
         selected_source = "ths_concept"
 
-    baostock_stats_map = dict(baostock_stats or {})
-    symbol_to_industry = dict((baostock_map or {}).get("symbol_to_industry") or {})
-    baostock_sector_raw = symbol_to_industry.get(symbol)
-    baostock_sector = str(baostock_sector_raw).strip() if baostock_sector_raw else ""
-    if baostock_sector:
-        baostock_sector_stats = baostock_stats_map.get(baostock_sector)
+    industry_stats_map = dict(industry_stats or {})
+    industry_map_data = dict(industry_map or {})
+    industry_source = str(industry_map_data.get("source") or "industry_map")
+    symbol_to_industry = dict(industry_map_data.get("symbol_to_industry") or {})
+    industry_sector_raw = symbol_to_industry.get(symbol)
+    industry_sector = str(industry_sector_raw).strip() if industry_sector_raw else ""
+    if industry_sector:
+        industry_sector_stats = industry_stats_map.get(industry_sector)
         candidates.append(
             {
-                "sector": baostock_sector,
-                "source": "baostock_industry",
-                "has_stats": isinstance(baostock_sector_stats, Mapping),
+                "sector": industry_sector,
+                "source": industry_source,
+                "has_stats": isinstance(industry_sector_stats, Mapping),
             }
         )
-        if selected_stats is None and isinstance(baostock_sector_stats, Mapping):
-            selected_sector = baostock_sector
-            selected_source = "baostock_industry"
-            selected_stats = dict(baostock_sector_stats)
+        if selected_stats is None and isinstance(industry_sector_stats, Mapping):
+            selected_sector = industry_sector
+            selected_source = industry_source
+            selected_stats = dict(industry_sector_stats)
 
     if not selected_sector or selected_stats is None or not selected_source:
         return None

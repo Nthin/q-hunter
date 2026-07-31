@@ -559,7 +559,7 @@ class DailyRunService(BasePaperSubService):
                     ths_sector_map = ths_result.data
             except Exception:
                 logger.debug(
-                    "模拟盘 THS 板块映射加载失败，自动回退 BaoStock 行业",
+                    "模拟盘 THS 板块映射加载失败，自动回退申万一级行业",
                     exc_info=True,
                 )
 
@@ -697,8 +697,8 @@ class DailyRunService(BasePaperSubService):
             # 板块数据
             sector_data = resolve_symbol_sector_data(
                 symbol=symbol,
-                baostock_map=industry_map,
-                baostock_stats=day_sector_stats,
+                industry_map=industry_map,
+                industry_stats=day_sector_stats,
                 ths_sector_map=ths_sector_map,
                 ths_sector_stats=day_ths_sector_stats,
             )

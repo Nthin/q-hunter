@@ -12,6 +12,7 @@ from typing import Any
 import akshare as ak
 import pandas as pd
 
+from app.core.config import settings
 from app.services.data.akshare_provider_base import (
     BaseAkshareProvider,
     dragon_tiger_breaker,
@@ -24,9 +25,25 @@ from app.services.data.northbound_chain_health import (
 )
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
+_stockdb_provider_instance = None
+
+
+def _get_stockdb_provider():
+    global _stockdb_provider_instance
+    if _stockdb_provider_instance is None:
+        from app.services.data.stockdb_provider import StockDBProvider
+
+        _stockdb_provider_instance = StockDBProvider()
+    return _stockdb_provider_instance
+
 
 class MarketFlowProvider(BaseAkshareProvider):
     """北向 / 龙虎榜 / 公告 / 行业板块 / 资金流（下线）/ 市场宽度（下线）。"""
+
+    # 键名带 sw_l1 口径标记：换分类口径必须换键，避免读到上一套口径的旧映射。
+    INDUSTRY_BOARD_MAP_STOCKDB_DISK_KEY = "industry_board_map_stockdb_sw_l1_v1"
+    # 行业映射已无兜底源；StockDB 板块不可用时短负缓存，避免盘中逐票重打 bridge。
+    INDUSTRY_BOARD_MAP_EMPTY_TTL_SECONDS = 30 * 60
 
     # ------------------------------------------------------------------
     # 北向资金（历史日序列）
@@ -860,8 +877,9 @@ class MarketFlowProvider(BaseAkshareProvider):
     def get_industry_board_map(self) -> ProviderResult:
         """构建行业板块双向映射：symbol→industry / industry→[symbols]。
 
-        优先使用 BaoStock 证监会行业分类。结果缓存 24 小时。
-        返回 data = {"symbol_to_industry": dict, "industry_to_symbols": dict}
+        唯一来源是 StockDB 板块镜像的申万一级（`type=sw_1`），成功结果缓存 24 小时。
+        返回 data = {"symbol_to_industry": dict, "industry_to_symbols": dict,
+        "taxonomy": str, "source": str}
         """
         query = {"provider": self.provider_name, "operation": "industry_board_map"}
         cache_key = ("industry_board_map",)
@@ -869,96 +887,118 @@ class MarketFlowProvider(BaseAkshareProvider):
         if cached is not None:
             return cached
 
-        # 磁盘缓存（TTL 24 小时）
         disk_cache = self._get_disk_cache()
-        disk_key = "industry_board_map"
-        disk_data = disk_cache.get_static(disk_key, ttl_seconds=24 * 60 * 60)
-        if disk_data is not None and isinstance(disk_data, dict):
-            s2i = disk_data.get("symbol_to_industry")
-            i2s = disk_data.get("industry_to_symbols")
-            if s2i and i2s:
-                result = ProviderResult(
-                    status=ProviderStatus.OK,
-                    data=disk_data,
-                    query_info={
-                        **query,
-                        "source": "disk_cache",
-                        "board_count": len(i2s),
-                        "symbol_count": len(s2i),
-                    },
-                )
-                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                return result
-
-        try:
-            baostock_data = self._get_industry_board_map_baostock()
-            if baostock_data is None:
-                return ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
-                    degrade_reason="BaoStock 行业分类无数据",
-                )
-            try:
-                disk_cache.put_static(disk_key, baostock_data)
-            except Exception:
-                logger.debug("行业板块映射磁盘缓存写入失败", exc_info=True)
+        sw_disk_data = disk_cache.get_static(
+            self.INDUSTRY_BOARD_MAP_STOCKDB_DISK_KEY,
+            ttl_seconds=24 * 60 * 60,
+        )
+        if isinstance(sw_disk_data, dict) and sw_disk_data.get("industry_to_symbols"):
             result = ProviderResult(
                 status=ProviderStatus.OK,
-                data=baostock_data,
+                data=sw_disk_data,
                 query_info={
                     **query,
-                    "source": "baostock",
-                    "board_count": len(baostock_data.get("industry_to_symbols", {})),
-                    "symbol_count": len(baostock_data.get("symbol_to_industry", {})),
+                    "source": "stockdb_boards_disk_cache",
+                    "taxonomy": sw_disk_data.get("taxonomy"),
+                    "board_count": len(sw_disk_data.get("industry_to_symbols") or {}),
+                    "symbol_count": len(sw_disk_data.get("symbol_to_industry") or {}),
+                    "multi_assigned_count": sw_disk_data.get("multi_assigned_count"),
                 },
             )
             self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
             return result
-        except Exception as e:
-            return ProviderResult(
-                status=ProviderStatus.ERROR,
-                error_message=self._build_error_message(
-                    "get_industry_board_map(baostock)", query, e
-                ),
+
+        stockdb_data = self._get_industry_board_map_stockdb()
+        if stockdb_data is None:
+            # 无兜底：BaoStock `query_stock_industry` 2026-07-30 qh 实测单次失败要耗
+            # 131s，而本方法也在盘中链路被调用，兜底反而是更大的风险。缺失按缺失处理。
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
                 query_info=query,
+                degrade_reason="StockDB 申万一级板块不可用，行业映射按缺失处理",
             )
+            # 短负缓存：StockDB 板块故障时不让盘中逐票重打 bridge。
+            self._set_cache(
+                cache_key,
+                ttl_seconds=self.INDUSTRY_BOARD_MAP_EMPTY_TTL_SECONDS,
+                result=result,
+            )
+            return result
+
+        try:
+            disk_cache.put_static(
+                self.INDUSTRY_BOARD_MAP_STOCKDB_DISK_KEY, stockdb_data
+            )
+        except Exception:
+            logger.debug("行业板块映射（StockDB 申万）磁盘缓存写入失败", exc_info=True)
+        result = ProviderResult(
+            status=ProviderStatus.OK,
+            data=stockdb_data,
+            query_info={
+                **query,
+                "source": "stockdb_boards",
+                "taxonomy": stockdb_data.get("taxonomy"),
+                "board_count": len(stockdb_data.get("industry_to_symbols", {})),
+                "symbol_count": len(stockdb_data.get("symbol_to_industry", {})),
+                "multi_assigned_count": stockdb_data.get("multi_assigned_count"),
+            },
+        )
+        self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+        return result
 
     @staticmethod
-    def _get_industry_board_map_baostock() -> dict[str, Any] | None:
-        """通过 BaoStock query_stock_industry 构建行业板块映射（降级路径）。"""
-        import baostock as bs
+    def _get_industry_board_map_stockdb() -> dict[str, Any] | None:
+        """通过 StockDB 板块镜像构建申万一级行业映射（主路径）。
 
-        lg = bs.login()
-        if lg.error_code != "0":
+        `/stockdb/boards` 返回的同一份 `板块*` 镜像里已含申万一/二/三级，
+        因此不额外增加上游请求；非题材名单是概念口径的过滤器，行业口径不适用。
+        """
+        if not settings.stockdb_enabled or not settings.stockdb_boards_enabled:
             return None
         try:
-            rs = bs.query_stock_industry()
-            symbol_to_industry: dict[str, str] = {}
-            industry_to_symbols: dict[str, list[str]] = {}
-            while rs.error_code == "0" and rs.next():
-                row = rs.get_row_data()
-                # row: [updateDate, code(sh.600000), code_name, industry, classification]
-                raw_code = row[1]  # sh.600000
-                industry = row[3]  # J66货币金融服务
-                # 转为 6 位代码
-                code = (
-                    raw_code.split(".")[-1].strip().zfill(6)
-                    if "." in raw_code
-                    else raw_code.strip().zfill(6)
-                )
-                if not code or len(code) < 6:
-                    continue
-                symbol_to_industry[code] = industry
-                industry_to_symbols.setdefault(industry, []).append(code)
+            board_result = _get_stockdb_provider().get_boards(
+                types=("sw_1",), exclude_names=frozenset()
+            )
+        except Exception:
+            logger.debug("StockDB 申万行业映射异常", exc_info=True)
+            return None
+        if not board_result.available or not isinstance(board_result.data, dict):
+            return None
 
-            if not symbol_to_industry:
-                return None
-            return {
-                "symbol_to_industry": symbol_to_industry,
-                "industry_to_symbols": industry_to_symbols,
-            }
-        finally:
-            bs.logout()
+        industry_to_symbols = {
+            str(name): list(symbols)
+            for name, symbols in (
+                board_result.data.get("sector_to_symbols") or {}
+            ).items()
+            if symbols
+        }
+        if not industry_to_symbols:
+            return None
+
+        # 申万一级理论上互斥，但 qh 实测有少数标的同时挂在两个一级板块（均涉及
+        # “采掘”）。按名称排序取首个而非上游行序，保证同一份镜像多次构建结果一致，
+        # 否则回测会因归属漂移而不可复现。
+        symbol_to_industry: dict[str, str] = {}
+        multi_assigned: list[str] = []
+        for symbol, industries in (
+            board_result.data.get("symbol_to_sectors") or {}
+        ).items():
+            if not industries:
+                continue
+            names = sorted(str(item) for item in industries)
+            symbol_to_industry[str(symbol)] = names[0]
+            if len(names) > 1:
+                multi_assigned.append(str(symbol))
+        if not symbol_to_industry:
+            return None
+
+        return {
+            "symbol_to_industry": symbol_to_industry,
+            "industry_to_symbols": industry_to_symbols,
+            "taxonomy": "sw_l1",
+            "source": "stockdb_sw_l1",
+            "multi_assigned_count": len(multi_assigned),
+        }
 
     # ------------------------------------------------------------------
     # 板块成分
@@ -970,7 +1010,7 @@ class MarketFlowProvider(BaseAkshareProvider):
     ) -> ProviderResult:
         """获取板块/行业成分股列表。
 
-        优先使用行业映射缓存/BaoStock 行业分类，失败后降级到概念板块接口。
+        优先使用申万一级行业映射，失败后降级到概念板块接口。
         """
         query = {"provider": self.provider_name, "sector": sector}
         try:

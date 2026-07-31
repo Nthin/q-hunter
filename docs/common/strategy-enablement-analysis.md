@@ -3,6 +3,8 @@
 更新时间：2026-05-08（在 2026-05-07 基线上追加 Phase B-12：`tail_execution_continuation` 升级为盘中 14:50~14:55
 专属窗口策略；其它条目未动）
 
+> ⚠️ **2026-07-30 注记**：本文基线已陈旧——`app/domain/strategies/registry.py` 现状为 11 ENABLED + 5 EXPERIMENTAL + 1 DISABLED（`northbound_flow` 已于 2026-07-26 退役），与下文"13 ENABLED + 4 EXPERIMENTAL"表格不一致，以 registry.py 为准。另：4 个 tick 冻结策略所依赖的数据源有新进展——StockDB 在线 MCP 历史 tick / 竞价五档实测可用（仅盘后历史，非实时流），`abr` 因子可先做离线可行性研究，见 `docs/harness/stockdb-mcp-integration-plan-20260730.md` P2；策略解冻仍需盘中实时逐笔源。
+
 > 本文档聚焦两个问题：
 > 1. 策略注册状态（`ENABLED` / `EXPERIMENTAL`）与真实实现是否一致
 > 2. 已经 `ENABLED` 的策略，是否已经进入当前盘中执行链路并拿到所需数据
@@ -32,7 +34,7 @@
 | 4  | `announcement_event`           | 公告事件驱动   | ✅ ENABLED    | 已实现   | ✅     | 公告 + LLM 评分                                                                                                                                                                     |
 | 5  | `northbound_flow`              | 北向资金跟踪   | ✅ ENABLED    | 已实现   | ✅     | 北向标的级；可选叠加 `money_flow_main` 确认                                                                                                                                                 |
 | 6  | `dragon_tiger`                 | 龙虎榜强势跟踪  | ✅ ENABLED    | 已实现   | ✅     | T-1 龙虎榜缓存                                                                                                                                                                       |
-| 7  | `sector_leader_diffusion`      | 板块龙头扩散   | ✅ ENABLED    | 已实现   | ✅     | BaoStock 行业映射 + 板块统计                                                                                                                                                            |
+| 7  | `sector_leader_diffusion`      | 板块龙头扩散   | ✅ ENABLED    | 已实现   | ✅     | StockDB 申万一级行业映射 + 板块统计                                                                                                                                                          |
 | 8  | `tail_execution_continuation`  | 尾盘量价延续   | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；2026-05-08 Phase B-12 升级为盘中 14:50~14:55 专属窗口策略（`intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`），仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载 |
 | 9  | `false_breakout_trap`          | 假突破陷阱规避  | ✅ ENABLED    | 已实现   | ✅     | 日线 + 实时快照                                                                                                                                                                       |
 | 10 | `high_distribution_divergence` | 高位出货背离规避 | ✅ ENABLED    | 已实现   | 条件性 ✅ | 日线 + 分钟线；仅在 `pytdx` 可用时进入盘中白名单                                                                                                                                                  |
@@ -76,7 +78,7 @@
 | `index_rebalance`              | ENABLED | ✅       | 事件链路 + 北向标的级短 TTL 缓存                                                                                                                                                                                                                                                                                                                                                            |
 | `northbound_flow`              | ENABLED | ✅       | 北向标的级短 TTL 缓存；若配置 `money_flow_confirm_min`，额外读取 `money_flow_main`（Eastmoney `qt/stock/fflow/kline/get`，仅 live/paper）                                                                                                                                                                                                                                                            |
 | `dragon_tiger`                 | ENABLED | ✅       | T-1 龙虎榜缓存；provider 侧有 30 分钟短熔断                                                                                                                                                                                                                                                                                                                                                  |
-| `sector_leader_diffusion`      | ENABLED | ✅       | BaoStock 行业映射 + 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助                                                                                                                                                                                                                                                                                                                       |
+| `sector_leader_diffusion`      | ENABLED | ✅       | StockDB 申万一级行业映射 + 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助                                                                                                                                                                                                                                                                                                                       |
 | `tail_execution_continuation`  | ENABLED | 条件性 ✅   | 日线 + 实时分钟线（GM Provider → pytdx → BaoStock）；2026-05-08 Phase B-12 升级：`meta.intraday_executable=True` + `intraday_required_lanes=("minute_bars",)` + `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`；仅在 `pytdx` 可用时由 `paper_trading_intraday.py` 加载；OPEN/ADD 派发由 `_is_strategy_open_dispatch_allowed` 校验落在 14:50~14:55 内，EXIT/REDUCE 不受约束；daily 流程不再评估本策略 |
 | `crowded_momentum_terminal`    | ENABLED | ❌       | `meta.intraday_executable=False`：1d 慢变量规避策略，盘中评估意义不大，daily 结盘后运行                                                                                                                                                                                                                                                                                                                |
 
@@ -94,7 +96,7 @@
   即可参与盘中执行；不再需要修改 `paper_trading_intraday.py` 内部的 6 个硬编码 set（已删除）。
 - `northbound_flow` 已不再只是“北向标的级短 TTL 缓存”这一条旧链路；现在还支持可选的 `money_flow_main` 资金流确认，但仅在
   live / paper 运行模式可用。
-- `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **BaoStock 主路径**。
+- `sector_leader_diffusion` 的行业映射已不是“东财 → BaoStock 降级”，而是 **StockDB 申万一级独占（无兜底源）**。
 
 ### 盘中负载保护对策略集合的影响
 
@@ -182,7 +184,8 @@ unavailable，相关策略横向分位 fallback 到 legacy_score。后续 plan �
 **当前实现**：
 
 - `akshare_market_flow_provider.py:MarketFlowProvider.get_industry_board_map()`（facade
-  `provider.market_flow.get_industry_board_map()`）已收口到 **BaoStock 主路径**
+  `provider.market_flow.get_industry_board_map()`）唯一来源为 **StockDB `板块*` 镜像的申万一级**（`type=sw_1`，28 个行业，
+  2014 版口径）；不可用时返回 `MISSING_DATA` 并短负缓存，**无兜底源**
 - 东财 `stock_board_industry_name_em` / `stock_board_industry_cons_em` 已从代码移除
 - 板块涨跌幅统计已使用 bridge `/quotes/snapshot` + pytdx 路径，不再依赖 `stock_zh_a_spot_em`
 - intraday 侧保留 15 分钟 `_sector_cache`，按 symbol 注入 `sector_data`
