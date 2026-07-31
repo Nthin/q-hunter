@@ -21,10 +21,7 @@ from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.services.data import stockdb_mcp_mirror_store as store
 from app.services.data.provider_base import ProviderStatus
-from app.services.data.stockdb_mcp_provider import (
-    StockDBMcpProvider,
-    get_stockdb_mcp_provider,
-)
+from app.services.data.stockdb_mcp_provider import StockDBMcpProvider
 
 logger = logging.getLogger("data.stockdb_mcp_shadow")
 _CST = ZoneInfo("Asia/Shanghai")
@@ -58,6 +55,11 @@ ACCEPTANCE_TOOLS = tuple(t for t in CANDIDATE_TOOLS if t not in RESEARCH_ONLY_TO
 NET_IMPROVEMENT_DIMENSIONS = frozenset({"money_flow", "index_weights", "index_stocks"})
 
 _PROBE_CACHE_PREFIX = "stockdb_mcp_probe"
+_BILLBOARD_DIFF_CACHE_PREFIX = "stockdb_mcp_billboard_diff"
+_VALUATION_FILL_CACHE_PREFIX = "stockdb_mcp_valuation_fill"
+_VALUATION_DIFF_CACHE_PREFIX = "stockdb_mcp_valuation_diff"
+# 估值值级比对达标线：抽样平均相对差 ≤5%（同为 ps_ttm 口径应高度一致）
+_VALUATION_DIFF_MAX_MEAN_REL = 0.05
 # 探测证据保留 15 天，覆盖 5 个交易日窗口 + 节假日
 _PROBE_CACHE_TTL_SECONDS = 15 * 24 * 3600
 _ACCEPTANCE_DAILY_SUCCESS_RATE = 0.8
@@ -82,7 +84,10 @@ class StockDBMcpShadowService:
     """MCP 接入观察：探测矩阵 + 镜像覆盖 + 与旧源 diff + 验收 verdict。"""
 
     def __init__(self, provider: StockDBMcpProvider | None = None) -> None:
-        self._provider = provider or get_stockdb_mcp_provider()
+        # 观察/探测路径只读不落正式表：旁路 P1 子开关（否则默认配置下
+        # billboard/valuation/index 探测恒 UNAVAILABLE，Phase 0 上限 5/9）。
+        # 总开关/预算/熔断/限速护栏仍然生效。
+        self._provider = provider or StockDBMcpProvider(bypass_dimension_switches=True)
 
     @property
     def provider(self) -> StockDBMcpProvider:
@@ -184,7 +189,7 @@ class StockDBMcpShadowService:
                     "ok": False,
                 }
                 continue
-            probes[name] = {
+            entry = {
                 "status": result.status.value,
                 "ok": result.status == ProviderStatus.OK,
                 "elapsed_ms": result.query_info.get("elapsed_ms"),
@@ -192,6 +197,24 @@ class StockDBMcpShadowService:
                 "reason": result.degrade_reason or result.error_message,
                 "net_improvement_dimension": name in NET_IMPROVEMENT_DIMENSIONS,
             }
+            if name == "money_flow" and entry["ok"]:
+                # §6 验收的是 T-1 新鲜度：区间查询返回任意历史行不算成功，
+                # 必须拿到目标交易日行，否则数据持续陈旧也会"5 日达标"
+                latest = None
+                for row in result.data or []:
+                    row_date = store.to_date(
+                        row.get("date") or row.get("trade_date") or row.get("day")
+                    )
+                    if row_date and (latest is None or row_date > latest):
+                        latest = row_date
+                entry["latest_date"] = latest.isoformat() if latest else None
+                entry["fresh"] = bool(latest and latest >= target)
+                if not entry["fresh"]:
+                    entry["ok"] = False
+                    entry["reason"] = (
+                        f"数据陈旧：最新 {entry['latest_date']} < 目标 {target_iso}"
+                    )
+            probes[name] = entry
 
         ok_count = sum(
             1 for name, entry in probes.items()
@@ -222,11 +245,42 @@ class StockDBMcpShadowService:
                 f"{_PROBE_CACHE_PREFIX}:{trade_date}", _PROBE_CACHE_TTL_SECONDS
             )
             if isinstance(previous, dict):
+                previous = StockDBMcpShadowService._sanitize_probe_entry(previous)
                 merged = StockDBMcpShadowService._merge_probe(previous, payload)
             cache.put_static(f"{_PROBE_CACHE_PREFIX}:{trade_date}", merged)
         except Exception:
             logger.debug("MCP 探测结果持久化失败", exc_info=True)
         return merged
+
+    @staticmethod
+    def _sanitize_probe_entry(entry: dict[str, Any]) -> dict[str, Any]:
+        """拒绝缺少新鲜度证据的旧版 money_flow 成功记录（S3 之前生成）。
+
+        旧缓存里 ``ok=true`` 但无 ``fresh`` 字段的 money_flow 记录可能是
+        陈旧历史行"成功"，在 15 日 TTL 内会污染 5 日验收，读取时按失败处理。
+        """
+        probes = entry.get("probes")
+        if not isinstance(probes, dict):
+            return entry
+        mf = probes.get("money_flow")
+        if not (isinstance(mf, dict) and mf.get("ok") and "fresh" not in mf):
+            return entry
+        sanitized_probes = dict(probes)
+        sanitized_probes["money_flow"] = {
+            **mf,
+            "ok": False,
+            "reason": "旧版探测记录缺少 T-1 新鲜度证据（fresh），按失败处理",
+        }
+        ok_count = sum(
+            1 for name, item in sanitized_probes.items()
+            if name in ACCEPTANCE_TOOLS and isinstance(item, dict) and item.get("ok")
+        )
+        return {
+            **entry,
+            "probes": sanitized_probes,
+            "ok_count": ok_count,
+            "daily_success_rate": round(ok_count / len(ACCEPTANCE_TOOLS), 4),
+        }
 
     @staticmethod
     def _merge_probe(
@@ -266,7 +320,9 @@ class StockDBMcpShadowService:
             except Exception:
                 payload = None
             if isinstance(payload, dict):
-                history.append(payload)
+                history.append(
+                    StockDBMcpShadowService._sanitize_probe_entry(payload)
+                )
         return history
 
     # ------------------------------------------------------------------
@@ -392,9 +448,9 @@ class StockDBMcpShadowService:
         ak_symbols: set[str] = set()
         ak_status = "not_probed"
         try:
-            from app.services.data.akshare_market_flow_provider import MarketFlowProvider
+            from app.services.data.akshare_provider import AkshareProvider
 
-            ak_result = MarketFlowProvider().get_dragon_tiger_standardized(
+            ak_result = AkshareProvider().market_flow.get_dragon_tiger_standardized(
                 target.isoformat()
             )
             ak_status = ak_result.status.value
@@ -411,7 +467,15 @@ class StockDBMcpShadowService:
             logger.debug("AkShare 龙虎榜比对失败", exc_info=True)
 
         union = mcp_symbols | ak_symbols
-        return {
+        # 单日达标必须以 AkShare 比对成功为前提：旧源报错/不可用时 ak_symbols
+        # 为空集，"MCP 覆盖 ≥ AkShare"恒真，属假阳性
+        daily_pass = bool(
+            mcp_symbols
+            and depart_rows
+            and ak_status == ProviderStatus.OK.value
+            and len(mcp_symbols) >= len(ak_symbols)
+        )
+        payload = {
             "trade_date": target.isoformat(),
             "mcp_symbols": len(mcp_symbols),
             "mcp_depart_rows": depart_rows,
@@ -422,15 +486,62 @@ class StockDBMcpShadowService:
             "overlap_ratio": (
                 round(len(mcp_symbols & ak_symbols) / len(union), 4) if union else None
             ),
-            "reversal_candidate": bool(
-                mcp_symbols and depart_rows and len(mcp_symbols) >= len(ak_symbols)
-            ),
+            "daily_pass": daily_pass,
         }
+        self._persist_billboard_diff(target.isoformat(), payload)
+        history = self.load_billboard_diff_history()
+        pass_days = sum(1 for entry in history if entry.get("daily_pass"))
+        payload["evidence"] = {
+            "required_days": _ACCEPTANCE_REQUIRED_DAYS,
+            "days_observed": len(history),
+            "pass_days": pass_days,
+        }
+        # 反转主源需连续 5 个交易日证据（plan §6），单日达标只算候选观察
+        payload["reversal_candidate"] = pass_days >= _ACCEPTANCE_REQUIRED_DAYS
+        return payload
+
+    @staticmethod
+    def _persist_billboard_diff(trade_date: str, payload: dict[str, Any]) -> None:
+        """按日落缓存龙虎榜比对证据（同晚重跑覆盖为最新结果）。"""
+        try:
+            from app.services.data.cache import get_market_cache
+
+            record = {k: v for k, v in payload.items() if k != "evidence"}
+            get_market_cache().put_static(
+                f"{_BILLBOARD_DIFF_CACHE_PREFIX}:{trade_date}", record
+            )
+        except Exception:
+            logger.debug("龙虎榜比对证据持久化失败", exc_info=True)
+
+    @staticmethod
+    def load_billboard_diff_history(
+        max_days: int = _ACCEPTANCE_REQUIRED_DAYS,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        try:
+            from app.services.data.cache import get_market_cache
+
+            cache = get_market_cache()
+            for trade_date in _completed_trade_dates(max_days):
+                entry = cache.get_static(
+                    f"{_BILLBOARD_DIFF_CACHE_PREFIX}:{trade_date}",
+                    _PROBE_CACHE_TTL_SECONDS,
+                )
+                if isinstance(entry, dict):
+                    out.append(entry)
+        except Exception:
+            logger.debug("龙虎榜比对历史读取失败", exc_info=True)
+        return out
 
     def compare_valuation_with_xueqiu(
-        self, trade_date: str | None = None
+        self, trade_date: str | None = None, *, sample_online: bool = False
     ) -> dict[str, Any]:
-        """估值 ps_ttm 口径比对：MCP 与雪球 screener 并列主源，5 日后择优。"""
+        """估值 ps_ttm 口径比对：MCP 与雪球 screener 并列主源，5 日后择优。
+
+        MCP 补源只补空且保持原 ``source``，因此 ``by_source`` **无法归因 MCP 覆盖**；
+        MCP 贡献看 ``mcp_fill_stats``（镜像任务按字段补空计数），口径差异看
+        ``sample_value_diff``（在线抽样值级比对，仅 ``sample_online=True`` 时执行）。
+        """
         target = store.to_date(trade_date) or store.to_date(_completed_trade_dates(1)[0])
         assert target is not None
         db = SessionLocal()
@@ -447,6 +558,26 @@ class StockDBMcpShadowService:
                 ),
                 {"trade_date": target},
             ).mappings().all()
+            sample_rows = []
+            if sample_online:
+                excluded = self._mcp_filled_ps_ttm_symbols(target.isoformat())
+                candidates = db.execute(
+                    text(
+                        """
+                        SELECT symbol, ps_ttm
+                        FROM daily_basic_snapshots
+                        WHERE trade_date = :trade_date AND ps_ttm IS NOT NULL
+                        ORDER BY symbol
+                        LIMIT 200
+                        """
+                    ),
+                    {"trade_date": target},
+                ).mappings().all()
+                # 排除 MCP 补写行：否则抽到的 ps_ttm 本身来自 MCP，
+                # 再调 MCP 比对必然得到虚假的低差异（自比对）
+                sample_rows = [
+                    row for row in candidates if str(row["symbol"]) not in excluded
+                ][:20]
         except Exception as exc:
             db.rollback()
             return {"status": "query_error", "error": str(exc)}
@@ -459,7 +590,165 @@ class StockDBMcpShadowService:
             }
             for row in rows
         }
-        return {"trade_date": target.isoformat(), "by_source": by_source}
+        payload: dict[str, Any] = {
+            "trade_date": target.isoformat(),
+            "by_source": by_source,
+            "note": (
+                "MCP 补源保持原 source，by_source 无法归因 MCP 覆盖；"
+                "MCP 贡献见 mcp_fill_stats（按日持久化），口径差异见 sample_value_diff"
+                "（已排除 MCP 补写行，非自比对）"
+            ),
+            "mcp_fill_stats": self._valuation_fill_history(),
+        }
+        if sample_online:
+            diff = self._sample_valuation_value_diff(target, sample_rows)
+            self._persist_valuation_diff(target.isoformat(), diff)
+            payload["sample_value_diff"] = diff
+        payload["value_diff_history"] = self._valuation_diff_history()
+        return payload
+
+    @staticmethod
+    def _mcp_filled_ps_ttm_symbols(trade_date: str) -> set[str]:
+        try:
+            from app.services.data.cache import get_market_cache
+
+            entry = get_market_cache().get_static(
+                f"{_VALUATION_FILL_CACHE_PREFIX}:{trade_date}",
+                _PROBE_CACHE_TTL_SECONDS,
+            )
+            if isinstance(entry, dict):
+                return {str(s) for s in entry.get("ps_ttm_filled_symbols") or []}
+        except Exception:
+            logger.debug("估值补写符号集读取失败", exc_info=True)
+        return set()
+
+    @staticmethod
+    def _valuation_fill_history(
+        max_days: int = _ACCEPTANCE_REQUIRED_DAYS,
+    ) -> dict[str, Any]:
+        """5 日补空证据（按日持久化，跨进程重启）；兜底最近一次进程内摘要。"""
+        days: list[dict[str, Any]] = []
+        try:
+            from app.services.data.cache import get_market_cache
+
+            cache = get_market_cache()
+            for trade_date in _completed_trade_dates(max_days):
+                entry = cache.get_static(
+                    f"{_VALUATION_FILL_CACHE_PREFIX}:{trade_date}",
+                    _PROBE_CACHE_TTL_SECONDS,
+                )
+                if isinstance(entry, dict):
+                    days.append(
+                        {
+                            "trade_date": entry.get("trade_date"),
+                            "updated": entry.get("updated"),
+                            "filled_fields": entry.get("filled_fields"),
+                        }
+                    )
+        except Exception:
+            logger.debug("估值补空历史读取失败", exc_info=True)
+        fallback = None
+        if not days:
+            try:
+                from app.services.stockdb_mcp_mirror_service import get_mirror_state
+
+                summary = (get_mirror_state() or {}).get("last_summary") or {}
+                step = (summary.get("steps") or {}).get("valuation") or {}
+                if step:
+                    fallback = {
+                        "trade_date": summary.get("trade_date"),
+                        "status": step.get("status"),
+                        "updated": step.get("updated"),
+                        "filled_fields": step.get("filled_fields"),
+                    }
+            except Exception:
+                logger.debug("估值补空统计读取失败", exc_info=True)
+        return {
+            "days_observed": len(days),
+            "required_days": _ACCEPTANCE_REQUIRED_DAYS,
+            "history": days,
+            "in_process_fallback": fallback,
+        }
+
+    @staticmethod
+    def _persist_valuation_diff(trade_date: str, diff: dict[str, Any]) -> None:
+        """按日保留**最佳有效**比对结果：后一轮失败/空样本不得覆盖先前成功结果。"""
+        try:
+            from app.services.data.cache import get_market_cache
+
+            cache = get_market_cache()
+            key = f"{_VALUATION_DIFF_CACHE_PREFIX}:{trade_date}"
+            previous = cache.get_static(key, _PROBE_CACHE_TTL_SECONDS)
+
+            def _quality(entry: Any) -> tuple[int, int]:
+                if not isinstance(entry, dict):
+                    return (0, 0)
+                is_ok = 1 if (
+                    entry.get("status") == "ok" and (entry.get("compared") or 0) > 0
+                ) else 0
+                return (is_ok, int(entry.get("compared") or 0))
+
+            candidate = {"trade_date": trade_date, **diff}
+            if _quality(previous) > _quality(candidate):
+                return
+            cache.put_static(key, candidate)
+        except Exception:
+            logger.debug("估值值级比对证据持久化失败", exc_info=True)
+
+    @staticmethod
+    def _valuation_diff_history(
+        max_days: int = _ACCEPTANCE_REQUIRED_DAYS,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        try:
+            from app.services.data.cache import get_market_cache
+
+            cache = get_market_cache()
+            for trade_date in _completed_trade_dates(max_days):
+                entry = cache.get_static(
+                    f"{_VALUATION_DIFF_CACHE_PREFIX}:{trade_date}",
+                    _PROBE_CACHE_TTL_SECONDS,
+                )
+                if isinstance(entry, dict):
+                    out.append(entry)
+        except Exception:
+            logger.debug("估值值级比对历史读取失败", exc_info=True)
+        return out
+
+    def _sample_valuation_value_diff(
+        self, target: Any, sample_rows: list[Any]
+    ) -> dict[str, Any]:
+        """在线抽样值级比对：本地非 MCP 来源 ps_ttm 样本 vs MCP ps_ratio。"""
+        if not sample_rows:
+            return {"status": "no_local_sample"}
+        local = {
+            str(row["symbol"]): float(row["ps_ttm"]) for row in sample_rows
+        }
+        result = self._provider.get_valuation_fundamentals(
+            sorted(local), target.isoformat()
+        )
+        if result.status != ProviderStatus.OK:
+            return {
+                "status": result.status.value,
+                "reason": result.degrade_reason or result.error_message,
+            }
+        diffs: list[float] = []
+        compared = 0
+        for row in result.data or []:
+            symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:]
+            mcp_ps = row.get("ps_ratio")
+            base = local.get(symbol)
+            if mcp_ps is None or base is None or base == 0:
+                continue
+            compared += 1
+            diffs.append(abs(float(mcp_ps) - base) / abs(base))
+        return {
+            "status": "ok",
+            "sampled": len(local),
+            "compared": compared,
+            "mean_abs_rel_diff": round(sum(diffs) / len(diffs), 6) if diffs else None,
+            "max_abs_rel_diff": round(max(diffs), 6) if diffs else None,
+        }
 
     # ------------------------------------------------------------------
     # 编排 + verdict
@@ -487,7 +776,10 @@ class StockDBMcpShadowService:
         if include_billboard_diff:
             payload["billboard_diff"] = self.compare_billboard_with_akshare(trade_date)
         if include_valuation_diff:
-            payload["valuation_diff"] = self.compare_valuation_with_xueqiu(trade_date)
+            # 值级抽样比对需要在线调用，跟随 include_probe（端点已做盘中拒绝）
+            payload["valuation_diff"] = self.compare_valuation_with_xueqiu(
+                trade_date, sample_online=include_probe
+            )
         if include_st_check or include_industry_diag:
             payload["low_freq_checks"] = self._run_low_freq_checks(
                 trade_date,
@@ -609,9 +901,44 @@ class StockDBMcpShadowService:
 
         billboard = payload.get("billboard_diff") or {}
         if billboard.get("reversal_candidate"):
-            passes.append("龙虎榜镜像覆盖不低于 AkShare 且含营业部明细，具备反转主源候选资格")
+            passes.append(
+                "龙虎榜连续 5 个交易日覆盖不低于 AkShare（且旧源比对成功）"
+                "并含营业部明细，具备反转主源候选资格"
+            )
         elif billboard.get("mcp_symbols") is not None:
-            risks.append("龙虎榜镜像未达反转条件，AkShare 仍为主源")
+            evidence = billboard.get("evidence") or {}
+            risks.append(
+                "龙虎榜镜像未达反转条件（需连续 5 日达标，当前 "
+                f"{evidence.get('pass_days', 0)}/{evidence.get('required_days', 5)} 日），"
+                "AkShare 仍为主源"
+            )
+
+        # 估值择优需 5 日值级比对证据（抽样已排除 MCP 补写行，非自比对）
+        valuation = payload.get("valuation_diff") or {}
+        diff_history = valuation.get("value_diff_history") or payload.get(
+            "value_diff_history"
+        ) or []
+        diff_pass_days = sum(
+            1
+            for entry in diff_history
+            if isinstance(entry, dict)
+            and entry.get("status") == "ok"
+            and (entry.get("compared") or 0) > 0
+            and entry.get("mean_abs_rel_diff") is not None
+            and float(entry["mean_abs_rel_diff"]) <= _VALUATION_DIFF_MAX_MEAN_REL
+        )
+        if valuation:
+            if diff_pass_days >= _ACCEPTANCE_REQUIRED_DAYS:
+                passes.append(
+                    f"估值值级比对连续 {_ACCEPTANCE_REQUIRED_DAYS} 日达标"
+                    f"（平均相对差 ≤{_VALUATION_DIFF_MAX_MEAN_REL:.0%}），可进入择优评估"
+                )
+            else:
+                risks.append(
+                    "估值择优证据不足（值级比对达标 "
+                    f"{diff_pass_days}/{_ACCEPTANCE_REQUIRED_DAYS} 日；"
+                    "by_source 无法归因 MCP，勿据其判定）"
+                )
 
         # money_flow_main 的唯一消费策略 northbound_flow 已于 2026-07-26 退役（DISABLED），
         # 因子当前不会被任何 ENABLED 策略调用：镜像有数据 ≠ 因子有贡献。

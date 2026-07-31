@@ -32,6 +32,9 @@ _POLL_INTERVAL_SECONDS = 60
 _VALUATION_CHUNK_SIZE = 50
 # 单票 listed_date 兜底每轮上限（全量接口未覆盖的残余空洞）
 _LISTED_DATE_FALLBACK_LIMIT = 50
+# 空响应异常判定：样本 ≥10 且 MISSING 占比 >20% 视为上游未出数（保留重试）
+_MISSING_ANOMALY_MIN_SAMPLE = 10
+_MISSING_ANOMALY_RATIO = 0.2
 # 盘中禁止手动触发在线调用的时段（CST）
 _TRADING_WINDOW_START_MINUTES = 9 * 60 + 15
 _TRADING_WINDOW_END_MINUTES = 15 * 60 + 30
@@ -142,6 +145,7 @@ class StockDBMcpMirrorService:
         ok = 0
         missing = 0
         failed = 0
+        stale_only = 0
         rows_written = 0
         error_samples: list[str] = []
         circuit_open = False
@@ -156,7 +160,13 @@ class StockDBMcpMirrorService:
                 records = [r for r in records if r]
                 if records:
                     rows_written += store.upsert_money_flow_rows(records)
-                    ok += 1
+                    # 只有拿到目标交易日行才算 resolved；仅历史行说明上游当日
+                    # 数据尚未发布，必须保留宽窗重试，否则全市场未出数时会
+                    # 被"返回了历史行"误判为完成而整夜停跑
+                    if any(r["trade_date"] == trade_date for r in records):
+                        ok += 1
+                    else:
+                        stale_only += 1
                 else:
                     missing += 1
             elif result.status == ProviderStatus.MISSING_DATA:
@@ -173,10 +183,19 @@ class StockDBMcpMirrorService:
                         result.error_message or result.degrade_reason or "unknown"
                     )
 
-        # resolved = 拿到数据 + 明确无数据（停牌/新股属正常 MISSING，不算未覆盖）
+        # resolved = 拿到目标日数据 + 明确无数据（停牌/新股属正常 MISSING，不算未覆盖）；
+        # stale_only 不算 resolved（等上游出数后下一轮重试补齐）
         resolved = len(already) + ok + missing
         resolve_rate = round(resolved / len(pool), 4) if pool else 0.0
-        retryable = circuit_open or resolve_rate < 0.99
+        # 空响应异常检测：MISSING 正常来源是停牌/新股（占比很小），若本轮样本
+        # 足够（≥10）且 MISSING 占比 >20%，更可能是上游整体未出数/异常返回全空，
+        # 此时 MISSING 不可信、不能据此终止整夜重试
+        attempted_outcomes = ok + missing
+        empty_anomaly = (
+            attempted_outcomes >= _MISSING_ANOMALY_MIN_SAMPLE
+            and missing / attempted_outcomes > _MISSING_ANOMALY_RATIO
+        )
+        retryable = circuit_open or empty_anomaly or resolve_rate < 0.99
         return {
             "status": "ok" if not retryable else "degraded",
             "pool_source": pool_source,
@@ -187,8 +206,10 @@ class StockDBMcpMirrorService:
             "ok": ok,
             "missing": missing,
             "failed": failed,
+            "stale_only": stale_only,
             "rows_written": rows_written,
             "resolve_rate": resolve_rate,
+            "empty_anomaly": empty_anomaly,
             "circuit_or_budget_stop": circuit_open,
             "error_samples": error_samples,
             "retryable": retryable,
@@ -331,6 +352,8 @@ class StockDBMcpMirrorService:
         rows_returned = 0
         failed_chunks = 0
         circuit_open = False
+        filled_fields: dict[str, int] = {}
+        ps_ttm_filled_symbols: list[str] = []
         for index in range(0, len(symbols), _VALUATION_CHUNK_SIZE):
             chunk = symbols[index : index + _VALUATION_CHUNK_SIZE]
             result = self._provider.get_valuation_fundamentals(
@@ -349,7 +372,13 @@ class StockDBMcpMirrorService:
             counts = store.upsert_valuation_rows(trade_date, rows)
             updated += counts["updated"]
             skipped_no_base_row += counts["skipped_no_base_row"]
+            for field, n in (counts.get("filled_fields") or {}).items():
+                filled_fields[field] = filled_fields.get(field, 0) + int(n)
+            ps_ttm_filled_symbols.extend(counts.get("ps_ttm_filled_symbols") or [])
 
+        self._persist_valuation_fill(
+            trade_date, filled_fields, ps_ttm_filled_symbols, updated
+        )
         total_chunks = (len(symbols) + _VALUATION_CHUNK_SIZE - 1) // _VALUATION_CHUNK_SIZE
         retryable = circuit_open or (
             total_chunks > 0 and failed_chunks / total_chunks > 0.1
@@ -362,11 +391,55 @@ class StockDBMcpMirrorService:
             "failed_chunks": failed_chunks,
             "rows_returned": rows_returned,
             "updated": updated,
+            # source 保持原值，MCP 贡献只能靠该按字段补空计数识别
+            "filled_fields": filled_fields,
+            "ps_ttm_filled_count": len(ps_ttm_filled_symbols),
             # 无雪球/StockDB 基础行时不插新行，避免抢占 daily_basic 雪球补源链路
             "skipped_no_base_row": skipped_no_base_row,
             "circuit_or_budget_stop": circuit_open,
             "retryable": retryable,
         }
+
+    @staticmethod
+    def _persist_valuation_fill(
+        trade_date: date,
+        filled_fields: dict[str, int],
+        ps_ttm_filled_symbols: list[str],
+        updated: int,
+    ) -> None:
+        """按日**合并**持久化补空证据（影子抽样排除 MCP 补写行 + 5 日 verdict 用）。
+
+        宽窗重试会重复执行 valuation：首轮补空后，后续轮字段已非空、
+        本轮计数全为零，直接覆盖会把当晚证据清空，必须与既有记录合并
+        （symbol 并集、字段计数累计）。
+        """
+        try:
+            from app.services.data.cache import get_market_cache
+
+            cache = get_market_cache()
+            key = f"stockdb_mcp_valuation_fill:{trade_date.isoformat()}"
+            previous = cache.get_static(key, 15 * 24 * 3600)
+            merged_fields = dict(filled_fields)
+            merged_symbols = set(ps_ttm_filled_symbols)
+            merged_updated = int(updated)
+            if isinstance(previous, dict):
+                for field, n in (previous.get("filled_fields") or {}).items():
+                    merged_fields[field] = merged_fields.get(field, 0) + int(n)
+                merged_symbols.update(
+                    str(s) for s in previous.get("ps_ttm_filled_symbols") or []
+                )
+                merged_updated += int(previous.get("updated") or 0)
+            cache.put_static(
+                key,
+                {
+                    "trade_date": trade_date.isoformat(),
+                    "updated": merged_updated,
+                    "filled_fields": merged_fields,
+                    "ps_ttm_filled_symbols": sorted(merged_symbols),
+                },
+            )
+        except Exception:
+            logger.debug("估值补空证据持久化失败", exc_info=True)
 
     # ------------------------------------------------------------------
     # P1-3 指数权重 + 历史成分 diff（唯一源=主源）

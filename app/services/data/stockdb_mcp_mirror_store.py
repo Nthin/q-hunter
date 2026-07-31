@@ -222,18 +222,24 @@ def load_money_flow_latest(
     owns_session = db is None
     session = db or SessionLocal()
     try:
+        # ref_date 同时作为查询上界：历史补跑/回测时禁止读到评估日之后的行（未来数据穿越）
+        ref_clause = "AND trade_date <= :ref" if ref_date is not None else ""
+        params: dict[str, Any] = {"symbol": normalized}
+        if ref_date is not None:
+            params["ref"] = ref_date
         row = session.execute(
             text(
-                """
+                f"""
                 SELECT symbol, trade_date, net_amount_main, net_pct_main,
                        data_asof_date, source
                 FROM money_flow_daily
                 WHERE symbol = :symbol
+                  {ref_clause}
                 ORDER BY trade_date DESC
                 LIMIT 1
                 """
             ),
-            {"symbol": normalized},
+            params,
         ).mappings().first()
     except Exception as exc:
         _rollback_if_owned(session, owns_session)
@@ -652,6 +658,17 @@ def upsert_valuation_rows(
     session = db or SessionLocal()
     updated = 0
     skipped = 0
+    # source 保持原值（其余字段仍归属原来源），因此按字段计数 MCP 实际补空量，
+    # 否则影子比对无法从 by_source 里识别任何 MCP 贡献
+    filled_fields = {
+        "pe_ttm": 0,
+        "pb": 0,
+        "ps_ttm": 0,
+        "total_shares": 0,
+        "float_shares": 0,
+    }
+    # ps_ttm 被 MCP 补写的标的：影子抽样必须排除，否则变成 MCP 与自身比对
+    ps_ttm_filled_symbols: list[str] = []
     try:
         for row in rows:
             symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:]
@@ -668,7 +685,30 @@ def upsert_valuation_rows(
                 "total_shares": _wan_to_unit(row.get("capitalization")),
                 "float_shares": _wan_to_unit(row.get("circulating_cap")),
             }
-            result = session.execute(
+            existing = session.execute(
+                text(
+                    """
+                    SELECT pe_ttm, pb, ps_ttm, total_shares, float_shares
+                    FROM daily_basic_snapshots
+                    WHERE symbol = :symbol AND trade_date = :trade_date
+                    """
+                ),
+                {"symbol": symbol, "trade_date": trade_date},
+            ).mappings().first()
+            if existing is None:
+                skipped += 1
+                continue
+            # 只有实际会从 NULL 补入的字段才值得 UPDATE / 计数：
+            # 宽窗重试后一轮字段全非空，若按 SQL 匹配行数计 updated，
+            # 跨轮合并会把 800 个基础行虚增成数万次"更新"
+            fills = [
+                field
+                for field in filled_fields
+                if existing.get(field) is None and payload.get(field) is not None
+            ]
+            if not fills:
+                continue
+            session.execute(
                 text(
                     """
                     UPDATE daily_basic_snapshots
@@ -682,10 +722,11 @@ def upsert_valuation_rows(
                 ),
                 payload,
             )
-            if int(result.rowcount or 0) > 0:
-                updated += 1
-            else:
-                skipped += 1
+            updated += 1
+            for field in fills:
+                filled_fields[field] += 1
+                if field == "ps_ttm":
+                    ps_ttm_filled_symbols.append(symbol)
         session.commit()
     except Exception:
         session.rollback()
@@ -694,7 +735,12 @@ def upsert_valuation_rows(
     finally:
         if owns_session:
             session.close()
-    return {"updated": updated, "skipped_no_base_row": skipped}
+    return {
+        "updated": updated,
+        "skipped_no_base_row": skipped,
+        "filled_fields": filled_fields,
+        "ps_ttm_filled_symbols": ps_ttm_filled_symbols,
+    }
 
 
 def _wan_to_unit(value: Any) -> float | None:

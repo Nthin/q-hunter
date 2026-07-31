@@ -347,11 +347,23 @@ class StockDBMcpProvider:
 
     provider_name = "stockdb_mcp"
 
-    def __init__(self, client: StockDBMcpClient | None = None):
+    def __init__(
+        self,
+        client: StockDBMcpClient | None = None,
+        *,
+        bypass_dimension_switches: bool = False,
+    ):
         self._client = client or StockDBMcpClient()
         self.last_call_info: dict[str, Any] | None = None
+        # 仅供只读探测/观察路径：P1 子开关控制的是"写正式表"，而 Phase 0
+        # 探测本身不落库；不旁路则默认配置下 9 个验收工具最多成功 5 个。
+        # 总开关/预算/熔断/限速护栏不受影响。
+        self._bypass_dimension_switches = bool(bypass_dimension_switches)
 
     # -- 通用 ---------------------------------------------------------------
+
+    def _dimension_enabled(self, flag: bool) -> bool:
+        return self._bypass_dimension_switches or bool(flag)
 
     @staticmethod
     def _is_enabled() -> bool:
@@ -488,7 +500,7 @@ class StockDBMcpProvider:
         self, symbol: str, start_date: str, end_date: str
     ) -> ProviderResult:
         """个股资金流（T-1）：主力/超大/大/中/小单净额与净占比等 11 字段。"""
-        if not settings.stockdb_mcp_money_flow_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_money_flow_enabled):
             return self._unavailable("money_flow", "stockdb_mcp_money_flow_enabled=false")
         result = self._call(
             "money_flow",
@@ -510,7 +522,7 @@ class StockDBMcpProvider:
 
     def get_all_securities(self, types: list[str] | None = None) -> ProviderResult:
         """全市场证券列表（单次全量），含 start_date（上市日）/end_date（退市日）。"""
-        if not settings.stockdb_mcp_listed_date_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_listed_date_enabled):
             return self._unavailable(
                 "all_securities", "stockdb_mcp_listed_date_enabled=false"
             )
@@ -544,7 +556,7 @@ class StockDBMcpProvider:
 
     def get_billboard_list(self, start_date: str, end_date: str) -> ProviderResult:
         """龙虎榜全市场（含营业部名称、买卖金额、异动类型），单次日期区间全量。"""
-        if not settings.stockdb_mcp_billboard_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_billboard_enabled):
             return self._unavailable("billboard", "stockdb_mcp_billboard_enabled=false")
         result = self._call(
             "billboard",
@@ -566,7 +578,7 @@ class StockDBMcpProvider:
 
     def get_is_st(self, symbol: str, start_date: str, end_date: str) -> ProviderResult:
         """逐日 ST 布尔（≥2 代码报宽带限制，单代码串行）。"""
-        if not settings.stockdb_mcp_st_check_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_st_check_enabled):
             return self._unavailable("is_st", "stockdb_mcp_st_check_enabled=false")
         return self._call(
             "is_st",
@@ -582,7 +594,7 @@ class StockDBMcpProvider:
     # -- P1：指数权重 / 历史成分（唯一源=主源） -------------------------------
 
     def get_index_weights(self, index_code: str, trade_date: str) -> ProviderResult:
-        if not settings.stockdb_mcp_index_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_index_enabled):
             return self._unavailable("index_weights", "stockdb_mcp_index_enabled=false")
         result = self._call(
             "index_weights",
@@ -598,7 +610,7 @@ class StockDBMcpProvider:
 
     def get_index_stocks(self, index_code: str, trade_date: str) -> ProviderResult:
         """指定历史日期指数成分（跨日 diff 可产出调仓事件）。"""
-        if not settings.stockdb_mcp_index_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_index_enabled):
             return self._unavailable("index_stocks", "stockdb_mcp_index_enabled=false")
         result = self._call(
             "index_stocks",
@@ -631,7 +643,7 @@ class StockDBMcpProvider:
     # -- P1：行业三套分类（单票诊断） -----------------------------------------
 
     def get_industry(self, symbol: str, trade_date: str | None = None) -> ProviderResult:
-        if not settings.stockdb_mcp_industry_diag_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_industry_diag_enabled):
             return self._unavailable(
                 "industry", "stockdb_mcp_industry_diag_enabled=false"
             )
@@ -649,7 +661,7 @@ class StockDBMcpProvider:
 
         code 必须带 .XSHE/.XSHG 后缀（裸代码返回空）；此处自动补后缀。
         """
-        if not settings.stockdb_mcp_valuation_enabled:
+        if not self._dimension_enabled(settings.stockdb_mcp_valuation_enabled):
             return self._unavailable("valuation", "stockdb_mcp_valuation_enabled=false")
         codes = [_to_jq_code(s) for s in symbols]
         result = self._call(

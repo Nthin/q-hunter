@@ -114,6 +114,29 @@ def test_handshake_captures_session_id_and_sends_it_on_tool_calls():
     assert fake.requests[2]["json"]["method"] == "tools/call"
 
 
+def test_probe_bypass_ignores_dimension_switches_but_not_master(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """R1 回归：探测旁路 P1 子开关（只读不落库），但总开关仍然生效。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_billboard_enabled", False)
+
+    normal, normal_fake = _build_provider([])
+    result = normal.get_billboard_list("2026-07-30", "2026-07-30")
+    assert result.status == ProviderStatus.UNAVAILABLE
+    assert normal_fake.requests == []
+
+    client = mcp.StockDBMcpClient(base_url="http://mcp.test/mcp", timeout=5)
+    fake = FakeSession([*_initialize_responses(), _tool_response([{"code": "000001"}])])
+    client._session = fake  # type: ignore[assignment]
+    bypass = mcp.StockDBMcpProvider(client=client, bypass_dimension_switches=True)
+    result = bypass.get_billboard_list("2026-07-30", "2026-07-30")
+    assert result.status == ProviderStatus.OK
+
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", False)
+    result = bypass.get_billboard_list("2026-07-30", "2026-07-30")
+    assert result.status == ProviderStatus.UNAVAILABLE
+
+
 def test_money_flow_passes_security_list_as_list():
     """MCP 层要求 security_list 为 list，字符串会被拒（-32602）。"""
     provider, fake = _build_provider([*_initialize_responses(), _tool_response([{}])])

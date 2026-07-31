@@ -138,8 +138,9 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 > P1 维度子开关（`billboard` / `valuation` / `index`）同样默认 **false**——它们属 Phase 2「逐个评估接入」，
 > 且 valuation / listed_date 写的是**既有生产表**，须按 §4.7「验收通过才写正式表」逐项开启。
 >
-> 开启顺序：Phase 0 探测取证（`scripts/stockdb_mcp_probe.py`，5 个交易日）→ 打开总开关 +
-> P0 子开关（money_flow / listed_date）→ 观察镜像覆盖率与 verdict → 逐个开 P1 子开关并做 5 日比对。
+> 开启顺序：Phase 0 探测取证（`scripts/stockdb_mcp_probe.py --force-enable`，仅脚本进程内临时开总开关、
+> 不影响服务进程，连跑 5 个交易日）→ 打开服务总开关 + P0 子开关（money_flow / listed_date）→
+> 观察镜像覆盖率与 verdict → 逐个开 P1 子开关并做 5 日比对。
 
 ### 8.1 护栏逐条落地
 
@@ -176,17 +177,17 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 
 | 验收项（§6） | 自动判定字段 |
 |---|---|
-| Phase 0：5 日按日最终成功率 ≥80% | `probe_history` + `verdict.blockers`；成功率分母为 9 个生产类工具（**排除 P2 研究类 ticks/call_auction/mtss**），同一交易日多次探测取并集（best-of-night），符合"重试后当晚是否拿到数据"口径 |
+| Phase 0：5 日按日最终成功率 ≥80% | `probe_history` + `verdict.blockers`；成功率分母为 9 个生产类工具（**排除 P2 研究类 ticks/call_auction/mtss**），同一交易日多次探测取并集（best-of-night）；money_flow 的 `ok` 额外要求 `fresh=true`（返回行最大日期 ≥ 目标交易日），缺 fresh 证据的旧记录读取时按失败处理 |
 | 现有源可用率为 0 的维度按净改善评估 | `verdict.net_improvement`（money_flow / index_weights / index_stocks 各自的 `ok_days`）；任何 >0 即记为 pass，不一票否决 |
 | money_flow T-1 新鲜度达标 | `mirror_coverage.money_flow.fresh` |
 | Phase 1：候选池覆盖率 ≥90% | `mirror_coverage.money_flow_candidate_coverage.pass`；分母与批任务实际拉取范围一致（同样受 `money_flow_max_symbols` 截断） |
 | Phase 1：listed_date 空洞补全后误剔归零 | `mirror_coverage.listed_date_missing == 0` |
-| 龙虎榜比对达标可反转主源 | `billboard_diff.reversal_candidate` |
-| 估值口径 diff（MCP vs 雪球） | `valuation_diff.by_source` |
+| 龙虎榜比对达标可反转主源 | `billboard_diff.reversal_candidate`（连续 5 日 `daily_pass`，且每日以 AkShare 比对成功为前提） |
+| 估值口径 diff（MCP vs 雪球） | `valuation_diff.value_diff_history` + verdict 5 日判定（抽样已排除 MCP 补写行；`by_source` 因补空保持原 source **不可归因 MCP**，仅作参考）；MCP 贡献看 `valuation_diff.mcp_fill_stats` |
 | MCP 故障时行为与关闭开关一致 | 消费侧 loader 受总开关 + 子开关 + lag 三重门控；镜像空/陈旧一律 MISSING_DATA |
 | **money_flow_main 是否真有消费方** | `verdict.blockers` 中的消费方缺口项（见 §8.5 第 1 条），由 registry 实时检查得出 |
 
-### 8.4 测试覆盖（`tests/test_stockdb_mcp_{provider,mirror,shadow}.py`，共 68 例，离线可跑）
+### 8.4 测试覆盖（`tests/test_stockdb_mcp_{provider,mirror,shadow}.py`，共 84 例，离线可跑）
 
 - provider：握手与 `Mcp-Session-Id` 透传、SSE 解析、list 参数契约（money_flow 与 ticks）、`.XSHG/.XSHE/.BJSE` 映射、预算耗尽（结构化 `budget_exhausted` 标记）、`probe_tools` 受预算约束、熔断开启与**冷却到期复位**、-32602 不重试不计熔断、工具级 `isError`、空返回 → MISSING_DATA、列式返回归一化、成分列表 `{"data": [...]}` 包装解套。
 - mirror：归一化与 `data_asof_date`、幂等重跑、lag 超阈值 → MISSING_DATA、**`daily_bars` 为空时不误判为新鲜**、listed_date 只补空不覆盖、龙虎榜去重、成分 diff、空成分不产虚假事件、估值只补空不插新行 + 万股换算、增量重试跳过已镜像标的、**resolve_rate 分子与本轮 pool 求交（池外已镜像标的不抬高覆盖率）**、候选池缺失不扫全市场、熔断即停、调度窗口与重试语义、因子降级链路、`main_net_inflow` 单位契约（万元）。
@@ -200,6 +201,29 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 - L3：`POST /stockdb-mcp-mirror-run` 开关开启时后台执行并返回 202（进度经 observe 端点），避免 HTTP 客户端超时；关开关时保持同步 skipped。
 - L5：`get_index_stocks` 兼容 `{"data": [...]}` 等包装形态，不再静默得到空成分列表。
 - L2/L4/L6（限速竞态、`_session_done` 不持久化、节假日探测均值偏低）按评审结论接受现状，不改代码。
+
+#### 2026-07-31 第二轮评审修复（R1–R4，测试 76 例）
+
+- R1：`StockDBMcpProvider(bypass_dimension_switches=True)` 供只读探测/观察路径旁路 P1 子开关（探测不落正式表；总开关/预算/熔断/限速不受影响）。修复前默认配置下 9 个验收工具最多成功 5 个（上限 55.6%），Phase 0 永远无法达标。
+- R2a：消费端 loader 传入评估日作 `ref_date` 查询上界，`load_money_flow_latest` 不再读评估日之后的镜像行（历史补跑无未来数据穿越）。
+- R2b：`mirror_money_flow` 仅当写入**目标交易日**行才计 resolved；只返回历史行（上游当日未出数）计 `stale_only` 并保持 retryable，不再被"返回了任意历史行"误判为完成而整夜停跑。
+- R3：`upsert_valuation_rows` 返回按字段补空计数（`filled_fields`，source 保持原值故 by_source 无法归因 MCP）；`valuation_diff` 增加 `mcp_fill_stats` 与 `sample_value_diff`（在线抽样值级比对，跟随 `include_probe`），并显式注明 by_source 的归因局限。
+- R4：龙虎榜单日达标（`daily_pass`）要求 AkShare 比对状态为 ok（旧源失败时空集不再产生"MCP 覆盖更全"假阳性）；比对结果按日落缓存，`reversal_candidate` 改为 5 个交易日证据判定（`evidence.pass_days >= 5`）。顺带修复潜伏 bug：`MarketFlowProvider()` 裸构造缺 cache 参数必抛 TypeError，改走 `AkshareProvider().market_flow` facade。
+
+#### 2026-07-31 第三轮评审修复（S1–S4，测试 81 例）
+
+- S1（估值自比对 + 证据缺失）：`upsert_valuation_rows` 记录 `ps_ttm_filled_symbols`；镜像任务按日持久化补空证据（`stockdb_mcp_valuation_fill:{date}`）；影子抽样**排除 MCP 补写行**（否则抽到的 ps_ttm 本身来自 MCP，再调 MCP 比对得到虚假低差异）；值级 diff 按日落缓存（`stockdb_mcp_valuation_diff:{date}`），verdict 要求 5 日达标（平均相对差 ≤5%）方给"可择优"pass，不足记 risk 并注明 by_source 不可用于判定。
+- S2（全空响应终止重试）：MISSING 正常来源是停牌/新股（占比小）；样本 ≥10 且 MISSING 占比 >20% 判定 `empty_anomaly`（上游未出数/异常返回全空），保持 retryable 不终止整夜重试；小样本残余照常 resolved，避免停牌票烧预算。
+- S3（Phase 0 未验 T-1 新鲜度）：money_flow 探测 `ok` 需返回行最大日期 ≥ 目标交易日（`fresh`），只返回历史行记 `数据陈旧` 并计失败；`latest_date`/`fresh` 进入按日证据，杜绝"数据持续陈旧仍 5 日达标"。
+- S4（开启顺序不可执行）：探测脚本新增 `--force-enable`，仅本进程临时开总开关（预算/限速/熔断护栏照常生效，不影响服务进程），Phase 0 可按 §5 顺序在服务总开关开启前取证；开启顺序说明已同步。
+
+#### 2026-07-31 第四轮评审修复（T1–T4，测试 84 例）
+
+- T1（宽窗重试清空估值证据）：`_persist_valuation_fill` 改为按日**合并**（symbol 并集、字段计数累计、updated 累计）——重试轮字段已非空、计数全零，直接覆盖会清空当晚证据；`_persist_valuation_diff` 改为保留当日**最佳有效**结果（ok 且 compared>0 优先，compared 多者优先），失败/空样本不覆盖先前成功结果。
+- T2（`--force-enable` 绕过盘中护栏）：探测脚本在线路径统一盘中拒绝（09:15–15:30 返回码 3），`--force-enable` 不例外（plan §4.6"盘中一律不调用"）。
+- T3（旧探测缓存污染验收）：新增 `_sanitize_probe_entry`，money_flow `ok=true` 但缺 `fresh` 字段的旧版记录（S3 之前生成）在合并与读取历史时一律按失败处理并重算成功率，15 日 TTL 内不再污染 5 日 verdict。
+- T4（文档矛盾）：§8.3 估值验收行改指 `value_diff_history` + verdict 5 日判定（by_source 不可归因仅作参考），龙虎榜行标注 5 日 + AkShare 成功前提，Phase 0 行标注 fresh 要求；§8.4 计数更正。
+- 后续 P3 补修：`upsert_valuation_rows` 的 `updated` 改为仅在至少一个字段实际从 NULL 补入时计数（无可补字段直接跳过 UPDATE），宽窗重试的跨轮合并不再把匹配行数虚增为更新次数。
 
 ### 8.5 未纳入本次代码范围（需独立取证/立项后再动）
 

@@ -9,7 +9,9 @@
     python -m scripts.stockdb_mcp_probe --trade-date 2026-07-30 --tools-list
 
 护栏：单票探测、请求间隔由 provider 统一限速；不做全市场逐票扫描。
-``STOCKDB_MCP_ENABLED`` 为 false 时直接退出，避免误发在线请求。
+``STOCKDB_MCP_ENABLED`` 为 false 时默认直接退出，避免误发在线请求；
+Phase 0 需在服务总开关开启**之前**取证，可用 ``--force-enable`` 仅在
+本脚本进程内临时开启总开关（预算/限速/熔断护栏不变，不影响服务进程）。
 """
 
 from __future__ import annotations
@@ -50,6 +52,14 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="仅汇总已缓存的 5 日探测历史，不发起新的在线调用",
     )
+    parser.add_argument(
+        "--force-enable",
+        action="store_true",
+        help=(
+            "仅在本脚本进程内临时开启 STOCKDB_MCP_ENABLED（Phase 0 先取证、"
+            "后开服务总开关的正确顺序）；预算/限速/熔断护栏照常生效"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -66,9 +76,28 @@ def main() -> int:
         payload["history"] = service.load_probe_history()
         payload["history_summary"] = _summarize(payload["history"])
     else:
+        from app.services.stockdb_mcp_mirror_service import in_trading_window
+
+        if in_trading_window():
+            # plan §4.6：盘中一律不发起 MCP 在线调用，--force-enable 也不例外
+            print(
+                "盘中时段（09:15–15:30）禁止发起 StockDB MCP 在线探测，请盘后重试",
+                file=sys.stderr,
+            )
+            return 3
+        if args.force_enable and not settings.stockdb_mcp_enabled:
+            # 仅本进程生效：Phase 0 在服务总开关开启前取证（plan §5 顺序）
+            settings.stockdb_mcp_enabled = True
+            payload["config"] = service.enabled_snapshot()
+            print(
+                "警告：--force-enable 已在本进程临时开启 STOCKDB_MCP_ENABLED"
+                "（不影响服务进程；预算/限速/熔断护栏照常生效）",
+                file=sys.stderr,
+            )
         if not settings.stockdb_mcp_enabled:
             print(
-                "STOCKDB_MCP_ENABLED=false：拒绝发起在线探测（--history 可查看历史）",
+                "STOCKDB_MCP_ENABLED=false：拒绝发起在线探测"
+                "（--history 查看历史；Phase 0 取证请加 --force-enable）",
                 file=sys.stderr,
             )
             return 2

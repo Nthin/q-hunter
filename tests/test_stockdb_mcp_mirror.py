@@ -124,6 +124,29 @@ def test_load_money_flow_latest_ok_when_fresh(mirror_db: Session):
     assert result.query_info["lag_days"] == 0
 
 
+def test_load_money_flow_latest_ignores_rows_after_ref_date(mirror_db: Session):
+    """R2 回归：历史补跑时 ref_date 之后的镜像行不可见（禁止未来数据穿越）。"""
+    past = date(2026, 7, 28)
+    _seed_trade_days(mirror_db, [past, _TRADE_DATE])
+    store.upsert_money_flow_rows(
+        [
+            store.normalize_money_flow_row(
+                {"date": "2026-07-28", "net_amount_main": 100.0}, "000001"
+            ),
+            store.normalize_money_flow_row(
+                {"date": "2026-07-30", "net_amount_main": 999.0}, "000001"
+            ),
+        ],
+        db=mirror_db,
+    )
+
+    result = store.load_money_flow_latest("000001", ref_date=past, db=mirror_db)
+
+    assert result.status == ProviderStatus.OK
+    assert result.data["latest"]["main_net_inflow"] == 100.0
+    assert result.data["latest"]["ts"] == "2026-07-28"
+
+
 def test_load_money_flow_latest_missing_data_when_stale(mirror_db: Session):
     stale_date = date(2026, 7, 20)
     trade_days = [
@@ -369,7 +392,20 @@ def test_valuation_upsert_fills_only_missing_fields(mirror_db: Session):
             )
         ).mappings()
     }
-    assert counts == {"updated": 1, "skipped_no_base_row": 1}
+    assert counts == {
+        "updated": 1,
+        "skipped_no_base_row": 1,
+        # R3：source 不变，MCP 贡献靠按字段补空计数归因
+        "filled_fields": {
+            "pe_ttm": 0,
+            "pb": 1,
+            "ps_ttm": 1,
+            "total_shares": 1,
+            "float_shares": 0,
+        },
+        # S1：ps_ttm 补写标的记录在案，影子抽样据此排除（防自比对）
+        "ps_ttm_filled_symbols": ["600633"],
+    }
     assert set(rows) == {"600633"}
     # 已有 pe_ttm 保留雪球值；缺失的 pb/ps_ttm 由 MCP 补齐
     assert rows["600633"]["pe_ttm"] == 30.0
@@ -377,6 +413,65 @@ def test_valuation_upsert_fills_only_missing_fields(mirror_db: Session):
     assert rows["600633"]["ps_ttm"] == 2.5
     assert rows["600633"]["total_shares"] == 1_000_000.0
     assert rows["600633"]["source"] == "xueqiu_screener"
+
+    # P3 回归：重跑同一批（字段已全非空）不得再计 updated，
+    # 否则跨轮合并会把匹配行数虚增成"更新"次数
+    rerun = store.upsert_valuation_rows(
+        _TRADE_DATE,
+        [
+            {
+                "symbol": "600633",
+                "pe_ratio": 99.0,
+                "pb_ratio": 3.0,
+                "ps_ratio": 2.5,
+                "capitalization": 100.0,
+            }
+        ],
+        db=mirror_db,
+    )
+    assert rerun["updated"] == 0
+    assert rerun["filled_fields"]["ps_ttm"] == 0
+    assert rerun["ps_ttm_filled_symbols"] == []
+
+
+def test_persist_valuation_fill_merges_across_retries(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """T1 回归：宽窗重试后一轮补空为零，不得覆盖清空当晚已积累的证据。"""
+    import app.services.data.cache as cache_mod
+
+    class _FakeCache:
+        def __init__(self) -> None:
+            self.store: dict[str, Any] = {}
+
+        def get_static(self, key, ttl):
+            return self.store.get(key)
+
+        def put_static(self, key, value):
+            self.store[key] = value
+
+    fake = _FakeCache()
+    monkeypatch.setattr(cache_mod, "get_market_cache", lambda: fake)
+
+    # 首轮：补空 2 个 ps_ttm
+    StockDBMcpMirrorService._persist_valuation_fill(
+        _TRADE_DATE, {"ps_ttm": 2, "pb": 1}, ["000001", "600519"], 3
+    )
+    # 次轮重试：字段已非空，本轮全为零
+    StockDBMcpMirrorService._persist_valuation_fill(_TRADE_DATE, {}, [], 0)
+
+    entry = fake.store[f"stockdb_mcp_valuation_fill:{_TRADE_DATE.isoformat()}"]
+    assert entry["filled_fields"] == {"ps_ttm": 2, "pb": 1}
+    assert entry["ps_ttm_filled_symbols"] == ["000001", "600519"]
+    assert entry["updated"] == 3
+
+    # 第三轮补到新增标的：并集 + 累计
+    StockDBMcpMirrorService._persist_valuation_fill(
+        _TRADE_DATE, {"ps_ttm": 1}, ["000002"], 1
+    )
+    entry = fake.store[f"stockdb_mcp_valuation_fill:{_TRADE_DATE.isoformat()}"]
+    assert entry["filled_fields"]["ps_ttm"] == 3
+    assert entry["ps_ttm_filled_symbols"] == ["000001", "000002", "600519"]
 
 
 # ---------------------------------------------------------------------------
@@ -510,6 +605,82 @@ def test_mirror_money_flow_resolve_rate_ignores_out_of_pool_symbols(
     assert summary["already_mirrored"] == 0
     assert summary["resolve_rate"] == 0.0
     assert summary["retryable"] is True
+
+
+def test_mirror_money_flow_historical_only_rows_stay_retryable(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """R2 回归：只返回历史行（上游当日未出数）不算 resolved，保留整夜重试。"""
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001"], "test_pool")),
+    )
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    provider = _FakeProvider(
+        money_flow=lambda *_: _ok(
+            [{"date": "2026-07-28", "net_amount_main": 100.0}]
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["ok"] == 0
+    assert summary["stale_only"] == 1
+    assert summary["rows_written"] == 1  # 历史行仍然落库
+    assert summary["resolve_rate"] == 0.0
+    assert summary["retryable"] is True
+
+
+def test_mirror_money_flow_all_empty_responses_stay_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """S2 回归：上游异常返回全空（MISSING）时不得把 resolve_rate 拉满后停跑。"""
+    pool = [f"{i:06d}" for i in range(1, 13)]  # 12 个样本 ≥ 异常判定门槛
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (list(pool), "test_pool")),
+    )
+    monkeypatch.setattr(store, "load_mirrored_money_flow_symbols", lambda *_, **__: set())
+    provider = _FakeProvider(
+        money_flow=lambda *_: ProviderResult(
+            status=ProviderStatus.MISSING_DATA, query_info={}
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["missing"] == 12
+    assert summary["resolve_rate"] == 1.0  # 名义上全 resolved
+    assert summary["empty_anomaly"] is True  # 但被判定为上游未出数
+    assert summary["retryable"] is True
+
+
+def test_mirror_money_flow_small_missing_remnant_counts_resolved(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """小样本残余（<10）的 MISSING 视为停牌/新股，正常 resolved 不再重试。"""
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (["000001", "000002"], "test_pool")),
+    )
+    monkeypatch.setattr(
+        store, "load_mirrored_money_flow_symbols", lambda *_, **__: {"000001"}
+    )
+    provider = _FakeProvider(
+        money_flow=lambda *_: ProviderResult(
+            status=ProviderStatus.MISSING_DATA, query_info={}
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert summary["missing"] == 1
+    assert summary["empty_anomaly"] is False
+    assert summary["retryable"] is False
 
 
 def test_mirror_money_flow_never_scans_full_market(monkeypatch: pytest.MonkeyPatch):

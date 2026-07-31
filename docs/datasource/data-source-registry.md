@@ -275,7 +275,7 @@ MCP 只被盘后批任务调用。MCP 中断被转化为"镜像更新延迟"而�
 | 缓存层级     | PostgreSQL 镜像表（`money_flow_daily` / `billboard_daily` / `index_weight_snapshots` / `index_constituent_events`，均带 `data_asof_date`）+ `daily_basic_snapshots` 估值补源（无 `data_asof_date` 列，改为写入前 lag 门控）+ `security_instruments.listed_date` 补空 |
 | 代码入口     | `stockdb_mcp_provider.py:StockDBMcpProvider`（在线调用）、`stockdb_mcp_mirror_store.py`（镜像读写 + 新鲜度）、`stockdb_mcp_mirror_service.py:StockDBMcpMirrorService/StockDBMcpMirrorScheduler`（盘后批任务 + 宽窗调度）                  |
 | 消费方      | `money_flow_main` 因子（经 `strategy_runtime._with_money_flow_loader` 注入镜像 loader）——**注意：该因子当前无 ENABLED 消费策略**，唯一读者 `northbound_flow` 已于 2026-07-26 退役（DISABLED），镜像有数据 ≠ 因子有贡献，观测端点会把此缺口列为显式 blocker；`exclude_new_listing_days_lt` 选股过滤（listed_date 空洞补全）；`daily_basic.ps_ttm` 估值辅助信号 |
-| 观测入口     | `GET /api/system/stockdb-mcp-observe`（默认只读镜像；`include_probe` / `include_st_check` / `include_industry_diag` 才发起在线调用，盘中一律 409）、`POST /api/system/stockdb-mcp-mirror-run`（手动补跑：开关开启时后台执行并返回 202，进度经 observe 端点查询；与夜间调度共享运行锁）、`scripts/stockdb_mcp_probe.py`（Phase 0 探测）、`scripts/stockdb_mcp_tick_research.py`（P2 研究） |
+| 观测入口     | `GET /api/system/stockdb-mcp-observe`（默认只读镜像；`include_probe` / `include_st_check` / `include_industry_diag` 才发起在线调用，盘中一律 409；探测/观察为只读路径，旁路 P1 子开关但总开关/预算/熔断仍生效）、`POST /api/system/stockdb-mcp-mirror-run`（手动补跑：开关开启时后台执行并返回 202，进度经 observe 端点查询；与夜间调度共享运行锁）、`scripts/stockdb_mcp_probe.py`（Phase 0 探测）、`scripts/stockdb_mcp_tick_research.py`（P2 研究） |
 | 护栏       | `STOCKDB_MCP_ENABLED` 默认 **false**；P1 子开关（billboard/valuation/index）默认 **false**（Phase 2 逐项验收后开启）；每日预算 ≤2000 次（按 CST 日界）、请求间隔 ≥0.5s、单代码串行、单次任务 3 次退避重试、连续 5 次 500/超时熔断 30 分钟（冷却到期复位计数）；仅盘后/盘前窗口调用，手动入口在 09:15–15:30 强制拒绝 |
 | 宽窗重试     | 19:30 首跑 → 每 30 分钟重试 → 次日 08:30 截止（13 小时窗口跨越实测 23 分钟级中断）；重试为**增量**（跳过已镜像标的），步骤级 `retryable` 未清空则保留重试 |
 
@@ -285,7 +285,7 @@ MCP 只被盘后批任务调用。MCP 中断被转化为"镜像更新延迟"而�
 |-------------------|-----------------------------------|------------------------|---------------------------------------------------|----------------------------------------------------|
 | 个股资金流             | `get_money_flow`                  | **主源=唯一源**             | `money_flow_daily`（11 字段，T-1；`net_amount_*` 单位为万元） | 可用率 0（东财 2026-04-29 下线，`money_flow_main` 恒 MISSING） |
 | listed_date / 退市日 | `get_all_securities` + `get_security_info`（单票兜底 ≤50/轮） | 补强（GM 仍主源，**只补空不覆盖**）  | `security_instruments.listed_date`                | GM 基本可用但存在覆盖空洞，导致误剔                                |
-| 龙虎榜               | `get_billboard_list`              | 并行比对中（达标可反转为主源）        | `billboard_daily`（含营业部明细）                         | AkShare 可用但 T-1 静态、缺营业部明细                          |
+| 龙虎榜               | `get_billboard_list`              | 并行比对中（连续 5 日达标且旧源比对成功方可反转为主源） | `billboard_daily`（含营业部明细）                         | AkShare 可用但 T-1 静态、缺营业部明细                          |
 | PE/PB/**ps_ttm**/市值 | `get_fundamentals(table=valuation)` | 并列主源（5 日比对后择优）         | `daily_basic_snapshots`（**只 UPDATE 补空、不 INSERT**，股本由万股换算为股） | 仅雪球 screener（WAF 风险、低频）                            |
 | 指数权重 / 历史成分       | `get_index_weights` / `get_index_stocks` | **主源=唯一源**             | `index_weight_snapshots` / `index_constituent_events`（按月末取、月度 diff） | 可用率 0（Tushare 40203、csindex 仅快照）                    |
 | ST 状态             | `get_extras(is_st)`               | 辅助校验（单票低频抽查，不替换主过滤）    | 不落表；经观测端点 `include_st_check=true` 返回              | 名称过滤为主，口径正常                                        |
