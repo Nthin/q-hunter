@@ -147,11 +147,12 @@ class Settings(BaseSettings):
     stockdb_mcp_timeout: int = 30
     # 每日调用预算（plan §4.4 建议 ≤2000 次/日）
     stockdb_mcp_daily_budget: int = 2000
-    # 单代码串行 + 请求间隔 ≥0.5s
+    # 单代码串行 + 请求间隔 ≥0.5s；上游抖动时自适应降速，上限 8s
     stockdb_mcp_min_interval_seconds: float = 0.5
+    stockdb_mcp_max_interval_seconds: float = 8.0
     # 单次任务内部对 500/超时退避重试次数
     stockdb_mcp_max_retries: int = 3
-    # 熔断：连续 5 次 500/超时 → 冷却 30 分钟（plan §4.5，针对实测 23 分钟中断）
+    # 熔断：连续 5 次「逻辑调用」失败（含重试算 1 次）→ 冷却 30 分钟。
     stockdb_mcp_circuit_failure_threshold: int = 5
     stockdb_mcp_circuit_cooldown_seconds: int = 1800
     # 宽窗重试：盘后 19:30 首跑，失败每 30 分钟重试，次日 08:30 截止（plan §4.2）

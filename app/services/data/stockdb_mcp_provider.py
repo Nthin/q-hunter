@@ -6,8 +6,8 @@
 护栏（plan §4）：
 - 总开关 ``stockdb_mcp_enabled`` 默认 false；
 - 每日调用预算（默认 2000 次/日）+ 请求间隔 ≥0.5s + 单代码串行；
-- 单次调用对 500/超时做退避重试（默认 3 次）；
-- 连续 5 次 500/超时 → 熔断冷却 30 分钟，由外层重试计划自动恢复；
+- 单次调用对 500/超时做退避重试（默认 3 次），并按 AIMD 自适应降速；
+- 连续 5 次**逻辑调用**失败（单次调用的重试合并计 1 次）→ 熔断冷却 30 分钟；
 - 不经 gmtrade_bridge、不动现有 StockDBProvider、不改任何 base_url。
 
 协议：MCP Streamable HTTP（JSON-RPC 2.0 over POST），自管 ``Mcp-Session-Id``。
@@ -45,32 +45,39 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 _CIRCUIT_LOCK = threading.Lock()
 _CONSECUTIVE_FAILURES = 0
 _CIRCUIT_OPEN_UNTIL = 0.0
+# 最近一次可重试的真实上游错误；熔断期间用于观测，不把“冷却中”误当根因。
+_LAST_RETRYABLE_ERROR: str | None = None
 
 # 进程级每日预算与限速状态
 _BUDGET_LOCK = threading.Lock()
 _BUDGET_DAY: str | None = None
 _BUDGET_USED = 0
 _LAST_REQUEST_AT = 0.0
+# 自适应节奏：叠加在 min_interval 之上的额外间隔（失败翻倍降速、成功逐步恢复）
+_PACING_EXTRA_SECONDS = 0.0
 
 
 def _reset_runtime_state() -> None:
     """仅供测试复位进程级熔断/预算状态。"""
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _BUDGET_DAY, _BUDGET_USED
-    global _LAST_REQUEST_AT
+    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
+    global _BUDGET_DAY, _BUDGET_USED, _LAST_REQUEST_AT, _PACING_EXTRA_SECONDS
     with _CIRCUIT_LOCK:
         _CONSECUTIVE_FAILURES = 0
         _CIRCUIT_OPEN_UNTIL = 0.0
+        _LAST_RETRYABLE_ERROR = None
     with _BUDGET_LOCK:
         _BUDGET_DAY = None
         _BUDGET_USED = 0
         _LAST_REQUEST_AT = 0.0
+        _PACING_EXTRA_SECONDS = 0.0
 
 
 class StockDBMcpError(Exception):
     """MCP 调用失败（HTTP/JSON-RPC/工具层错误统一包装）。"""
 
-    def __init__(self, message: str, *, retryable: bool = False,
-                 status_code: int | None = None):
+    def __init__(
+        self, message: str, *, retryable: bool = False, status_code: int | None = None
+    ):
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
@@ -104,14 +111,42 @@ def _acquire_budget() -> bool:
 
 
 def _respect_min_interval() -> None:
-    """请求间隔 ≥ stockdb_mcp_min_interval_seconds（单代码串行护栏）。"""
+    """请求间隔 ≥ min_interval + 自适应额外间隔（单代码串行护栏）。"""
     global _LAST_REQUEST_AT
     with _BUDGET_LOCK:
-        wait = _LAST_REQUEST_AT + settings.stockdb_mcp_min_interval_seconds - time.monotonic()
+        interval = settings.stockdb_mcp_min_interval_seconds + _PACING_EXTRA_SECONDS
+        wait = _LAST_REQUEST_AT + interval - time.monotonic()
     if wait > 0:
         time.sleep(wait)
     with _BUDGET_LOCK:
         _LAST_REQUEST_AT = time.monotonic()
+
+
+def _adjust_pacing(*, failed: bool) -> None:
+    """自适应节奏（AIMD）：失败翻倍降速、成功线性恢复。
+
+    上游不稳时主动放慢比反复撞熔断更划算：熔断一开就是整整
+    ``circuit_cooldown_seconds`` 颗粒的停摆，而降速只损失单次调用的延迟。
+    """
+    global _PACING_EXTRA_SECONDS
+    step = max(settings.stockdb_mcp_min_interval_seconds, 0.5)
+    cap = max(
+        0.0,
+        settings.stockdb_mcp_max_interval_seconds
+        - settings.stockdb_mcp_min_interval_seconds,
+    )
+    with _BUDGET_LOCK:
+        if failed:
+            grown = _PACING_EXTRA_SECONDS * 2 if _PACING_EXTRA_SECONDS else step
+            _PACING_EXTRA_SECONDS = min(grown, cap)
+        elif _PACING_EXTRA_SECONDS:
+            _PACING_EXTRA_SECONDS = max(0.0, _PACING_EXTRA_SECONDS - step)
+
+
+def pacing_extra_seconds() -> float:
+    """当前自适应额外间隔（观测用；0 表示上游健康、按基础间隔全速跑）。"""
+    with _BUDGET_LOCK:
+        return round(_PACING_EXTRA_SECONDS, 3)
 
 
 def _circuit_state() -> tuple[bool, float]:
@@ -128,10 +163,12 @@ def _circuit_state() -> tuple[bool, float]:
         return False, 0.0
 
 
-def _record_failure() -> None:
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL
+def _record_failure(error_message: str | None = None) -> None:
+    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
     with _CIRCUIT_LOCK:
         _CONSECUTIVE_FAILURES += 1
+        if error_message:
+            _LAST_RETRYABLE_ERROR = error_message
         if _CONSECUTIVE_FAILURES >= settings.stockdb_mcp_circuit_failure_threshold:
             _CIRCUIT_OPEN_UNTIL = (
                 time.monotonic() + settings.stockdb_mcp_circuit_cooldown_seconds
@@ -144,10 +181,16 @@ def _record_failure() -> None:
 
 
 def _record_success() -> None:
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL
+    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
     with _CIRCUIT_LOCK:
         _CONSECUTIVE_FAILURES = 0
         _CIRCUIT_OPEN_UNTIL = 0.0
+        _LAST_RETRYABLE_ERROR = None
+
+
+def _last_retryable_error() -> str | None:
+    with _CIRCUIT_LOCK:
+        return _LAST_RETRYABLE_ERROR
 
 
 def _to_jq_code(symbol: str) -> str:
@@ -191,7 +234,9 @@ class StockDBMcpClient:
             headers["Mcp-Session-Id"] = self._session_id
         return headers
 
-    def _post(self, payload: dict[str, Any], *, expect_response: bool = True) -> dict[str, Any] | None:
+    def _post(
+        self, payload: dict[str, Any], *, expect_response: bool = True
+    ) -> dict[str, Any] | None:
         try:
             resp = self._session.post(
                 self.base_url,
@@ -401,6 +446,8 @@ class StockDBMcpProvider:
                     "query": query,
                     "circuit_open": True,
                     "retry_after_seconds": round(retry_after, 1),
+                    "last_upstream_error": _last_retryable_error(),
+                    "pacing_extra_seconds": pacing_extra_seconds(),
                 },
                 degrade_reason="MCP 熔断冷却中",
             )
@@ -425,11 +472,13 @@ class StockDBMcpProvider:
             except StockDBMcpError as e:
                 last_error = e
                 if e.retryable:
-                    _record_failure()
-                    circuit_open, _ = _circuit_state()
-                    if circuit_open or attempt >= settings.stockdb_mcp_max_retries:
+                    # 降速但不计熔断：熔断按"逻辑调用"计数，整次调用（含重试）
+                    # 耗尽后才记一次失败。否则 max_retries=3 时单个坏代码就吃掉
+                    # 5 次阈值中的 4 次，一个瞬时抖动即触发 30 分钟停摆。
+                    _adjust_pacing(failed=True)
+                    if attempt >= settings.stockdb_mcp_max_retries:
                         break
-                    time.sleep(min(2.0 ** attempt, 8.0))
+                    time.sleep(min(2.0**attempt, 8.0))
                     continue
                 # 工具层/参数错误：不计熔断、不重试
                 return ProviderResult(
@@ -442,6 +491,7 @@ class StockDBMcpProvider:
                     error_message=str(e),
                 )
             _record_success()
+            _adjust_pacing(failed=False)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.last_call_info = {
                 "tool": resolved_tool,
@@ -471,9 +521,15 @@ class StockDBMcpProvider:
                 },
             )
 
+        _record_failure(str(last_error) if last_error else None)
         return ProviderResult(
             status=ProviderStatus.ERROR,
-            query_info={"provider": "stockdb_mcp", "query": query, "tool": resolved_tool},
+            query_info={
+                "provider": "stockdb_mcp",
+                "query": query,
+                "tool": resolved_tool,
+                "pacing_extra_seconds": pacing_extra_seconds(),
+            },
             error_message=str(last_error) if last_error else "MCP 调用失败",
         )
 
@@ -488,9 +544,7 @@ class StockDBMcpProvider:
                 if isinstance(inner, list):
                     return [row for row in inner if isinstance(row, dict)]
             # 列式：{"col1": {"0": v, ...}, "col2": {...}}（pandas to_dict 风格）
-            columns = {
-                k: v for k, v in data.items() if isinstance(v, dict)
-            }
+            columns = {k: v for k, v in data.items() if isinstance(v, dict)}
             if columns and len(columns) == len(data):
                 row_keys: list[Any] = []
                 for v in columns.values():
@@ -511,7 +565,9 @@ class StockDBMcpProvider:
     ) -> ProviderResult:
         """个股资金流（T-1）：主力/超大/大/中/小单净额与净占比等 11 字段。"""
         if not self._dimension_enabled(settings.stockdb_mcp_money_flow_enabled):
-            return self._unavailable("money_flow", "stockdb_mcp_money_flow_enabled=false")
+            return self._unavailable(
+                "money_flow", "stockdb_mcp_money_flow_enabled=false"
+            )
         result = self._call(
             "money_flow",
             "get_money_flow",
@@ -643,7 +699,9 @@ class StockDBMcpProvider:
                 if isinstance(item, str):
                     symbols.append(_from_jq_code(item))
                 elif isinstance(item, dict):
-                    code = item.get("code") or item.get("symbol") or item.get("security")
+                    code = (
+                        item.get("code") or item.get("symbol") or item.get("security")
+                    )
                     if code:
                         symbols.append(_from_jq_code(str(code)))
         result.data = symbols
@@ -652,7 +710,9 @@ class StockDBMcpProvider:
 
     # -- P1：行业三套分类（单票诊断） -----------------------------------------
 
-    def get_industry(self, symbol: str, trade_date: str | None = None) -> ProviderResult:
+    def get_industry(
+        self, symbol: str, trade_date: str | None = None
+    ) -> ProviderResult:
         if not self._dimension_enabled(settings.stockdb_mcp_industry_diag_enabled):
             return self._unavailable(
                 "industry", "stockdb_mcp_industry_diag_enabled=false"
@@ -696,9 +756,7 @@ class StockDBMcpProvider:
 
     # -- P2：研究通道（历史 tick / 竞价 / 两融），不进生产链路 -----------------
 
-    def get_ticks(
-        self, symbol: str, end_dt: str, count: int = 100
-    ) -> ProviderResult:
+    def get_ticks(self, symbol: str, end_dt: str, count: int = 100) -> ProviderResult:
         """历史逐笔快照（盘后 15:00 更新，非实时；仅研究用途）。
 
         ``security`` 按当前 inputSchema 必须为字符串。

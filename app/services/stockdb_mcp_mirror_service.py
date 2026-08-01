@@ -24,6 +24,7 @@ from app.services.data.provider_base import ProviderStatus
 from app.services.data.stockdb_mcp_provider import (
     StockDBMcpProvider,
     get_stockdb_mcp_provider,
+    pacing_extra_seconds,
 )
 
 logger = logging.getLogger("data.stockdb_mcp_mirror_service")
@@ -194,15 +195,20 @@ class StockDBMcpMirrorService:
                 missing += 1
             else:
                 failed += 1
+                # 先采样再判断中止：熔断/预算 break 早于采样会让 error_samples
+                # 恒为空，整夜看不到上游真实报错
+                if len(error_samples) < 5:
+                    error_samples.append(
+                        result.query_info.get("last_upstream_error")
+                        or result.error_message
+                        or result.degrade_reason
+                        or "unknown"
+                    )
                 if result.query_info.get("circuit_open") or result.query_info.get(
                     "budget_exhausted"
                 ):
                     circuit_open = True
                     break
-                if len(error_samples) < 5:
-                    error_samples.append(
-                        result.error_message or result.degrade_reason or "unknown"
-                    )
 
         # resolved = 拿到目标日数据 + 明确无数据（停牌/新股属正常 MISSING，不算未覆盖）；
         # stale_only 不算 resolved（等上游出数后下一轮重试补齐）
@@ -232,6 +238,7 @@ class StockDBMcpMirrorService:
             "resolve_rate": resolve_rate,
             "empty_anomaly": empty_anomaly,
             "circuit_or_budget_stop": circuit_open,
+            "pacing_extra_seconds": pacing_extra_seconds(),
             "error_samples": error_samples,
             "retryable": retryable,
         }
@@ -413,7 +420,9 @@ class StockDBMcpMirrorService:
         self._persist_valuation_fill(
             trade_date, filled_fields, ps_ttm_filled_symbols, updated
         )
-        total_chunks = (len(symbols) + _VALUATION_CHUNK_SIZE - 1) // _VALUATION_CHUNK_SIZE
+        total_chunks = (
+            len(symbols) + _VALUATION_CHUNK_SIZE - 1
+        ) // _VALUATION_CHUNK_SIZE
         retryable = circuit_open or (
             total_chunks > 0 and failed_chunks / total_chunks > 0.1
         )
@@ -522,8 +531,12 @@ class StockDBMcpMirrorService:
             previous = self._provider.get_index_stocks(
                 index_code, prev_month_end.isoformat()
             )
-            current_symbols = current.data if current.status == ProviderStatus.OK else None
-            prev_symbols = previous.data if previous.status == ProviderStatus.OK else None
+            current_symbols = (
+                current.data if current.status == ProviderStatus.OK else None
+            )
+            prev_symbols = (
+                previous.data if previous.status == ProviderStatus.OK else None
+            )
             if current_symbols and prev_symbols:
                 events = store.diff_index_constituents(prev_symbols, current_symbols)
                 entry["events_written"] = store.replace_index_constituent_events(
@@ -588,10 +601,16 @@ class StockDBMcpMirrorService:
     def _name_filter_is_st(symbol: str) -> bool | None:
         db = SessionLocal()
         try:
-            row = db.execute(
-                text("SELECT name FROM security_instruments WHERE symbol = :symbol"),
-                {"symbol": symbol},
-            ).mappings().first()
+            row = (
+                db.execute(
+                    text(
+                        "SELECT name FROM security_instruments WHERE symbol = :symbol"
+                    ),
+                    {"symbol": symbol},
+                )
+                .mappings()
+                .first()
+            )
         except Exception:
             db.rollback()
             return None
@@ -611,9 +630,11 @@ class StockDBMcpMirrorService:
         """最近已收盘交易日；优先 daily_bars 实际最大交易日。"""
         db = SessionLocal()
         try:
-            row = db.execute(
-                text("SELECT MAX(trade_date) AS d FROM daily_bars")
-            ).mappings().first()
+            row = (
+                db.execute(text("SELECT MAX(trade_date) AS d FROM daily_bars"))
+                .mappings()
+                .first()
+            )
             if row is not None:
                 parsed = store.to_date(row.get("d"))
                 if parsed is not None:

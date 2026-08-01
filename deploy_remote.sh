@@ -100,15 +100,10 @@ create_build_archive() {
 }
 
 build_tag() {
-    local timestamp sha dirty
+    local timestamp sha
     timestamp="$(date +%Y%m%d-%H%M%S)"
     sha="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || printf 'nogit')"
-    dirty=""
-    if git -C "$ROOT_DIR" rev-parse --git-dir >/dev/null 2>&1 \
-        && ! git -C "$ROOT_DIR" diff --quiet HEAD -- app 2>/dev/null; then
-        dirty="-dirty"
-    fi
-    printf '%s-%s%s\n' "$timestamp" "$sha" "$dirty"
+    printf '%s-%s\n' "$timestamp" "$sha"
 }
 
 main() {
