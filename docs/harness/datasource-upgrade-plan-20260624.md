@@ -1,9 +1,8 @@
 # 数据源升级编码落地计划：龙虎榜同源直连兜底与深交所公告补充
 
-> 创建时间：2026-06-24  
-> 适用对象：后续负责编码落地的 agent  
-> 状态：已实现（2026-06-24）  
-> 重要原则：不回引 `docs/datasource/data-source-blocklist.md` 中已确认无效或不接入的数据源；本计划只做最小范围增强。
+> 创建时间：2026-06-24
+> 状态：已实现（历史专项计划）
+> 2026-08-02 口径：本计划当时不处理策略恢复；后续独立需求已将 `index_rebalance` 通过 StockDB MCP 月末成分 diff 事件链启用。`northbound_flow` 仍为 DISABLED。
 
 ## 1. 背景上下文
 
@@ -30,9 +29,9 @@
 - 巨潮新参数 `column=szse_main;sse + securitiesCode/startDate/endDate`：qh HTTP 500，不能接入。
 - AkShare `stock_news_em` / 新浪滚动新闻 / 东财快讯：新闻链路已下线，不恢复。
 
-### 2.2 策略状态不得回切
+### 2.2 本计划的策略范围
 
-本计划不恢复 `northbound_flow` / `index_rebalance`，不得把它们从 `EXPERIMENTAL` 改回 `ENABLED`。恢复条件仍是找到稳定可用的北向日频标的级净流入数据源，并完成 qh 连续验证。
+本计划本身不修改 `northbound_flow` / `index_rebalance`。后续状态已发生变化：`northbound_flow` 因源退役为 DISABLED；`index_rebalance` 已由独立的 StockDB MCP 指数镜像需求恢复为 ENABLED。当前状态以 registry 和 `docs/common/architecture.md` 为准。
 
 ## 3. P0：龙虎榜 Eastmoney 直连兜底
 

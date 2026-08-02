@@ -223,7 +223,9 @@ class IntradayLoadGuard:
             sliced = positions
         else:
             budget = max(int(decision.candidate_budget), len(positions))
-            sliced = positions + (priority + remainder)[: max(budget - len(positions), 0)]
+            sliced = (
+                positions + (priority + remainder)[: max(budget - len(positions), 0)]
+            )
 
         decision.candidate_count_before_budget = before_budget
         decision.candidate_count_after_budget = len(sliced)
@@ -254,6 +256,7 @@ class IntradayLoadGuard:
                 "northbound",
                 "events",
                 "xueqiu_hot_stock",
+                "tick_data",
                 "new_entries",
             }
             if lane_name in heavy_lanes:
@@ -413,6 +416,7 @@ class IntradayLoadGuard:
                 "northbound",
                 "events",
                 "xueqiu_hot_stock",
+                "tick_data",
                 "new_entries",
             )
         if state is IntradayLoadState.half_open:
@@ -423,6 +427,7 @@ class IntradayLoadGuard:
                 "northbound",
                 "events",
                 "xueqiu_hot_stock",
+                "tick_data",
             )
         return ()
 

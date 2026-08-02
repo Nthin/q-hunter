@@ -178,15 +178,15 @@ def _collect_score_method_diagnostics(
 
     # mixed：仅统计 known 类目是否 >1（legacy_fallback vs percentile_dynamic vs rule_based），
     # unknown 忽略；避免未分类的新 method 误触发审计告警。
-    known_classes = {
-        c for c in classes.values() if c != SCORE_METHOD_CLASS_UNKNOWN
-    }
+    known_classes = {c for c in classes.values() if c != SCORE_METHOD_CLASS_UNKNOWN}
     mixed = len(known_classes) > 1
 
     total_triggered = len(triggered_hunts)
     legacy_ratio = 0.0
     if total_triggered > 0:
-        legacy_ratio = class_counts.get(SCORE_METHOD_CLASS_LEGACY_FALLBACK, 0) / total_triggered
+        legacy_ratio = (
+            class_counts.get(SCORE_METHOD_CLASS_LEGACY_FALLBACK, 0) / total_triggered
+        )
 
     return {
         "score_methods": methods,
@@ -251,6 +251,7 @@ def aggregate_signals(
     has_position: bool = False,
     mutex_groups: dict[str, str] | None = None,
     hard_exit_avoid_codes: set[str] | frozenset[str] | None = None,
+    non_escalatable_missing_avoid_codes: set[str] | frozenset[str] | None = None,
 ) -> AggregatedSignal:
     """
     将多个策略结果聚合为最终动作裁决。
@@ -385,16 +386,24 @@ def aggregate_signals(
     # ------------------------------------------------------------------
     # tolerant / weighted_penalty：MISSING_DATA 不视为触发（原行为）。
     # strict：MISSING_DATA 视为 TRIGGERED，参与 avoid_severity 分级 & group avoid_policy。
+    # 例外：meta.missing_data_escalatable=False 的 avoid（如 tick 依赖）永不被 strict 升级，
+    # 保证源故障只让本策略 MISSING，不阻断全组开仓 / force_exit。
+    non_escalatable_missing_codes = set(non_escalatable_missing_avoid_codes or ())
     missing_data_avoids = [
         r for r in avoid_results if r.status == StrategyResultStatus.MISSING_DATA
+    ]
+    escalatable_missing_avoids = [
+        r
+        for r in missing_data_avoids
+        if r.strategy_code not in non_escalatable_missing_codes
     ]
     triggered_avoids_raw = [
         r for r in avoid_results if r.status == StrategyResultStatus.TRIGGERED
     ]
     if missing_data_policy == MISSING_DATA_POLICY_STRICT:
         # 保序：先真实 TRIGGERED，再升级的 MISSING_DATA。上层 reason 摘要依赖此顺序便于审计。
-        triggered_avoids = triggered_avoids_raw + missing_data_avoids
-        missing_avoids_escalated = missing_data_avoids
+        triggered_avoids = triggered_avoids_raw + escalatable_missing_avoids
+        missing_avoids_escalated = escalatable_missing_avoids
     else:
         triggered_avoids = triggered_avoids_raw
         missing_avoids_escalated = []
@@ -434,9 +443,21 @@ def aggregate_signals(
                 "strict missing_data_policy：avoid 数据缺失已升级为触发: "
                 f"{', '.join(r.strategy_code for r in missing_avoids_escalated)}"
             )
-        elif missing_data_avoids:
+        non_block_missing = [
+            r for r in missing_data_avoids if r not in missing_avoids_escalated
+        ]
+        if non_block_missing:
             reason_parts.append(
-                f"avoid 数据缺失（未阻断）: {', '.join(r.strategy_code for r in missing_data_avoids)}"
+                "avoid 数据缺失（未阻断"
+                + (
+                    "/已隔离不升级"
+                    if any(
+                        r.strategy_code in non_escalatable_missing_codes
+                        for r in non_block_missing
+                    )
+                    else ""
+                )
+                + f"): {', '.join(r.strategy_code for r in non_block_missing)}"
             )
 
         return AggregatedSignal(

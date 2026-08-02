@@ -1,4 +1,5 @@
 """公告事件驱动策略：announcement_event。"""
+
 from __future__ import annotations
 
 from app.domain.strategies.base import (
@@ -41,10 +42,15 @@ def _resolve_event_score_method(
         score_symbol = getattr(score, "symbol", None)
         if score_symbol is not None and score_symbol != symbol:
             continue
+        # 调仓镜像事件不参与公告/监管 score_method 健康度统计
+        if getattr(score, "event_type", None) == "index_rebalance":
+            continue
         llm_response = getattr(score, "llm_response", None)
         if not isinstance(llm_response, dict):
             continue
         method = llm_response.get("score_method")
+        if method == "index_constituent_mirror":
+            continue
         if isinstance(method, str) and method:
             methods.append(method)
 
@@ -77,19 +83,27 @@ class AnnouncementEventStrategy:
         # 无事件分数时视为 MISSING_DATA
         if not es_r.available:
             return StrategyResult(
-                strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+                strategy_code=self.meta.code,
+                symbol=symbol,
+                trade_date=trade_date,
                 status=StrategyResultStatus.MISSING_DATA,
                 reason=f"event_score 不可用：{es_r.reason}",
             )
 
         event_score = float(es_r.value)
-        risk_flag = bool(rf_r.value) if rf_r.available and rf_r.value is not None else False
-        gap_val = float(gap_r.value) if gap_r.available and gap_r.value is not None else 0.0
+        risk_flag = (
+            bool(rf_r.value) if rf_r.available and rf_r.value is not None else False
+        )
+        gap_val = (
+            float(gap_r.value) if gap_r.available and gap_r.value is not None else 0.0
+        )
 
         # 风险阻断
         if risk_flag_block and risk_flag:
             return StrategyResult(
-                strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+                strategy_code=self.meta.code,
+                symbol=symbol,
+                trade_date=trade_date,
                 status=StrategyResultStatus.NOT_TRIGGERED,
                 score=0.0,
                 reason="风险标记触发，策略阻断",
@@ -106,7 +120,9 @@ class AnnouncementEventStrategy:
         if event_score >= event_score_min:
             score = min(1.0, event_score)
             return StrategyResult(
-                strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+                strategy_code=self.meta.code,
+                symbol=symbol,
+                trade_date=trade_date,
                 status=StrategyResultStatus.TRIGGERED,
                 score=round(score, 4),
                 reason=f"正面事件评分 {event_score:.3f} >= {event_score_min}，无风险标记",
@@ -124,7 +140,9 @@ class AnnouncementEventStrategy:
                 },
             )
         return StrategyResult(
-            strategy_code=self.meta.code, symbol=symbol, trade_date=trade_date,
+            strategy_code=self.meta.code,
+            symbol=symbol,
+            trade_date=trade_date,
             status=StrategyResultStatus.NOT_TRIGGERED,
             score=max(0.0, event_score),
             reason=f"事件评分 {event_score:.3f} 低于阈值 {event_score_min}",

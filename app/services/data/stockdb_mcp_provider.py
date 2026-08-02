@@ -41,35 +41,47 @@ _CST = ZoneInfo("Asia/Shanghai")
 _JSONRPC_VERSION = "2.0"
 _MCP_PROTOCOL_VERSION = "2024-11-05"
 
-# 进程级熔断状态（与 stockdb_provider 的 bridge 熔断相互独立）
-_CIRCUIT_LOCK = threading.Lock()
-_CONSECUTIVE_FAILURES = 0
-_CIRCUIT_OPEN_UNTIL = 0.0
-# 最近一次可重试的真实上游错误；熔断期间用于观测，不把“冷却中”误当根因。
-_LAST_RETRYABLE_ERROR: str | None = None
+# 进程级失败域：熔断 / 自适应 pacing 按 domain 隔离。
+# - "default"：镜像批处理 / 探测等
+# - "tick"：盘中 tick 路径（质量不可靠，不得拖垮镜像）
+# 日预算与最小请求串行间隔仍进程共享（有意共享上游配额）。
+_DOMAIN_LOCK = threading.Lock()
+_FAILURE_DOMAINS: dict[str, dict[str, Any]] = {}
 
-# 进程级每日预算与限速状态
+# 进程级每日预算与全局限速时间戳（共享）
 _BUDGET_LOCK = threading.Lock()
 _BUDGET_DAY: str | None = None
 _BUDGET_USED = 0
 _LAST_REQUEST_AT = 0.0
-# 自适应节奏：叠加在 min_interval 之上的额外间隔（失败翻倍降速、成功逐步恢复）
-_PACING_EXTRA_SECONDS = 0.0
+
+_DEFAULT_FAILURE_DOMAIN = "default"
+_TICK_FAILURE_DOMAIN = "tick"
+
+
+def _domain_state(domain: str) -> dict[str, Any]:
+    key = str(domain or _DEFAULT_FAILURE_DOMAIN)
+    with _DOMAIN_LOCK:
+        st = _FAILURE_DOMAINS.get(key)
+        if st is None:
+            st = {
+                "consecutive_failures": 0,
+                "circuit_open_until": 0.0,
+                "last_retryable_error": None,
+                "pacing_extra_seconds": 0.0,
+            }
+            _FAILURE_DOMAINS[key] = st
+        return st
 
 
 def _reset_runtime_state() -> None:
     """仅供测试复位进程级熔断/预算状态。"""
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
-    global _BUDGET_DAY, _BUDGET_USED, _LAST_REQUEST_AT, _PACING_EXTRA_SECONDS
-    with _CIRCUIT_LOCK:
-        _CONSECUTIVE_FAILURES = 0
-        _CIRCUIT_OPEN_UNTIL = 0.0
-        _LAST_RETRYABLE_ERROR = None
+    global _BUDGET_DAY, _BUDGET_USED, _LAST_REQUEST_AT
+    with _DOMAIN_LOCK:
+        _FAILURE_DOMAINS.clear()
     with _BUDGET_LOCK:
         _BUDGET_DAY = None
         _BUDGET_USED = 0
         _LAST_REQUEST_AT = 0.0
-        _PACING_EXTRA_SECONDS = 0.0
 
 
 class StockDBMcpError(Exception):
@@ -110,11 +122,18 @@ def _acquire_budget() -> bool:
         return True
 
 
-def _respect_min_interval() -> None:
-    """请求间隔 ≥ min_interval + 自适应额外间隔（单代码串行护栏）。"""
+def _respect_min_interval(*, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
+    """请求间隔 ≥ min_interval + **本 domain** 自适应额外间隔。
+
+    全站串行时间戳共享，避免打爆上游；额外降速仅作用于本失败域，
+    tick 连续超时不会拖慢镜像批处理。
+    """
     global _LAST_REQUEST_AT
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        pacing_extra = float(st.get("pacing_extra_seconds") or 0.0)
     with _BUDGET_LOCK:
-        interval = settings.stockdb_mcp_min_interval_seconds + _PACING_EXTRA_SECONDS
+        interval = settings.stockdb_mcp_min_interval_seconds + pacing_extra
         wait = _LAST_REQUEST_AT + interval - time.monotonic()
     if wait > 0:
         time.sleep(wait)
@@ -122,75 +141,78 @@ def _respect_min_interval() -> None:
         _LAST_REQUEST_AT = time.monotonic()
 
 
-def _adjust_pacing(*, failed: bool) -> None:
-    """自适应节奏（AIMD）：失败翻倍降速、成功线性恢复。
-
-    上游不稳时主动放慢比反复撞熔断更划算：熔断一开就是整整
-    ``circuit_cooldown_seconds`` 颗粒的停摆，而降速只损失单次调用的延迟。
-    """
-    global _PACING_EXTRA_SECONDS
+def _adjust_pacing(*, failed: bool, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
+    """自适应节奏（AIMD）：失败翻倍降速、成功线性恢复；按 domain 隔离。"""
     step = max(settings.stockdb_mcp_min_interval_seconds, 0.5)
     cap = max(
         0.0,
         settings.stockdb_mcp_max_interval_seconds
         - settings.stockdb_mcp_min_interval_seconds,
     )
-    with _BUDGET_LOCK:
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        extra = float(st.get("pacing_extra_seconds") or 0.0)
         if failed:
-            grown = _PACING_EXTRA_SECONDS * 2 if _PACING_EXTRA_SECONDS else step
-            _PACING_EXTRA_SECONDS = min(grown, cap)
-        elif _PACING_EXTRA_SECONDS:
-            _PACING_EXTRA_SECONDS = max(0.0, _PACING_EXTRA_SECONDS - step)
+            grown = extra * 2 if extra else step
+            st["pacing_extra_seconds"] = min(grown, cap)
+        elif extra:
+            st["pacing_extra_seconds"] = max(0.0, extra - step)
 
 
-def pacing_extra_seconds() -> float:
-    """当前自适应额外间隔（观测用；0 表示上游健康、按基础间隔全速跑）。"""
-    with _BUDGET_LOCK:
-        return round(_PACING_EXTRA_SECONDS, 3)
+def pacing_extra_seconds(domain: str = _DEFAULT_FAILURE_DOMAIN) -> float:
+    """当前 domain 自适应额外间隔（观测用；0 表示该域按基础间隔跑）。"""
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        return round(float(st.get("pacing_extra_seconds") or 0.0), 3)
 
 
-def _circuit_state() -> tuple[bool, float]:
-    """返回 (open, retry_after_seconds)；冷却到期时复位失败计数。"""
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL
-    with _CIRCUIT_LOCK:
+def _circuit_state(domain: str = _DEFAULT_FAILURE_DOMAIN) -> tuple[bool, float]:
+    """返回 (open, retry_after_seconds)；冷却到期时复位该 domain 失败计数。"""
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
         now = time.monotonic()
-        if _CIRCUIT_OPEN_UNTIL > now:
-            return True, _CIRCUIT_OPEN_UNTIL - now
-        if _CIRCUIT_OPEN_UNTIL:
-            # 冷却结束：重新给满"连续 N 次"额度，否则下一次单点失败即再开 30 分钟
-            _CIRCUIT_OPEN_UNTIL = 0.0
-            _CONSECUTIVE_FAILURES = 0
+        open_until = float(st.get("circuit_open_until") or 0.0)
+        if open_until > now:
+            return True, open_until - now
+        if open_until:
+            st["circuit_open_until"] = 0.0
+            st["consecutive_failures"] = 0
         return False, 0.0
 
 
-def _record_failure(error_message: str | None = None) -> None:
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
-    with _CIRCUIT_LOCK:
-        _CONSECUTIVE_FAILURES += 1
+def _record_failure(
+    error_message: str | None = None, *, domain: str = _DEFAULT_FAILURE_DOMAIN
+) -> None:
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
         if error_message:
-            _LAST_RETRYABLE_ERROR = error_message
-        if _CONSECUTIVE_FAILURES >= settings.stockdb_mcp_circuit_failure_threshold:
-            _CIRCUIT_OPEN_UNTIL = (
+            st["last_retryable_error"] = error_message
+        failures = int(st["consecutive_failures"])
+        if failures >= settings.stockdb_mcp_circuit_failure_threshold:
+            st["circuit_open_until"] = (
                 time.monotonic() + settings.stockdb_mcp_circuit_cooldown_seconds
             )
             logger.warning(
-                "StockDB MCP 熔断开启：连续 %s 次失败，冷却 %ss",
-                _CONSECUTIVE_FAILURES,
+                "StockDB MCP 熔断开启 domain=%s：连续 %s 次失败，冷却 %ss",
+                domain,
+                failures,
                 settings.stockdb_mcp_circuit_cooldown_seconds,
             )
 
 
-def _record_success() -> None:
-    global _CONSECUTIVE_FAILURES, _CIRCUIT_OPEN_UNTIL, _LAST_RETRYABLE_ERROR
-    with _CIRCUIT_LOCK:
-        _CONSECUTIVE_FAILURES = 0
-        _CIRCUIT_OPEN_UNTIL = 0.0
-        _LAST_RETRYABLE_ERROR = None
+def _record_success(*, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        st["consecutive_failures"] = 0
+        st["circuit_open_until"] = 0.0
+        st["last_retryable_error"] = None
 
 
-def _last_retryable_error() -> str | None:
-    with _CIRCUIT_LOCK:
-        return _LAST_RETRYABLE_ERROR
+def _last_retryable_error(domain: str = _DEFAULT_FAILURE_DOMAIN) -> str | None:
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        return st.get("last_retryable_error")
 
 
 def _to_jq_code(symbol: str) -> str:
@@ -235,14 +257,20 @@ class StockDBMcpClient:
         return headers
 
     def _post(
-        self, payload: dict[str, Any], *, expect_response: bool = True
+        self,
+        payload: dict[str, Any],
+        *,
+        expect_response: bool = True,
+        timeout: float | None = None,
     ) -> dict[str, Any] | None:
+        # 请求级 timeout：禁止调用方改 self.timeout 污染共享 client。
+        req_timeout = self.timeout if timeout is None else max(0.5, float(timeout))
         try:
             resp = self._session.post(
                 self.base_url,
                 json=payload,
                 headers=self._headers(),
-                timeout=self.timeout,
+                timeout=req_timeout,
             )
         except requests.RequestException as e:
             raise StockDBMcpError(f"MCP 请求失败: {e}", retryable=True) from e
@@ -356,8 +384,17 @@ class StockDBMcpClient:
         result = (body or {}).get("result") or {}
         return list(result.get("tools") or [])
 
-    def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """调用 MCP 工具并解析 content；工具级 isError 视为不可重试失败。"""
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> Any:
+        """调用 MCP 工具并解析 content；工具级 isError 视为不可重试失败。
+
+        ``timeout`` 仅作用于本请求的 HTTP 等待，不修改实例默认 timeout。
+        """
         with self._lock:
             self._ensure_session()
             body = self._post(
@@ -366,7 +403,8 @@ class StockDBMcpClient:
                     "id": self._next_id(),
                     "method": "tools/call",
                     "params": {"name": name, "arguments": arguments},
-                }
+                },
+                timeout=timeout,
             )
         result = (body or {}).get("result") or {}
         content = result.get("content") or []
@@ -406,6 +444,7 @@ class StockDBMcpProvider:
         client: StockDBMcpClient | None = None,
         *,
         bypass_dimension_switches: bool = False,
+        failure_domain: str = _DEFAULT_FAILURE_DOMAIN,
     ):
         self._client = client or StockDBMcpClient()
         self.last_call_info: dict[str, Any] | None = None
@@ -413,6 +452,8 @@ class StockDBMcpProvider:
         # 探测本身不落库；不旁路则默认配置下 9 个验收工具最多成功 5 个。
         # 总开关/预算/熔断/限速护栏不受影响。
         self._bypass_dimension_switches = bool(bypass_dimension_switches)
+        # 熔断/自适应 pacing 失败域；tick 与镜像隔离，预算仍共享。
+        self.failure_domain = str(failure_domain or _DEFAULT_FAILURE_DOMAIN)
 
     # -- 通用 ---------------------------------------------------------------
 
@@ -431,52 +472,102 @@ class StockDBMcpProvider:
             degrade_reason=reason,
         )
 
-    def _call(self, query: str, tool: str, arguments: dict[str, Any]) -> ProviderResult:
-        """带护栏的工具调用：开关/熔断/预算/限速/退避重试。"""
+    def _call(
+        self,
+        query: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        max_retries: int | None = None,
+        request_timeout_seconds: float | None = None,
+    ) -> ProviderResult:
+        """带护栏的工具调用：开关/熔断/预算/限速/退避重试。
+
+        ``max_retries`` / ``request_timeout_seconds`` 仅供 tick 等盘中路径收紧：
+        默认仍走 settings 全局值，不影响镜像批处理。
+        """
         if not self._is_enabled():
             return self._unavailable(query, "stockdb_mcp_enabled=false")
 
         resolved_tool = tool if tool.startswith("stockdb_") else f"stockdb_{tool}"
-        circuit_open, retry_after = _circuit_state()
+        retry_limit = (
+            settings.stockdb_mcp_max_retries
+            if max_retries is None
+            else max(0, int(max_retries))
+        )
+        req_timeout: float | None = None
+        if request_timeout_seconds is not None:
+            try:
+                req_timeout = max(0.5, float(request_timeout_seconds))
+            except (TypeError, ValueError):
+                req_timeout = None
+
+        domain = self.failure_domain
+        circuit_open, retry_after = _circuit_state(domain)
         if circuit_open:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info={
                     "provider": "stockdb_mcp",
                     "query": query,
+                    "failure_domain": domain,
                     "circuit_open": True,
                     "retry_after_seconds": round(retry_after, 1),
-                    "last_upstream_error": _last_retryable_error(),
-                    "pacing_extra_seconds": pacing_extra_seconds(),
+                    "last_upstream_error": _last_retryable_error(domain),
+                    "pacing_extra_seconds": pacing_extra_seconds(domain),
                 },
-                degrade_reason="MCP 熔断冷却中",
+                degrade_reason=f"MCP 熔断冷却中 domain={domain}",
             )
 
+        return self._call_with_retries(
+            query=query,
+            resolved_tool=resolved_tool,
+            arguments=arguments,
+            retry_limit=retry_limit,
+            request_timeout_seconds=req_timeout,
+            domain=domain,
+        )
+
+    def _call_with_retries(
+        self,
+        *,
+        query: str,
+        resolved_tool: str,
+        arguments: dict[str, Any],
+        retry_limit: int,
+        request_timeout_seconds: float | None = None,
+        domain: str = _DEFAULT_FAILURE_DOMAIN,
+    ) -> ProviderResult:
         last_error: StockDBMcpError | None = None
-        for attempt in range(settings.stockdb_mcp_max_retries + 1):
+        for attempt in range(retry_limit + 1):
             if not _acquire_budget():
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE,
                     query_info={
                         "provider": "stockdb_mcp",
                         "query": query,
+                        "failure_domain": domain,
                         "budget_exhausted": True,
                         **_budget_snapshot(),
                     },
                     degrade_reason="MCP 每日调用预算已耗尽",
                 )
-            _respect_min_interval()
+            _respect_min_interval(domain=domain)
             started = time.monotonic()
             try:
-                data = self._client.call_tool(resolved_tool, arguments)
+                data = self._client.call_tool(
+                    resolved_tool,
+                    arguments,
+                    timeout=request_timeout_seconds,
+                )
             except StockDBMcpError as e:
                 last_error = e
                 if e.retryable:
                     # 降速但不计熔断：熔断按"逻辑调用"计数，整次调用（含重试）
                     # 耗尽后才记一次失败。否则 max_retries=3 时单个坏代码就吃掉
                     # 5 次阈值中的 4 次，一个瞬时抖动即触发 30 分钟停摆。
-                    _adjust_pacing(failed=True)
-                    if attempt >= settings.stockdb_mcp_max_retries:
+                    _adjust_pacing(failed=True, domain=domain)
+                    if attempt >= retry_limit:
                         break
                     time.sleep(min(2.0**attempt, 8.0))
                     continue
@@ -490,18 +581,38 @@ class StockDBMcpProvider:
                     },
                     error_message=str(e),
                 )
-            _record_success()
-            _adjust_pacing(failed=False)
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.last_call_info = {
-                "tool": resolved_tool,
-                "elapsed_ms": elapsed_ms,
-                **_budget_snapshot(),
-            }
+            # 业务错误 / 非结构化载荷必须在记账前识别。
+            # 业务错误计连续失败（可触发熔断）；合法空结果记链路成功。
+            business_error = self._extract_business_error(data)
+            if business_error is not None:
+                _record_failure(business_error, domain=domain)
+                _adjust_pacing(failed=True, domain=domain)
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    data=None,
+                    query_info={
+                        "provider": "stockdb_mcp",
+                        "query": query,
+                        "tool": resolved_tool,
+                        "elapsed_ms": elapsed_ms,
+                        "upstream_error": business_error,
+                    },
+                    error_message=business_error,
+                    degrade_reason=f"MCP 业务错误: {business_error}",
+                )
             if data is None or (isinstance(data, (list, dict)) and not data):
+                # 链路可达但业务无行：重置连续失败，不加速 pacing 失败侧
+                _record_success(domain=domain)
+                _adjust_pacing(failed=False, domain=domain)
+                self.last_call_info = {
+                    "tool": resolved_tool,
+                    "elapsed_ms": elapsed_ms,
+                    **_budget_snapshot(),
+                }
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
-                    data=data,
+                    data=None,
                     query_info={
                         "provider": "stockdb_mcp",
                         "query": query,
@@ -510,6 +621,13 @@ class StockDBMcpProvider:
                     },
                     degrade_reason="MCP 返回空数据",
                 )
+            _record_success(domain=domain)
+            _adjust_pacing(failed=False, domain=domain)
+            self.last_call_info = {
+                "tool": resolved_tool,
+                "elapsed_ms": elapsed_ms,
+                **_budget_snapshot(),
+            }
             return ProviderResult(
                 status=ProviderStatus.OK,
                 data=data,
@@ -521,14 +639,15 @@ class StockDBMcpProvider:
                 },
             )
 
-        _record_failure(str(last_error) if last_error else None)
+        _record_failure(str(last_error) if last_error else None, domain=domain)
         return ProviderResult(
             status=ProviderStatus.ERROR,
             query_info={
                 "provider": "stockdb_mcp",
                 "query": query,
                 "tool": resolved_tool,
-                "pacing_extra_seconds": pacing_extra_seconds(),
+                "pacing_extra_seconds": pacing_extra_seconds(domain),
+                "failure_domain": domain,
             },
             error_message=str(last_error) if last_error else "MCP 调用失败",
         )
@@ -754,32 +873,163 @@ class StockDBMcpProvider:
         result.query_info["row_count"] = len(rows)
         return result
 
-    # -- P2：研究通道（历史 tick / 竞价 / 两融），不进生产链路 -----------------
+    # -- P2：研究通道（历史 tick / 竞价 / 两融），不进盘中主链 -----------------
 
-    def get_ticks(self, symbol: str, end_dt: str, count: int = 100) -> ProviderResult:
-        """历史逐笔快照（盘后 15:00 更新，非实时；仅研究用途）。
+    @staticmethod
+    def _extract_business_error(data: Any) -> str | None:
+        """识别 MCP 伪成功业务错误 / 非结构化文本，供 _record_success 前拦截。"""
+        if isinstance(data, str):
+            text = data.strip()
+            if not text:
+                return "MCP 返回空字符串"
+            return text[:300]
+        if not isinstance(data, dict):
+            return None
+        if data.get("error"):
+            return str(data.get("error"))[:300]
+        # 嵌套 {'data': {'error': ...}} / {'result': {'error': ...}}
+        for key in ("data", "result", "rows", "items"):
+            inner = data.get(key)
+            if isinstance(inner, dict) and inner.get("error"):
+                return str(inner.get("error"))[:300]
+            if isinstance(inner, str) and inner.strip():
+                # 偶发把错误文本塞进 data 字段
+                if "错误" in inner or "error" in inner.lower():
+                    return inner.strip()[:300]
+        return None
+
+    @staticmethod
+    def _normalize_tick_end_dt(end_dt: str) -> str:
+        """MCP get_ticks 对纯日期 end_dt 常报参数错误；补齐到 15:00:00。"""
+        raw = str(end_dt or "").strip()
+        if not raw:
+            return raw
+        # 已含时间成分则原样返回
+        if " " in raw or "T" in raw or ":" in raw:
+            return raw
+        compact = raw.replace("-", "")
+        if len(compact) == 8 and compact.isdigit():
+            return f"{compact[:4]}-{compact[4:6]}-{compact[6:8]} 15:00:00"
+        return raw
+
+    @classmethod
+    def _is_tick_row(cls, row: Any) -> bool:
+        if not isinstance(row, dict) or row.get("error"):
+            return False
+        if row.get("time") is None and row.get("date") is None:
+            return False
+        # 至少具备价或量之一，避免空壳 dict 冒充 tick
+        return any(
+            row.get(k) is not None
+            for k in ("current", "price", "close", "volume", "money", "a1_p", "b1_p")
+        )
+
+    @classmethod
+    def _sanitize_tick_payload(
+        cls, result: ProviderResult, query: str
+    ) -> ProviderResult:
+        """按 tick/竞价 schema 消毒；非法载荷清空 data 并降为 ERROR/MISSING。"""
+        if result.status not in (ProviderStatus.OK, ProviderStatus.DEGRADED):
+            if result.data is not None and result.status != ProviderStatus.MISSING_DATA:
+                # 失败路径统一不透传可疑 data
+                return ProviderResult(
+                    status=result.status,
+                    data=None,
+                    query_info=result.query_info or {},
+                    error_message=result.error_message,
+                    degrade_reason=result.degrade_reason,
+                )
+            return result
+
+        data = result.data
+        info = dict(result.query_info or {})
+        info.setdefault("provider", "stockdb_mcp")
+        info["query"] = query
+
+        business_error = cls._extract_business_error(data)
+        if business_error is not None:
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                data=None,
+                query_info={**info, "upstream_error": business_error},
+                error_message=business_error,
+                degrade_reason=f"MCP {query} 业务错误: {business_error}",
+            )
+
+        rows = cls._normalize_rows(data)
+        if query in ("ticks", "last_tick", "call_auction"):
+            rows = [row for row in rows if cls._is_tick_row(row)]
+            if not rows:
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    data=None,
+                    query_info=info,
+                    degrade_reason=f"MCP {query} 无有效 tick/竞价行",
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=rows,
+                query_info={**info, "row_count": len(rows)},
+            )
+
+        if not rows and data is not None:
+            # 非 tick 查询保持原样；tick 路径上面已处理
+            return result
+        return result
+
+    def get_ticks(
+        self,
+        symbol: str,
+        end_dt: str,
+        count: int = 100,
+        *,
+        max_retries: int | None = None,
+        request_timeout_seconds: float | None = None,
+    ) -> ProviderResult:
+        """历史逐笔快照（盘后更新；参数敏感，失败由调用方降级）。
 
         ``security`` 按当前 inputSchema 必须为字符串。
+        盘中路径可传 ``max_retries=0`` + 短 ``request_timeout_seconds`` 收紧阻塞面。
         """
-        return self._call(
+        result = self._call(
             "ticks",
             "get_ticks",
-            {"security": str(symbol), "count": int(count), "end_dt": str(end_dt)},
+            {
+                "security": str(symbol).split(".")[0],
+                "count": int(count),
+                "end_dt": self._normalize_tick_end_dt(end_dt),
+            },
+            max_retries=max_retries,
+            request_timeout_seconds=request_timeout_seconds,
         )
+        return self._sanitize_tick_payload(result, "ticks")
+
+    def get_last_tick(self, symbol: str, count: int = 1) -> ProviderResult:
+        """最新 tick 快照（文档宣传盘中秒级；现网按快照消费，失败可降级）。
+
+        ``security`` 必须为字符串；count 默认 1。
+        """
+        code = str(symbol).split(".")[0]
+        arguments: dict[str, Any] = {"security": code}
+        if int(count) != 1:
+            arguments["count"] = int(count)
+        result = self._call("last_tick", "get_last_tick", arguments)
+        return self._sanitize_tick_payload(result, "last_tick")
 
     def get_call_auction(
         self, symbol: str, start_date: str, end_date: str
     ) -> ProviderResult:
         """集合竞价价量 + 五档盘口（security 必须为 list；仅研究用途）。"""
-        return self._call(
+        result = self._call(
             "call_auction",
             "get_call_auction",
             {
-                "security": [str(symbol)],
+                "security": [str(symbol).split(".")[0]],
                 "start_date": str(start_date),
                 "end_date": str(end_date),
             },
         )
+        return self._sanitize_tick_payload(result, "call_auction")
 
     def get_mtss(self, symbol: str, start_date: str, end_date: str) -> ProviderResult:
         """融资融券明细（仅研究入口，无生产消费方）。"""
@@ -799,17 +1049,21 @@ class StockDBMcpProvider:
         """列出服务端工具（Phase 0 探测用）；同样受熔断/预算/限速护栏约束。"""
         if not self._is_enabled():
             return self._unavailable("tools_list", "stockdb_mcp_enabled=false")
-        circuit_open, retry_after = _circuit_state()
+        domain = self.failure_domain
+        circuit_open, retry_after = _circuit_state(domain)
         if circuit_open:
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info={
                     "provider": "stockdb_mcp",
                     "query": "tools_list",
+                    "failure_domain": domain,
                     "circuit_open": True,
                     "retry_after_seconds": round(retry_after, 1),
+                    "last_upstream_error": _last_retryable_error(domain),
+                    "pacing_extra_seconds": pacing_extra_seconds(domain),
                 },
-                degrade_reason="MCP 熔断冷却中",
+                degrade_reason=f"MCP 熔断冷却中 domain={domain}",
             )
         if not _acquire_budget():
             return ProviderResult(
@@ -817,29 +1071,37 @@ class StockDBMcpProvider:
                 query_info={
                     "provider": "stockdb_mcp",
                     "query": "tools_list",
+                    "failure_domain": domain,
                     "budget_exhausted": True,
                     **_budget_snapshot(),
                 },
                 degrade_reason="MCP 每日调用预算已耗尽",
             )
-        _respect_min_interval()
+        _respect_min_interval(domain=domain)
         started = time.monotonic()
         try:
             tools = self._client.list_tools()
         except StockDBMcpError as e:
-            _record_failure()
+            _record_failure(str(e), domain=domain)
+            _adjust_pacing(failed=True, domain=domain)
             return ProviderResult(
                 status=ProviderStatus.ERROR,
-                query_info={"provider": "stockdb_mcp", "query": "tools_list"},
+                query_info={
+                    "provider": "stockdb_mcp",
+                    "query": "tools_list",
+                    "failure_domain": domain,
+                },
                 error_message=str(e),
             )
-        _record_success()
+        _record_success(domain=domain)
+        _adjust_pacing(failed=False, domain=domain)
         return ProviderResult(
             status=ProviderStatus.OK,
             data=[t.get("name") for t in tools],
             query_info={
                 "provider": "stockdb_mcp",
                 "query": "tools_list",
+                "failure_domain": domain,
                 "tool_count": len(tools),
                 "elapsed_ms": int((time.monotonic() - started) * 1000),
             },

@@ -1,6 +1,9 @@
 """策略注册表：17 个内置策略的完整元数据目录。
 
-状态冻结：11 个 enabled，5 个 experimental，1 个 disabled（northbound_flow 退役）。
+状态：16 个 enabled，0 个 experimental，1 个 disabled（northbound_flow）。
+2026-08-02：4 个 tick 策略（impact_sweep_recovery / liquidity_crash_recovery /
+intraday_execution_follow / liquidity_toxicity_alert）由 EXPERIMENTAL 升为 ENABLED，
+经 ITickProvider→StockDB MCP 懒加载 tick；缺数 fail-closed，不拖垮模拟盘主链。
 
 2026-07-26 退役（northbound_source_retired）：
 - ``northbound_flow`` 由 ``EXPERIMENTAL`` 改为 ``DISABLED``（正式退役）：
@@ -10,10 +13,11 @@
     success=false（报表已从 EM 数据中心移除）。
   运行时北向因子链保留优雅降级（sector_leader_diffusion 缺失计 0）。
 
-2026-05-08 整改（data_source_unavailable）：
-- ``index_rebalance`` 因缺稳定指数调仓事件源（仅有当前成分快照，无 diff 事件）
-  降级为 ``EXPERIMENTAL``（100% NOT_TRIGGERED 0 分），恢复取决于调仓事件源，
-  与北向退役无关；恢复条件见 ``docs/common/architecture.md`` 13.3.2 节。
+2026-08 ``index_rebalance`` 正式启用：
+- 事件源 = ``index_constituent_events`` 镜像（add/remove → event_type=index_rebalance）；
+- 通用 ``event_score`` / ``risk_flag`` 排除调仓事件，避免跨策略污染；
+- 信号窗口 lookback≤10d、lookforward=0；镜像失败 / 无事件 → score=0 / NOT_TRIGGERED，
+  不阻断模拟盘主链。数据分布与镜像新鲜度改走启用后观测，不以 EXPERIMENTAL 表达。
 - 非 ENABLED 策略仍保留在 ``_ENABLED_STRATEGY_FACTORIES`` 中（实现类完整），
   但 loader 通过 ``meta.status == StrategyStatus.ENABLED`` 自动跳过加载，
   ``signal_aggregator`` 不会接收到它们的结果。
@@ -27,6 +31,7 @@ from app.domain.strategies.avoid import (
     CrowdedMomentumTerminalStrategy,
     MachineOscillationHarvestStrategy,
     RegulatoryRiskSuppressionStrategy,
+    LiquidityToxicityAlertStrategy,
 )
 from app.domain.strategies.base import (
     StrategyCategory,
@@ -43,6 +48,9 @@ from app.domain.strategies.hunt import (
     NorthboundFlowStrategy,
     DragonTigerStrategy,
     SectorLeaderDiffusionStrategy,
+    ImpactSweepRecoveryStrategy,
+    LiquidityCrashRecoveryStrategy,
+    IntradayExecutionFollowStrategy,
 )
 
 # ---------------------------------------------------------------------------
@@ -119,33 +127,26 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         code="index_rebalance",
         name="指数调仓流入",
         category=StrategyCategory.HUNT,
-        # 2026-05-08 整改：data_source_unavailable，从 ENABLED 降级为 EXPERIMENTAL。
-        # 原因：缺稳定的指数调仓事件源（仅有当前成分快照，无 diff 事件） → 100% NOT_TRIGGERED 0 分。
-        # 恢复条件：见 docs/common/architecture.md 13.3.2 节。
-        status=StrategyStatus.EXPERIMENTAL,
+        # 2026-08 正式启用：index_constituent_events 镜像 → event_type=index_rebalance；
+        # 通用 event_score/risk_flag 已隔离；镜像失败降级为 score=0/NOT_TRIGGERED。
+        # 稳定性通过镜像新鲜度 / 非零分布观测，不再用 EXPERIMENTAL 表达。
+        status=StrategyStatus.ENABLED,
         description=(
-            "[data_source_unavailable @ 2026-05-08] 在指数成分股调整窗口期捕获被动资金流入预期。"
-            "当前缺稳定调仓事件源，已从 ENABLED 降级为 EXPERIMENTAL，不参与策略组加载。"
+            "在指数成分股调整窗口期捕获被动资金流入预期。"
+            "事件源=index_constituent_events 镜像（add/remove）；北向仅可选加分；"
+            "镜像缺失时降级为 NOT_TRIGGERED，不阻断模拟盘。"
         ),
         factor_dependencies=["index_rebalance_score", "northbound_flow", "ret_20"],
         data_dependencies=["daily_bars", "events"],
         holding_period="5-10d",
         default_params={"rebalance_score_min": 0.5},
-        # 双 lane 依赖：events 用于计算 index_rebalance_score（核心评分）；
-        # northbound 用于增强评分（rb_score+0.1）。任一 lane 被熔断时
-        # 评分都会显著退化，按合并语义直接剖除。
-        # 与拆分前 _NORTHBOUND_INTRADAY_STRATEGIES（仅按 northbound drop）相比，
-        # 新版增加了「events 被熔断时也 drop」的严格性；功能上等价于
-        # 旧逻辑中策略被加载但拿不到 events 数据 → 评分=0 → NOT_TRIGGERED。
-        # 注：status=EXPERIMENTAL 时 _load_intraday_strategies 已会先剖除该策略，
-        # intraday_required_lanes 仅在恢复 ENABLED 后才会重新生效。
+        # 核心 lane 仅 events；northbound 为 optional boost。
         intraday_executable=True,
-        intraday_required_lanes=("northbound", "events"),
-        # Phase B-15：holding_period=5-10d，指数调仓生效日前后窗口，time_stop_days=10。
+        intraday_required_lanes=("events",),
+        # holding_period=5-10d，指数调仓生效邻域，time_stop_days=10。
         time_stop_days=10,
-        # Phase B-16（差距报告 3.5）：index_rebalance_score 本身就是事件 provider 产出的
-        # [0,1] 规则评分（包含调仓确定度 + 时间接近度），叠加 northbound / ret_20 的固定 bonus；
-        # 不走 rolling percentile；detail.score_method=rebalance_score_0_1。
+        # index_rebalance_score 为事件 provider [0,1] 规则评分；
+        # detail.score_method=rebalance_score_0_1。
         score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
@@ -292,46 +293,68 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         score_normalization="rule_based_0_1",
     ),
     # -----------------------------------------------------------------------
-    # Experimental 策略 + sector_leader_diffusion（历史位置）
-    # 当前 experimental 4 个：impact_sweep_recovery / liquidity_crash_recovery
-    #   / intraday_execution_follow / liquidity_toxicity_alert（依赖 tick/L2 数据）。
-    # 注：sector_leader_diffusion 实际为 ENABLED，仅历史位置在此区；勿误改 status。
-    # 注：index_rebalance 是 EXPERIMENTAL（2026-05-08 整改 data_source_unavailable），
-    #   保留在 Hunt 主区原位置以方便恢复时改回 ENABLED；
-    #   northbound_flow 已于 2026-07-26 退役（DISABLED，双源上游下线不可恢复）。
+    # Tick 策略（2026-08-02 解冻 ENABLED）+ sector_leader_diffusion（历史位置）
+    # tick 源为 StockDB MCP 历史/快照，质量不可靠；缺数 → MISSING_DATA，不阻断主链。
+    # 注：index_rebalance 已 ENABLED（镜像事件链路）；northbound_flow 已 DISABLED。
     # -----------------------------------------------------------------------
     StrategyMeta(
         code="impact_sweep_recovery",
-        name="冲击清扫恢复（实验）",
+        name="冲击清扫恢复",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="识别大单冲击清扫后的流动性恢复反弹机会。依赖逐笔数据（Phase 1 不可用）。",
+        status=StrategyStatus.ENABLED,
+        description=(
+            "识别大单冲击清扫后的流动性恢复反弹机会。"
+            "依赖 abr（StockDB MCP tick）；数据缺失时 MISSING_DATA 降级。"
+        ),
         factor_dependencies=["abr", "vwap", "dev_vwap"],
         data_dependencies=["minute_bars", "tick_data"],
         holding_period="intraday",
-        default_params={},
+        default_params={"abr_min": 0.58, "dev_vwap_min": -0.01},
+        intraday_executable=True,
+        intraday_required_lanes=("tick_data",),
+        # tick 策略仅盘中评估：daily 无周期预算，禁止逐票 MCP。
+        execute_in_daily_flow=False,
+        time_stop_days=1,
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="liquidity_crash_recovery",
-        name="流动性崩溃恢复（实验）",
+        name="流动性崩溃恢复",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="识别短期流动性异常崩溃后的快速恢复机会。实验性，信号稳定性待验证。",
+        status=StrategyStatus.ENABLED,
+        description=(
+            "识别短期流动性异常崩溃后的快速恢复机会。"
+            "依赖 abr + amp_5；tick 缺失时 MISSING_DATA。"
+        ),
         factor_dependencies=["abr", "amp_5", "vwap"],
         data_dependencies=["minute_bars", "tick_data"],
         holding_period="intraday",
-        default_params={},
+        default_params={"abr_min": 0.55, "amp_max": 0.05},
+        intraday_executable=True,
+        intraday_required_lanes=("tick_data",),
+        execute_in_daily_flow=False,
+        time_stop_days=1,
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="intraday_execution_follow",
-        name="日内执行跟随（实验）",
+        name="日内执行跟随",
         category=StrategyCategory.HUNT,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="实时跟随机构日内分批建仓执行节奏。依赖高频数据，Phase 1 不可用。",
+        status=StrategyStatus.ENABLED,
+        description=(
+            "跟随日内主动买优势（abr）与 VWAP 结构。"
+            "northbound 为软依赖；tick 缺失时 MISSING_DATA。"
+        ),
         factor_dependencies=["abr", "northbound_flow", "vwap"],
         data_dependencies=["minute_bars", "tick_data"],
         holding_period="intraday",
-        default_params={},
+        default_params={"abr_min": 0.56, "dev_vwap_min": 0.0},
+        intraday_executable=True,
+        # northbound 软依赖，不进 required_lanes，避免北向源缺失时整策略被剖除
+        intraday_required_lanes=("tick_data",),
+        execute_in_daily_flow=False,
+        time_stop_days=1,
+        score_normalization="rule_based_0_1",
     ),
     StrategyMeta(
         code="sector_leader_diffusion",
@@ -364,14 +387,24 @@ _BUILTIN_METAS: list[StrategyMeta] = [
     ),
     StrategyMeta(
         code="liquidity_toxicity_alert",
-        name="流动性毒性警报（实验）",
+        name="流动性毒性警报",
         category=StrategyCategory.AVOID,
-        status=StrategyStatus.EXPERIMENTAL,
-        description="实验性流动性毒性检测：识别异常大单反向拍卖等毒性流动性结构。依赖 L2 数据。",
+        status=StrategyStatus.ENABLED,
+        description=(
+            "主动卖压主导（低 abr）且振幅偏大时阻断新开仓。"
+            "依赖 abr；tick 缺失时 MISSING_DATA，不 hard_exit。"
+        ),
         factor_dependencies=["abr", "vwap", "amp_5"],
         data_dependencies=["minute_bars", "tick_data"],
         holding_period="intraday",
-        default_params={},
+        default_params={"abr_max": 0.42, "amp_min": 0.04},
+        intraday_executable=True,
+        intraday_required_lanes=("tick_data",),
+        execute_in_daily_flow=False,
+        avoid_severity="block_only",
+        # tick 源不稳：MISSING 不得被 strict 升级为全组阻断/force_exit
+        missing_data_escalatable=False,
+        score_normalization="rule_based_0_1",
     ),
 ]
 
@@ -389,12 +422,16 @@ _ENABLED_STRATEGY_FACTORIES: dict[str, type] = {
     "northbound_flow": NorthboundFlowStrategy,
     "dragon_tiger": DragonTigerStrategy,
     "sector_leader_diffusion": SectorLeaderDiffusionStrategy,
+    "impact_sweep_recovery": ImpactSweepRecoveryStrategy,
+    "liquidity_crash_recovery": LiquidityCrashRecoveryStrategy,
+    "intraday_execution_follow": IntradayExecutionFollowStrategy,
     # Avoid enabled
     "false_breakout_trap": FalseBreakoutTrapStrategy,
     "high_distribution_divergence": HighDistributionDivergenceStrategy,
     "crowded_momentum_terminal": CrowdedMomentumTerminalStrategy,
     "machine_oscillation_harvest": MachineOscillationHarvestStrategy,
     "regulatory_risk_suppression": RegulatoryRiskSuppressionStrategy,
+    "liquidity_toxicity_alert": LiquidityToxicityAlertStrategy,
 }
 
 

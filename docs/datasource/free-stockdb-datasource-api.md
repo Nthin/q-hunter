@@ -1,9 +1,8 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-07-26（P3-A/B/C 落地：全市场截面 / 复权因子 / 板块镜像）
-> 测试位置：qh 现网容器 `q_hunter_app` → Windows `gmtrade_bridge` → Windows 本机 `stockdb.exe`  
-> 结论口径：q-hunter 不直接加载 `stockdb.pyd`；所有可用性以 bridge `/stockdb/*` 路由和 qh 容器端到端实测为准。
-> 关联升级计划：`docs/harness/free-stockdb-upgrade-plan-20260713.md`
+> 更新时间：2026-08-02（本地 StockDB P3 + 在线 MCP 镜像/index/tick 受控接入）
+> 本地链路：qh `q_hunter_app` → Windows `gmtrade_bridge` → `stockdb.exe`；在线链路：qh 容器直连 StockDB MCP。
+> q-hunter 不加载 `stockdb.pyd`，本地库与在线 MCP 使用独立 provider 和护栏。
 
 ## 1. 实测结论总览
 
@@ -18,6 +17,7 @@
 | bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
 | bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
 | bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 一次响应两个消费方：筛 `source=ths`+`type=concept` 修复 akshare THS 成分股断链；筛 `type=sw_1` 作为 `get_industry_board_map()` 申万一级主路径 |
+| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | ✅ qh 实测可返回当日/历史 tick，但部分标的和同参调用不稳定 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；2 次/周期、480 次/日、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域；不进入实时行情主链、不落生产表 |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -31,23 +31,22 @@
 
 ### 1.3 总体判断
 
-1. free-stockdb 适合作为 Windows 本地、低成本、可隔离的历史行情与基础字段补源。
-2. q-hunter 当前只消费三类已验证能力：日线非价格字段补全、`security_instruments` 股本补空、`daily_basic_snapshots` PE/PB/股本补源。
-3. StockDB 不替代实时行情主链路，不替代 gmtrade 交易事实源；价格仅在 Sina+GM 双失败时作为整段同源兑底。
-4. **StockDB 日线是原始未复权 OHLCV + 可安全消费的非价格字段**（`turnover_rate` / `amplitude` / `pct_change`）；接口元数据固定 `actual_adjust=none`。`turnover` 原始值是百分数，q-hunter 写入 `turnover_rate` 前必须除以 100。
-5. free-stockdb 不提供已验证的 `listed_date` 字段，不能用于 `exclude_new_listing_days_lt`。
-6. 引擎无版本查询命令（`cmd=ver/info/stat/ping` 均 400）；能力探测只能靠表可读性实测，脚本见 `gmtrade_bridge/scripts/stockdb_capability_probe.py`。
-7. 通配仅支持**尾部前缀**（如 `板块*`、`复权:600633:*`）；`key:*`、中间通配、`mat:` 正则均返回 0 行，全市场只能用 `k1=fwd:代码区间`。
+1. 本地 free-stockdb 继续作为历史行情、股本估值和板块补源，不替代实时行情或交易事实源。
+2. 在线 MCP 的非 tick 维度采用盘后镜像消费；`index_constituent_events` 已成为 `index_rebalance` 的真实事件输入。
+3. 在线 MCP tick 是唯一盘中直连例外，只允许通过 `TickDataCoordinator` 稀疏消费；失败只影响 4 个 tick 策略。
+4. StockDB 日线固定为原始未复权；`turnover` 为百分数，写入 `turnover_rate` 前必须除以 100。
+5. 本地库不提供已验证 `listed_date`；在线 MCP `get_all_securities/get_security_info.start_date` 只补空，不覆盖 GM。
+6. 本地通配只支持尾部前缀；能力判断以 qh 端到端实测为准。
 
 ### 1.4 v0.2.1"全量数据"升级核查（2026-07-30，qh + Windows 双端实测）
 
 > 背景：上游 07-23 宣称"重大功能更新：支持全量数据——行情,财务,期货,指数,因子,ticks,实时"（47 个 JoinQuant 风格 API，文档 `a.123128.xyz/docs`）。本节记录实测结论，防止误判为本地新增数据。
-> ⚠️ 本节第 3、4 条（tick 不可用 / 额度秒穿 / 在线 API 全面禁入）已被 §1.5 晚间复测**部分推翻**，最新口径以 §1.5 与 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 为准。
+> ⚠️ 本节记录 2026-07-30 早间历史结论；第 3、4 条已被 §1.5 和 2026-08-02 落地状态覆盖，不代表当前接入边界。
 
 1. **本地库无任何新表**。Windows 侧 22 张候选表探测（含 `tick/资金流/龙虎榜/竞价/估值/指数权重/融资融券` 等）：可读表仍只有 `日k/分钟k/复权/板块/股票代码/退市`。v0.2.1 更新只改了 `stockdb.pyd`，`数据更新.exe` 同步范围不变。
 2. **47 个新 API 全部是 `stockdb.pyd` 内置的在线转发**（目标 `a.123128.xyz` / MCP `8.138.149.215:7898`）。官方示例 `sdk_test.py` 明确把 tick、财务标注为"(在线)"。
 3. qh 容器直测在线 MCP（36 工具）：`get_money_flow`（日频资金流，T-1 新鲜）、`get_billboard_list`（T 日龙虎榜）、`get_index_weights`（月度权重）、`get_call_auction`（竞价含五档）真实可用、延迟 <1.3s；但 `get_ticks`/`get_last_tick`/`get_valuation` 用文档自带示例参数也一律返回"请求参数错误"（tick 事实不可用）；探测约 15 次后即命中"测试期超2000次"共享额度。
-4. **结论：在线 47 API 不得接入生产**（额度共享秒穿 + 维护者禁止批量 + §3.3.6 既有禁令）；tick/L2 数据缺口本次升级没有解决，`impact_sweep_recovery` 等 4 个 tick 策略维持 EXPERIMENTAL 冻结。
+4. **当时结论（已失效）**：在线 API 全面禁入、4 个 tick 策略冻结；当前已改为“非 tick 镜像消费 + tick 协调器受控直连”。
 5. 升级操作本身有暂时性回归：解压覆盖后引擎处于重同步/压实期，qh 经 bridge 全部查询 503 约 15 分钟，随后自愈（daily-bars 70ms、5 探针 ok、lag=0、1337 板块）。后续升级应在盘后执行并预留恢复窗口。
 
 ### 1.5 在线 MCP 晚间复测（2026-07-30 22:10–23:15，mac 直连初测 + qh 容器复测确认）
@@ -58,7 +57,7 @@
 2. MCP 工具数 36 → **40**（新增 `stockdb_run_query`/`stockdb_list_query_tables` 等）；`get_money_flow`/`get_mtss`/`get_billboard_list`/`get_call_auction`/`get_index_weights`/`get_index_stocks`/`get_security_info`（含真实 `start_date` 上市日期）/`get_all_securities`（全市场 622KB 单次）/`get_industry`（聚宽+申万三级+证监会）/`get_extras(is_st)` 均实测可用。
 3. 仍受限：`get_valuation` 为"退化可用"——仅 `count=1` 单日快照可返回 9 字段，`count≥2`/日期区间报"请求参数错误"、多代码丢行；估值批量/历史的**正确路径是 `get_fundamentals(table=valuation)`**（多代码 `in_` + `date`，14 字段含 `ps_ratio`/`turnover_ratio`/`pe_ratio_lyr`，code 必须带 `.XSHE/.XSHG` 后缀，裸代码返回空）。`security_list` ≥2 个代码触发"宽带限制批量请求"（事实单代码/次，`get_fundamentals` 的 `in_` 过滤不受此限）；MCP 参数校验要求 list 形态。
 4. **稳定性警示**：22:14–22:37 全部工具持续 500 约 23 分钟后自愈；本轮约 45 次调用未再触发 2000 次额度报错。
-5. **口径修订**：在线 MCP 由"全面禁入"改为"**有限度接入**"——仅限盘后低频补源与离线研究，禁止盘中依赖、全市场逐票扫描、替换现有 provider base_url；接入护栏与分级见落地方案。
+5. **口径修订**：在线 MCP 由“全面禁入”改为“受控接入”。非 tick 维度仅允许盘后镜像；2026-08-02 起 tick 允许作为盘中稀疏直连例外，但必须经过 `TickDataCoordinator`，禁止全市场无界逐票扫描或替换现有 provider base_url。
 
 ---
 
@@ -413,8 +412,8 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 3. 不得把 StockDB **本地库**当作 `listed_date` 来源（日k 首日≠上市日）。在线 MCP 是唯一例外且仅限补空：`get_all_securities.start_date` / `get_security_info.start_date` 为真实上市日期，按 `stockdb-mcp-integration-plan-20260730.md` P0 只填充 `security_instruments.listed_date` 为 NULL 的行，GM 主源值不得被覆盖。
 4. 不得把 `turnover` 百分数直接写成 q-hunter 的小数比例字段。
 5. 不得绕过 `gmtrade_bridge` 从 Linux 容器直接依赖 `stockdb.pyd`。
-6. 不得把现有 StockDB 请求（provider / bridge 的 base_url 或 `_STOCKDB_HOST`）改指维护者在线 API（`a.123128.xyz` 等）；本项目所有批量类调用（share-info batch、全市场截面、分钟 shadow）之所以合规，前提是只打本机 `127.0.0.1:7899` 的 `stockdb.exe` 本地库。在线 MCP（`8.138.149.215:7898`）自 2026-07-30 §1.5 复测后允许**有限度接入**：仅限盘后低频补源与离线研究、单代码串行、带日调用预算与熔断，禁止盘中依赖与全市场逐票扫描；具体以 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 护栏为准。
-   > 2026-07-31：接入已落地为独立 provider `app/services/data/stockdb_mcp_provider.py` + 盘后镜像批任务，**未改动任何既有 base_url / `_STOCKDB_HOST`**；消费方只读镜像表。`STOCKDB_MCP_ENABLED` 默认 false。落地映射见方案 §8。
+6. 不得把现有本地 StockDB provider / bridge 的 base_url 或 `_STOCKDB_HOST` 改指维护者在线 API。本地批量能力继续只打 `127.0.0.1:7899`；在线 MCP 使用独立 `StockDBMcpProvider`。
+   > 非 tick 维度只允许盘后镜像消费；tick 盘中例外只允许 `TickDataCoordinator → ITickProvider → get_ticks`，受 2 次/周期、480 次/日、15 分钟门禁、4 秒请求 timeout、正负缓存、generation 轮转和 `failure_domain=tick` 约束。禁止其它盘中调用方绕过协调器。
 
 ---
 

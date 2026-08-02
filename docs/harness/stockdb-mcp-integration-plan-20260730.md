@@ -1,8 +1,8 @@
 # StockDB 在线 MCP 数据源落地方案（2026-07-30）
 
-> 状态：**代码已全量落地（2026-07-31），`STOCKDB_MCP_ENABLED` 默认 false，等待 Phase 0 5 日探测证据后开启**；落地映射见 §8  
-> 实测位置：mac 开发机直连 MCP `8.138.149.215:7898/mcp` 初测；**关键结论已于 2026-07-30 深夜在 qh 容器（`ssh qh` → `q_hunter_app`）复测确认**（valuation 变种、fundamentals 多代码、money_flow、security_info、last_tick 共 8 例逐项一致，延迟 165–394ms）；本地 StockDB 链路经 `ssh qh → q_hunter_app → gmtrade_bridge → stockdb.exe:7899` 复测  
-> 关联文档：`docs/datasource/free-stockdb-datasource-api.md`（§1.4/§1.5/§3.3.6）、`docs/datasource/data-source-blocklist.md`、`docs/datasource/data-source-registry.md`（§17 登记表）
+> 状态：**2026-07-31 镜像链路落地；2026-08-02 增量落地 index_rebalance 与受控盘中 tick**。
+> 当前边界：非 tick 维度维持盘后镜像消费；tick 是唯一盘中稀疏直连例外，经 `TickDataCoordinator` 受预算、缓存、新鲜度、轮转和独立失败域保护。`index_rebalance` 已消费 `index_constituent_events` 并启用；4 个 tick 策略已启用。
+> 本文 §1-8 保留原始立项与评审过程，若与 2026-08-02 当前状态冲突，以 §8.5 和权威架构文档为准。
 
 ## 1. 背景
 
@@ -38,7 +38,7 @@ MCP server：`zeromcp/1.3.0`，serverInfo `StockDB 1.0.0`，工具数 **40**（0
 
 ### 2.3 稳定性与限制（本方案护栏的直接依据）
 
-1. **服务中断窗口**：22:14–22:37 全部工具持续 500（约 23 分钟），22:38 起自愈。在线 MCP **无 SLA，不可承载盘中链路**。
+1. **服务中断窗口**：22:14–22:37 全部工具持续 500（约 23 分钟），22:38 起自愈。在线 MCP **无 SLA，不得作为无护栏实时主链**；2026-08-02 起仅允许 tick 通过协调器稀疏、fail-closed 地进入模拟盘。
 2. **批量限制**：`security_list` 传 ≥2 个代码即报"宽带限制批量请求"，事实上限 **1 代码/次**；全市场类接口（`get_all_securities`、`get_billboard_list` 日期区间）单次调用即全量返回，不受此限。
 3. **参数校验**：MCP 层要求 `security_list`/`security`/`stock_list` 为 list 类型（字符串直接 -32602）。
 4. **额度**：本轮约 45 次调用未再出现"测试期超2000次"报错，与 07-27"免费使用"公告一致；但额度策略随时可能变化，必须保留调用预算与熔断。
@@ -57,7 +57,7 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 | ps_ttm | 仅雪球 screener（WAF 风险、低频、`hard_filter_ready=False`） | `get_fundamentals(valuation)` 多代码 190ms | MCP 起步即**并列主源**，5 日比对后择优 |
 | 龙虎榜 | AkShare 可用但 T-1 静态、缺营业部明细、策略快照 100/100 not_triggered | 全市场单次 289KB 含营业部 | 并行比对 5 日，**允许反转为 MCP 主源**、AkShare 降兜底 |
 | listed_date | GM 主源基本可用，存在覆盖空洞 | 全市场单次全量含 start/end_date | GM 仍主源，MCP 补空（真正的补强关系） |
-| 历史 tick/竞价 | **无源** | 可取但仅盘后历史 | 研究用途唯一源 |
+| tick/竞价 | **无其它低成本源** | 可取但无实时 SLA、部分标的不稳 | tick 经协调器作为模拟盘稀疏输入；竞价仍为研究/诊断 |
 
 关键事实：本方案接入的全部是**盘后 T-1 批数据**。对这类数据，MCP 分钟级~小时级中断的实际伤害≈0——拉取窗口从盘后 19:30 到次日盘前 08:30 长达 13 小时，23 分钟中断只需重试即可跨越；真正需要防的是"当晚整夜不可用"，对策不是压低 MCP 的角色，而是**镜像消费 + 宽窗重试 + 新鲜度降级**（见 §4）。
 
@@ -82,27 +82,27 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 
 | 数据 | MCP 工具 | 用途 |
 |---|---|---|
-| 历史 tick + 竞价 | `get_ticks` / `get_call_auction` | 离线研究 `abr` 因子与 4 个 tick 冻结策略（`impact_sweep_recovery` 等）的可行性验证；单票限速拉样本，不做全市场扫描。tick 为盘后 15:00 更新的**历史数据**，不满足盘中实时需求，策略解冻仍需实时源 |
+| tick + 竞价 | `get_ticks` / `get_call_auction` | `get_ticks` 已经 `ITickProvider → TickDataCoordinator` 受控进入模拟盘，4 个策略 ENABLED；竞价/两融仍无生产消费方。禁止绕过协调器或全市场无界扫描 |
 | 两融明细 | `get_mtss` | 无消费方，仅保留研究入口 |
 
 ### 不接
 
 - `get_valuation`：退化可用（仅 `count=1` 单日、多代码丢行），估值统一走 `get_fundamentals(table=valuation)`，本接口不接。
-- `get_last_tick` 作实时源：单票、无 SLA、有 23 分钟级中断前科，不得进入盘中链路。
+- `get_last_tick` 仍不作为实时行情主源；模拟盘 tick 使用带交易日窗口的 `get_ticks`，且只能经协调器消费。
 - `get_locked_shares`：未证实有效返回，且无消费方。
 - alpha101/191、因子看板、期货类：无当前消费方。
 
 ## 4. 架构与护栏
 
-**核心设计：镜像消费模式隔离 MCP 不可靠性。** 消费方（因子/策略/筛选）永远只读本地镜像表，绝不直连 MCP；MCP 只被盘后批任务调用。因此 MCP 的任何中断都被转化为"镜像更新延迟"，而非链路故障——这是允许 MCP 承担主源角色的前提。
+**核心设计：非 tick 镜像消费 + tick 受控直连例外。** 非 tick 因子/策略/筛选永远只读本地镜像；tick 仅允许 `TickDataCoordinator → ITickProvider` 盘中稀疏直连。两者均 fail-closed，MCP 中断不得变成模拟盘全链故障。
 
 1. **新增独立 provider**：`app/services/data/stockdb_mcp_provider.py`，qh 容器直连 MCP（JSON-RPC over HTTP，自管 `Mcp-Session-Id`）。**不经 gmtrade_bridge**（bridge 只服务本地 stockdb.exe，职责不混），**不动现有 StockDBProvider**。
 2. **宽窗重试**（针对实测 23 分钟中断）：盘后 19:30 首次拉取，失败后每 30 分钟重试，直至次日 08:30 截止——13 小时窗口可跨越小时级中断；单次任务内部对 500/超时做 3 次退避重试。
 3. **新鲜度降级而非伪造**：镜像表带 `data_asof_date`；消费方发现 lag 超阈值（资金流 >2 交易日、估值 >3 交易日）时按 MISSING_DATA 处理，不用陈旧值冒充新值。整夜不可用的后果 = 该维度当日降级，与今天"恒 MISSING"的现状同等或更好，绝不更差。
 4. **总开关与预算**：`STOCKDB_MCP_ENABLED`（默认 false）+ 每日调用预算（建议 ≤2000 次/日）+ 单代码串行 + 请求间隔 ≥0.5s；优先用全市场单次接口（`get_all_securities`/`get_billboard_list` 区间）压缩调用数。
 5. **熔断**：连续 5 次 500/超时 → 冷却 30 分钟后由重试计划自动恢复，不需人工介入。
-6. **时段**：仅盘后/盘前批处理窗口调用 MCP；盘中一律不调用（镜像消费模式下盘中读的是本地表，天然满足）。
-7. **数据落库**：每类数据先跑 5 个交易日影子比对（覆盖率/新鲜度/与旧源口径 diff），验收通过才写正式表；tick/竞价类只落研究目录，不写生产表。
+6. **时段**：非 tick 镜像任务仅盘后/盘前；盘中唯一例外为协调器内 `get_ticks`，2 次/周期、480 次/日、timeout=4s、`max_retries=0`。
+7. **数据落库**：非 tick 维度按镜像验收落库；tick 只进入进程内正负缓存和因子上下文，不写生产行情表。
 8. **维护者约束**：遵守"本地补充查询"定位——禁止高频轮询、全市场逐票扫描；全量类需求只用单次全量接口。
 
 ## 5. 分阶段执行
@@ -110,7 +110,7 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 - **Phase 0（5 个交易日）**：每日盘后按 §4 宽窗重试策略探测 12 个候选工具，记录**按日最终成功率**（重试后当晚是否拿到数据）、中断时长分布、延迟、新鲜度。目的是**校准重试间隔与冷却参数**，不是一票否决——除非出现"连续多晚整夜不可用"（按日成功率 <60%），才把对应维度降为仅研究用途；对现有源可用率为 0 的维度（资金流/指数权重），任何 >0 的按日成功率都是净改善。
 - **Phase 1**：落地 P0 两项（money_flow provider + listed_date 补空），含字段契约、影子比对、验收。
 - **Phase 2**：P1 三项按消费方优先级逐个评估接入。
-- **Phase 3**：P2 tick 研究样本拉取，产出 abr 因子离线可行性结论，更新 4 个冻结策略的转正条件。
+- **Phase 3（已完成，2026-08-02）**：确认 StockDB `volume` 为日内累计量，落地 ABR、协调器与 4 个 tick 策略；运行质量改由盘中 MISSING_DATA 占比和协调器诊断持续观测。
 
 ## 6. 验收标准
 
@@ -122,13 +122,13 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 
 | 文档 | 更新内容 |
 |---|---|
-| `free-stockdb-datasource-api.md` | 新增 §1.5 晚间复测（tick 可用、40 工具、额度未触发、500 中断窗口）；§1.4 标注部分结论已被 §1.5 更新；§3.3.6 禁令改为"禁止盘中依赖/批量扫描/替换现有 provider base_url，低频接入按本方案执行" |
+| `free-stockdb-datasource-api.md` | 新增 §1.5 晚间复测；2026-08-02 进一步修订为“非 tick 镜像消费 + tick 协调器受控直连”，仍禁止无护栏盘中依赖、批量扫描和替换既有 base_url |
 | `data-source-blocklist.md` | §1.1 个股资金流备注追加候选替代源实测结论；§三 `index_stock_cons_csindex` 行追加调仓事件候选 |
 | `free-stockdb-upgrade-plan-20260713.md` | §6 "明确不做：接入 MCP" 追加 2026-07-30 口径变更指针 |
-| `architecture.md` | 13.3.1 tick 转正条件补充 MCP 历史 tick 研究路径 |
-| `strategy-enablement-analysis.md` | 头部追加 2026-07-30 tick 数据源进展注记 |
+| `architecture.md` | 2026-08-02 已同步 16 ENABLED / 1 DISABLED、tick 模拟盘链路与 index_rebalance 事件链 |
+| `strategy-enablement-analysis.md` | 2026-08-02 已重写为当前 registry、盘中 lane、session 冻结和缺数边界 |
 
-遗留待办（与 MCP 无关的陈旧口径，另行处理）：`strategy-enablement-analysis.md` 全文仍停留在"13 ENABLED + 4 EXPERIMENTAL"基线（registry.py 现状为 11 ENABLED + 5 EXPERIMENTAL + 1 DISABLED，`northbound_flow` 已于 2026-07-26 退役）；`architecture.md` 13.2/13.3.2 与 registry 头部止血公告同样未跟进北向退役。
+历史文档口径清理已完成；当前事实以 `architecture.md`、`strategy-enablement-analysis.md` 和 `data-source-registry.md` 为准。
 
 ---
 
@@ -152,7 +152,7 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 | §4.3 新鲜度降级而非伪造 | 4 张新镜像表均含 `data_asof_date`；`load_money_flow_latest` lag 超阈值 → MISSING_DATA；`compute_money_flow_main` 映射为因子 MISSING_DATA。`trade_day_lag` 在 `daily_bars` **无覆盖**时回退工作日近似（COUNT=0 与"零 lag"不可区分，否则陈旧镜像会被判为新鲜）。估值维度无 `data_asof_date` 列，改为**写入前门控**：目标交易日 lag > `valuation_max_lag_days` 直接跳过补源 |
 | §4.4 总开关 + 预算 + 单代码串行 + 间隔 ≥0.5s | `app/core/config.py` `stockdb_mcp_*`；`_acquire_budget` 以 **CST 日界**计数（业务夜跨零点，用 UTC 日界会让"每日 ≤2000"翻倍）；`_respect_min_interval` 睡眠时不持锁；`probe_tools` 同样受预算/限速/熔断约束。步骤顺序把单次全量的便宜步骤放前面，避免被逐票的 money_flow 饿死 |
 | §4.5 熔断（连续 5 次 → 冷却 30 分钟，自动恢复） | `_record_failure` / `_circuit_state`；**冷却到期时复位失败计数**，否则到期后单次失败即再开 30 分钟。参数类错误（-32602）不重试、不计熔断 |
-| §4.6 仅盘后/盘前调用，盘中不调用 | 调度器窗口 19:30–08:30；`in_trading_window()` 额外拦截手动入口（观测探测与镜像补跑在 09:15–15:30 一律 409）；消费方只读镜像表 |
+| §4.6 时段边界 | 非 tick 调度器窗口 19:30–08:30，观测探测/镜像补跑盘中仍 409；tick 仅通过 `TickDataCoordinator` 盘中调用，不开放通用手动直连 |
 | §4.7 影子比对与验收 | `stockdb_mcp_shadow_service.py`：镜像覆盖/新鲜度、龙虎榜 vs AkShare、估值 by-source、5 日 verdict；`GET /api/system/stockdb-mcp-observe`。P1 子开关默认关闭以满足"验收通过才写正式表" |
 | §4.8 禁高频轮询 / 禁全市场逐票扫描 | 全市场类只用单次接口；逐票仅限候选池快照，**候选池缺失时跳过本轮而非回落全市场**；受 `money_flow_max_symbols` 上限约束；`listed_date` 单票兜底每轮 ≤50 只 |
 | 夜间调度 vs 手动补跑并发 | 共享 `MIRROR_RUN_LOCK`，不会并发跑两份镜像（双倍写入 + 双倍预算消耗） |
@@ -168,8 +168,9 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 | P1 | 指数权重 + 月末成分 diff | `mirror_index`：权重与成分都按**月末**取（权重是月度快照），diff 基准为"上月末 vs 本月末"；任一端为空即跳过（空列表 diff 会产出整指数规模虚假事件） | **off** |
 | P1 | ST 状态辅助校验 | `check_st_status`，经 `GET /stockdb-mcp-observe?include_st_check=true` 触发；返回 MCP 结论与名称过滤结论并列，不替换主过滤 | 按需 |
 | P1 | 行业三套分类 | `diagnose_industry`，经 `?include_industry_diag=true` 触发；单票诊断，不落表 | 按需 |
-| P2 | 历史 tick / 竞价 / 两融 | `scripts/stockdb_mcp_tick_research.py` → `data/research/stockdb_mcp/`（已加入 `.gitignore`），**不写生产表**；产出 `abr` 离线可计算性判定 + "实时源仍缺"的明确阻塞项 | 手动 |
-| 不接 | `get_valuation` / `get_last_tick` 作实时源 / `get_locked_shares` / alpha 类 | 均未实现对应 provider 方法 | — |
+| P2→生产受控例外 | tick | `ITickProvider → TickDataCoordinator → compute_abr`；4 个策略 ENABLED，仅盘中、稀疏、fail-closed，不写生产行情表 | 受 `STOCKDB_MCP_ENABLED` + tick_data lane 控制 |
+| 研究 | 竞价 / 两融 | provider 方法保留，无生产消费方 | 手动 |
+| 不接 | `get_valuation` / `get_last_tick` 作实时行情主源 / `get_locked_shares` / alpha 类 | 不进入生产主链 | — |
 
 ### 8.3 验收项与自动判定
 
@@ -220,15 +221,14 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 #### 2026-07-31 第四轮评审修复（T1–T4，测试 84 例）
 
 - T1（宽窗重试清空估值证据）：`_persist_valuation_fill` 改为按日**合并**（symbol 并集、字段计数累计、updated 累计）——重试轮字段已非空、计数全零，直接覆盖会清空当晚证据；`_persist_valuation_diff` 改为保留当日**最佳有效**结果（ok 且 compared>0 优先，compared 多者优先），失败/空样本不覆盖先前成功结果。
-- T2（`--force-enable` 绕过盘中护栏）：探测脚本在线路径统一盘中拒绝（09:15–15:30 返回码 3），`--force-enable` 不例外（plan §4.6"盘中一律不调用"）。
+- T2（`--force-enable` 绕过盘中护栏）：非 tick 探测/镜像脚本盘中仍统一拒绝（09:15–15:30 返回码 3）；2026-08-02 的 tick 协调器例外不开放给探测脚本。
 - T3（旧探测缓存污染验收）：新增 `_sanitize_probe_entry`，money_flow `ok=true` 但缺 `fresh` 字段的旧版记录（S3 之前生成）在合并与读取历史时一律按失败处理并重算成功率，15 日 TTL 内不再污染 5 日 verdict。
 - T4（文档矛盾）：§8.3 估值验收行改指 `value_diff_history` + verdict 5 日判定（by_source 不可归因仅作参考），龙虎榜行标注 5 日 + AkShare 成功前提，Phase 0 行标注 fresh 要求；§8.4 计数更正。
 - 后续 P3 补修：`upsert_valuation_rows` 的 `updated` 改为仅在至少一个字段实际从 NULL 补入时计数（无可补字段直接跳过 UPDATE），宽窗重试的跨轮合并不再把匹配行数虚增为更新次数。
 
-### 8.5 未纳入本次代码范围（需独立取证/立项后再动）
+### 8.5 2026-08-02 后续观测项
 
-1. **`money_flow_main` 目前没有 ENABLED 消费方**：其唯一读者 `northbound_flow` 已于 2026-07-26 退役为 DISABLED，因此镜像有数据 ≠ 因子有贡献。本次不擅自改 registry 状态；`verdict` 会把这一点列为显式 blocker，避免"数据接通即宣称因子恢复"的误判。恢复消费需另行立项（改写策略输入或新增消费策略）。
-2. `index_rebalance` 解冻：调仓事件已可产出，但策略当前只消费公告事件链路中的 `event_type=index_rebalance`，需先把镜像事件接入事件链路并验证 `index_rebalance_score` 非零分布。
-3. 4 个 tick 策略解冻：MCP 只有盘后历史 tick，**实时源缺口是硬阻塞**，registry 状态未动。
-4. 龙虎榜主源反转、估值主次定序：需 5 日比对证据，代码已具备判定字段但不自动切换。
-5. §7 遗留待办（`strategy-enablement-analysis.md` 与 `architecture.md` 13.2/13.3.2 的北向退役口径滞后）仍按原计划另行处理。
+1. `money_flow_main` 仍无 ENABLED 硬消费策略；`northbound_flow` 已 DISABLED，镜像有数据不等于因子有贡献。
+2. `index_rebalance` 已启用：持续观察 `index_constituent_events` 新鲜度、add/remove 分布和 `index_rebalance_score > 0` 占比。
+3. 4 个 tick 策略已启用：交易日盘中观察 `tick_data_coordinator.remote_fetches/timeouts/rr_*`、各策略 MISSING_DATA 占比及候选覆盖。
+4. 龙虎榜主源反转、估值主次定序仍需 5 日比对证据。

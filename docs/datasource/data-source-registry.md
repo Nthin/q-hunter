@@ -1,34 +1,18 @@
 # 数据源全景登记表
 
-更新时间：2026-05-08（原 §3.12 P3 整改落地：将"下线 / 不接入 / 验真失败"内容迁出到 `data-source-blocklist.md`，本文件只保留"
-当前可用主链 + 缓存 + 入口 + 运行期近零贡献清单 + 依赖拓扑"四个读者必需的视图；在 2026-05-07 基线上继续追加：因
-`northbound_flow` / `index_rebalance` 长期 stale，关联 hunt 策略已在 `app/domain/strategies/registry.py` 中由 ENABLED 降级为
-EXPERIMENTAL）
+更新时间：2026-08-02
 
-> 本文档记录系统各维度数据的**当前实际使用数据源**链路（含降级路径）、缓存策略与代码入口。
+> 本文记录系统当前实际消费的数据源链路、缓存、入口、字段契约和降级边界；数据源状态只以 qh 环境实测为准。
 >
-> 与本文件配套阅读：`docs/datasource/data-source-blocklist.md`——承载所有"已下线 / 不接入 / 验真失败"
-> 的数据源黑名单决策与验真日志。当你查找某个接口，如果在本登记表没有找到，请到 blocklist 中确认是否已被下架或评估不接入，避免重复接入已被验真失败的源。
+> 当前策略相关状态：
 >
-> 数据源状态只以 **qh** 目标环境（`ssh qh`，容器 `q_hunter_app`）实测为准；历史其他环境或网络路径结论不作为接入依据。
-
-> ⚠️ **【止血公告：相关策略已降级 EXPERIMENTAL】（2026-05-08 整改）**
+> - `northbound_flow`：北向双源已退役，策略 `status=DISABLED`；provider/因子仅作为软依赖兼容能力保留。
+> - `index_rebalance`：已启用。StockDB MCP 月末成分 diff 写入 `index_constituent_events`，经事件链确定性评分消费。
+> - 4 个 tick 策略：已启用并进入模拟盘盘中链；StockDB MCP tick 质量不可靠，统一由 `TickDataCoordinator`
+>   进行预算、缓存、新鲜度、generation 轮转与 failure-domain 隔离，缺数 fail-closed。
 >
-> 本登记表第 4 节"北向资金（标的级）"自承的"事实可用性 ≈ 0"，以及第二节"运行期隐形缺失 / 近零贡献清单"中
-`northbound_flow` / `index_rebalance` / `index_rebalance_score` 长期 100% `MISSING_DATA` 或 0 分 `NOT_TRIGGERED`
-> 的事实，已在策略层做止血处理：
->
-> - `northbound_flow` 策略：`status` 由 `ENABLED` 改为 `EXPERIMENTAL`（`app/domain/strategies/registry.py`）；
-> - `index_rebalance` 策略：同上。
->
-> 这意味着：即使 `data_source_unavailable` 描述未变，这两个策略也不会再被 `paper_trading_daily._step_load_strategies` /
-`paper_trading_intraday._load_intraday_strategies` 加载，不会以 ENABLED 形态占用策略组合权重。
->
-> 数据源条目（第 4 节 / `data-source-blocklist.md` §三相关条目）保持原状不变，因为：① provider 仍可被调用（用于实验性回放、历史回放、监控指标）；②
-> 横向分位预聚合 `_build_cross_section_factors` 中 `northbound_flow` base 字段仍可作为 `sector_leader_diffusion` 软依赖；③
-> 待主链恢复或替代源接入后即可一行 status 改回 ENABLED。
->
-> 详见 `docs/common/architecture.md` 顶部"止血公告 2"以及 13.3.2 节恢复条件。
+> 与本文件配套阅读：`data-source-blocklist.md` 记录已下线/不接入/验真失败的数据源；
+> `free-stockdb-datasource-api.md` 记录本地 StockDB 与在线 MCP 的实测契约。
 
 > **2026-05-06 起 `AkshareProvider` 已按数据维度拆为 1 base + 4 sub-provider**：
 > `akshare_provider_base.py`（共享缓存 / 熔断器 / 重试 / HTTP helper / symbol 转换）
@@ -64,6 +48,19 @@ EXPERIMENTAL）
 | 代码入口     | `realtime_market.py:get_snapshot`                                                                                                               |
 | 消费方      | 盘中策略评估、板块统计涨跌幅计算                                                                                                                                |
 | 备注       | 2026-04-29 qh 盘中复测确认东财`ulist.np/get` 仍 `RemoteDisconnected`，已从实时快照 fallback 链路移除（详见 `data-source-blocklist.md`）；`stock_zh_a_spot_em` 仍保留为不可用告警项 |
+
+### 2.1 逐笔 tick（模拟盘受控链路）
+
+| 项目 | 说明 |
+|---|---|
+| 数据源 | StockDB 在线 MCP `get_ticks`；不经 gmtrade_bridge，不替代实时行情快照主链 |
+| 代码入口 | `ITickProvider.get_tick_data` → `TickDataCoordinator` → tick 专属 `StockDBMcpProvider(failure_domain="tick")` |
+| 缓存与预算 | 正缓存 900s、负缓存 180s；2 次/周期、480 次/日；generation 按已尝试推进并裁剪离开运行池的标的 |
+| 新鲜度 | 目标日为今日时，最新 tick 相对 CST now 滞后 >15 分钟即 MISSING_DATA；正缓存命中仍重检 |
+| 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 default 镜像熔断/pacing 隔离，日预算和基础最小间隔共享 |
+| 字段契约 | `volume` 为 StockDB 日内累计成交量，ABR 固定按时间排序后 `diff().clip(lower=0)`；禁止形态猜测或按笔数替代 |
+| 消费方 | `impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`liquidity_toxicity_alert` |
+| 降级 | 超时、错误、陈旧、预算耗尽或轮转未覆盖 → 相关策略 MISSING_DATA；不写生产行情表、不抛主链 |
 
 ### 3. 5 分钟线
 
@@ -115,7 +112,7 @@ EXPERIMENTAL）
 | Fallback | 单标的 `fetch_events` 无巨潮事件时回退 AkShare`stock_notice_report`；全市场 `fetch_market_events` 在 CnInfo szse 列失败 / 分页截断（DEGRADED / error_columns / empty_columns / pages_per_column 截断）时由深交所 SZSE `annList` 补充（`szse_announcement_provider.py`）；非新增覆盖维度、与巨潮同源兜底                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | 缓存层级     | 内存 TTL 缓存 / 盘中按 trade_date 缓存                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | 代码入口     | `event_provider.py:fetch_market_events/fetch_events/build_symbol_event_view`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| 消费方      | announcement_event、regulatory_risk_suppression                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| 消费方      | `announcement_event`、`regulatory_risk_suppression`；同一 EventDataProvider 还合并 `index_constituent_events` 供 `index_rebalance` 消费 |
 | 备注       | qh 实测 GET 方式旧参数和新参数均不可靠 / 500，不作为可用结论；代码使用 POST。POST 全市场 `column=szse` / `sse` + `seDate` 可返回公告，示例 2026-04-20~2026-04-26 总量 59847；**巨潮服务端无视客户端传入的 `pageSize`，固定每页 ~30 条**，分页终止以接口返回 `hasMore=False` 为准。2026-05-06 起 `fetch_market_events` 已支持翻页（`settings.event_market_max_pages` 默认 20，单 column 累积至 `hasMore=False` 或达到上限）+ `target_symbols` 过滤（默认 = `execution_candidates ∪ positions`，限制评分范围避免无效 LLM 调用）；2026-05-08 Phase B-18 进一步把 `fetch_market_events` 默认 `page_size` 改为 30（调用方 `paper_trading_daily` / `paper_trading_intraday` 已同步），消除"声称 50 实得 30"的误导性常量。**qh 实测 API 声称页码与实际可取页码不一致**：单 seDate 在 `totalRecordNum=15381` 级别时，szse 约第 24 页、sse 约第 62 页后服务端返回非 JSON / 5xx；实际一天可取公告约 690（szse）+ 1830（sse）≈ 2520 条，远低于 API 声称的 `totalRecordNum` × 2；`_query_column` 遇异常即停止并保留已得结果，不会把半截页面判为失败。POST 单标的仅 `stock=600519` 返回 0，`stock=600519,gssh0600519` 可返回 2 条，说明单标的需要 orgId 组合或先查全市场 / 证券映射；新参数 `column=szse_main;sse` + `securitiesCode/startDate/endDate` POST 返回 HTTP 500，不接入（详见 `data-source-blocklist.md`） |
 
 ### 8. 事件 LLM 评分
@@ -126,8 +123,8 @@ EXPERIMENTAL）
 | Fallback | 关键词粗分（无 LLM 时降级）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | 持久化      | `event_score_snapshots` 表冻结（同一事件不重复评分）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | 代码入口     | `event_provider.py:score_events`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| 消费方      | announcement_event、regulatory_risk_suppression                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| 备注       | 评分链路：冻结缓存 → 关键词粗分 → 仅 4 类 LLM-worthy 事件（regulatory / announcement_positive / announcement_negative / index_rebalance）走 LLM → 批量分片（`llm_batch_size`）→ 持久化冻结。2026-05-06 起 `score_events` 支持 `llm_call_budget` per-run cap（`settings.llm_call_budget_per_run` 默认 200，**语义以事件条数计**，不是 batch 数；`llm_batch_size` 仅决定 HTTP 批量分片大小，不会放大本预算），超出预算的 LLM-worthy 事件回落到 keyword 评分；manifest 记录 `llm_budget` / `llm_truncated` 计数。2026-05-08 Phase B-18 起超预算时按 `_LLM_PRIORITY_ORDER = (regulatory, announcement_negative, announcement_positive, index_rebalance)` 稳定排序截断（差距报告 3.10 止血），保住硬阻断类 `regulatory`（`regulatory_risk_suppression` 第一闸）优先进入 LLM；同优先级保持输入 idx 稳定；manifest 新增 `llm_truncated_by_type` 分类审计字段。qh 现网抽样（2026-05-08 / 824 条）分布：neutral=724 (87.9%) / announcement_negative=44 / regulatory=30 / announcement_positive=26 / index_rebalance=0，其中 LLM 真实命中 100 条，远低于 200 预算 —— 当前预算本身不紧张，核心止血点是"超预算时该保谁"。 |
+| 消费方      | `announcement_event`、`regulatory_risk_suppression`；指数调仓镜像评分不走 LLM |
+| 备注       | 公告评分链路：冻结缓存 → 关键词粗分 → regulatory / announcement_positive / announcement_negative 进入 LLM → 批量分片 → 持久化冻结；超预算优先保留监管和负面事件。`index_rebalance` 镜像事件由 `merge_index_rebalance_events` 注入确定性 add/remove 评分，`score_method=index_constituent_mirror`，不进入 `score_events` / LLM，也不污染公告策略的 score-method 健康统计。 |
 
 ### 8.1 标的级 THS 低频事件增强
 
@@ -260,58 +257,57 @@ EXPERIMENTAL）
 > 已下线 / 已评估不接入的数据源子条目（原 §15 个股资金流向、§15.1 概念资金流向、§15.2 市场宽度、§15.5 新浪 WebSocket
 > 实时行情推送）集中迁移到 `data-source-blocklist.md` 第一节，便于与验真失败清单同处一栏阅读。
 
-### 17. StockDB 在线 MCP 镜像源（2026-07-30 接入）
+### 17. StockDB 在线 MCP（镜像主模式 + tick 受控直连例外）
 
-方案与实测证据见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`；协议与限制见
-`free-stockdb-datasource-api.md` §1.5/§3.3.6。
+方案与历史实测见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`。MCP provider 独立于本地
+`StockDBProvider`，不经 gmtrade_bridge，不修改任何既有 StockDB base_url。
 
-**核心架构约束（镜像消费模式）**：消费方（因子/策略/筛选）永远只读本地镜像表，绝不直连 MCP；
-MCP 只被盘后批任务调用。MCP 中断被转化为"镜像更新延迟"而非链路故障。
+#### 17.1 两种消费模式
 
-| 项目       | 说明                                                                                                                                                                                                          |
-|----------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源     | 在线 MCP `8.138.149.215:7898/mcp`（JSON-RPC over HTTP，自管 `Mcp-Session-Id`）；**不经 gmtrade_bridge**，不改任何现有 provider base_url                                                                                       |
-| Fallback | 无（各维度见下表；镜像陈旧时按 MISSING_DATA 降级，不用陈旧值冒充新值）                                                                                                                                                                   |
-| 缓存层级     | PostgreSQL 镜像表（`money_flow_daily` / `billboard_daily` / `index_weight_snapshots` / `index_constituent_events`，均带 `data_asof_date`）+ `daily_basic_snapshots` 估值补源（无 `data_asof_date` 列，改为写入前 lag 门控）+ `security_instruments.listed_date` 补空 |
-| 代码入口     | `stockdb_mcp_provider.py:StockDBMcpProvider`（在线调用）、`stockdb_mcp_mirror_store.py`（镜像读写 + 新鲜度）、`stockdb_mcp_mirror_service.py:StockDBMcpMirrorService/StockDBMcpMirrorScheduler`（盘后批任务 + 宽窗调度）                  |
-| 消费方      | `money_flow_main` 因子（经 `strategy_runtime._with_money_flow_loader` 注入镜像 loader）——**注意：该因子当前无 ENABLED 消费策略**，唯一读者 `northbound_flow` 已于 2026-07-26 退役（DISABLED），镜像有数据 ≠ 因子有贡献，观测端点会把此缺口列为显式 blocker；`exclude_new_listing_days_lt` 选股过滤（listed_date 空洞补全）；`daily_basic.ps_ttm` 估值辅助信号 |
-| 观测入口     | `GET /api/system/stockdb-mcp-observe`（默认只读镜像；`include_probe` / `include_st_check` / `include_industry_diag` 才发起在线调用，盘中一律 409；探测/观察为只读路径，旁路 P1 子开关但总开关/预算/熔断仍生效）、`POST /api/system/stockdb-mcp-mirror-run`（手动补跑：开关开启时后台执行并返回 202，进度经 observe 端点查询；与夜间调度共享运行锁）、`scripts/stockdb_mcp_probe.py`（Phase 0 探测）、`scripts/stockdb_mcp_tick_research.py`（P2 研究） |
-| 护栏       | `STOCKDB_MCP_ENABLED` 默认 **false**；P1 子开关（billboard/valuation/index）默认 **false**（Phase 2 逐项验收后开启）；每日预算 ≤2000 次（按 CST 日界）、请求间隔 ≥0.5s、单代码串行、单次任务 3 次退避重试、连续 5 次 500/超时熔断 30 分钟（冷却到期复位计数）；仅盘后/盘前窗口调用，手动入口在 09:15–15:30 强制拒绝 |
-| 宽窗重试     | 19:30 首跑 → 每 30 分钟重试 → 次日 08:30 截止（13 小时窗口跨越实测 23 分钟级中断）；重试为**增量**（跳过已镜像标的），步骤级 `retryable` 未清空则保留重试 |
+1. **镜像消费模式（所有非 tick 维度）**：盘后宽窗任务访问 MCP，写入 PostgreSQL；因子、策略和过滤器只读镜像。
+2. **tick 盘中稀疏直连例外**：只允许 `TickDataCoordinator → ITickProvider → get_ticks`；禁止其它盘中调用方绕过协调器。
 
-#### 17.1 各维度角色定位（按维度对比事实可靠性，不默认 MCP 只做兜底）
+| 维度 | MCP 工具 | 角色与消费 | 镜像/缓存 |
+|---|---|---|---|
+| 个股资金流 | `get_money_flow` | 唯一源；`money_flow_main` 当前无 ENABLED 硬消费策略 | `money_flow_daily` |
+| listed_date / 退市日 | `get_all_securities` + `get_security_info` | GM 主源补空，不覆盖已有值 | `security_instruments.listed_date` |
+| 龙虎榜 | `get_billboard_list` | 与 AkShare 并行比对，达标后可反转主源 | `billboard_daily` |
+| PE/PB/ps_ttm/市值 | `get_fundamentals(table=valuation)` | 雪球并列补源，只补空 | `daily_basic_snapshots` |
+| 指数权重/历史成分 | `get_index_weights` / `get_index_stocks` | 唯一源；月末 diff 驱动已启用 `index_rebalance` | `index_weight_snapshots` / `index_constituent_events` |
+| ST/行业 | `get_extras(is_st)` / `get_industry` | 低频诊断，不替换主链 | 不落表 |
+| 盘中 tick | `get_ticks` | 4 个 ENABLED tick 策略的 ABR 输入 | `TickDataCoordinator` 进程内正负缓存，不落生产表 |
+| 竞价/两融 | `get_call_auction` / `get_mtss` | 当前无生产消费方 | 研究入口 |
 
-| 维度                | MCP 工具                            | 角色                     | 镜像/落库                                             | 现有源近期表现                                            |
-|-------------------|-----------------------------------|------------------------|---------------------------------------------------|----------------------------------------------------|
-| 个股资金流             | `get_money_flow`                  | **主源=唯一源**             | `money_flow_daily`（11 字段，T-1；`net_amount_*` 单位为万元） | 可用率 0（东财 2026-04-29 下线，`money_flow_main` 恒 MISSING） |
-| listed_date / 退市日 | `get_all_securities` + `get_security_info`（单票兜底 ≤50/轮） | 补强（GM 仍主源，**只补空不覆盖**）  | `security_instruments.listed_date`                | GM 基本可用但存在覆盖空洞，导致误剔                                |
-| 龙虎榜               | `get_billboard_list`              | 并行比对中（连续 5 日达标且旧源比对成功方可反转为主源） | `billboard_daily`（含营业部明细）                         | AkShare 可用但 T-1 静态、缺营业部明细                          |
-| PE/PB/**ps_ttm**/市值 | `get_fundamentals(table=valuation)` | 并列主源（5 日比对后择优）         | `daily_basic_snapshots`（**只 UPDATE 补空、不 INSERT**，股本由万股换算为股） | 仅雪球 screener（WAF 风险、低频）                            |
-| 指数权重 / 历史成分       | `get_index_weights` / `get_index_stocks` | **主源=唯一源**             | `index_weight_snapshots` / `index_constituent_events`（按月末取、月度 diff） | 可用率 0（Tushare 40203、csindex 仅快照）                    |
-| ST 状态             | `get_extras(is_st)`               | 辅助校验（单票低频抽查，不替换主过滤）    | 不落表；经观测端点 `include_st_check=true` 返回              | 名称过滤为主，口径正常                                        |
-| 行业三套分类            | `get_industry`                    | 单票诊断（校验本地申万 2014 口径缺口） | 不落表；经观测端点 `include_industry_diag=true` 返回         | StockDB 本地申万 L1 覆盖 90.3%                           |
-| 历史 tick / 竞价 / 两融 | `get_ticks` / `get_call_auction` / `get_mtss` | 研究用途唯一源（**不进生产链路**）    | 仅 `data/research/stockdb_mcp/`（已 gitignore）        | 无源                                                 |
+#### 17.2 指数调仓事件契约
 
-#### 17.2 明确不接
+- `mirror_index` 读取上月末与当前月末成分；任一端为空时不做 diff。
+- `index_constituent_events.action ∈ {add, remove}`，默认读取窗口 `lookback=10d / lookforward=0`。
+- `EventDataProvider` 转换为 `event_type=index_rebalance`；add=`+0.7`、remove=`-0.55`，
+  `score_method=index_constituent_mirror`，不进入 LLM。
+- `compute_index_rebalance_score` 无事件时返回 0；北向仅可选增强，不是 required lane。
+- `STOCKDB_MCP_INDEX_ENABLED` 未开启、镜像失败或窗口无事件时，策略保持 NOT_TRIGGERED，不阻断主链。
 
-- `get_valuation`：退化可用（仅 `count=1` 单日、多代码丢行），估值统一走 `get_fundamentals(table=valuation)`。
-- `get_last_tick` 作实时源：单票、无 SLA、有 23 分钟级中断前科，不得进入盘中链路。
-- `get_locked_shares`：未证实有效返回，且无消费方。
-- alpha101/191、因子看板、期货类：无当前消费方。
+#### 17.3 Tick 护栏契约
 
-#### 17.3 字段契约与降级
+- `allow_tick_fetch` 默认 False，仅盘中确认 `tick_data` lane 可用时显式开启。
+- 协调器上限 2 次/周期、480 次/日；正缓存 900s、负缓存 180s。
+- 当前日最新 tick 滞后 >15 分钟时清空数据并返回 MISSING_DATA；缓存命中仍重检。
+- 同步请求 timeout=4s、`max_retries=0`；长期复用 tick 专属 client/session。
+- 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / `default`；日预算和全局最小请求间隔共享。
+- generation 以“本 pass 已尝试”推进；成功、失败和缓存命中都不阻塞 pass，`end_cycle` 裁剪已离开运行池的标的。
+- `liquidity_toxicity_alert.missing_data_escalatable=False`，tick 缺失不能在 strict 模式下升级为全组 BLOCK/EXIT。
 
-| field_key                                | 新鲜度要求                          | missing_behavior                    |
-|------------------------------------------|--------------------------------|-------------------------------------|
-| `money_flow_daily.net_amount_main`       | T-1；`data_asof_date` 交易日 lag≤2 | 缺失或陈旧 → 因子 MISSING_DATA（不用陈旧值冒充新值）  |
-| `billboard_daily.stockdb_mcp`            | T-1 全市场单次（P1 开关默认 false）      | 缺失时龙虎榜维度仍走 AkShare 主源               |
-| `index_weight_snapshots.stockdb_mcp`     | 月末（P1 开关默认 false）             | 缺失时该维度不可用，与接入前现状一致                  |
-| `index_constituent_events.stockdb_mcp`   | 月末 diff（相邻两个月末快照比对）           | 任一侧快照为空则不产出 diff；无事件时策略保持 not_triggered |
-| `daily_basic.ps_ttm`（MCP `ps_ratio` 补源）   | 无 `data_asof_date` 列，改为写入前交易日 lag≤3 门控 | 只 UPDATE 补空、不 INSERT（避免抢占雪球 screener 路由）；缺失保持空值，`hard_filter_ready=False` |
-| `security_instruments.listed_date`（MCP 补空） | 24h                           | 字段整体不可用时降级跳过上市天数过滤；单标的缺失时剔除该标的       |
+#### 17.4 字段契约与降级
 
+| field_key | 新鲜度/口径 | missing_behavior |
+|---|---|---|
+| `money_flow_daily.net_amount_main` | T-1；交易日 lag≤2；单位万元 | 缺失或陈旧 → MISSING_DATA |
+| `index_constituent_events.stockdb_mcp` | 相邻月末成分 diff | 任一侧为空不产事件；无事件 → index_rebalance 0 分 |
+| `tick_data.stockdb_mcp` | 当日最新时刻 lag≤15min；volume=累计量 | 缺失/陈旧/预算/轮转 miss → 4 策略 MISSING_DATA |
+| `daily_basic.ps_ttm` | 写入前交易日 lag≤3 | 只 UPDATE 补空，不 INSERT |
+| `security_instruments.listed_date` | 24h | 只补 NULL，不覆盖 GM |
 
----
+代码默认总开关仍为 false；qh 环境是否启用以部署配置为准。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
 
 ## 二、运行期隐形缺失 / 近零贡献清单
 
@@ -324,8 +320,8 @@ MCP 只被盘后批任务调用。MCP 中断被转化为"镜像更新延迟"而�
 | 维度 / 因子                       | 近期表现                                                     | 主要原因                                                                                                 | 影响                                                                                                                                                                                      |
 |-------------------------------|----------------------------------------------------------|------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 公告事件`announcement_event`      | 100/100`missing_data`                                    | 无事件评分数据；事件 provider 返回空或仍是 T3 骨架占位                                                                   | 公告源本身 qh 可用，但事件抽取/评分链路未形成有效策略输入                                                                                                                                                         |
-| 北向资金`northbound_flow`         | 100/100`missing_data`                                    | AkShare`stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，provider 7 天 lag 阈值降级为 MISSING_DATA           | **2026-05-08 止血**：策略 `status` 已由 ENABLED 降级为 EXPERIMENTAL，不再以 ENABLED 形态占用策略组合权重；provider 与因子链路保持不变（横向分位预聚合 `_build_cross_section_factors` 中 base 字段仍可作为 `sector_leader_diffusion` 软依赖） |
-| 指数调仓`index_rebalance_score`   | 100/100`not_triggered` 且 0 分                             | 当前只有指数成分快照，没有稳定调仓事件输入                                                                                | **2026-05-08 止血**：`index_rebalance` 策略 `status` 已由 ENABLED 降级为 EXPERIMENTAL，不再以 ENABLED 形态占用策略组合权重；待接入指数调仓事件源后再恢复                                                                       |
+| 北向资金 `northbound_flow` | 历史样本 100/100 MISSING_DATA | 北向双源均已上游退役 | 策略现为 DISABLED；仅保留兼容因子与软依赖，不进入正式运行集合 |
+| 指数调仓 `index_rebalance_score` | 历史样本曾 100/100 为 0；当前新链路生产分布待积累 | 旧链路无事件；现由 `index_constituent_events` 月末 diff 提供确定性事件 | 策略已 ENABLED；无镜像事件时 0 分/NOT_TRIGGERED，需持续观察非零分布和镜像新鲜度 |
 | 板块扩散`sector_leader_diffusion` | 36 次`missing_data`"无板块归属数据"，64 次 `not_triggered`；非零贡献为 0 | 板块归属/题材语义覆盖不足或未命中                                                                                    | 板块相关策略近零贡献，需要按覆盖率治理                                                                                                                                                                     |
 | 龙虎榜`dragon_tiger`             | 100/100`not_triggered`，样本强度 0                            | 空源或未上榜都被 0 分表达                                                                                       | 覆盖不足被`not_triggered` 掩盖                                                                                                                                                                 |
 | 分钟线尾盘量比                       | 有贡献，但 5 次`missing_data`"minute_bars 为 None"              | 分钟线局部缺口                                                                                              | 影响尾盘量价类因子的稳定性                                                                                                                                                                           |

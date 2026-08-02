@@ -221,12 +221,19 @@ class LifecycleService(BasePaperSubService):
             registry=self._service.registry,
         )
 
+        # itick 门面后端为 StockDB MCP：只读配置判断，创建会话时不发网络探测。
+        try:
+            from app.services.data.itick_provider import ITickProvider
+
+            itick_status = ITickProvider().backend_status()
+        except Exception:  # noqa: BLE001 — manifest 不得因 provider import 失败阻断建会话
+            itick_status = "unavailable"
         provider_manifest = {
             "akshare": "active",
             "baostock": "active",
             "cninfo": "active",
             "event_provider": "active",
-            "itick": "unavailable",
+            "itick": itick_status,
             "pytdx": "active" if settings.pytdx_enabled else "disabled",
         }
         action_policy_snapshot = group.action_policy or {}

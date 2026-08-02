@@ -10,9 +10,9 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
@@ -453,6 +453,35 @@ def _classify_event(title: str) -> tuple[str, float, bool]:
 def _make_fingerprint(symbol: str, title: str, date: str) -> str:
     raw = f"{symbol}|{title}|{date}"
     return hashlib.md5(raw.encode()).hexdigest()
+
+
+# 指数代码 → 展示名（用于 raw_text 关键词命中与可读原因）
+_INDEX_CODE_LABELS: dict[str, str] = {
+    "000016": "上证50",
+    "000300": "沪深300",
+    "000905": "中证500",
+    "000852": "中证1000",
+    "399006": "创业板指",
+    "000688": "科创50",
+}
+
+# 镜像调仓事件的确定性评分（与 event_keywords.json index_rebalance 词表对齐）
+# add → 正分：映射后 index_rebalance_score ≥ 0.5 可触发买入
+# remove → 负分：映射后 score < 0.5，不得误触发买入
+_INDEX_REBALANCE_ACTION_SCORE: dict[str, float] = {
+    "add": 0.7,
+    "remove": -0.55,
+}
+
+SCORE_METHOD_INDEX_CONSTITUENT_MIRROR = "index_constituent_mirror"
+
+
+def _index_label(index_code: str) -> str:
+    code = str(index_code or "").strip()
+    label = _INDEX_CODE_LABELS.get(code)
+    if label:
+        return f"{label}({code})"
+    return code or "未知指数"
 
 
 def _pick_first_row_value(row: dict[str, Any], keys: tuple[str, ...]) -> Any:
@@ -1066,8 +1095,7 @@ class EventDataProvider:
             return ProviderResult(
                 status=(
                     ProviderStatus.OK
-                    if cninfo_status == ProviderStatus.OK
-                    and szse_supplement_count == 0
+                    if cninfo_status == ProviderStatus.OK and szse_supplement_count == 0
                     else ProviderStatus.DEGRADED
                 ),
                 data=cninfo_events,
@@ -1090,6 +1118,186 @@ class EventDataProvider:
             },
             degrade_reason=f"{trade_date} 全市场公告获取失败",
         )
+
+    # ------------------------------------------------------------------
+    # 指数调仓镜像事件 → RawEventItem + 确定性 EventScoreResult
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _index_rebalance_raw_text(
+        *,
+        action: str,
+        index_code: str,
+        effective_date: str | None,
+    ) -> str:
+        label = _index_label(index_code)
+        eff = effective_date or ""
+        if action == "add":
+            # 命中 event_keywords.json「成分股调入」(+0.7)，保证关键词回落路径方向正确
+            return f"成分股调入 {label} 生效日{eff}".strip()
+        # remove：命中「成分股调出」(-0.55)
+        return f"成分股调出 {label} 生效日{eff}".strip()
+
+    @classmethod
+    def _row_to_index_rebalance_item(
+        cls, row: dict[str, Any]
+    ) -> tuple[RawEventItem, EventScoreResult] | None:
+        symbol = _normalize_symbol_text(row.get("symbol"))
+        action = str(row.get("action") or "").strip().lower()
+        if not symbol or action not in _INDEX_REBALANCE_ACTION_SCORE:
+            return None
+        index_code = str(row.get("index_code") or "").strip()
+        effective_date = row.get("effective_date")
+        eff_str = str(effective_date) if effective_date else ""
+        raw_text = cls._index_rebalance_raw_text(
+            action=action,
+            index_code=index_code,
+            effective_date=eff_str or None,
+        )
+        # fingerprint 含 index_code+action+effective_date，同日多指数不碰撞
+        fp = _make_fingerprint(
+            symbol,
+            f"index_rebalance|{index_code}|{action}|{eff_str}",
+            eff_str or "unknown",
+        )
+        score = float(_INDEX_REBALANCE_ACTION_SCORE[action])
+        event = RawEventItem(
+            event_fingerprint=fp,
+            symbol=symbol,
+            event_type="index_rebalance",
+            raw_text=raw_text,
+            publish_time=eff_str or None,
+            extra={
+                "source": str(row.get("source") or "stockdb_mcp"),
+                "index_code": index_code,
+                "action": action,
+                "prev_date": row.get("prev_date"),
+                "effective_date": eff_str or None,
+                "score_method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
+            },
+        )
+        score_result = EventScoreResult(
+            event_fingerprint=fp,
+            symbol=symbol,
+            event_type="index_rebalance",
+            score=score,
+            risk_flag=False,
+            llm_model="index_constituent_mirror_v1",
+            llm_response={
+                "method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
+                "score_method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
+                "action": action,
+                "index_code": index_code,
+            },
+            frozen=False,
+            scored_at=datetime.now(timezone.utc).isoformat(),
+        )
+        return event, score_result
+
+    def load_index_rebalance_events(
+        self,
+        trade_date: str,
+        *,
+        symbols: Iterable[str] | None = None,
+        lookback_days: int = 10,
+        lookforward_days: int = 0,
+    ) -> tuple[list[RawEventItem], dict[str, EventScoreResult]]:
+        """从 index_constituent_events 镜像表加载调仓事件并转为事件链路契约。
+
+        返回 ``(events, scores)``：
+        - event_type 固定 ``index_rebalance``
+        - add 分 = +0.7，remove 分 = -0.55（与关键词表对齐）
+        - 不走 LLM；``score_method=index_constituent_mirror``
+        - 默认窗口 lookback=10d / lookforward=0（禁未来事件）
+        """
+        try:
+            td = date.fromisoformat(str(trade_date)[:10])
+        except ValueError:
+            logger.debug(
+                "load_index_rebalance_events 日期非法 | trade_date=%s", trade_date
+            )
+            return [], {}
+
+        try:
+            from app.services.data.stockdb_mcp_mirror_store import (
+                load_index_constituent_events,
+            )
+
+            rows = load_index_constituent_events(
+                trade_date=td,
+                symbols=symbols,
+                lookback_days=lookback_days,
+                lookforward_days=lookforward_days,
+            )
+        except Exception:
+            logger.debug(
+                "load_index_rebalance_events 读取镜像失败 | trade_date=%s",
+                trade_date,
+                exc_info=True,
+            )
+            return [], {}
+
+        events: list[RawEventItem] = []
+        scores: dict[str, EventScoreResult] = {}
+        for row in rows:
+            converted = self._row_to_index_rebalance_item(row)
+            if converted is None:
+                continue
+            event, score_result = converted
+            if event.event_fingerprint in scores:
+                continue
+            events.append(event)
+            scores[event.event_fingerprint] = score_result
+        return events, scores
+
+    def merge_index_rebalance_events(
+        self,
+        events: list[RawEventItem],
+        scores: dict[str, EventScoreResult],
+        trade_date: str,
+        *,
+        symbols: Iterable[str] | None = None,
+        lookback_days: int = 10,
+        lookforward_days: int = 0,
+    ) -> tuple[list[RawEventItem], dict[str, EventScoreResult]]:
+        """把镜像调仓事件合并进已有事件/评分集合（按 fingerprint 去重）。
+
+        镜像事件带确定性评分，**不**再进入 score_events / LLM，避免方向被改写。
+        """
+        rb_events, rb_scores = self.load_index_rebalance_events(
+            trade_date,
+            symbols=symbols,
+            lookback_days=lookback_days,
+            lookforward_days=lookforward_days,
+        )
+        if not rb_events:
+            return events, scores
+
+        merged_events = list(events)
+        merged_scores = dict(scores)
+        seen = {e.event_fingerprint for e in merged_events}
+        injected = 0
+        for event in rb_events:
+            fp = event.event_fingerprint
+            if fp in seen:
+                # 已有同指纹事件时仍以镜像确定性评分为准（防 LLM/关键词方向漂移）
+                if fp in rb_scores:
+                    merged_scores[fp] = rb_scores[fp]
+                continue
+            seen.add(fp)
+            merged_events.append(event)
+            if fp in rb_scores:
+                merged_scores[fp] = rb_scores[fp]
+            injected += 1
+
+        if injected:
+            logger.debug(
+                "注入指数调仓镜像事件 | trade_date=%s injected=%d total_rb=%d",
+                trade_date,
+                injected,
+                len(rb_events),
+            )
+        return merged_events, merged_scores
 
     @staticmethod
     def _should_trigger_szse_supplement(

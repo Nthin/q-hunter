@@ -89,16 +89,20 @@ def trade_day_lag(
     owns_session = db is None
     session = db or SessionLocal()
     try:
-        row = session.execute(
-            text(
-                """
+        row = (
+            session.execute(
+                text(
+                    """
                 SELECT COUNT(DISTINCT trade_date) AS n
                 FROM daily_bars
                 WHERE trade_date > :data_date AND trade_date <= :ref_date
                 """
-            ),
-            {"data_date": data_date, "ref_date": ref},
-        ).mappings().first()
+                ),
+                {"data_date": data_date, "ref_date": ref},
+            )
+            .mappings()
+            .first()
+        )
         counted = int(row["n"]) if row is not None and row.get("n") is not None else 0
         if counted > 0:
             return counted
@@ -148,7 +152,9 @@ def normalize_money_flow_row(row: dict[str, Any], symbol: str) -> dict[str, Any]
     return record
 
 
-def upsert_money_flow_rows(rows: Iterable[dict[str, Any]], db: Session | None = None) -> int:
+def upsert_money_flow_rows(
+    rows: Iterable[dict[str, Any]], db: Session | None = None
+) -> int:
     """写入资金流镜像（同 symbol+trade_date 覆盖为最新拉取值）。"""
     records = [r for r in rows if r]
     if not records:
@@ -227,9 +233,10 @@ def load_money_flow_latest(
         params: dict[str, Any] = {"symbol": normalized}
         if ref_date is not None:
             params["ref"] = ref_date
-        row = session.execute(
-            text(
-                f"""
+        row = (
+            session.execute(
+                text(
+                    f"""
                 SELECT symbol, trade_date, net_amount_main, net_pct_main,
                        data_asof_date, source
                 FROM money_flow_daily
@@ -238,9 +245,12 @@ def load_money_flow_latest(
                 ORDER BY trade_date DESC
                 LIMIT 1
                 """
-            ),
-            params,
-        ).mappings().first()
+                ),
+                params,
+            )
+            .mappings()
+            .first()
+        )
     except Exception as exc:
         _rollback_if_owned(session, owns_session)
         return ProviderResult(
@@ -268,9 +278,7 @@ def load_money_flow_latest(
                     "max_lag_days": threshold,
                     "degrade_stage": "mirror_lag_too_large",
                 },
-                degrade_reason=(
-                    f"资金流镜像陈旧：lag={lag} > {threshold} 交易日"
-                ),
+                degrade_reason=(f"资金流镜像陈旧：lag={lag} > {threshold} 交易日"),
             )
         main_net = to_float(row.get("net_amount_main"))
         if main_net is None:
@@ -353,11 +361,15 @@ def count_missing_listed_dates(db: Session | None = None) -> int:
     owns_session = db is None
     session = db or SessionLocal()
     try:
-        row = session.execute(
-            text(
-                "SELECT COUNT(*) AS n FROM security_instruments WHERE listed_date IS NULL"
+        row = (
+            session.execute(
+                text(
+                    "SELECT COUNT(*) AS n FROM security_instruments WHERE listed_date IS NULL"
+                )
             )
-        ).mappings().first()
+            .mappings()
+            .first()
+        )
         return int(row["n"]) if row and row.get("n") is not None else 0
     except Exception:
         _rollback_if_owned(session, owns_session)
@@ -402,9 +414,7 @@ def load_mirrored_money_flow_symbols(
     session = db or SessionLocal()
     try:
         rows = session.execute(
-            text(
-                "SELECT DISTINCT symbol FROM money_flow_daily WHERE trade_date = :d"
-            ),
+            text("SELECT DISTINCT symbol FROM money_flow_daily WHERE trade_date = :d"),
             {"d": trade_date},
         ).mappings()
         return {str(row["symbol"]) for row in rows}
@@ -435,7 +445,9 @@ def normalize_billboard_row(row: dict[str, Any]) -> dict[str, Any] | None:
         ),
         "sales_depart_name": str(row.get("sales_depart_name") or "")[:256],
         "direction": str(row.get("direction") or "ALL")[:8],
-        "rank": int(row["rank"]) if str(row.get("rank") or "").strip().isdigit() else None,
+        "rank": int(row["rank"])
+        if str(row.get("rank") or "").strip().isdigit()
+        else None,
         "buy_value": to_float(row.get("buy_value")),
         "buy_rate": to_float(row.get("buy_rate")),
         "sell_value": to_float(row.get("sell_value")),
@@ -640,6 +652,91 @@ def replace_index_constituent_events(
     return written
 
 
+def load_index_constituent_events(
+    *,
+    trade_date: date,
+    symbols: Iterable[str] | None = None,
+    lookback_days: int = 10,
+    lookforward_days: int = 0,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """读取指数调仓镜像事件，供 index_rebalance 事件链路消费。
+
+    窗口：``effective_date ∈ [trade_date - lookback_days, trade_date + lookforward_days]``。
+    默认 lookback=10（对齐 holding_period 5-10d）、lookforward=0（禁止读取评估日之后
+    的未来事件，避免历史重跑穿越）。返回行字段：index_code / prev_date /
+    effective_date / symbol / action / source。
+    """
+    symbol_set = {
+        str(s).strip().split(".")[0][-6:].zfill(6)
+        for s in (symbols or [])
+        if s and str(s).strip()
+    }
+    start = trade_date - timedelta(days=max(0, int(lookback_days)))
+    end = trade_date + timedelta(days=max(0, int(lookforward_days)))
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        params: dict[str, Any] = {"start": start, "end": end}
+        symbol_clause = ""
+        if symbol_set:
+            # 命名绑定展开：避免空 IN 与驱动差异
+            placeholders = []
+            for i, sym in enumerate(sorted(symbol_set)):
+                key = f"sym_{i}"
+                placeholders.append(f":{key}")
+                params[key] = sym
+            symbol_clause = f"AND symbol IN ({', '.join(placeholders)})"
+        rows = (
+            session.execute(
+                text(
+                    f"""
+                SELECT index_code, prev_date, effective_date, symbol, action, source
+                FROM index_constituent_events
+                WHERE effective_date BETWEEN :start AND :end
+                  {symbol_clause}
+                ORDER BY effective_date DESC, index_code, symbol, action
+                """
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:].zfill(6)
+            action = str(row.get("action") or "").strip().lower()
+            if not symbol or action not in {"add", "remove"}:
+                continue
+            eff = to_date(row.get("effective_date"))
+            prev = to_date(row.get("prev_date"))
+            out.append(
+                {
+                    "index_code": str(row.get("index_code") or "").strip(),
+                    "prev_date": prev.isoformat() if prev else None,
+                    "effective_date": eff.isoformat() if eff else None,
+                    "symbol": symbol,
+                    "action": action,
+                    "source": str(row.get("source") or MIRROR_SOURCE),
+                }
+            )
+        return out
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        logger.warning(
+            "指数调仓事件读取失败 | trade_date=%s lookback=%s lookforward=%s",
+            trade_date.isoformat(),
+            lookback_days,
+            lookforward_days,
+            exc_info=True,
+        )
+        return []
+    finally:
+        if owns_session:
+            session.close()
+
+
 # ---------------------------------------------------------------------------
 # 估值补源（daily_basic_snapshots；与雪球 screener 并列主源）
 # ---------------------------------------------------------------------------
@@ -685,16 +782,20 @@ def upsert_valuation_rows(
                 "total_shares": _wan_to_unit(row.get("capitalization")),
                 "float_shares": _wan_to_unit(row.get("circulating_cap")),
             }
-            existing = session.execute(
-                text(
-                    """
+            existing = (
+                session.execute(
+                    text(
+                        """
                     SELECT pe_ttm, pb, ps_ttm, total_shares, float_shares
                     FROM daily_basic_snapshots
                     WHERE symbol = :symbol AND trade_date = :trade_date
                     """
-                ),
-                {"symbol": symbol, "trade_date": trade_date},
-            ).mappings().first()
+                    ),
+                    {"symbol": symbol, "trade_date": trade_date},
+                )
+                .mappings()
+                .first()
+            )
             if existing is None:
                 skipped += 1
                 continue

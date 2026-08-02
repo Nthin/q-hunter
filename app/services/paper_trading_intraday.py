@@ -720,6 +720,16 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
         now_cst,
         session.input_manifest,
     )
+    # tick 周期预算：重置远程计数，超时回调写入 provider_timeout_detected
+    try:
+        from app.services.data.tick_data_coordinator import get_tick_data_coordinator
+
+        get_tick_data_coordinator().begin_cycle(
+            cycle_id=f"{session.id}:{trade_date}:{state.slot_label}",
+            on_timeout=lambda: _mark_provider_timeout(state, True),
+        )
+    except Exception:
+        logger.debug("tick_data_coordinator.begin_cycle 失败", exc_info=True)
     (
         base_candidates,
         execution_candidates,
@@ -766,6 +776,7 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
         "northbound",
         "events",
         "xueqiu_hot_stock",
+        "tick_data",
         "new_entries",
     ):
         load_guard.should_enable_lane(
@@ -898,8 +909,8 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
     )
     # Phase B-8：通过 meta.intraday_required_lanes 判定是否需要拉取 events lane。
-    # 包含 announcement_event / regulatory_risk_suppression（events lane 必需）以及
-    # index_rebalance（同时需要 northbound + events 两条 lane）。
+    # 包含 announcement_event / regulatory_risk_suppression / index_rebalance
+    # （index_rebalance 仅依赖 events；northbound 已降为可选加分）。
     state.need_events = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "events"
     )
@@ -918,18 +929,35 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             _mark_provider_timeout(
                 state, _provider_result_timed_out(market_events_result)
             )
-            if not market_events_result.available:
-                # provider 显式不可用 → 视为 fetch failure，让短熔断累计
-                return None
-            evs = market_events_result.data or []
+            evs: list["RawEventItem"] = []
             scores: dict[str, "EventScoreResult"] = {}
-            if evs:
-                scores = ep.score_events(
+            market_ok = bool(market_events_result.available)
+            if market_ok:
+                evs = market_events_result.data or []
+                if evs:
+                    scores = ep.score_events(
+                        evs,
+                        context_type="paper_trading",
+                        context_id=session.id,
+                        use_business_context=False,
+                    )
+            # 镜像调仓事件独立注入：公告源失败时仍可单独成功；确定性评分不走 LLM
+            try:
+                evs, scores = ep.merge_index_rebalance_events(
                     evs,
-                    context_type="paper_trading",
-                    context_id=session.id,
-                    use_business_context=False,
+                    scores,
+                    trade_date,
+                    symbols=target_symbols or None,
                 )
+            except Exception:
+                logger.debug(
+                    "盘中指数调仓事件注入失败 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+            if not market_ok and not evs:
+                # 公告不可用且无调仓镜像 → 视为 fetch failure，让短熔断累计
+                return None
             return (evs, scores)
 
         events_lane_result = intraday_lane_call(
@@ -1457,6 +1485,12 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             ths_sector_stats=state.day_ths_sector_stats,
         )
 
+        # tick_data 为 heavy lane：降载/熔断时 allow_tick_fetch=False，不发 MCP。
+        allow_tick_fetch = load_guard.should_enable_lane(
+            "tick_data",
+            load_decision,
+            _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
+        )
         evaluation = evaluate_symbol_strategies(
             symbol=symbol,
             trade_date=trade_date,
@@ -1497,6 +1531,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             # Phase B-12：盘中 wall-clock 透传给因子上下文，供策略专属窗口 gate 消费
             # （如 tail_execution_continuation 仅在 14:50~14:55 触发）。
             now=now_cst,
+            allow_tick_fetch=allow_tick_fetch,
         )
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
@@ -2030,6 +2065,16 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     trade_date = state.trade_date
     interval_seconds = state.interval_seconds
 
+    tick_coord_stats: dict[str, Any] = {}
+    try:
+        from app.services.data.tick_data_coordinator import get_tick_data_coordinator
+
+        tick_coord_stats = get_tick_data_coordinator().end_cycle()
+        if int(tick_coord_stats.get("timeouts") or 0) > 0:
+            _mark_provider_timeout(state, True)
+    except Exception:
+        logger.debug("tick_data_coordinator.end_cycle 失败", exc_info=True)
+
     synced_positions = service.reconciler.sync_positions(session_id)
     service.reconciler.reconcile_orders(session_id)
     tick_at = _utc_now()
@@ -2100,6 +2145,8 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["decision_rows_written"] = state.decision_rows_written
     manifest["decision_rows_deduped"] = state.decision_rows_deduped
     manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)
+    if tick_coord_stats:
+        manifest["tick_data_coordinator"] = dict(tick_coord_stats)
     manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
         state.original_runtime_candidate_count

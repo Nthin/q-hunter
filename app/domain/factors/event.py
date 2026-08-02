@@ -76,10 +76,27 @@ def _term_matches_event_text(term: str, event_text: str) -> bool:
     return False
 
 
+def _is_index_rebalance_score(score_obj: object) -> bool:
+    """判定 event_scores 条目是否为指数调仓事件，避免污染公告/监管通用评分。"""
+    event_type = _event_get(score_obj, "event_type")
+    if event_type == "index_rebalance":
+        return True
+    llm_response = _event_get(score_obj, "llm_response", {}) or {}
+    if isinstance(llm_response, dict):
+        method = llm_response.get("score_method") or llm_response.get("method")
+        if method == "index_constituent_mirror":
+            return True
+    return False
+
+
 def compute_event_score(ctx: FactorContext) -> FactorResult:
     """
     综合事件情感评分（基于 LLM 评分的加权聚合）。
     依赖：event_scores（非空）
+
+    显式排除 ``event_type=index_rebalance``：调仓镜像分只服务
+    ``index_rebalance_score``，不得抬升/拉低 announcement_event 或
+    regulatory_risk_suppression 的通用情感分。
     """
     if not ctx.event_scores:
         return missing(
@@ -87,12 +104,18 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
         )
     try:
         scores = [
-            v.score
+            float(v.score)
             for v in ctx.event_scores.values()
-            if hasattr(v, "score") and v.score is not None
+            if hasattr(v, "score")
+            and v.score is not None
+            and not _is_index_rebalance_score(v)
         ]
         if not scores:
-            return missing("event_score", "所有事件评分均为 None（LLM 未调用）")
+            # 仅有调仓镜像分 / 全部 None：对公告/监管链路视为无可用情感分
+            return missing(
+                "event_score",
+                "无非调仓事件评分（已排除 index_rebalance）",
+            )
         value = sum(scores) / len(scores)
         return ok_result("event_score", value, {"count": len(scores)})
     except Exception as e:
@@ -105,13 +128,20 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
 
 def compute_risk_flag(ctx: FactorContext) -> FactorResult:
     """
-    风险标记：任一事件触发 risk_flag=True 则标记。
+    风险标记：任一**非调仓**事件触发 risk_flag=True 则标记。
     依赖：event_scores
+
+    排除 index_rebalance：镜像 remove 不得通过 risk_flag 误触监管规避。
     """
     if not ctx.event_scores:
         return missing("risk_flag", "无事件评分数据")
     try:
-        flagged = any(getattr(v, "risk_flag", False) for v in ctx.event_scores.values())
+        relevant = [
+            v for v in ctx.event_scores.values() if not _is_index_rebalance_score(v)
+        ]
+        if not relevant:
+            return missing("risk_flag", "无非调仓事件评分（已排除 index_rebalance）")
+        flagged = any(getattr(v, "risk_flag", False) for v in relevant)
         return ok_result("risk_flag", flagged)
     except Exception as e:
         from app.domain.factors.base import FactorStatus
@@ -145,9 +175,7 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
         # 数值直接归一化（万元）：以 5000 万为满分
         if isinstance(dt, (int, float)):
             value = min(1.0, max(0.0, float(dt) / 50000000))
-            return ok_result(
-                "dragon_tiger_strength", value, _with_coverage({}, 1)
-            )
+            return ok_result("dragon_tiger_strength", value, _with_coverage({}, 1))
         # dict 兼容：{'net_buy': ..., symbol: ...}
         if isinstance(dt, dict):
             source_size = len(dt)
@@ -218,6 +246,8 @@ def compute_dragon_tiger_strength(ctx: FactorContext) -> FactorResult:
 def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
     """
     指数调仓评分（0~1）：基于 events 中 index_rebalance 类型事件，融合 event_scores。
+
+    调入映射后约 0.85 可触发；调出约 0.225 不触发。缺评分时不给 presence 正分。
     """
     if not ctx.events:
         return ok_result("index_rebalance_score", 0.0, {"rebalance_events": 0})
@@ -230,26 +260,39 @@ def compute_index_rebalance_score(ctx: FactorContext) -> FactorResult:
         ]
         if not rebalance_events:
             return ok_result("index_rebalance_score", 0.0, {"rebalance_events": 0})
-        # 尝试从 event_scores 取分数
-        scored = []
+        scored: list[float] = []
+        add_count = 0
+        remove_count = 0
         for e in rebalance_events:
-            fp = getattr(e, "fingerprint", None) or (
-                e.get("fingerprint") if isinstance(e, dict) else None
-            )
+            extra = _event_get(e, "extra", {}) or {}
+            action = extra.get("action") if isinstance(extra, dict) else None
+            if action == "add":
+                add_count += 1
+            elif action == "remove":
+                remove_count += 1
+            fp = _extract_event_fingerprint(e)
             if fp and fp in ctx.event_scores:
-                score_obj = ctx.event_scores[fp]
-                s = getattr(score_obj, "score", None)
+                s = _extract_score(ctx.event_scores[fp])
                 if s is not None:
-                    scored.append(float(s))
+                    scored.append(s)
         if scored:
-            # 归一化到 0~1（假设 score 已在 -1~1，线性映射到 0~1）
+            # event_scores.score ∈ [-1,1]：add≈+0.7 / remove≈-0.55 → 映射到 [0,1]
             avg_score = sum(scored) / len(scored)
             value = min(1.0, max(0.0, (avg_score + 1) / 2))
+        elif add_count > 0 and remove_count == 0:
+            # 仅确认纯调入且缺评分时给保守正分；纯 remove / 不明方向给 0，避免调出误触发
+            value = min(1.0, 0.55 + 0.05 * (add_count - 1))
         else:
-            # presence score：有事件即给 0.5
-            value = min(1.0, 0.5 + 0.1 * (len(rebalance_events) - 1))
+            value = 0.0
         return ok_result(
-            "index_rebalance_score", value, {"rebalance_events": len(rebalance_events)}
+            "index_rebalance_score",
+            value,
+            {
+                "rebalance_events": len(rebalance_events),
+                "scored_events": len(scored),
+                "add_count": add_count,
+                "remove_count": remove_count,
+            },
         )
     except Exception as e:
         from app.domain.factors.base import FactorStatus

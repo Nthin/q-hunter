@@ -2,15 +2,12 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-05-08（在 2026-05-07 基线上完成三项正文整改：① backtest 全链路从架构主链中正式移除，相关章节正文删除而非
-> banner 标注；② `northbound_flow` / `index_rebalance` 因数据源长期不可用，降级为 EXPERIMENTAL，不再以 ENABLED 占用组合权重；③
-`tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略，PRD "14:50~14:55 自动限价挂单" 语义落地，详见顶部"止血公告
-> 3"）。当日追加：§13.2 新增"事实信号贡献"列（差距报告 §3.2 落地），与新增 `docs/q_hunter/README.md` 一起把 5 份 LLM
-> 灵感稿、架构文档、运行事实三层收敛到统一对照表。
+> 最后更新：2026-08-02。当前注册表为 **17 个内置策略：16 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。
+> 本次同步两项已落地架构：① StockDB MCP tick 经 `ITickProvider → TickDataCoordinator → FactorContext.tick_data`
+> 真实进入模拟盘盘中评估，4 个 tick 策略已启用且缺数 fail-closed；② `index_rebalance` 已消费
+> `index_constituent_events` 月末成分 diff 镜像并正式启用。`northbound_flow` 因上游源退役维持 DISABLED。
 >
-> 本文档为当前运行架构的**唯一权威视图**。历史 Phase B-4 ~ B-12 的实施细节（拆分过程、验证记录、一次性清理 SQL 等）此前存放在
-`docs/common/phases.md`，该文件已下线；其中对"当前系统长期语义"仍有价值的要点已收敛到本文件 3.1 节"Phase A / 任务 #x
-> 已落地"要点段、5.2 节 ER 图、14.2 / 14.3 核心故事线优化点清单等位置。
+> 本文档为当前运行架构的**唯一权威视图**。历史 Phase B 实施细节仅在仍影响当前长期语义时保留。
 
 > ℹ️ **【系统范围说明：Backtest 全链路已下线，本文档不再包含回测设计】**
 >
@@ -28,35 +25,20 @@
 > 查询预算与候选池粗筛 Contract"（仅保留对 paper_trading 仍有效的部分）；删除 9.1 后将 9.2 / 9.3 / 9.4 / 9.5 顺势改名为 9.1 /
 > 9.2 / 9.3 / 9.4。
 
-> ℹ️ **【`northbound_flow` / `index_rebalance` 当前为 EXPERIMENTAL】**
+> ℹ️ **【2026-08-02 策略与数据源状态】**
 >
-> 这两个 hunt 策略 **当前在 qh 环境不可用**，已在 `app/domain/strategies/registry.py` 中将 `status` 由 `ENABLED` 改为
-`EXPERIMENTAL`，因此：
->
-> - 不会再被 `paper_trading_daily._step_load_strategies` / `paper_trading_intraday._load_intraday_strategies` 加载；
-> - 即使在策略组 `members` 中残留，也会被自动跳过，**不再占用组合权重**；
-> - `signal_aggregator` 不会收到这两个策略的结果（视同未注册）。
->
-> **下架原因**：
->
-> - `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，provider 7 天 `lag_days`
-    阈值始终触发降级 → 因子链 `northbound_flow` 100% 返回 `MISSING_DATA`；详见 `data-source-registry.md` 二节运行期隐形缺失清单；
-> - `index_rebalance`：缺稳定的指数调仓事件源，仅有"当前成分快照"无法生成 diff 事件 → 因子 `index_rebalance_score` 100% 为
-    0，策略 100% `not_triggered`。
->
-> **历史影响**：本次整改前，这两个策略以 `ENABLED` 形态进入 `group-recommendations.md` 推荐的"激进 / 均衡 / 保守"
-> 三组，并占据较高权重；实际"missing_data 不入分母 / not_triggered 0 分入分母"导致组合得分被噪声分母稀释。下架后：
->
-> - 第 6.1 节"Hunt 策略（11 个）" 中这两个保留为登记可见，但不再算入"enabled"；
-> - 第 13.2 节当前 enabled 数量从 13 → **11**；
-> - `group-recommendations.md` 顶部已加 banner，三组 JSON 入参中两策略 member 已置 `enabled: false`。
->
-> **恢复条件**：
->
-> - `northbound_flow`：AkShare 主链恢复实时快照，**或** 接入雪球 / 东财 / 港交所替代源（替代源评估为"待启动"路线项），并通过
-    `northbound` lane 7 天 lag 阈值；
-> - `index_rebalance`：接入指数调仓事件源（成分 diff 公告解析或交易所定期发布），并能产出 `index_rebalance_score > 0` 的非零分布；
-> - 满足任一恢复条件后，再将 `status` 改回 `StrategyStatus.ENABLED`，并把 banner 从本文件移除。
+> - `northbound_flow`：北向双源已确认上游退役，`status=DISABLED`；实现类和软依赖因子保留，但不进入正式模拟盘。
+> - `index_rebalance`：`status=ENABLED`。StockDB MCP 盘后任务按相邻月末成分 diff 写入
+>   `index_constituent_events`，事件链转换为 `event_type=index_rebalance`；add/remove 使用确定性评分，
+>   `lookback_days=10`、`lookforward_days=0`，缺镜像时 `score=0 / NOT_TRIGGERED`，不阻断主链。
+> - 4 个 tick 策略：`impact_sweep_recovery`、`liquidity_crash_recovery`、
+>   `intraday_execution_follow`、`liquidity_toxicity_alert` 均为 `ENABLED`，仅盘中执行，
+>   `execute_in_daily_flow=False`、`intraday_required_lanes=("tick_data",)`。
+> - tick 数据源：盘中按需直连 StockDB MCP，但必须经过 `TickDataCoordinator` 的周期/日预算、
+>   正负缓存、15 分钟新鲜度门禁、generation 公平轮转与 tick 独立失败域；任何失败只让相关策略
+>   `MISSING_DATA`，不得拖垮其他模拟盘策略或盘后 MCP 镜像任务。
+> - 已冻结 session 不会自动获得新增策略成员；策略组成员调整后必须新建 session，新的 `group_snapshot`
+>   才会包含新增策略。
 
 > ℹ️ **【止血公告 3：`tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略 / 2026-05-08】**
 >
@@ -266,16 +248,16 @@
   5 个 API 端点：`GET /comparison/sessions`、`GET /comparison/groups`、`GET /sessions/{id}/strategy-attribution`、
   `GET /sessions/{id}/strategy-attribution/daily`、`GET /sessions/{id}/trades?strategy_code=`；前端新增顶级「多组对比」页 +
   session 详情抽屉「策略归因」tab，B → A 形成下钻闭环。
-- **任务 #8 盘中可执行性下沉到 StrategyMeta（2026-05-07）已落地**：`StrategyMeta` 新增 `intraday_executable: bool` 与
+- **任务 #8 盘中可执行性下沉到 StrategyMeta（2026-05-07，2026-08-02 扩展）已落地**：`StrategyMeta` 新增 `intraday_executable: bool` 与
   `intraday_required_lanes: tuple[str, ...]` 字段（合法 lane：`minute_bars` / `events` / `northbound` / `dragon_tiger` /
-  `sector_data`）；17 个内置策略元数据全部显式标注。`paper_trading_intraday.py` 删除 6 个 module-level set（
+  `sector_data` / `tick_data`）；17 个内置策略元数据全部显式标注。`paper_trading_intraday.py` 删除 6 个 module-level set（
   `_BASE_INTRADAY_STRATEGIES` / `_EXTENDED` / `_EVENT` / `_NORTHBOUND` / `_DRAGON_TIGER` / `_SECTOR`），
   `_load_intraday_strategies` 改由 `meta.intraday_executable` + `intraday_required_lanes` + `pytdx_enabled` 驱动，
   `_drop_strategies_for_disabled_lanes` 与 4 处 `need_xxx` 数据加载判定改用 `strategy_runtime` 新增的
   `intraday_strategies_need_lane(...)` / `collect_intraday_strategies_blocked_by_disabled_lanes(...)` /
-  `filter_intraday_executable_strategy_codes(...)` 三个 helper。daily 主流程 / `paper_trading_lifecycle.create_session` /
-  IntradayLoadGuard 语义全部不变；新增策略未来仅需在 `registry.py` 标注 2 个字段即可参与盘中执行。`index_rebalance` 从「按
-  northbound drop + 顺带拉 events」统一为 `intraday_required_lanes=("northbound","events")`，事实更严格但功能等价。
+  `filter_intraday_executable_strategy_codes(...)` 三个 helper。2026-08-02 将 `tick_data` 纳入 heavy lane；
+  `index_rebalance` 的核心 required lane 收口为 `events`，北向仅保留可选加分；4 个 tick 策略 required lane 固定为
+  `tick_data`，lane 被禁用时整批剔除，不发起 MCP 请求。
 - **任务 #9 execution_prefilter 规则脱离 group_id 硬编码（2026-05-07）已落地**：`app/services/execution_prefilter.py` 删除
   `_GROUP_RULES` 字典；新增 `DEFAULT_EXECUTION_PREFILTER_RULES`（≈ 旧 group_id=2 阈值）+ `EXECUTION_PREFILTER_RULES_KEY` +
   `resolve_execution_prefilter_rules(selection_filters)`；`build_phase_a_execution_candidates` 增加
@@ -405,24 +387,27 @@ app/
 │   │   ├── base.py                      # 策略基类、类型定义
 │   │   ├── registry.py                  # 内置策略注册表
 │   │   ├── signal_aggregator.py         # 信号聚合器(avoid过滤 + hunt评分)
-│   │   ├── hunt/                        # Hunt 策略实现 (8 个独立文件；另有 3 个 experimental hunt 在 registry.py 中以 UnimplementedStrategy 占位注册，无独立文件)
+│   │   ├── hunt/                        # Hunt 策略实现（10 ENABLED + northbound_flow DISABLED）
 │   │   │   ├── __init__.py
-│   │   │   ├── tail_execution.py        # 尾盘执行残留延续（enabled，盘中 14:50~14:55 专属窗口）
-│   │   │   ├── opening_auction.py       # 开盘竞价承接延续（enabled）
-│   │   │   ├── hidden_accumulation.py   # 隐性吸筹波段（enabled）
-│   │   │   ├── index_rebalance.py       # 指数/ETF调仓流跟随（2026-05-08 降级 experimental，data_source_unavailable）
-│   │   │   ├── announcement_event.py    # 公告事件驱动（enabled，依赖 LLM 精判）
-│   │   │   ├── northbound_flow.py       # 北向资金追踪（2026-05-08 降级 experimental，data_source_unavailable）
-│   │   │   ├── dragon_tiger.py          # 龙虎榜机构席位追踪（enabled）
-│   │   │   └── sector_leader_diffusion.py # 龙头带动板块扩散（enabled）
-│   │   └── avoid/                       # Avoid 策略实现 (5 个独立文件；另有 1 个 experimental avoid `liquidity_toxicity_alert` 在 registry.py 中以 UnimplementedStrategy 占位注册，无独立文件)
+│   │   │   ├── tail_execution.py        # 尾盘执行残留延续（14:50~14:55）
+│   │   │   ├── opening_auction.py       # 开盘竞价承接延续
+│   │   │   ├── hidden_accumulation.py   # 隐性吸筹波段
+│   │   │   ├── index_rebalance.py       # 指数成分月末 diff 事件驱动（ENABLED）
+│   │   │   ├── announcement_event.py    # 公告事件驱动
+│   │   │   ├── northbound_flow.py       # 北向资金追踪（DISABLED）
+│   │   │   ├── dragon_tiger.py          # 龙虎榜机构席位追踪
+│   │   │   ├── sector_leader_diffusion.py # 龙头带动板块扩散
+│   │   │   ├── impact_sweep_recovery.py # Tick ABR 冲击清扫恢复
+│   │   │   ├── liquidity_crash_recovery.py # Tick ABR 流动性崩溃恢复
+│   │   │   └── intraday_execution_follow.py # Tick ABR 日内执行跟随
+│   │   └── avoid/                       # Avoid 策略实现（6 ENABLED）
 │   │       ├── __init__.py
-│   │       ├── false_breakout.py        # 假突破陷阱
-│   │       ├── high_distribution.py     # 高位派发/量价背离
-│   │       ├── crowded_momentum.py      # 拥挤动量末端
-│   │       ├── machine_oscillation.py   # 机器震荡收割日
-│   │       ├── regulatory_risk.py       # 监管/问询/风险提示压制
-│   │       └── liquidity_toxicity.py    # 流动性毒性升高
+│   │       ├── false_breakout.py
+│   │       ├── high_distribution.py
+│   │       ├── crowded_momentum.py
+│   │       ├── machine_oscillation.py
+│   │       ├── regulatory_risk.py
+│   │       └── liquidity_toxicity_alert.py # Tick ABR 流动性毒性警报
 │   └── factors/
 │       ├── __init__.py
 │       ├── base.py                      # 因子基类
@@ -467,7 +452,8 @@ app/
 │   ├── paper_trading_attribution.py     # AttributionService（任务 #6 - A）：score_weighted 归因写入 / PnL 分摊 / session × strategy KPI 聚合
 │   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
 │   ├── intraday_cache.py                # IntradayLaneCache + IntradayLaneShortCircuit + intraday_lane_call 装饰链 + Registry（Phase B-10）
-│   ├── intraday_load_guard.py           # 盘中负载守卫（Circuit Breaker + 动态候选预算）
+│   ├── data/tick_data_coordinator.py    # StockDB MCP tick 周期/日预算、缓存、新鲜度、generation 轮转与失败域隔离
+│   ├── intraday_load_guard.py           # 盘中负载守卫（Circuit Breaker + 动态候选预算，含 tick_data heavy lane）
 │   ├── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
 │   ├── decision_snapshot_helper.py      # 决策快照辅助函数
 │   └── cache_warmup_service.py          # 缓存预热服务
@@ -509,8 +495,9 @@ class StrategyMeta:
                                              # 策略专属盘中窗口（HH:MM-HH:MM），覆盖 group entry_time_window；
                                              # 非空时 OPEN/ADD 仅在窗口内派发；EXIT/REDUCE 不受约束。
     execute_in_daily_flow: bool = True       # False 时 daily 流程跳过该策略（避免重复下单）
+    missing_data_escalatable: bool = True    # False 时 avoid 的 MISSING_DATA 不被 strict 升级为全组阻断/force_exit
                                              # 合法取值（intraday_required_lanes）：minute_bars / events /
-                                             #         northbound / dragon_tiger / sector_data
+                                             #         northbound / dragon_tiger / sector_data / tick_data
 ```
 
 ### 5.2 数据库模型
@@ -709,27 +696,21 @@ Phase 1 允许用户调整的有：
 
 ## 6. 内置策略清单
 
-### 6.1 Hunt 策略（追踪获利，11 个登记 / 当前 enabled 6 个）
+### 6.1 Hunt 策略（11 个登记：10 ENABLED / 1 DISABLED）
 
-> 说明：本节列出 11 个登记策略，注册表中可见。但其中 4 个为 `experimental`（依赖 tick/L2 数据，Phase 1 不可用，在
-`registry.py` 中以 `UnimplementedStrategy` 占位注册，`hunt/` 目录下无独立文件；`compute_abr()` 直接返回 `unavailable`），另有
-> 2 个被 2026-05-08 整改降级为 `experimental`（数据源不可用，详见顶部"止血公告 2"；这两个有独立实现文件，仅 status 被下调）。*
-*实际 hunt enabled 数量从原 8 退为 6**：`tail_execution_continuation` / `hidden_accumulation` / `announcement_event` /
-`dragon_tiger` / `opening_auction_continuation` / `sector_leader_diffusion`。
-
-| ID                             | 名称          | 持仓周期       | 核心因子                                           | 来源文档                                | 当前状态                                                                                                                                                                                                                                                                                                                     |
-|--------------------------------|-------------|------------|------------------------------------------------|-------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `tail_execution_continuation`  | 尾盘执行残留延续    | T+1~T+5    | TailVolRatio, DevVWAP, ABR_30m                 | claude-3, gemini-5.1, gpt-3         | enabled（2026-05-08 整改：`intraday_executable=True` + `intraday_windows=14:50~14:55` + `execute_in_daily_flow=False`，PRD 14:50 自动限价挂单语义已落地；daily 流程不再评估，避免重复下单）                                                                                                                                                             |
-| `impact_sweep_recovery`        | 冲击扫单后回补     | T+1~T+3    | OFI, DevVWAP, V_5min                           | claude-2, gemini-5.2, gpt-4(部分)     | experimental（依赖 tick / OFI；registry.py 中 `UnimplementedStrategy` 占位）                                                                                                                                                                                                                                                     |
-| `liquidity_crash_recovery`     | 流动性踩踏恢复     | T+1~T+10   | MaxDrawdown_30m, LR, VR, Spread                | claude-6, gemini-5.4, gpt-4         | experimental（依赖 tick / L2 Spread；registry.py 中 `UnimplementedStrategy` 占位）                                                                                                                                                                                                                                               |
-| `hidden_accumulation`          | 隐性吸筹/派发波段   | 5~20日      | Amp_5, TurnoverRate, MA_20, DevVWAP            | claude-5, grok-5, gpt-5             | enabled                                                                                                                                                                                                                                                                                                                  |
-| `index_rebalance`              | 指数/ETF调仓流跟随 | 生效日前后1~10日 | index_rebalance_score, northbound_flow, ret_20 | claude-7, gemini-5.6, gpt-7, grok-3 | **experimental（2026-05-08 降级，data_source_unavailable：仅有当日成分快照，无 diff 事件源）**                                                                                                                                                                                                                                              |
-| `announcement_event`           | 公告事件驱动      | T~T+10     | event_score, gap, abr（abr 占位）                  | claude-11, gemini-5.5(部分), gpt-6    | enabled（依赖 LLM；`LLM_PROVIDER_TYPE=disabled` 时退化为关键词粗分；`llm_call_budget_per_run` 语义为 **事件条数**（非 batch 数），默认 200；超预算时按 `_LLM_PRIORITY_ORDER = (regulatory, announcement_negative, announcement_positive, index_rebalance)` 稳定排序截断，保住硬阻断类 `regulatory` 优先进入 LLM；需通过 `target_symbols = execution_candidates ∪ positions` 过滤） |
-| `northbound_flow`              | 北向资金实时追踪    | 日内~5日      | northbound_flow 累计, 时段流入速率                     | claude-10                           | **experimental（2026-05-08 降级，data_source_unavailable：AkShare 主链长期 stale 至 2024-08-16）**                                                                                                                                                                                                                                  |
-| `dragon_tiger`                 | 龙虎榜机构席位追踪   | 3~10日      | dragon_tiger_strength, turnover_rate           | claude-12                           | enabled（注：`min_net_buy_m=3000` 对应 `min_strength=0.06` 实测分布偏 0，建议改横向分位阈值）                                                                                                                                                                                                                                                 |
-| `opening_auction_continuation` | 开盘竞价承接延续    | T~T+2      | Gap, MA_5, MA_20                               | gpt-1                               | enabled                                                                                                                                                                                                                                                                                                                  |
-| `intraday_execution_follow`    | 盘中未完成执行跟随   | 当日尾盘~T+3   | ABR_5m 连续, DevVWAP, VR                         | gpt-2                               | experimental（依赖 tick ABR 时间序列；registry.py 中 `UnimplementedStrategy` 占位）                                                                                                                                                                                                                                                  |
-| `sector_leader_diffusion`      | 龙头带动板块扩散    | T~T+7      | leader_strength, sector_breadth, ret_20 差异     | gpt-8                               | enabled                                                                                                                                                                                                                                                                                                                  |
+| ID | 名称 | 持仓周期 | 核心因子 | 当前状态 |
+|---|---|---|---|---|
+| `tail_execution_continuation` | 尾盘执行残留延续 | T+1~T+5 | TailVolRatio, DevVWAP | ENABLED；仅 14:50~14:55，daily 跳过 |
+| `impact_sweep_recovery` | 冲击扫单后回补 | intraday | abr, dev_vwap | ENABLED；tick_data lane，daily 跳过 |
+| `liquidity_crash_recovery` | 流动性踩踏恢复 | intraday | abr, amp_5 | ENABLED；tick_data lane，daily 跳过 |
+| `hidden_accumulation` | 隐性吸筹/派发波段 | 2~3日 | amp_5, turnover_rate, dev_vwap | ENABLED |
+| `index_rebalance` | 指数/ETF 调仓流跟随 | 5~10日 | index_rebalance_score, ret_20 | ENABLED；`index_constituent_events`，北向软加分 |
+| `announcement_event` | 公告事件驱动 | 1d | event_score, risk_flag, gap | ENABLED；time_stop_days=5；公告评分与调仓镜像评分隔离 |
+| `northbound_flow` | 北向资金跟踪 | 2~3日 | northbound_flow | DISABLED；北向双源退役 |
+| `dragon_tiger` | 龙虎榜机构席位追踪 | 1d | dragon_tiger_strength, turnover_rate | ENABLED；time_stop_days=5 |
+| `opening_auction_continuation` | 开盘竞价承接延续 | intraday | gap, MA_5, MA_20 | ENABLED |
+| `intraday_execution_follow` | 盘中未完成执行跟随 | intraday | abr, dev_vwap | ENABLED；tick_data lane，daily 跳过 |
+| `sector_leader_diffusion` | 龙头带动板块扩散 | 2~3日 | leader_strength, sector_breadth, ret_20 | ENABLED；北向/龙虎榜软依赖 |
 
 ### 6.2 Avoid 策略（风险规避，6 个）
 
@@ -740,7 +721,7 @@ Phase 1 允许用户调整的有：
 | `crowded_momentum_terminal`    | 拥挤动量末端       | 中长期  | Ret20, Turnover比, RSI, Amp比  | claude-4+9, gpt-11             |
 | `machine_oscillation_harvest`  | 机器震荡收割日      | 短期   | Amp_5, TurnoverRate, DevVWAP | gpt-12                         |
 | `regulatory_risk_suppression`  | 监管/问询/风险提示压制 | 短中期  | RiskFlag, Ret_3, ABR         | gpt-13                         |
-| `liquidity_toxicity_alert`     | 流动性毒性升高      | 短中期  | Spread比, 波动率, OFI反转频率        | claude-1+9, gemini-5.3, gpt-14 |
+| `liquidity_toxicity_alert`     | 流动性毒性升高      | 日内   | abr, amp_5                      | claude-1+9, gemini-5.3, gpt-14（当前为 ABR 近似，不等同完整 VPIN） |
 
 ---
 
@@ -763,16 +744,16 @@ Phase 1 允许用户调整的有：
 
 ### 7.2 订单流因子 (order_flow)
 
-| 因子ID              | 名称               | 公式                                                    | 所需数据               | 当前状态                                                                                                                       |
-|-------------------|------------------|-------------------------------------------------------|--------------------|----------------------------------------------------------------------------------------------------------------------------|
-| `abr`             | 主动买卖比            | `主动买入额 / (主动买入额 + 主动卖出额)`                             | 逐笔成交/分钟线           | 占位 `unavailable`：依赖逐笔数据，iTick 未接入，T9 阶段视接入情况实现；`compute_abr()` 直接返回 `unavailable`。策略 hunt 表中凡列 ABR 的因子，当前实际等同 MISSING_DATA |
-| `northbound_flow` | 北向资金净买入量（标的级，万元） | `AkShare stock_hsgt_hold_stock_em(market="北向") 今日净买入` | 北向标的级              | 2026-05-08 主链 stale → `MISSING_DATA(snapshot_lag_too_large)`；`northbound_flow` 策略已降级 experimental                          |
-| `money_flow_main` | 个股主力净流入          | Eastmoney `qt/stock/fflow/kline/get`                  | 资金流快照              | 仅 live / paper 运行模式可用；配置 `money_flow_confirm_min` 时作为 `northbound_flow`（策略）的软确认                                            |
-| `OFI`（规划中）        | 订单流失衡            | `(V_buy - V_sell) / (V_buy + V_sell)`                 | 逐笔成交               | 未注册；依赖 iTick 接入                                                                                                            |
-| `VPIN`（规划中）       | 订单流毒性            | `Σ                                                    | V_buy_i - V_sell_i | / (n * V_avg)`                                                                                                             | 逐笔成交      | 未注册；依赖 iTick 接入 |
-| `DepthImb`（规划中）   | 盘口深度失衡           | `(Σ买1-5量 - Σ卖1-5量) / (Σ买1-5量 + Σ卖1-5量)`               | L2盘口               | 未注册；依赖 L2                                                                                                                  |
-| `Spread`（规划中）     | 买卖价差             | `(卖一 - 买一) / 中间价`                                     | L2盘口               | 未注册；依赖 L2                                                                                                                  |
-| `BSR`（规划中）        | 主动买卖笔数比          | `Σ主动买笔 / Σ主动卖笔`                                       | 逐笔成交               | 未注册；依赖 iTick 接入                                                                                                            |
+| 因子ID | 名称 | 公式/口径 | 所需数据 | 当前状态 |
+|---|---|---|---|---|
+| `abr` | 主动买入比 | 主动买成交量 / 总有效成交量；StockDB 累计 volume 固定差分 | StockDB MCP tick | 已实现并进入模拟盘；15 分钟门禁，缺数 fail-closed |
+| `northbound_flow` | 北向资金净买入量 | 标的级北向流入估算 | 北向标的级 | 因子保留但数据源退役；策略 DISABLED，仅软依赖兼容 |
+| `money_flow_main` | 个股主力净流入 | StockDB MCP T-1 镜像，单位万元 | `money_flow_daily` | 已实现；当前无 ENABLED 硬消费策略 |
+| `OFI`（规划中） | 订单流失衡 | 买卖盘口加权量变化 | 逐笔委托/L2 | 未注册；当前 tick 只有成交快照，不足以实现完整 OFI |
+| `VPIN`（规划中） | 订单流毒性 | 成交量桶买卖差 | 逐笔主动方向 | 未注册；`liquidity_toxicity_alert` 仅为 ABR 近似，不等同 VPIN |
+| `DepthImb`（规划中） | 盘口深度失衡 | 买卖五档深度差 | L2 盘口 | 未注册 |
+| `Spread`（规划中） | 买卖价差 | `(卖一-买一)/中间价` | L2 盘口 | 未注册 |
+| `BSR`（规划中） | 主动买卖笔数比 | 主动买笔/主动卖笔 | 逐笔成交 | 未注册；ABR 当前按成交量计算 |
 
 ### 7.3 动量因子 (momentum)
 
@@ -808,7 +789,7 @@ Phase 1 允许用户调整的有：
 | `event_score`                | 事件评分       | 关键词粗分 + LLM 对公告的正负情感 + 评分冻结；单字段承载合并后的情绪语义 | 巨潮 / AkShare 公告 + LLM                 | ✅                                                |
 | `risk_flag`                  | 风险标记       | 监管函 / 问询 / ST / 减持 / 大额质押 / 诉讼等硬风险信号      | 公告解析（关键词规则）                           | ✅                                                |
 | `dragon_tiger_strength`      | 龙虎榜机构席位强度  | 机构席位净买入占比（原 PRD 中的 `InstitScore`）         | AkShare 龙虎榜                           | ✅                                                |
-| `index_rebalance_score`      | 指数调仓事件驱动分值 | 基于事件链路的调仓预期强度（替代 PRD 未实现的 `IndexAddProb`） | 巨潮事件 + 成分快照                           | ✅（2026-05-08 因事件源缺失事实上常为 0，所属策略已降级 experimental） |
+| `index_rebalance_score`      | 指数调仓事件驱动分值 | 月末成分 diff 的 add/remove 确定性评分 | `index_constituent_events` + event_scores | ✅ 已进入 ENABLED `index_rebalance`；无事件时为 0 |
 | `leader_strength`            | 龙头强度       | 板块龙头涨幅与量能                                 | AkShare 行业板块 + 龙虎榜 + 北向               | ✅                                                |
 | `sector_breadth`             | 板块扩散度      | 板块内上涨股票占比                                 | AkShare 行业板块成分 + 日线                   | ✅                                                |
 | `business_relevance`         | 主营业务相关度    | 主营业务关键词与事件文本命中率（THS 低频增强）                 | AkShare `stock_zyjs_ths`              | ✅                                                |
@@ -1410,7 +1391,7 @@ bridge 返回状态统一映射为：
 | 行业分类   | BaoStock                                     | 证监会行业分类主路径；东财行业板块接口已移除                                                |
 | 缓存层    | 内存 dict + Redis + 磁盘降级                       | 日线/静态数据跨进程共享，Redis 不可用时回退本地缓存                                         |
 | 公告数据   | 巨潮资讯网 HTTP API + AkShare                     | 巨潮首选，AkShare 降级                                                       |
-| L2数据   | iTick API                                    | 预留接口，初期可选                                                             |
+| Tick 数据 | StockDB MCP `get_ticks` + `ITickProvider` + `TickDataCoordinator` | 盘中按需、非实时 SLA；15 分钟门禁、预算/缓存/轮转/独立失败域；不进入实时行情主链 |
 | 事件分类   | 关键词规则引擎 + LLM 精判                             | 公告标题关键词分类 + OpenAI 兼容 LLM 情感评分 + 评分冻结                                 |
 | LLM集成  | OpenAI 兼容协议                                  | 事件精判评分，支持 OpenRouter/DeepSeek/通义千问等兼容 API                             |
 | 盘中负载保护 | circuitbreaker + 内部适配层                       | `IntradayLoadGuard` 封装 Closed / Open / Half-Open 状态机，业务代码不直接依赖第三方 API |
@@ -1483,118 +1464,96 @@ bridge 返回状态统一映射为：
 
 ---
 
-## 13. Phase 1 Enable Matrix（冻结基线）
+## 13. 当前策略 Enable Matrix（2026-08-02）
 
-为同时满足"覆盖文档中的策略实现思路"和"Phase 1 可落地"，当前冻结基线采用 **17 个全量注册，其中 11 个 enabled、6 个
-experimental** 的方案（2026-05-08 起从 13 enabled / 4 experimental 调整为 11 enabled / 6 experimental）。
+当前注册表为 **17 个内置策略：16 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。策略状态只表示代码可进入正式运行链；
+某个 session 是否实际执行，还受冻结 `group_snapshot.members`、`intraday_executable`、required lane、负载守卫和数据新鲜度共同约束。
 
-> **2026-04-04 更新**：Wave 1~5 + 板块龙头扩散链路全部打通，8 个策略从 experimental 升级为 enabled。详见
-> `strategy-enablement-analysis.md`。
->
-> **2026-05-08 整改**：`northbound_flow` 与 `index_rebalance` 因数据源长期不可用（详见顶部说明），从 enabled 降级为
-> experimental，避免它们继续以 enabled 占用组合权重；hunt enabled 数量从 8 退为 6，全表从 13 退为 11。
+### 13.1 当前启用状态
 
-### 13.1 全量注册（17 个都在注册表中可见）
+| 策略编码 | 类别 | 状态 | 盘中执行与核心边界 |
+|---|---|---|---|
+| `tail_execution_continuation` | hunt | ENABLED | `minute_bars`；仅 14:50~14:55；daily 不执行 |
+| `opening_auction_continuation` | hunt | ENABLED | 日线 + 实时快照 |
+| `hidden_accumulation` | hunt | ENABLED | `minute_bars` lane |
+| `index_rebalance` | hunt | ENABLED | `events` lane；镜像缺失时 score=0 / NOT_TRIGGERED |
+| `announcement_event` | hunt | ENABLED | `events` lane；公告/监管评分与调仓镜像评分隔离 |
+| `northbound_flow` | hunt | DISABLED | 北向双源已退役；不加载、不占组合权重 |
+| `dragon_tiger` | hunt | ENABLED | `dragon_tiger` lane，T-1 静态数据 |
+| `sector_leader_diffusion` | hunt | ENABLED | `sector_data` lane；北向/龙虎榜为软依赖 |
+| `impact_sweep_recovery` | hunt | ENABLED | `tick_data` lane；daily 不执行；缺 tick → MISSING_DATA |
+| `liquidity_crash_recovery` | hunt | ENABLED | `tick_data` lane；daily 不执行；缺 tick/amp → MISSING_DATA |
+| `intraday_execution_follow` | hunt | ENABLED | `tick_data` lane；daily 不执行；北向为软依赖 |
+| `false_breakout_trap` | avoid | ENABLED | 日线 + 实时快照 |
+| `high_distribution_divergence` | avoid | ENABLED | `minute_bars` lane |
+| `crowded_momentum_terminal` | avoid | ENABLED | `intraday_executable=False`，仅 daily |
+| `machine_oscillation_harvest` | avoid | ENABLED | `minute_bars` lane |
+| `regulatory_risk_suppression` | avoid | ENABLED | `events` lane；`avoid_severity=hard_exit` |
+| `liquidity_toxicity_alert` | avoid | ENABLED | `tick_data` lane；daily 不执行；`missing_data_escalatable=False` |
 
-- 所有 11 个 hunt + 6 个 avoid 都有元信息、依赖因子和启用状态
-- API 可查询完整策略目录
-- Phase 1 仅允许 `enabled=true` 的策略加入任何可保存的策略组；`experimental` 只在策略目录中可见，不允许入组
+### 13.2 Tick 模拟盘链路
 
-### 13.2 当前启用状态（11 个 enabled / 6 个 experimental）
-
-> **"事实信号贡献"列说明**：来源 `docs/datasource/data-source-registry.md` §二"运行期隐形缺失 / 近零贡献清单"（session 2
-> 样本 144 条，窗口 2026-04-10 ~ 2026-04-24）+ `strategy-enablement-analysis.md` 统计。
-> 目的是把"**启用 ≠ 有效**"明示出来，避免 `group-recommendations.md` 推荐组以这张表为 contract 却忽略运行事实。
-> 取值：✅（近期样本有贡献）/ ⚠️（部分样本 missing_data 或局部缺口）/ ❌（近零贡献：100% missing_data 或 100% not_triggered 0 分）/
-> —（新上线、样本不足）。
-
-| 策略编码                           | 类别    | 主要依赖                                   | 当前状态                                                                                                                                                                                                                                                                               | 事实信号贡献（样本口径）                                                                                                              |
-|--------------------------------|-------|----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------|
-| `opening_auction_continuation` | hunt  | 日线                                     | enabled                                                                                                                                                                                                                                                                            | ✅ 有贡献（得分集中在 0.53 附近，详见 §14.1 已记录的优化点）                                                                                     |
-| `hidden_accumulation`          | hunt  | 日线（分钟线降级可运行）                           | enabled                                                                                                                                                                                                                                                                            | ⚠️ 局部 4 次 `missing_data`（快照/股本字段局部缺失），其余样本有贡献                                                                             |
-| `tail_execution_continuation`  | hunt  | GM Provider / pytdx / BaoStock 5 分钟线   | enabled                                                                                                                                                                                                                                                                            | ⚠️ 分钟线尾盘量比 5 次 `missing_data`（"minute_bars 为 None"），其余样本有贡献；2026-05-08 起仅 14:50~14:55 窗口内派发 OPEN/ADD                      |
-| `announcement_event`           | hunt  | 巨潮公告 + LLM 评分                          | enabled（依赖 LLM；`LLM_PROVIDER_TYPE=disabled` 时退化关键词粗分；`llm_call_budget_per_run=200` 语义为事件条数（非 batch 数），超预算时按 `_LLM_PRIORITY_ORDER = (regulatory, announcement_negative, announcement_positive, index_rebalance)` 稳定排序截断；需通过 `target_symbols = execution_candidates ∪ positions` 过滤） | ❌ 100/100 `missing_data`（事件 provider 返回空或仍是骨架占位；公告源本身 qh 可用，但事件抽取/评分链路未形成有效策略输入）                                          |
-| `dragon_tiger`                 | hunt  | 龙虎榜（短熔断；分钟线可降级）                        | enabled；2026-05-09 阈值改造：`default_params={"min_net_buy_m":3000, "min_cross_section_pct":0.85}`，TRIGGERED 判定由同日横向分位主导（只保留当日龙虎榜净买入前 15%），冷启动回退绝对阈值；`detail.score_method ∈ {cross_section_pct, legacy_no_cross_section}`                                                               | ❌ 改造前 100/100 `not_triggered`（2026-05-08 样本），样本强度 0；改造后需在 session 3 抽样验证"TRIGGERED 率从 ≈ 0 回到每日 top 5 ~ 15 只稀缺触发"          |
-| `sector_leader_diffusion`      | hunt  | BaoStock 行业映射 + 龙虎榜 + 北向 + 板块统计        | enabled                                                                                                                                                                                                                                                                            | ❌ 近零贡献：36 次 `missing_data`（"无板块归属数据"）+ 64 次 `not_triggered` + 非零贡献为 0（板块归属/题材语义覆盖不足）                                      |
-| `false_breakout_trap`          | avoid | 日线                                     | enabled                                                                                                                                                                                                                                                                            | — 新 HHV20 结构过滤，样本维度未单独统计                                                                                                  |
-| `high_distribution_divergence` | avoid | GM Provider / pytdx / BaoStock 5 分钟线   | enabled                                                                                                                                                                                                                                                                            | — 同上                                                                                                                      |
-| `crowded_momentum_terminal`    | avoid | 日线/板块热度                                | enabled                                                                                                                                                                                                                                                                            | — 同上；`intraday_executable=False`，仅 daily 结盘后运行                                                                            |
-| `machine_oscillation_harvest`  | avoid | 日线（分钟线降级可运行）                           | enabled                                                                                                                                                                                                                                                                            | — 同上                                                                                                                      |
-| `regulatory_risk_suppression`  | avoid | 巨潮公告 + LLM 评分                          | enabled；2026-05-08 Phase B-14 起 `avoid_severity="hard_exit"` 覆盖组级 `avoid_policy=block_only`                                                                                                                                                                                        | ❌ 与 `announcement_event` 同源（事件评分链路），运行期 100% `missing_data` 同步传导；恢复依赖 `event_provider` 可用性                                |
-| `northbound_flow`              | hunt  | 北向标的级（AkShare 长期 stale，2026-05-08 起降级） | experimental（data_source_unavailable，2026-05-08）                                                                                                                                                                                                                                   | ❌ 降级前 100/100 `missing_data`（AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，provider 7 天 lag 阈值降级为 MISSING_DATA） |
-| `index_rebalance`              | hunt  | 巨潮事件 + 北向（缺稳定调仓事件源，2026-05-08 起降级）     | experimental（data_source_unavailable，2026-05-08）                                                                                                                                                                                                                                   | ❌ 降级前 100/100 `not_triggered` 且 0 分（只有指数成分快照，没有稳定调仓事件输入）                                                                  |
-| `impact_sweep_recovery`        | hunt  | 逐笔 / OFI                               | experimental（依赖 tick_data）                                                                                                                                                                                                                                                         | — 未实现（`UnimplementedStrategy` 占位）                                                                                         |
-| `liquidity_crash_recovery`     | hunt  | 盘口/分钟线/事件                              | experimental（依赖 tick_data）                                                                                                                                                                                                                                                         | — 未实现（`UnimplementedStrategy` 占位）                                                                                         |
-| `intraday_execution_follow`    | hunt  | 连续 ABR / 分钟线                           | experimental（依赖 tick_data）                                                                                                                                                                                                                                                         | — 未实现（`UnimplementedStrategy` 占位）                                                                                         |
-| `liquidity_toxicity_alert`     | avoid | L2 / VPIN / Spread                     | experimental（依赖 L2）                                                                                                                                                                                                                                                                | — 未实现（`UnimplementedStrategy` 占位）                                                                                         |
-
-> **关键观察（"启用 ≠ 有效"的落地呈现）**：当前 11 个 enabled 策略中，`announcement_event` / `dragon_tiger` /
-`sector_leader_diffusion` / `regulatory_risk_suppression` 在 qh 样本上事实贡献 ≈ 0；真正稳定贡献信号的 enabled hunt 收敛到
-`tail_execution_continuation` / `opening_auction_continuation` / `hidden_accumulation`（共 3 个）。
-`group-recommendations.md` 三组 JSON 入参已在 2026-05-08 止血公告里把 `northbound_flow` / `index_rebalance` 的 `enabled`
-> 置为 `false`，但 `announcement_event` / `dragon_tiger` / `sector_leader_diffusion` 保留为权重成员；它们的"事实贡献 ≈ 0"
-> 属于需持续治理的 P0 运行期问题（见差距报告 §2.1）。
->
-> **与 `docs/common/Q-Hunter项目vs文档差距与可优化点分析报告.md` §3.2 的关系**：§3.2 建议"在 §13.2
-> 下方加一列'事实信号贡献'，记录 data-source-registry.md 近零贡献表"已在本节落地。`docs/q_hunter/*.md` 5 份 LLM 报告 +
-> architecture.md + 实现状况的三层失同步，由 `docs/q_hunter/README.md` 表 1（PRD 概念 → registry code → 实现状态）统一收敛。
-
-> `experimental` 表示：完成注册与契约建模，但默认不进入模拟盘正式可选列表。当前 6 个 experimental 中：
-> - 4 个依赖 `tick_data` / L2（Phase 3，外部数据源未接入）；
-> - 2 个为 2026-05-08 整改降级（数据源在 qh 环境长期不可用，等待替代源接入或主链恢复）。
-
-### 13.3 后续进入条件
-
-#### 13.3.1 tick / L2 类（4 个）
-
-以下条件满足后，推进 `impact_sweep_recovery` / `liquidity_crash_recovery` / `intraday_execution_follow` /
-`liquidity_toxicity_alert` 转正：
-
-- 免费或低成本逐笔/L2 数据源接入稳定（如 iTick / QMT）
-- 实现 `abr`（主动买入比）因子
-- 编写 4 个策略评估逻辑
-
-> 2026-07-30 更新：StockDB 在线 MCP `get_ticks`/`get_call_auction` 复测可用（盘后更新的历史 tick + 五档竞价，非实时流），可先行支撑 `abr` 因子的**离线可行性研究**；盘中实时逐笔仍缺源，转正条件不变。见 `docs/harness/stockdb-mcp-integration-plan-20260730.md` P2。
-> 2026-07-31 更新：研究通道已落地为 `scripts/stockdb_mcp_tick_research.py`（样本只落 `data/research/stockdb_mcp/`，不写生产表），输出 `abr` 离线可计算性判定；**实时源缺口仍是硬阻塞**，4 个策略维持 EXPERIMENTAL。
-
-#### 13.3.2 数据源不可用类（2 个，2026-05-08 整改）
-
-- `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 主链恢复实时快照（不再返回 2024-08-16 历史值），**或** 接入雪球 /
-  东财 / 港交所替代源；满足后通过 7 天 lag 阈值即可在 registry.py 中改回 ENABLED；
-- `index_rebalance`：接入指数调仓事件源（成分 diff 公告解析或交易所定期发布事件流），并能产出 `index_rebalance_score > 0`
-  的非零分布；满足后改回 ENABLED。
-  > 2026-07-31 更新：调仓事件源已具备——StockDB 在线 MCP `get_index_stocks(index, date)` 月末成分 diff 落
-  > `index_constituent_events` 表（`stockdb_mcp_mirror_service.mirror_index`）。**尚未解冻**：策略当前只消费公告事件
-  > 链路中的 `event_type=index_rebalance`，需先把镜像事件接入事件链路或改写策略输入，并验证
-  > `index_rebalance_score` 非零分布。
-
-### 13.4 StockDB 在线 MCP 镜像消费模式（2026-07-31 接入）
-
-在线 MCP 无 SLA（实测出现 23 分钟全工具 500 后自愈），因此**架构上不允许任何消费方直连**：
-
-```
-盘后 19:30–次日 08:30 宽窗重试
-  StockDBMcpMirrorScheduler → StockDBMcpMirrorService → StockDBMcpProvider → 在线 MCP
-                                        ↓ 写入
-     镜像表（money_flow_daily / billboard_daily / index_weight_snapshots /
-             index_constituent_events / daily_basic_snapshots / security_instruments）
-                                        ↓ 只读（带 data_asof_date 新鲜度门控）
-     因子 / 策略 / 选股过滤（盘中链路完全不触达 MCP）
+```text
+盘中候选/持仓
+  → evaluate_symbol_strategies(allow_tick_fetch=True，仅 tick_data lane 可用时)
+  → FactorContext.extra.tick_data_loader（懒加载）
+  → TickDataCoordinator
+       - 2 次/周期，480 次/日
+       - 正缓存 TTL=900s，负缓存 TTL=180s
+       - 当日 tick 最新时间滞后 >15 分钟即拒绝
+       - generation 轮转：按本 pass 已尝试推进，离开运行池的标的在 end_cycle 裁剪
+       - tick failure domain 与 default 镜像 failure domain 隔离
+  → ITickProvider
+  → tick 专属 StockDBMcpClient / StockDBMcpProvider(max_retries=0, timeout=4s)
+  → StockDB MCP get_ticks
+  → compute_abr(volume=StockDB 日内累计量，固定 diff().clip(lower=0))
+  → 4 个 tick 策略
 ```
 
-三条不可让渡的约束：
+约束：
 
-1. **消费方只读镜像**：MCP 中断只会表现为"镜像更新延迟"，不会成为链路故障；
-2. **陈旧即缺失**：`data_asof_date` 交易日 lag 超阈值（资金流 >2、估值 >3）一律按 MISSING_DATA 处理，
-   不用陈旧值冒充新值——降级后的行为与关闭 `STOCKDB_MCP_ENABLED` 完全一致；
-3. **不与本地 StockDB 混线**：MCP provider 独立于 `StockDBProvider`，不经 gmtrade_bridge，
-   不修改任何既有 base_url（bridge 只服务本地 stockdb.exe）。
+1. tick 不进入 `RealtimeMarketDataProvider` 行情主链，也不写生产行情表；
+2. `allow_tick_fetch` 默认 `False`，daily 和其它调用方不会无护栏逐票访问 MCP；
+3. `tick_data` 属 heavy lane，负载状态 open/half_open 或剩余时间不足时禁用，相关策略被剔除；
+4. 异常、超时、陈旧、预算耗尽、轮转未命中均 fail-closed 为 `MISSING_DATA`，不向主链抛异常；
+5. `liquidity_toxicity_alert` 的缺数不参与 strict avoid 升级，不能因 tick 故障全组 BLOCK/EXIT；
+6. `group_snapshot` 在 session 创建时冻结。旧 session 不会因 registry 升级自动获得 4 个策略；需确保策略组成员已包含并启用后新建 session。
 
-维度角色定位、护栏参数与验收判定见 `docs/datasource/data-source-registry.md` §17 与
-`docs/harness/stockdb-mcp-integration-plan-20260730.md` §8。
+### 13.3 `index_rebalance` 事件链路
 
----
+```text
+盘后 StockDBMcpMirrorScheduler
+  → get_index_stocks(index, 上月末/本月末)
+  → 月末成分 diff(add/remove)
+  → index_constituent_events
+  → EventDataProvider.merge_index_rebalance_events
+       - event_type=index_rebalance
+       - add=+0.7，remove=-0.55
+       - score_method=index_constituent_mirror
+       - 不走 LLM
+       - lookback=10d，lookforward=0
+  → compute_index_rebalance_score
+  → IndexRebalanceStrategy(rebalance_score_min=0.5)
+```
 
+通用 `event_score`、`risk_flag` 和公告策略的 `score_method` 统计均排除镜像调仓事件，防止跨策略污染。任一月末成分快照为空时
+不产出 diff；镜像读取失败或窗口内无事件时返回 0 分 / `NOT_TRIGGERED`，不阻断模拟盘。北向只作可选 +0.1 增强，
+不再是 required lane。
+
+### 13.4 StockDB MCP 双模式边界
+
+StockDB 在线 MCP 当前有两种受控消费模式：
+
+1. **非 tick 维度：镜像消费**。资金流、龙虎榜、估值、上市日期、指数权重/成分只由盘后宽窗任务访问 MCP，
+   因子和策略只读 PostgreSQL 镜像；陈旧即缺失。
+2. **tick 维度：盘中稀疏直连例外**。只允许 `TickDataCoordinator → ITickProvider` 调用 `get_ticks`，受专属预算、
+   缓存、新鲜度、generation 轮转、短超时和独立失败域约束；禁止绕过协调器。
+
+两种模式共享 MCP 全局日预算和最小请求间隔，但熔断与自适应 pacing 按 `failure_domain` 隔离：tick 连续失败不得熔断或拖慢
+`default` 镜像域。MCP provider 独立于本地 `StockDBProvider`，不经 gmtrade_bridge，也不修改既有 base_url。
+
+维度角色、字段契约与观测入口见 `docs/datasource/data-source-registry.md` §17；历史落地过程见
+`docs/harness/stockdb-mcp-integration-plan-20260730.md`。
 ## 14. 核心故事线优化点清单（2026-04-10）
 
 基于对代码实现的全面审查，距离核心故事线 **内置策略库 → 策略组合编排 → 模拟交易实测 → 收益追踪**
@@ -1608,7 +1567,7 @@ experimental** 的方案（2026-05-08 起从 13 enabled / 4 experimental 调整�
 | 策略 MISSING_DATA 无区分                | 策略因无数据返回 MISSING_DATA 与策略因逻辑未触发返回 NOT_TRIGGERED 在聚合器中处理不同，但前端/日志缺乏区分                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 难以判断是数据问题还是策略问题 | 中          |
 | ~~aggregator 的 MISSING_DATA 行为单一~~ | ✅ 已落地（2026-05-08，Phase B-17，差距报告 3.6）：`action_policy` 新增 `missing_data_policy ∈ {tolerant, strict, weighted_penalty}`（默认 `tolerant` 等价历史行为）。`strict` 把 avoid MISSING_DATA 视为 TRIGGERED 并参与 `avoid_severity` / 组级 `avoid_policy` 分级（hunt MISSING_DATA 仅在 `absolute_contribution` 下进入分母，保持 `triggered_relative` 语义）；`weighted_penalty` 按缺失权重比例线性下调 hunt `norm_score`（`penalty = missing_weight / total_weight(incl. missing)`，`norm = raw_norm × (1 - penalty)`）。aggregator 的 `detail` 新增 `missing_data_policy` / `raw_norm_score` / `missing_hunt_weight_ratio` / `avoid_missing_data_escalated` 诊断字段；service 层 `_validate_action_policy` 拒绝非字符串 / 未知值，两级互补                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | -               | -          |
 | ~~legacy_score 与横向分位混用缺乏统一口径~~     | ✅ 已落地（2026-05-08，Phase B-16，差距报告 3.5）：`StrategyMeta` 新增 `score_normalization: "percentile_preferred" \| "rule_based_0_1"`（默认 `percentile_preferred`）。4 个 rule_based 策略精确标注：`announcement_event` → `event_score_0_1` / `index_rebalance` → `rebalance_score_0_1` / `regulatory_risk_suppression` → `rule_based_0_1` / `tail_execution_continuation` → `legacy_no_history`；其余 9 个 enabled 策略保持 `percentile_preferred`（优先 rolling_pct_60d / cross_section_pct，冷启动样本 <30 退化为 legacy_fallback / legacy_no_cross_section）。`signal_aggregator.classify_score_method` 把 8 个已知 `score_method` 字符串归并到 3 个审计类目 `percentile_dynamic` / `rule_based` / `legacy_fallback`（加上 `unknown` 兜底）；`_collect_score_method_diagnostics` 在 hunt-triggered 分支为 `detail` 增补 5 个字段：`score_methods` / `score_method_classes` / `score_method_class_counts` / `score_method_mixed` / `score_method_legacy_fallback_ratio`。`score_method_mixed=True` 表示本次加权同时混合 >=2 个 known class（例如 percentile_dynamic + rule_based 或 percentile_dynamic + legacy_fallback），下游决策快照 / 归因层可据此打审计标签；`unknown` 类目不参与 mixed 判定，避免新增 score_method 时误告警。诊断字段不改变 `verdict` / `hunt_score` 数值（`score_method_legacy_fallback_ratio` 纯诊断，不做惩罚，避免隐式双重加权）。legacy 分支保留为冷启动兜底（`percentile_preferred` 策略在样本 <30 时仍可产出信号），后续若再观察到 legacy 长期占比过高，可在不变聚合器合约的前提下加 z-score 归一化层 | -               | -          |
-| 4 个 experimental 策略无实现             | `impact_sweep_recovery` 等依赖 tick_data，仅有注册无代码                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 策略库覆盖度受限        | 低（依赖外部数据源） |
+| ~~4 个 tick 策略无实现~~                  | ✅ 2026-08-02 已落地：`compute_abr` + 4 个独立策略实现 + `TickDataCoordinator` 受控盘中链路；缺数 fail-closed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 策略库覆盖度受限        | 低（依赖外部数据源） |
 
 ### 14.2 策略组合编排
 

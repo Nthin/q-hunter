@@ -16,13 +16,147 @@ from app.domain.factors.base import (
 
 
 def compute_abr(ctx: FactorContext) -> FactorResult:
+    """主动买入比 (Active Buy Ratio)：推断主动买量 / 总成交量。
+
+    数据：``FactorContext.tick_data``（由 strategy_runtime 经 TickDataCoordinator 注入）。
+
+    字段契约（StockDB MCP tick，qh 实测 2026-08-02）：
+    - 时间列：``time`` / ``datetime`` / ``ts`` / ``date``（支持 ``YYYYMMDDHHMMSS`` 数值）
+    - 价格列：``current`` / ``price`` / ``close`` / ``last``
+    - 量列：``volume`` / ``vol`` / ``qty``（**必填**；StockDB ``volume`` 为**累计成交量**）
+    - 可选五档：``a1_p`` / ``b1_p`` 用于靠档判定
+
+    处理顺序（确定性，禁止数据形态猜测）：
+    1. 按时间升序排序；
+    2. 量序列固定按累计成交量差分：``diff().clip(lower=0)``，负差分（盘中重置）置 0；
+    3. 有五档则靠档，否则用相邻价格变动近似方向。
+
+    缺 tick / 字段不足 / 总量为 0 → MISSING_DATA 或 UNAVAILABLE，不填默认值。
     """
-    主动买入比 (Active Buy Ratio)：主动买入量 / 总成交量。
-    依赖：逐笔数据（Phase 1 不可用，itick 未接入）
+    tick = ctx.tick_data
+    if tick is None:
+        loader = ctx.extra.get("tick_data_loader")
+        if callable(loader):
+            try:
+                loaded = loader()
+            except Exception as e:  # noqa: BLE001 — 因子不得拖垮策略评估
+                return unavailable(
+                    "abr", f"tick_data 加载失败：{type(e).__name__}: {e}"
+                )
+            tick = loaded
+            ctx.tick_data = tick if tick is not None else None
+        if tick is None:
+            return missing("abr", "tick_data 未加载或不可用")
+
+    try:
+        import pandas as pd
+
+        if not isinstance(tick, pd.DataFrame) or tick.empty:
+            return missing("abr", "tick_data 为空")
+
+        df = tick.copy()
+        time_col = next(
+            (c for c in ("time", "datetime", "ts", "date") if c in df.columns),
+            None,
+        )
+        if time_col is not None:
+            # 确定性排序：数值时间直接 sort；字符串/混合转字符串后 sort
+            sort_key = pd.to_numeric(df[time_col], errors="coerce")
+            if sort_key.notna().sum() >= max(1, int(len(df) * 0.5)):
+                df = df.assign(_abr_sort=sort_key).sort_values(
+                    "_abr_sort", kind="mergesort"
+                )
+            else:
+                df = df.assign(_abr_sort=df[time_col].astype(str)).sort_values(
+                    "_abr_sort", kind="mergesort"
+                )
+            df = df.drop(columns=["_abr_sort"]).reset_index(drop=True)
+        else:
+            return missing("abr", "tick_data 缺少时间列，无法保证顺序")
+
+        price_col = next(
+            (c for c in ("current", "price", "close", "last") if c in df.columns),
+            None,
+        )
+        vol_col = next(
+            (c for c in ("volume", "vol", "qty") if c in df.columns),
+            None,
+        )
+        if price_col is None:
+            return missing("abr", "tick_data 缺少价格列")
+        if vol_col is None:
+            # 禁止用每行权重 1 把“成交笔数比”伪装成主动买量比
+            return missing("abr", "tick_data 缺少成交量列，拒绝按笔数比估算 abr")
+
+        prices = pd.to_numeric(df[price_col], errors="coerce")
+        raw_volumes = pd.to_numeric(df[vol_col], errors="coerce")
+        volumes, volume_mode = _normalize_tick_volumes(raw_volumes)
+
+        side = None
+        method = "price_change"
+        if "a1_p" in df.columns and "b1_p" in df.columns:
+            a1 = pd.to_numeric(df["a1_p"], errors="coerce")
+            b1 = pd.to_numeric(df["b1_p"], errors="coerce")
+            # 成交价 >= 卖一 → 主动买；<= 买一 → 主动卖；中间按价格变动兜底
+            side = pd.Series(0.0, index=df.index, dtype="float64")
+            side = side.mask(prices >= a1, 1.0)
+            side = side.mask(prices <= b1, -1.0)
+            mid_mask = side == 0.0
+            if mid_mask.any():
+                chg = prices.diff()
+                side = side.mask(mid_mask & (chg > 0), 1.0)
+                side = side.mask(mid_mask & (chg < 0), -1.0)
+            method = "quote_touch"
+        else:
+            chg = prices.diff()
+            side = pd.Series(0.0, index=df.index, dtype="float64")
+            side = side.mask(chg > 0, 1.0)
+            side = side.mask(chg < 0, -1.0)
+
+        valid = prices.notna() & volumes.notna() & (volumes > 0)
+        # 首行 diff 后量常为 0，不计入
+        side = side.where(valid, 0.0)
+        volumes = volumes.where(valid, 0.0)
+        total = float(volumes.sum())
+        if total <= 0:
+            return missing("abr", "tick 有效成交量为 0")
+        buy_vol = float(volumes.where(side > 0, 0.0).sum())
+        abr = buy_vol / total
+        return ok_result(
+            "abr",
+            round(abr, 6),
+            meta={
+                "method": method,
+                "volume_mode": volume_mode,
+                "rows": int(len(df)),
+                "valid_rows": int(valid.sum()),
+                "buy_volume": buy_vol,
+                "total_volume": total,
+            },
+        )
+    except Exception as e:  # noqa: BLE001
+        from app.domain.factors.base import FactorStatus
+
+        return FactorResult(name="abr", status=FactorStatus.ERROR, reason=str(e)[:300])
+
+
+def _normalize_tick_volumes(raw_volumes: Any) -> tuple[Any, str]:
+    """将 StockDB tick ``volume`` 固定按累计成交量差分。
+
+    契约依据：qh 实测 ``get_ticks`` 返回 volume 为日内累计手数
+    （例 600519: 5443636→5444736→5445136）。
+    禁止按“序列是否单调”自动猜测增量/累计形态。
+    负差分（极少见重置）clip 到 0；首行 diff 为 NaN → 0。
     """
-    return unavailable(
-        "abr", "abr 依赖逐笔数据，Phase 1 iTick 未接入，T9 阶段视接入情况实现"
-    )
+    import pandas as pd
+
+    volumes = pd.to_numeric(raw_volumes, errors="coerce")
+    if len(volumes) < 2:
+        # 单点无法差分，无法得到区间增量；返回 0 让上层 MISSING
+        return volumes.fillna(0.0) * 0.0, "stockdb_cumulative_diff"
+
+    diffs = volumes.diff().clip(lower=0).fillna(0.0)
+    return diffs, "stockdb_cumulative_diff"
 
 
 def compute_northbound_flow(ctx: FactorContext) -> FactorResult:

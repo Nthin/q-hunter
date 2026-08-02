@@ -471,7 +471,7 @@ class DailyRunService(BasePaperSubService):
         day_northbound: dict[str, float] = {}
         day_dragon_tiger: list[dict[str, Any]] = []
 
-        # 事件数据 + LLM 评分
+        # 事件数据 + LLM 评分 + 指数调仓镜像事件注入
         ep = self._service._get_event_provider()
         target_symbols = set(execution_candidates) | set(local_positions.keys())
         try:
@@ -491,6 +491,20 @@ class DailyRunService(BasePaperSubService):
         except Exception:
             logger.debug(
                 "模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
+            )
+        # index_constituent_events → event_type=index_rebalance（确定性评分，不走 LLM）
+        try:
+            day_events, day_event_scores = ep.merge_index_rebalance_events(
+                day_events,
+                day_event_scores,
+                trade_date,
+                symbols=target_symbols or None,
+            )
+        except Exception:
+            logger.debug(
+                "模拟盘指数调仓事件注入失败 | trade_date=%s",
+                trade_date,
+                exc_info=True,
             )
 
         # 预构建 symbol → events / event_scores 索引

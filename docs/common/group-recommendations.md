@@ -1,100 +1,71 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-05-08（在 2026-04-10 基线上追加：① `northbound_flow` / `index_rebalance` 已降级为 experimental，本文档三组
-JSON 入参中两策略 member 已置 `enabled: false`；② `tail_execution_continuation` 升级为盘中 14:50~14:55 专属窗口策略，Phase
-B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 最小触发数门槛，激进组默认
-`2`、保守组默认 `3`，止血差距报告 2.3 "单 hunt 触发陷阱"）
+更新时间：2026-08-02
 
-> ⚠️ **【止血公告 2：`tail_execution_continuation` 已升级为盘中 14:50~14:55 专属窗口策略】（2026-05-08 Phase B-12）**
+> 当前 registry：**16 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。`northbound_flow` 已退役为 DISABLED；
+> `index_rebalance` 已接入指数成分月末 diff 镜像并启用；4 个 tick 策略已接入盘中模拟盘并启用。
 >
-> 该策略在 `StrategyMeta` 中注解 `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`，实现 PRD "14:
-> 50~14:55 自动限价挂单" 语义；daily 流程不再评估，避免 intraday 已触发后 daily 再下一次单。
+> 本文中的激进/保守 JSON 继续采用“默认组不自动扩张”的原则：
 >
-> **对本文档三组 JSON 入参的影响（无需手工改配置）**：
+> - `index_rebalance` 已恢复为可选启用成员，下面 JSON 已同步开启；
+> - `northbound_flow` 保留登记但 `enabled=false/weight=0`；
+> - 4 个 tick 策略虽然是 ENABLED，但 StockDB MCP tick 无实时 SLA，默认推荐组暂不自动加入。需要使用时应显式加入成员、
+>   配置权重，并新建 session；缺 tick 时只产生 MISSING_DATA，不影响其它成员；
+> - `liquidity_toxicity_alert.missing_data_escalatable=False`，strict 模式下 tick 缺失不会升级为全组 BLOCK/EXIT。
 >
-> - 组级 `execution_constraints.entry_time_window` 不再对 `tail_execution_continuation` 生效。派发器
-    `paper_trading_intraday._is_strategy_open_dispatch_allowed` 优先读 meta.intraday_windows 覆盖 group
-    entry_time_window。其它 hunt 策略仍按组级窗口。
-> - 保守组 `entry_time_window=09:45-14:40` 不再阻止尾盘挂单：14:50 tick 派发 tail_execution OPEN 时直接读 meta 的 14:50~
-    14:55 窗口。
-> - 激进组 `entry_time_window=09:35-14:55` 天然覆盖尾盘窗口，不受影响；下列 `params_override` 里的 `tail_vol_threshold` /
-    `dev_vwap_min` 差异保留。
-> - EXIT / REDUCE 不受 intraday_windows 约束，三组 `exit_time_window` 继续生效。
+> `tail_execution_continuation` 保持 `intraday_windows=(("14:50","14:55"),)` +
+> `execute_in_daily_flow=False`；其 OPEN/ADD 使用策略专属窗口，EXIT/REDUCE 不受该窗口限制。
 >
-> **前提**：`tail_execution_continuation` 的 `intraday_required_lanes=("minute_bars",)`，需要
-`settings.pytdx_enabled=True` 或 GM Provider 分钟线可用；否则 `_load_intraday_strategies` 自动跳过本策略（与其它依赖
-> minute_bars 的策略行为一致）。
+> session 的 `group_snapshot.members` 在创建时冻结。修改策略组成员后，必须新建 session 才会使用新增策略。
 >
-> 详见 `docs/common/architecture.md` 顶部"止血公告 3"。
-
-> ⚠️ **【止血公告：`northbound_flow` / `index_rebalance` 已降级为 experimental】（2026-05-08 整改）**
->
-> 这两个 hunt 策略已在 `app/domain/strategies/registry.py` 中将 `status` 由 `ENABLED` 改为 `EXPERIMENTAL`，原因：
->
-> - `northbound_flow`：AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，因子 100% `MISSING_DATA`；
-> - `index_rebalance`：缺稳定的指数调仓事件源，策略 100% `not_triggered` 0 分。
->
-> 本文档下方的"激进 / 均衡 / 保守"三组 JSON 入参中，两策略对应 member 仍登记但已置 `enabled: false`、`weight: 0`，并保留注释
-`// data_source_unavailable @ 2026-05-08`。即使复制下面 JSON 直接 POST 创建策略组，这两个 member 也不会进入加载列表（
-`paper_trading_daily._step_load_strategies` / `paper_trading_intraday._load_intraday_strategies` 通过
-`meta.status == StrategyStatus.ENABLED` 自动跳过）。
->
-> 文档中"权重模型 / 激进组配置"等关于这两个策略的讨论保留为历史背景，**实际生效的 enabled hunt 集合已收敛至**：
-`tail_execution_continuation` / `opening_auction_continuation` / `hidden_accumulation` / `announcement_event` /
-`dragon_tiger` / `sector_leader_diffusion`（共 6 个）。
->
-> 详见 `docs/common/architecture.md` 顶部"止血公告 2"。恢复条件见同文件 13.3.2 节。
-
-> 本文档基于 `docs/q_hunter/q_hunter.md`、当前策略注册表 `app/domain/strategies/registry.py`、聚合器
-`app/domain/strategies/signal_aggregator.py`、以及现有"均衡型主策略组"配置，给出两套可直接落地的推荐方案：**相对激进** 与 *
-*相对保守**。
->
-> 目标不是发明新策略，而是在**当前已实现且标记为 enabled 的 11 个策略**范围内（2026-05-08 整改前为 13
-> 个），给出更偏进攻或更偏防守的组装方式，并提供调用
-`POST /strategy-groups` 创建策略组时可直接使用的请求体 JSON。
+> 本文基于当前策略注册表、`signal_aggregator.py` 和现有均衡组配置，给出相对激进与相对保守的推荐方案。推荐组不是
+> registry 全量启用清单；策略是否在 registry 中 ENABLED 与是否被某个推荐组采用是两个独立决策。
 
 ---
 
 ## 一、前提与边界
 
-### 1. 仅使用当前库中可用的 enabled 策略
+### 1. 当前 registry 可用策略
 
-当前可加入策略组的 enabled 策略共 **11 个**（2026-05-08 整改后从 13 → 11）。
+当前 ENABLED 策略共 **16 个**。
 
-#### Hunt（6 个 enabled）
+#### Hunt（10 个 ENABLED）
 
-- `tail_execution_continuation`：尾盘量价延续
-- `opening_auction_continuation`：竞价延续
-- `hidden_accumulation`：隐蔽吸筹
-- `announcement_event`：公告事件驱动
-- `dragon_tiger`：龙虎榜强势跟踪
-- `sector_leader_diffusion`：板块龙头扩散
+- `tail_execution_continuation`
+- `opening_auction_continuation`
+- `hidden_accumulation`
+- `index_rebalance`
+- `announcement_event`
+- `dragon_tiger`
+- `sector_leader_diffusion`
+- `impact_sweep_recovery`
+- `liquidity_crash_recovery`
+- `intraday_execution_follow`
 
-#### Hunt（已降级为 experimental，2026-05-08 整改）
+#### Avoid（6 个 ENABLED）
 
-- ~~`index_rebalance`：指数调仓流入~~ → **experimental（data_source_unavailable）**，不进入推荐组
-- ~~`northbound_flow`：北向资金跟踪~~ → **experimental（data_source_unavailable）**，不进入推荐组
+- `false_breakout_trap`
+- `high_distribution_divergence`
+- `crowded_momentum_terminal`
+- `machine_oscillation_harvest`
+- `regulatory_risk_suppression`
+- `liquidity_toxicity_alert`
 
-#### Avoid（5 个 enabled）
+#### Disabled（1 个）
 
-- `false_breakout_trap`：假突破陷阱规避
-- `high_distribution_divergence`：高位出货背离规避
-- `crowded_momentum_terminal`：拥挤动量末端规避
-- `machine_oscillation_harvest`：机器震荡收割规避
-- `regulatory_risk_suppression`：监管风险压制规避
+- `northbound_flow`：北向双源已退役，不进入正式策略组运行集合。
 
-### 2. 不纳入 experimental 策略
+### 2. 默认推荐组对 tick 策略采用显式 opt-in
 
-以下策略虽然在文档中有相近思想，但当前不应进入推荐组的创建配置：
+4 个 tick 策略已经实现并启用，不再属于 experimental；但默认推荐 JSON 暂不自动加入，原因是 StockDB MCP tick 质量和覆盖
+仍需盘中持续观测。新建专门的 tick 组或向现有组加入时，应同时满足：
 
-- `impact_sweep_recovery`（依赖 tick）
-- `liquidity_crash_recovery`（依赖 tick）
-- `intraday_execution_follow`（依赖 tick）
-- `liquidity_toxicity_alert`（依赖 L2）
-- `northbound_flow`（**2026-05-08 降级，data_source_unavailable**）
-- `index_rebalance`（**2026-05-08 降级，data_source_unavailable**）
+- 成员显式启用并设置权重；
+- 新建 session，使冻结 `group_snapshot` 包含新增成员；
+- 接受 `TickDataCoordinator` 周期预算、generation 轮转造成的稀疏覆盖；
+- 以策略 MISSING_DATA 占比和 `tick_data_coordinator.remote_fetches/timeouts/rr_*` 作为运行健康指标。
 
-同时，文档中提到但当前库里尚未作为 enabled 能力正式落地的高频报撤、VPIN、冲击扫单、流动性踩踏恢复、盘中执行跟随等，只能作为后续补强方向，不能写入当前创建入参。
+不应把 ENABLED 理解为“所有推荐组必须自动加入”。
 
 ---
 
@@ -126,14 +97,14 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 - `tail_execution_continuation`
 - `announcement_event`
 - `dragon_tiger`
-- `northbound_flow`
+- `index_rebalance`
 
-这与 `q_hunter.md` 中强调的主轴一致：
+这与当前可用数据链一致：
 
 - 尾盘执行残留延续
 - 公告事件驱动
 - 龙虎榜机构席位追踪
-- 北向资金确认（必要时可叠加当前日主力净流入确认）
+- 指数调仓确定性事件
 
 也就是说，均衡组不是广撒网，而是优先做“有资金、有事件、有承接”的机会。
 
@@ -144,7 +115,7 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 - 尾盘延续：提高 `tail_vol_threshold`、提高 `dev_vwap_min`
 - 公告事件：提高 `event_score_min`
 - 龙虎榜：提高 `min_net_buy_m`
-- 北向流入：提高 `flow_threshold_m`；如需更强当前日确认，可额外配置 `money_flow_confirm_min`
+- 指数调仓：按组风格调整 `rebalance_score_min`
 
 这说明它的目标是：
 
@@ -154,7 +125,7 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 
 ### 4. Avoid 很完整，但策略语义是“拦新仓，不强平”
 
-均衡组纳入了全部 5 个 enabled Avoid，且使用：
+均衡组默认纳入 5 个非 tick Avoid；`liquidity_toxicity_alert` 作为 tick 质量不稳定下的 opt-in 成员。组级使用：
 
 - `avoid_policy = "block_only"`
 
@@ -204,7 +175,7 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 - `tail_execution_continuation`
 - `announcement_event`
 - `dragon_tiger`
-- `northbound_flow`（可选叠加 `money_flow_main` 做当前日确认）
+- `index_rebalance`
 
 原因：
 
@@ -215,9 +186,9 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 #### 适合稳健主轴的核心 Hunt
 
 - `announcement_event`
-- `northbound_flow`（可选叠加 `money_flow_main` 做当前日确认）
 - `hidden_accumulation`
 - `index_rebalance`
+- `opening_auction_continuation`
 
 原因：
 
@@ -289,9 +260,9 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 - `tail_execution_continuation`
 - `announcement_event`
 - `dragon_tiger`
-- `northbound_flow`
+- `index_rebalance`
 
-因为它们最符合当前文档与现有落地能力里“高确定性、强催化、强资金痕迹”的部分。
+因为它们最符合当前可用数据链里的“高确定性、强催化、强资金痕迹”部分。
 
 #### 3. Avoid 保留，但略放宽
 
@@ -421,7 +392,7 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
         "money_flow_confirm_min": 5000000
       },
       "role": "hunt_core",
-      "notes": "[data_source_unavailable @ 2026-05-08] 激进型原计划：北向门槛低于均衡组，并要求当前日主力净流入做辅助确认；当前 AkShare 北向主链长期 stale，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.3。",
+      "notes": "[northbound_source_retired @ 2026-07-26] 北向双源已退役，registry status=DISABLED；保留历史参数仅作配置追溯。",
       "display_order": 40,
       "enabled": false
     },
@@ -464,14 +435,14 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
     },
     {
       "strategy_code": "index_rebalance",
-      "weight": 0,
+      "weight": 0.7,
       "params_override": {
         "rebalance_score_min": 0.48
       },
       "role": "hunt_support",
-      "notes": "[data_source_unavailable @ 2026-05-08] 激进型原计划：保留指数调仓事件，但不作为主要驱动；当前缺稳定调仓事件源，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=0.7。",
+      "notes": "激进型：消费 index_constituent_events 镜像调仓事件；无事件时 NOT_TRIGGERED，不作为主要驱动。",
       "display_order": 80,
-      "enabled": false
+      "enabled": true
     },
     {
       "strategy_code": "false_breakout_trap",
@@ -563,9 +534,9 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
 保守组的核心 Hunt 更偏向：
 
 - `announcement_event`
-- `northbound_flow`
 - `hidden_accumulation`
 - `index_rebalance`
+- `opening_auction_continuation`
 
 它们共同特点是：
 
@@ -674,7 +645,7 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
         "money_flow_confirm_min": 8000000
       },
       "role": "hunt_core",
-      "notes": "[data_source_unavailable @ 2026-05-08] 保守型原计划：提高北向流入门槛并叠加当前日主力净流入确认；当前 AkShare 北向主链长期 stale，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.4。",
+      "notes": "[northbound_source_retired @ 2026-07-26] 北向双源已退役，registry status=DISABLED；保留历史参数仅作配置追溯。",
       "display_order": 20,
       "enabled": false
     },
@@ -692,14 +663,14 @@ B-12 整改；③ Phase B-13 `action_policy` 新增 `min_triggered_hunts_for_ope
     },
     {
       "strategy_code": "index_rebalance",
-      "weight": 0,
+      "weight": 1.1,
       "params_override": {
         "rebalance_score_min": 0.60
       },
       "role": "hunt_support",
-      "notes": "[data_source_unavailable @ 2026-05-08] 保守型原计划：被动调仓类信号确定性相对更高；当前缺稳定调仓事件源，已禁用本 member（status=experimental，meta 层自动跳过）。原历史 weight=1.1。",
+      "notes": "保守型：使用确定性月末成分 diff 事件，阈值高于激进组；无镜像事件时 NOT_TRIGGERED。",
       "display_order": 40,
-      "enabled": false
+      "enabled": true
     },
     {
       "strategy_code": "tail_execution_continuation",

@@ -16,9 +16,7 @@
 >
 > **本目录下每份 md 顶部已加 banner**，提示该份稿件的身份与生效范围；表 1 集中登记 PRD 概念 → registry code → 实现状态的对照。
 >
-> 背景：`docs/common/Q-Hunter项目vs文档差距与可优化点分析报告.md` §3.2 明确"5 份 LLM 报告 + 架构文档 +
-> 实现状况构成三层视图 / LLM 报告写的是设计灵感（含大量未实现内容） / 架构文档基于 LLM 报告'理论上落地' / 实际只有 13 个
-> enabled 策略中 ~5 个真实贡献信号"，本 README 为 §3.2 整改的落地物之一。
+> 背景：本目录保留早期设计灵感；当前 registry 已发展为 16 ENABLED / 1 DISABLED，具体运行事实以权威文档和代码为准。
 
 ---
 
@@ -26,35 +24,33 @@
 
 图例：
 
-- ✅ **已实现**：registry 中 `status=ENABLED`，有独立实现类，模拟盘主链实际消费。
-- ⚠️ **已实现但降级 EXPERIMENTAL**：registry 中有独立实现类，但因 qh 环境数据源长期不可用，`status` 由 `ENABLED` 改为
-  `EXPERIMENTAL`，当前不再占用策略组合权重；满足恢复条件后可改回。
-- ❌ **未实现（Experimental 占位）**：registry 中登记可见但 `status=EXPERIMENTAL`，无独立实现文件，以 `UnimplementedStrategy`
-  占位，`compute_abr()` / 相关 L2 因子均返回 `unavailable`。Phase 1~2 不实现。
-- 🚫 **不会实现**：PRD 描述的信号或过滤器依赖 A 股免费源不可用的数据（如逐笔委托流 / VPIN / CancelRate），Phase 1~2 不纳入实现路线图。
+- ✅ **已实现并启用**：registry 中 `status=ENABLED`，有独立实现类；是否进入某个 session 仍取决于冻结策略组成员和运行 lane。
+- ⚠️ **已实现但数据质量不稳定**：策略为 ENABLED，但数据源可能频繁 MISSING；代码必须 fail-closed。
+- ⛔ **DISABLED**：实现类保留，但 registry 不加载、不占组合权重。
+- 🚫 **不会实现**：仍缺必要数据维度，例如逐笔委托撤单流、完整 VPIN/CancelRate。
 
 ### 1.1 Hunt 策略（PRD income / hunt 类）
 
 | #  | PRD 概念（见各份 md）                                                                  | registry code                  | 实现状态                   | 备注                                                                                                                                                                                                                                                                                        |
 |----|---------------------------------------------------------------------------------|--------------------------------|------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 1  | 尾盘执行残留延续（q_hunter.md A-1 最高优先 / claude #3 / gpt #3 / grok #2 / gemini "尾盘残余执行"） | `tail_execution_continuation`  | ✅ 已实现                  | 2026-05-08 Phase B-12 完整落地 PRD "14:50~14:55 自动限价挂单" 语义：`intraday_executable=True` + `intraday_windows=(("14:50","14:55"),)` + `execute_in_daily_flow=False`；依赖 minute_bars（pytdx 未启用时自动跳过）。详见 `architecture.md` 顶部"止血公告 3"。                                                               |
-| 2  | 北向资金早盘强势流入（q_hunter.md A-2 / claude #10 / grok #3 涉及）                           | `northbound_flow`              | ⚠️ 已实现但降级 EXPERIMENTAL | 2026-05-08 止血：AkShare `stock_hsgt_hold_stock_em` 长期返回 2024-08-16 历史快照，provider 7 天 lag 阈值始终触发降级 → 100% `MISSING_DATA`。实现类保留，待接入雪球 / 东财 / 港交所替代源后可恢复 ENABLED。                                                                                                                              |
-| 3  | 公告事件驱动猎取（q_hunter.md A-3 / claude #11 / gpt #6 / grok #3 / gemini "事件驱动"）       | `announcement_event`           | ✅ 已实现                  | 依赖巨潮公告 + LLM 评分；`LLM_PROVIDER_TYPE=disabled` 时退化关键词粗分；`llm_call_budget_per_run` 语义为事件条数（非 batch 数），超预算时按 `_LLM_PRIORITY_ORDER`（regulatory > announcement_negative > announcement_positive > index_rebalance）稳定排序截断（Phase B-18）；需靠 `target_symbols = execution_candidates ∪ positions` 过滤。 |
-| 4  | 冲击扫单后中位价回补（q_hunter.md A-4 / claude #2 / gpt 未单列 / grok #4 "短时冲击扫单"）            | `impact_sweep_recovery`        | ❌ 未实现（Experimental 占位） | 依赖逐笔成交 OFI（Order Flow Imbalance），A 股免费源无 Level-2 逐笔委托，`compute_abr()` 返回 `unavailable`；Phase 3 再看。                                                                                                                                                                                        |
+| 2  | 北向资金早盘强势流入（q_hunter.md A-2 / claude #10 / grok #3 涉及） | `northbound_flow` | ⛔ DISABLED | 2026-07-26 北向双源确认上游退役；实现类和软依赖因子保留，但不进入正式模拟盘。 |
+| 3  | 公告事件驱动猎取（q_hunter.md A-3 / claude #11 / gpt #6 / grok #3 / gemini "事件驱动"）       | `announcement_event`           | ✅ 已实现                  | 依赖巨潮公告 + LLM 评分；`LLM_PROVIDER_TYPE=disabled` 时退化关键词粗分；`llm_call_budget_per_run` 语义为事件条数（非 batch 数），超预算时优先 regulatory > announcement_negative > announcement_positive；指数调仓镜像事件使用确定性评分并绕过 LLM（Phase B-18）；需靠 `target_symbols = execution_candidates ∪ positions` 过滤。 |
+| 4  | 冲击扫单后中位价回补（q_hunter.md A-4 / claude #2 / grok #4） | `impact_sweep_recovery` | ⚠️ 已实现并启用 | StockDB MCP tick → ABR + `dev_vwap`；仅盘中，缺数 MISSING_DATA。 |
 | 5  | 隐性吸筹波段 / BSR 升级（q_hunter.md A-5 / claude #5 / gpt #5 "多日吸筹波段" / grok #5）        | `hidden_accumulation`          | ✅ 已实现                  | PRD 原意用 Level-2 主动买卖比（BSR）精判；当前实现退而求其次用 `amp_5` + `turnover_rate` + `dev_vwap` 近似，属可接受的日线版降级。                                                                                                                                                                                             |
-| 6  | 流动性踩踏恢复 / 错杀狙击（q_hunter.md A-6 / grok #1 "极端流动性冲击" / gpt #4 "流动性踩踏恢复"）          | `liquidity_crash_recovery`     | ❌ 未实现（Experimental 占位） | 依赖 1m 盘口 + 量比 + RSI + LLM 利空识别；当前无 L2 盘口源，无 LLM 新闻利空识别器。Phase 3 再看。                                                                                                                                                                                                                       |
-| 7  | 指数增强被动调仓跟随（q_hunter.md A-7 / claude #7 / gpt #7 / grok #3 子项）                   | `index_rebalance`              | ⚠️ 已实现但降级 EXPERIMENTAL | 2026-05-08 止血：仅有当日指数成分快照，没有稳定的成分 diff 事件源 → 100% `NOT_TRIGGERED` 0 分。实现类保留，待接入指数调仓事件源（成分 diff 公告解析或交易所定期发布）后可恢复 ENABLED。                                                                                                                                                                  |
+| 6  | 流动性踩踏恢复 / 错杀狙击（q_hunter.md A-6 / grok #1 / gpt #4） | `liquidity_crash_recovery` | ⚠️ 已实现并启用 | StockDB MCP tick → ABR + `amp_5`；仅盘中，缺数 MISSING_DATA。 |
+| 7  | 指数增强被动调仓跟随（q_hunter.md A-7 / claude #7 / gpt #7） | `index_rebalance` | ✅ 已实现并启用 | `index_constituent_events` 月末成分 diff → 确定性 add/remove 评分；北向仅软加分。 |
 | 8  | 龙虎榜机构席位追踪（q_hunter.md A-8 / claude #12）                                         | `dragon_tiger`                 | ✅ 已实现                  | 依赖 T-1 龙虎榜缓存；当前 `min_net_buy_m=3000` 对应 `min_strength=0.06`，实测样本强度分布偏 0，建议改为横向分位阈值（待做）。                                                                                                                                                                                                   |
 | 9  | 开盘竞价承接延续（q_hunter.md A-9 / gpt #1）                                              | `opening_auction_continuation` | ✅ 已实现                  | 日线 + bridge `/quotes/snapshot` / pytdx 实时快照。                                                                                                                                                                                                                                              |
-| 10 | 盘中未完成执行跟随（q_hunter.md A-10 / gpt #2 / claude "盘中执行跟随"）                          | `intraday_execution_follow`    | ❌ 未实现（Experimental 占位） | 依赖连续 6 个 5m 窗口的 `ABR_5m`；当前 `compute_abr()` 返回 `unavailable`，无精确逐笔主动买卖方向源。Phase 3 再看。                                                                                                                                                                                                     |
-| 11 | 龙头带动的板块扩散（gpt #8 / claude "板块扩散"）                                               | `sector_leader_diffusion`      | ✅ 已实现                  | BaoStock 证监会行业分类主路径（原东财行业链路已 2026-04-10 收口）+ 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助。                                                                                                                                                                                                   |
+| 10 | 盘中未完成执行跟随（q_hunter.md A-10 / gpt #2 / claude） | `intraday_execution_follow` | ⚠️ 已实现并启用 | StockDB MCP tick → ABR + VWAP 结构；仅盘中，北向为软依赖。 |
+| 11 | 龙头带动的板块扩散（gpt #8 / claude "板块扩散"）                                               | `sector_leader_diffusion`      | ✅ 已实现                  | StockDB 本地 `板块*` 申万一级主路径 + 15 分钟板块统计缓存 + bridge/pytdx 涨跌幅 + 北向/龙虎榜辅助。                                                                                                                                                                                                   |
 
 ### 1.2 Avoid 策略（PRD avoid 类）
 
 | # | PRD 概念                                                            | registry code                  | 实现状态                   | 备注                                                                                                                                             |
 |---|-------------------------------------------------------------------|--------------------------------|------------------------|------------------------------------------------------------------------------------------------------------------------------------------------|
 | 1 | 高频报撤锁定 / CancelRate（q_hunter.md B-1 全局第一闸 / claude #1 "高频报撤盘口闪烁"） | —                              | 🚫 不会实现                | 需要 L2 逐笔委托流（撤单 / 报单分量），A 股免费源（AkShare / 雪球 / 东财公开）均不提供撤单维度；Phase 1~2 不纳入实现路线。                                                                  |
-| 2 | VPIN 流动性毒性（q_hunter.md B-2 / claude #9）                           | `liquidity_toxicity_alert`     | ❌ 未实现（Experimental 占位） | 依赖 L2 成交流 buy/sell 量差，`compute_abr()` 返回 `unavailable`；Phase 3 L2 接入后再看。                                                                       |
+| 2 | VPIN 流动性毒性（q_hunter.md B-2 / claude #9） | `liquidity_toxicity_alert` | ⚠️ 已实现并启用（ABR 近似） | 当前实现使用低 ABR + 高振幅作为毒性警报，不等同完整 VPIN；tick 缺失 MISSING_DATA 且不升级 strict avoid。 |
 | 3 | 假突破陷阱（q_hunter.md B-3 / gpt #9 / grok #4 部分）                      | `false_breakout_trap`          | ✅ 已实现                  | 日线 + 实时快照 + HHV20 结构。                                                                                                                          |
 | 4 | 高位派发 / 量价背离（q_hunter.md B-4 / gpt #10）                            | `high_distribution_divergence` | ✅ 已实现                  | 日线 + 分钟线（GM Provider → pytdx → BaoStock），pytdx 未启用时降级不加载。                                                                                      |
 | 5 | 拥挤动量末端（q_hunter.md B-5 / gpt #11 / grok #6 avoid 部分）              | `crowded_momentum_terminal`    | ✅ 已实现                  | 日线慢变量，不入盘中白名单（`intraday_executable=False`），daily 结盘后运行。                                                                                        |
@@ -65,19 +61,19 @@
 
 | PRD 因子 / 架构描述                                      | 当前代码状态                                                                                                                                       | 类别                                                            |
 |----------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------|
-| `ABR_x`（主动买入比，1m/5m/30m）                           | `compute_abr()` 返回 `unavailable`                                                                                                             | 🚫 不会实现（需 L2 主动买卖方向）                                          |
+| `ABR_x`（主动买入比） | 已实现为 `compute_abr()`：StockDB 累计 volume 固定差分，五档靠档优先、价格变化近似兜底 | ⚠️ 已进入模拟盘，但数据源无实时 SLA |
 | `OFI_t`（订单流不平衡）                                    | 无因子注册                                                                                                                                        | 🚫 不会实现（需 L2 买卖盘加权量变化）                                        |
 | `BSR_t`（主动买卖比）                                     | 无因子注册                                                                                                                                        | 🚫 不会实现（需 L2 主买主卖分量）                                          |
 | `TailRatio_t`（尾盘成交占比）                              | 已实现为 `tail_volume_ratio`                                                                                                                     | ✅ 已实现                                                         |
 | `DevVWAP`（VWAP 偏离度）                                | 已实现为 `dev_vwap`                                                                                                                              | ✅ 已实现                                                         |
 | `VPIN`（成交量同步知情交易概率）                                | 无因子注册                                                                                                                                        | 🚫 不会实现（需 L2 成交流）                                             |
 | `CancelRate_t`（撤单率）                                | 无因子注册                                                                                                                                        | 🚫 不会实现（需 L2 逐笔委托 + 撤单回报）                                     |
-| `NorthFlow`（北向累计净流入）                               | 已实现为 `northbound_flow` 因子，但数据源长期 stale                                                                                                       | ⚠️ 因子存在，数据链断裂；策略级已降级 EXPERIMENTAL                             |
+| `NorthFlow`（北向累计净流入） | 因子实现保留，但双源退役 | ⛔ 策略 DISABLED；仅作兼容软依赖 |
 | `SentScore`（公告情绪）                                  | 已实现为 `event_score`（命名差异）                                                                                                                     | ✅ 已实现（jieba 关键词 + LLM 精判）                                     |
 | `InstitScore`（龙虎榜机构得分）                             | 已实现为 `dragon_tiger_strength`（命名差异）                                                                                                           | ✅ 已实现                                                         |
 | `VR`（量比）                                           | 已实现为 `turnover_rate` / 相关衍生                                                                                                                  | ✅ 已实现                                                         |
 | `Spread` / `DepthImb`（盘口毒性）                        | 无因子注册                                                                                                                                        | 🚫 不会实现（需 L2 盘口）                                              |
-| `IndexAddProb`（指数调入概率）                             | 无因子注册；registry 里 `index_rebalance` 策略使用 `index_rebalance_score` 替代                                                                           | ⚠️ 替代因子存在，当前 100% 0 分（缺稳定事件源）                                 |
+| `IndexAddProb`（指数调入概率） | 由 `index_rebalance_score` 替代；消费月末成分 diff 镜像事件 | ✅ 已实现并进入 `index_rebalance` |
 | 系统三层架构（Hard Avoid 过滤 / Hunt 打分 / Execution Engine） | 已实现：`signal_aggregator.aggregate_signals` + `strategy_runtime.evaluate_symbol_strategies` + `paper_trading_daily` / `paper_trading_intraday` | ✅ 已实现（与 q_hunter.md "系统三层架构" 对齐）                              |
 | PRD "先 1/3 仓 → 承接确认后加仓" 分批入场                       | Phase B-15 落地 `initial_size_fraction` 等语义                                                                                                    | ✅ 已实现（见 `Q-Hunter项目vs文档差距与可优化点分析报告.md` §2.5 "已落地 Phase B-15"） |
 

@@ -55,7 +55,7 @@ class StrategyMeta:
     # - intraday_executable=False：策略不在盘中 tick 中评估（如尾盘策略、纯日线策略、experimental）。
     # - intraday_required_lanes：盘中执行所需的数据 lane；任一 lane 不可用时该策略被剔除。
     #   合法 lane 取值与 IntradayLoadGuard / load_decision.disabled_data_lanes 对齐:
-    #   "minute_bars" | "events" | "northbound" | "dragon_tiger" | "sector_data"
+    #   "minute_bars" | "events" | "northbound" | "dragon_tiger" | "sector_data" | "tick_data"
     intraday_executable: bool = False
     intraday_required_lanes: tuple[str, ...] = ()
     # 策略专属盘中触发窗口（HH:MM-HH:MM），覆盖 group.execution_constraints.entry_time_window。
@@ -68,7 +68,12 @@ class StrategyMeta:
     # 默认 True：绝大多数策略在 daily 流程兜底评估（保证 intraday 未覆盖时仍有决策快照）。
     # 对纯盘中时间敏感的策略（如 tail_execution_continuation 仅 14:50~14:55 有意义）置 False,
     # 避免 intraday 已触发后 daily 再触发一次 → 同一 trade_date 产生重复下单。
+    # tick 依赖策略必须 False：daily 路径无周期预算/负载护栏，禁止逐票打 MCP。
     execute_in_daily_flow: bool = True
+    # MISSING_DATA 是否允许被 action_policy.missing_data_policy=strict 升级为 avoid 触发。
+    # 默认 True（历史行为）。对依赖不稳定外部源（如 tick MCP）的 avoid 策略应置 False，
+    # 使源故障时仅本策略 MISSING，不因 strict 阻断全组开仓或 force_exit。
+    missing_data_escalatable: bool = True
     # Phase B-14：Avoid 策略级严重度（差距报告 2.4 "avoid 强度与 force_exit 缺乏分级"止血）。
     #
     # 语义：

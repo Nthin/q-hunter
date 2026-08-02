@@ -1,20 +1,19 @@
 """单元测试：13 个已实现策略类的 evaluate() 关键路径。
 
 覆盖 `docs/common/Q-Hunter项目vs文档差距与可优化点分析报告.md` 第五节"最高优先级建议 3"
-所列的 13 个 enabled 策略 + 两个当前因 data_source_unavailable 降级的 experimental 策略
-（northbound_flow / index_rebalance，实现类仍保留在 registry 中，需覆盖避免回滚时无防线）。
+所列的 enabled 策略 + 已退役 northbound_flow（实现类仍保留，需覆盖避免回滚时无防线）。
 
 每个策略至少覆盖 3 种路径：MISSING_DATA / NOT_TRIGGERED / TRIGGERED。
 
-策略列表（15 个）：
-  Hunt (8)：
+策略列表：
+  Hunt：
     - tail_execution_continuation         → 见 tests/test_tail_execution_intraday_window.py
     - opening_auction_continuation
     - hidden_accumulation
     - announcement_event
     - dragon_tiger
-    - northbound_flow                     [data_source_unavailable → EXPERIMENTAL]
-    - index_rebalance                     [data_source_unavailable → EXPERIMENTAL]
+    - northbound_flow                     [DISABLED / northbound_source_retired]
+    - index_rebalance                     [ENABLED / 镜像事件链路]
     - sector_leader_diffusion
   Avoid (5)：
     - false_breakout_trap
@@ -117,21 +116,29 @@ def _get_strategy(code: str):
     return strategy
 
 
-def _basic_daily_bars(*, prev_close: float = 10.0, today_open: float = 10.15) -> pd.DataFrame:
+def _basic_daily_bars(
+    *, prev_close: float = 10.0, today_open: float = 10.15
+) -> pd.DataFrame:
     """2 行日线，满足 gap/close 读取等最小需求。"""
     return pd.DataFrame(
         [
             {
                 "trade_date": "2026-05-07",
-                "open": prev_close - 0.1, "high": prev_close + 0.05,
-                "low": prev_close - 0.15, "close": prev_close,
-                "volume": 1_000_000, "turnover_rate": 0.02,
+                "open": prev_close - 0.1,
+                "high": prev_close + 0.05,
+                "low": prev_close - 0.15,
+                "close": prev_close,
+                "volume": 1_000_000,
+                "turnover_rate": 0.02,
             },
             {
                 "trade_date": _TRADE_DATE,
-                "open": today_open, "high": today_open + 0.1,
-                "low": today_open - 0.1, "close": today_open + 0.02,
-                "volume": 1_100_000, "turnover_rate": 0.025,
+                "open": today_open,
+                "high": today_open + 0.1,
+                "low": today_open - 0.1,
+                "close": today_open + 0.02,
+                "volume": 1_100_000,
+                "turnover_rate": 0.025,
             },
         ]
     )
@@ -254,7 +261,7 @@ class TestHiddenAccumulation:
 
 
 # ---------------------------------------------------------------------------
-# 4. index_rebalance（EXPERIMENTAL，但实现类仍注册）
+# 4. index_rebalance（ENABLED：镜像事件链路）
 # ---------------------------------------------------------------------------
 
 
@@ -316,16 +323,14 @@ class TestAnnouncementEvent:
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
 
     def test_triggered_positive_event(self):
-        ctx = _build_ctx(
-            factors={"event_score": 0.7, "risk_flag": False, "gap": 0.02}
-        )
+        ctx = _build_ctx(factors={"event_score": 0.7, "risk_flag": False, "gap": 0.02})
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.TRIGGERED
         assert abs((result.score or 0) - 0.7) < 1e-6
 
 
 # ---------------------------------------------------------------------------
-# 6. northbound_flow（EXPERIMENTAL，但实现类仍注册）
+# 6. northbound_flow（DISABLED，实现类仍注册）
 # ---------------------------------------------------------------------------
 
 
@@ -347,8 +352,15 @@ class TestNorthboundFlow:
         """last_close < ma20 * 0.97 → trend_ok=False."""
         daily_bars = pd.DataFrame(
             [
-                {"trade_date": _TRADE_DATE, "open": 8.0, "high": 8.2, "low": 7.8,
-                 "close": 7.9, "volume": 1_000_000, "turnover_rate": 0.02}
+                {
+                    "trade_date": _TRADE_DATE,
+                    "open": 8.0,
+                    "high": 8.2,
+                    "low": 7.8,
+                    "close": 7.9,
+                    "volume": 1_000_000,
+                    "turnover_rate": 0.02,
+                }
             ]
         )
         ctx = _build_ctx(
@@ -362,8 +374,15 @@ class TestNorthboundFlow:
     def test_triggered_above_threshold_trend_ok(self):
         daily_bars = pd.DataFrame(
             [
-                {"trade_date": _TRADE_DATE, "open": 10.0, "high": 10.2, "low": 9.8,
-                 "close": 10.1, "volume": 1_000_000, "turnover_rate": 0.03}
+                {
+                    "trade_date": _TRADE_DATE,
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "volume": 1_000_000,
+                    "turnover_rate": 0.03,
+                }
             ]
         )
         ctx = _build_ctx(
@@ -377,8 +396,17 @@ class TestNorthboundFlow:
     def test_not_triggered_money_flow_confirm_fails(self):
         """money_flow_confirm_min 启用且 money_flow_main 不达标 → 不触发。"""
         daily_bars = pd.DataFrame(
-            [{"trade_date": _TRADE_DATE, "open": 10.0, "high": 10.2,
-              "low": 9.8, "close": 10.1, "volume": 1_000_000, "turnover_rate": 0.03}]
+            [
+                {
+                    "trade_date": _TRADE_DATE,
+                    "open": 10.0,
+                    "high": 10.2,
+                    "low": 9.8,
+                    "close": 10.1,
+                    "volume": 1_000_000,
+                    "turnover_rate": 0.03,
+                }
+            ]
         )
         ctx = _build_ctx(
             factors={
@@ -411,7 +439,11 @@ class TestDragonTiger:
     def test_not_triggered_below_strength(self):
         """dragon_tiger_strength < min_strength（默认阈值 min_net_buy_m=3000 → min_strength=0.6）。"""
         ctx = _build_ctx(
-            factors={"dragon_tiger_strength": 0.02, "turnover_rate": 0.02, "dev_vwap": 0.0}
+            factors={
+                "dragon_tiger_strength": 0.02,
+                "turnover_rate": 0.02,
+                "dev_vwap": 0.0,
+            }
         )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
@@ -444,7 +476,9 @@ class TestDragonTiger:
         """
         assert 0 <= target_rank < sample_count
         dt_map: dict[str, float] = {}
-        value_for_target = float(target_rank) * 1000.0  # 任意正值序列，0 / 1000 / 2000 / ...
+        value_for_target = (
+            float(target_rank) * 1000.0
+        )  # 任意正值序列，0 / 1000 / 2000 / ...
         for i in range(sample_count):
             sym = _SYMBOL if i == target_rank else f"9{i:05d}"
             dt_map[sym] = float(i) * 1000.0
@@ -533,7 +567,9 @@ class TestDragonTiger:
         assert result.detail["score_method"] == "legacy_source_sample_insufficient"
         assert result.detail["coverage_insufficient"] is True
         assert result.detail["xs_sample_count"] == 5
-        assert "样本不足" in (result.reason or "") or "绝对阈值" in (result.reason or "")
+        assert "样本不足" in (result.reason or "") or "绝对阈值" in (
+            result.reason or ""
+        )
 
     def test_dragon_tiger_custom_min_cross_section_pct_override(self):
         """params 覆盖 min_cross_section_pct=0.50 时，pct=0.60 的 symbol 应触发。"""
@@ -671,8 +707,14 @@ class TestFalseBreakoutTrap:
     def _daily_bars(self, *, today_high: float, today_close: float) -> pd.DataFrame:
         return pd.DataFrame(
             [
-                {"trade_date": _TRADE_DATE, "open": 10.0, "high": today_high,
-                 "low": 9.8, "close": today_close, "volume": 1_000_000}
+                {
+                    "trade_date": _TRADE_DATE,
+                    "open": 10.0,
+                    "high": today_high,
+                    "low": 9.8,
+                    "close": today_close,
+                    "volume": 1_000_000,
+                }
             ]
         )
 
@@ -820,26 +862,34 @@ class TestMachineOscillationHarvest:
         assert result.status == StrategyResultStatus.MISSING_DATA
 
     def test_not_triggered_amp_too_large(self):
-        ctx = _build_ctx(factors={"amp_5": 0.05, "turnover_rate": 0.08, "dev_vwap": 0.003})
+        ctx = _build_ctx(
+            factors={"amp_5": 0.05, "turnover_rate": 0.08, "dev_vwap": 0.003}
+        )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
         assert "振幅偏大" in (result.reason or "")
 
     def test_not_triggered_turnover_low(self):
-        ctx = _build_ctx(factors={"amp_5": 0.015, "turnover_rate": 0.02, "dev_vwap": 0.003})
+        ctx = _build_ctx(
+            factors={"amp_5": 0.015, "turnover_rate": 0.02, "dev_vwap": 0.003}
+        )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
         assert "换手不足" in (result.reason or "")
 
     def test_not_triggered_far_from_vwap(self):
         """dev_vwap 绝对值 > 0.01 → 非震荡收割形态。"""
-        ctx = _build_ctx(factors={"amp_5": 0.015, "turnover_rate": 0.08, "dev_vwap": 0.05})
+        ctx = _build_ctx(
+            factors={"amp_5": 0.015, "turnover_rate": 0.08, "dev_vwap": 0.05}
+        )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
         assert "偏离VWAP过大" in (result.reason or "")
 
     def test_triggered_low_amp_high_turnover_near_vwap(self):
-        ctx = _build_ctx(factors={"amp_5": 0.015, "turnover_rate": 0.08, "dev_vwap": 0.005})
+        ctx = _build_ctx(
+            factors={"amp_5": 0.015, "turnover_rate": 0.08, "dev_vwap": 0.005}
+        )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.TRIGGERED
         assert (result.score or 0) > 0

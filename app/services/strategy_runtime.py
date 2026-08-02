@@ -52,6 +52,7 @@ MIN_MARKET_CAP_HARD_FILTER_STRICT_KEY = "min_market_cap_hard_filter_strict"
 class StrategyDataRequirements:
     need_minute_bars: bool = False
     need_sector_data: bool = False
+    need_tick_data: bool = False
 
 
 @dataclass
@@ -802,6 +803,7 @@ def resolve_strategy_data_requirements(
     return StrategyDataRequirements(
         need_minute_bars="minute_bars" in dependencies,
         need_sector_data="sector_data" in dependencies,
+        need_tick_data="tick_data" in dependencies,
     )
 
 
@@ -820,7 +822,8 @@ def intraday_strategies_need_lane(
         registry: 策略注册表。
         strategy_codes: 当前会话已加载的策略 code 集合（一般是 `strategies.keys()`）。
         lane: 数据 lane 名称，与 `IntradayLoadGuard.disabled_data_lanes` 对齐：
-            "minute_bars" | "events" | "northbound" | "dragon_tiger" | "sector_data".
+            "minute_bars" | "events" | "northbound" | "dragon_tiger" |
+            "sector_data" | "tick_data".
     """
     for code in strategy_codes:
         meta = registry.get_meta(code)
@@ -909,6 +912,21 @@ def _collect_hard_exit_avoid_codes(
     return frozenset(codes)
 
 
+def _collect_non_escalatable_missing_avoid_codes(
+    registry: StrategyRegistry,
+    avoid_results: Iterable[StrategyResult],
+) -> frozenset[str]:
+    """收集 missing_data_escalatable=False 的 avoid code（tick 等不稳源隔离）。"""
+    codes: set[str] = set()
+    for result in avoid_results:
+        meta = registry.get_meta(result.strategy_code)
+        if meta is None:
+            continue
+        if not getattr(meta, "missing_data_escalatable", True):
+            codes.add(result.strategy_code)
+    return frozenset(codes)
+
+
 def _with_money_flow_loader(
     extra: dict[str, Any], symbol: str, trade_date: str | None = None
 ) -> dict[str, Any]:
@@ -935,6 +953,63 @@ def _with_money_flow_loader(
     return extra
 
 
+def _with_tick_data_loader(
+    extra: dict[str, Any],
+    symbol: str,
+    trade_date: str,
+    *,
+    tick_data: Any = None,
+    allow_fetch: bool = True,
+) -> dict[str, Any]:
+    """为 abr 等因子注入 tick 懒加载器（经 TickDataCoordinator，失败返回 None）。
+
+    - 已有 ``tick_data`` / ``tick_data_loader`` 时不覆盖；
+    - ``allow_fetch=False``（lane 被降载 / daily 路径）时 loader 恒返回 None，不发网；
+    - 走协调器：周期预算 + TTL 缓存，禁止逐票无界打 MCP；
+    - 异常 / 不可用 / 陈旧 / 预算耗尽一律 None，由因子转 MISSING，不抛到主链。
+    """
+    if tick_data is not None or "tick_data_loader" in extra:
+        return extra
+    if not allow_fetch or not settings.stockdb_mcp_enabled:
+
+        def _disabled() -> Any:
+            return None
+
+        extra["tick_data_loader"] = _disabled
+        return extra
+
+    def _loader() -> Any:
+        try:
+            from app.services.data.tick_data_coordinator import (
+                get_tick_data_coordinator,
+            )
+
+            outcome = get_tick_data_coordinator().get(
+                symbol, trade_date, allow_fetch=True
+            )
+            if outcome.data is not None:
+                return outcome.data
+            if outcome.source == "budget_exhausted":
+                logger.info(
+                    "tick_data_loader 周期预算耗尽 | symbol=%s trade_date=%s reason=%s",
+                    symbol,
+                    trade_date,
+                    outcome.reason,
+                )
+            return None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "tick_data_loader 降级 | symbol=%s trade_date=%s err=%s",
+                symbol,
+                trade_date,
+                exc,
+            )
+            return None
+
+    extra["tick_data_loader"] = _loader
+    return extra
+
+
 def evaluate_symbol_strategies(
     *,
     symbol: str,
@@ -958,18 +1033,38 @@ def evaluate_symbol_strategies(
     has_position: bool,
     logger: logging.Logger,
     now: datetime | None = None,
+    tick_data: Any = None,
+    # 默认 False：仅盘中路径在确认 tick_data lane 可用时显式打开；
+    # daily / 其它调用方禁止无护栏逐票 MCP。
+    allow_tick_fetch: bool = False,
 ) -> StrategyEvaluationOutcome:
+    extra = _with_money_flow_loader(dict(extra_context or {}), symbol, trade_date)
+    # 仅当本批策略声明 tick_data 依赖时注入 loader，避免无消费方时误触发 MCP。
+    need_tick = any(
+        (meta := registry.get_meta(code)) is not None
+        and "tick_data" in (meta.data_dependencies or [])
+        for code in strategies.keys()
+    )
+    if need_tick:
+        extra = _with_tick_data_loader(
+            extra,
+            symbol,
+            trade_date,
+            tick_data=tick_data,
+            allow_fetch=allow_tick_fetch,
+        )
     factor_ctx = FactorContext(
         symbol=symbol,
         trade_date=trade_date,
         daily_bars=daily_bars,
         minute_bars=minute_bars,
+        tick_data=tick_data,
         northbound=northbound,
         dragon_tiger=dragon_tiger,
         events=events,
         event_scores=event_scores,
         sector_data=sector_data,
-        extra=_with_money_flow_loader(dict(extra_context or {}), symbol, trade_date),
+        extra=extra,
         now=now,
     )
     factor_cache = FactorCache()
@@ -1011,6 +1106,9 @@ def evaluate_symbol_strategies(
     # 聚合器只对 "status=TRIGGERED 且 code 在此集合中" 的命中升级为 EXIT（且需 has_position=True）；
     # 非命中策略即使含 hard_exit 也不影响（集合仅列"当前有命中潜力的策略"）。
     hard_exit_avoid_codes = _collect_hard_exit_avoid_codes(registry, avoid_results)
+    non_escalatable_missing = _collect_non_escalatable_missing_avoid_codes(
+        registry, avoid_results
+    )
 
     aggregated = aggregate_signals(
         symbol=symbol,
@@ -1024,6 +1122,7 @@ def evaluate_symbol_strategies(
         action_policy=dict(action_policy or {}),
         has_position=has_position,
         hard_exit_avoid_codes=hard_exit_avoid_codes,
+        non_escalatable_missing_avoid_codes=non_escalatable_missing,
     )
     return StrategyEvaluationOutcome(
         factor_cache=factor_cache,
