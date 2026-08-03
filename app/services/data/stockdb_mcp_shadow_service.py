@@ -60,6 +60,8 @@ _VALUATION_FILL_CACHE_PREFIX = "stockdb_mcp_valuation_fill"
 _VALUATION_DIFF_CACHE_PREFIX = "stockdb_mcp_valuation_diff"
 # 估值值级比对达标线：抽样平均相对差 ≤5%（同为 ps_ttm 口径应高度一致）
 _VALUATION_DIFF_MAX_MEAN_REL = 0.05
+# 龙虎榜值级比对最小样本（plan §6.3 步骤 5）
+_BILLBOARD_VALUE_COMPARE_MIN_SAMPLES = 10
 # 探测证据保留 15 天，覆盖 5 个交易日窗口 + 节假日
 _PROBE_CACHE_TTL_SECONDS = 15 * 24 * 3600
 _ACCEPTANCE_DAILY_SUCCESS_RATE = 0.8
@@ -122,20 +124,23 @@ class StockDBMcpShadowService:
                 "money_flow": settings.stockdb_mcp_money_flow_enabled,
                 "listed_date": settings.stockdb_mcp_listed_date_enabled,
                 "billboard": settings.stockdb_mcp_billboard_enabled,
+                "billboard_prefer_mirror": settings.stockdb_mcp_billboard_prefer_mirror,
                 "valuation": settings.stockdb_mcp_valuation_enabled,
                 "index": settings.stockdb_mcp_index_enabled,
                 "st_check": settings.stockdb_mcp_st_check_enabled,
                 "industry_diag": settings.stockdb_mcp_industry_diag_enabled,
+                "tick": settings.stockdb_mcp_tick_enabled,
             },
+            "mirror_session_budget": settings.stockdb_mcp_mirror_session_budget,
+            "daily_budget": settings.stockdb_mcp_daily_budget,
+            "tick_daily_budget": settings.stockdb_mcp_tick_daily_budget,
         }
 
     # ------------------------------------------------------------------
     # Phase 0 探测矩阵
     # ------------------------------------------------------------------
 
-    def probe_candidate_tools(
-        self, trade_date: str | None = None
-    ) -> dict[str, Any]:
+    def probe_candidate_tools(self, trade_date: str | None = None) -> dict[str, Any]:
         """12 个候选工具逐项探测；单票限速，不做全市场逐票扫描。"""
         target = store.to_date(trade_date) or store.to_date(
             _completed_trade_dates(1)[0]
@@ -217,7 +222,8 @@ class StockDBMcpShadowService:
             probes[name] = entry
 
         ok_count = sum(
-            1 for name, entry in probes.items()
+            1
+            for name, entry in probes.items()
             if name in ACCEPTANCE_TOOLS and entry.get("ok")
         )
         payload = {
@@ -272,7 +278,8 @@ class StockDBMcpShadowService:
             "reason": "旧版探测记录缺少 T-1 新鲜度证据（fresh），按失败处理",
         }
         ok_count = sum(
-            1 for name, item in sanitized_probes.items()
+            1
+            for name, item in sanitized_probes.items()
             if name in ACCEPTANCE_TOOLS and isinstance(item, dict) and item.get("ok")
         )
         return {
@@ -294,7 +301,8 @@ class StockDBMcpShadowService:
                 continue
             merged_probes[name] = entry
         ok_count = sum(
-            1 for name, entry in merged_probes.items()
+            1
+            for name, entry in merged_probes.items()
             if name in ACCEPTANCE_TOOLS and isinstance(entry, dict) and entry.get("ok")
         )
         merged = {**current, "probes": merged_probes}
@@ -304,7 +312,9 @@ class StockDBMcpShadowService:
         return merged
 
     @staticmethod
-    def load_probe_history(max_days: int = _ACCEPTANCE_REQUIRED_DAYS) -> list[dict[str, Any]]:
+    def load_probe_history(
+        max_days: int = _ACCEPTANCE_REQUIRED_DAYS,
+    ) -> list[dict[str, Any]]:
         history: list[dict[str, Any]] = []
         try:
             from app.services.data.cache import get_market_cache
@@ -320,9 +330,7 @@ class StockDBMcpShadowService:
             except Exception:
                 payload = None
             if isinstance(payload, dict):
-                history.append(
-                    StockDBMcpShadowService._sanitize_probe_entry(payload)
-                )
+                history.append(StockDBMcpShadowService._sanitize_probe_entry(payload))
         return history
 
     # ------------------------------------------------------------------
@@ -357,13 +365,24 @@ class StockDBMcpShadowService:
         date_column: str = "trade_date",
     ) -> dict[str, Any]:
         try:
-            row = db.execute(
-                text(
-                    f"SELECT COUNT(*) AS n, MAX({date_column}) AS latest FROM {table}"
+            row = (
+                db.execute(
+                    text(
+                        f"SELECT COUNT(*) AS n, MAX({date_column}) AS latest FROM {table}"
+                    )
                 )
-            ).mappings().first()
+                .mappings()
+                .first()
+            )
         except Exception as exc:
-            return {"status": "query_error", "error": str(exc)}
+            return {
+                "status": "query_error",
+                "error": str(exc),
+                "pass": False,
+                "t0": {},
+                "t1": {},
+                "t2": {},
+            }
         rows = int(row["n"]) if row and row.get("n") is not None else 0
         latest = store.to_date(row.get("latest")) if row else None
         lag = store.trade_day_lag(latest, db=db) if latest else None
@@ -377,20 +396,35 @@ class StockDBMcpShadowService:
 
     @staticmethod
     def _money_flow_pool_coverage(db: Any) -> dict[str, Any]:
-        """候选池覆盖率（plan §6 Phase 1 验收：≥90%）。
+        """候选池覆盖率（plan §5.6/§11.2 三层验收，替代单层 ≥90%）。
 
-        分母与批任务实际拉取范围一致（同样受 `money_flow_max_symbols` 截断），
-        否则截断本身会让该验收项结构性不可达。
+        - **T0 持仓覆盖**：镜像集合 ⊇ 全部持仓 symbol（100%）；
+        - **T1 组级覆盖**：每组 requested/covered 用完整组候选为分母（截断前），
+          覆盖率 ≥90%；
+        - **T2 沪深均衡**：沪/深组镜像覆盖率差 ≤5pct（唯一能自动检出字典序偏置
+          的断言；`6xxxxx` 计沪市，`0/3xxxxx` 计深市）；
+        - 顶层 pass = T0/T1/T2 同时达标；coverage 为截断后 pool 的观测值，
+          仅展示不单独作为 pass 依据。
         """
         from app.services.stockdb_mcp_mirror_service import StockDBMcpMirrorService
 
-        pool, pool_source = StockDBMcpMirrorService._candidate_pool_symbols()
-        if not pool:
-            return {"status": "no_candidate_snapshot"}
         limit = max(0, int(settings.stockdb_mcp_money_flow_max_symbols))
-        truncated = len(pool) > limit > 0
-        if truncated:
-            pool = pool[:limit]
+        pool, pool_source, pool_stats = (
+            StockDBMcpMirrorService._candidate_pool_symbols_priority(limit=limit)
+        )
+        if pool_stats.get("error"):
+            return {
+                "status": "read_error",
+                "error": pool_stats["error"],
+                "coverage": None,
+                "pass": False,
+            }
+        if not pool:
+            return {
+                "status": "no_candidate_snapshot",
+                "coverage": None,
+                "pass": False,
+            }
         try:
             rows = db.execute(
                 text(
@@ -402,17 +436,104 @@ class StockDBMcpShadowService:
             ).mappings()
             mirrored = {str(row.get("symbol")) for row in rows}
         except Exception as exc:
-            return {"status": "query_error", "error": str(exc)}
+            # 评审修订 P2-1：query_error 返回体结构对称（pass=False），
+            # 与 read_error/no_candidate_snapshot 一致，裸读 .pass 不为 None
+            return {
+                "status": "query_error",
+                "error": str(exc),
+                "coverage": None,
+                "pass": False,
+            }
+
+        held = {str(s) for s in pool_stats.get("held_symbols") or []}
+        held_covered = held & mirrored
+        # 空持仓 vacuous pass（评审修订 P1-A）：镜像 ⊇ ∅ 应通过，清仓日不误判
+        t0_pass = len(held_covered) == len(held)
+        t0 = {
+            "held": len(held),
+            "held_covered": len(held_covered),
+            "coverage": round(len(held_covered) / len(held), 4) if held else None,
+            "pass": t0_pass,
+        }
+
+        per_group: list[dict[str, Any]] = []
+        group_coverages: list[float] = []
+        for detail in pool_stats.get("groups_detail") or []:
+            candidates = {str(c) for c in detail.get("candidates") or []}
+            requested = len(candidates)
+            if requested == 0:
+                continue
+            group_hit = len(candidates & mirrored)
+            cov = round(group_hit / requested, 4)
+            group_coverages.append(cov)
+            per_group.append(
+                {
+                    "group_id": detail.get("group_id"),
+                    "requested": requested,
+                    "covered": group_hit,
+                    "coverage": cov,
+                }
+            )
+        t1_pass = bool(per_group) and all(cov >= 0.9 for cov in group_coverages)
+
+        # 组级不能按 group_id 判市场，需按候选代码统计：改用全量候选并集
+        all_candidates: set[str] = set()
+        for detail in pool_stats.get("groups_detail") or []:
+            all_candidates.update(str(c) for c in detail.get("candidates") or [])
+        sh_cands = [s for s in all_candidates if s.startswith("6")]
+        sz_cands = [s for s in all_candidates if s[:1] in ("0", "3")]
+        sh_hit = len(set(sh_cands) & mirrored)
+        sz_hit = len(set(sz_cands) & mirrored)
+        sh_cov = round(sh_hit / len(sh_cands), 4) if sh_cands else None
+        sz_cov = round(sz_hit / len(sz_cands), 4) if sz_cands else None
+        gap = (
+            round(abs(sh_cov - sz_cov), 4)
+            if sh_cov is not None and sz_cov is not None
+            else None
+        )
+        # 评审修订 P1-②：与 mirror_store.load_money_flow_batch 的 stats.sh_sz_gap
+        # 同口径（先 round 4 位再比较），避免 raw 浮点 0.050000000000000044 让
+        # 两层门禁在同一组数字上结论相反
+        # 评审修订 裁决①（2026-08-03）：单边市场（纯沪/纯深候选）T2 无意义，
+        # 置 pass=None 短路顶层；有双侧数据时照常判定。P2-8：bool() 包裹避免
+        # 表达式返回 list/set 而非布尔。
+        single_market = bool(sh_cands) ^ bool(sz_cands)
+        t2_pass: bool | None = (
+            None if single_market else gap is not None and gap <= 0.05
+        )
+        t2 = {
+            "sh": {"requested": len(sh_cands), "covered": sh_hit, "coverage": sh_cov},
+            "sz": {"requested": len(sz_cands), "covered": sz_hit, "coverage": sz_cov},
+            "gap": gap,
+            "pass": t2_pass,
+            "status": "n/a_single_market"
+            if single_market
+            else "pass"
+            if t2_pass
+            else "fail",
+        }
+
         hit = len(mirrored & set(pool))
-        coverage = round(hit / len(pool), 4)
+        coverage = round(hit / len(pool), 4) if pool else None
         return {
             "pool_source": pool_source,
             "pool_size": len(pool),
-            "pool_truncated": truncated,
+            "pool_truncated": bool(pool_stats.get("truncated")),
+            "groups": pool_stats.get("groups"),
+            "per_group": per_group,
             "mirrored": hit,
             "coverage": coverage,
-            "acceptance_threshold": 0.9,
-            "pass": coverage >= 0.9,
+            "t0": t0,
+            "t1": {
+                "pass": t1_pass,
+                "min_group_coverage": min(group_coverages) if group_coverages else None,
+            },
+            "t2": t2,
+            # 评审修订 P2-6：三层口径（T0 100% / T1 ≥90% / T2 差 ≤5pct），
+            # 不再残留单层 0.9 字段
+            "acceptance_threshold": {"t0_held": 1.0, "t1_group": 0.9, "t2_gap": 0.05},
+            # 裁决①：单边市场 t2_pass=None 时顶层短路（不再恒 False）
+            "pass": t0_pass and t1_pass and (t2_pass if t2_pass is not None else True),
         }
 
     # ------------------------------------------------------------------
@@ -423,19 +544,25 @@ class StockDBMcpShadowService:
         self, trade_date: str | None = None
     ) -> dict[str, Any]:
         """龙虎榜镜像 vs AkShare：覆盖率 / 字段完整度 / 营业部明细增益。"""
-        target = store.to_date(trade_date) or store.to_date(_completed_trade_dates(1)[0])
+        target = store.to_date(trade_date) or store.to_date(
+            _completed_trade_dates(1)[0]
+        )
         assert target is not None
         db = SessionLocal()
         try:
-            rows = db.execute(
-                text(
-                    """
+            rows = (
+                db.execute(
+                    text(
+                        """
                     SELECT symbol, sales_depart_name
                     FROM billboard_daily WHERE trade_date = :trade_date
                     """
-                ),
-                {"trade_date": target},
-            ).mappings().all()
+                    ),
+                    {"trade_date": target},
+                )
+                .mappings()
+                .all()
+            )
         except Exception as exc:
             db.rollback()
             return {"status": "query_error", "error": str(exc)}
@@ -455,11 +582,7 @@ class StockDBMcpShadowService:
             )
             ak_status = ak_result.status.value
             for record in ak_result.data or []:
-                code = (
-                    record.get("symbol")
-                    if isinstance(record, dict)
-                    else None
-                )
+                code = record.get("symbol") if isinstance(record, dict) else None
                 if code:
                     ak_symbols.add(str(code).strip().split(".")[0][-6:])
         except Exception as exc:
@@ -475,6 +598,9 @@ class StockDBMcpShadowService:
             and ak_status == ProviderStatus.OK.value
             and len(mcp_symbols) >= len(ak_symbols)
         )
+        # 金额字段值级比对（plan §6.3 步骤 5/§11.5）：切 prefer_mirror 前必须
+        # 确认镜像单位与 AkShare（元）一致，禁止按数值大小猜单位。
+        value_compare = self._compare_billboard_values(target)
         payload = {
             "trade_date": target.isoformat(),
             "mcp_symbols": len(mcp_symbols),
@@ -487,6 +613,8 @@ class StockDBMcpShadowService:
                 round(len(mcp_symbols & ak_symbols) / len(union), 4) if union else None
             ),
             "daily_pass": daily_pass,
+            "value_compare": value_compare,
+            "unit_verified": bool(value_compare.get("unit_consistent", False)),
         }
         self._persist_billboard_diff(target.isoformat(), payload)
         history = self.load_billboard_diff_history()
@@ -499,6 +627,76 @@ class StockDBMcpShadowService:
         # 反转主源需连续 5 个交易日证据（plan §6），单日达标只算候选观察
         payload["reversal_candidate"] = pass_days >= _ACCEPTANCE_REQUIRED_DAYS
         return payload
+
+    @staticmethod
+    def _compare_billboard_values(target: date) -> dict[str, Any]:
+        """镜像 vs AkShare 龙虎榜 net_buy 值级比对（单位一致性判定）。
+
+        - 交集 symbol 的净买入相对差均值 ≤10% 且样本 ≥10 → unit_consistent=True；
+        - 相对差普遍 ~1e4 量级 → 镜像单位为万元（与 AkShare 元差 1e4 倍），
+          标记 unit_mismatch，切 prefer_mirror 前必须完成确定性单位转换。
+        """
+        try:
+            mirror_payload = store.load_billboard_daily(target)
+            mirror_rows = mirror_payload.get("rows") or []
+        except Exception:
+            logger.debug("龙虎榜值级比对：镜像读取失败", exc_info=True)
+            return {"status": "mirror_unavailable"}
+        try:
+            from app.services.data.akshare_provider import AkshareProvider
+
+            ak_result = AkshareProvider().market_flow.get_dragon_tiger_standardized(
+                target.isoformat()
+            )
+            ak_rows = ak_result.data if ak_result.available else []
+        except Exception as exc:
+            return {"status": "akshare_error", "error": str(exc)[:200]}
+        if not mirror_rows or not ak_rows:
+            return {
+                "status": "no_overlap",
+                "mirror_rows": len(mirror_rows),
+                "ak_rows": len(ak_rows),
+            }
+        mirror_by_symbol = {
+            str(r.get("symbol") or "").strip().split(".")[0][-6:]: r
+            for r in mirror_rows
+        }
+        ak_by_symbol = {
+            str(r.get("symbol") or "").strip().split(".")[0][-6:]: r for r in ak_rows
+        }
+        rel_diffs: list[float] = []
+        for symbol, m_row in mirror_by_symbol.items():
+            a_row = ak_by_symbol.get(symbol)
+            if a_row is None:
+                continue
+            m_net = m_row.get("net_buy")
+            a_net = a_row.get("net_buy")
+            if m_net is None or a_net is None:
+                continue
+            try:
+                m_net = float(m_net)
+                a_net = float(a_net)
+            except (TypeError, ValueError):
+                continue
+            if abs(a_net) < 1.0:
+                continue
+            rel_diffs.append(abs(m_net - a_net) / abs(a_net))
+        if len(rel_diffs) < _BILLBOARD_VALUE_COMPARE_MIN_SAMPLES:
+            return {
+                "status": "insufficient_samples",
+                "samples": len(rel_diffs),
+                "min_samples": _BILLBOARD_VALUE_COMPARE_MIN_SAMPLES,
+            }
+        mean_rel = sum(rel_diffs) / len(rel_diffs)
+        # 1e4 倍量级差 ≈ 万元/元单位错位
+        unit_mismatch = mean_rel > 100.0
+        return {
+            "status": "compared",
+            "samples": len(rel_diffs),
+            "mean_abs_rel_diff": round(mean_rel, 6),
+            "unit_consistent": not unit_mismatch and mean_rel <= 0.1,
+            "unit_mismatch": unit_mismatch,
+        }
 
     @staticmethod
     def _persist_billboard_diff(trade_date: str, payload: dict[str, Any]) -> None:
@@ -542,37 +740,47 @@ class StockDBMcpShadowService:
         MCP 贡献看 ``mcp_fill_stats``（镜像任务按字段补空计数），口径差异看
         ``sample_value_diff``（在线抽样值级比对，仅 ``sample_online=True`` 时执行）。
         """
-        target = store.to_date(trade_date) or store.to_date(_completed_trade_dates(1)[0])
+        target = store.to_date(trade_date) or store.to_date(
+            _completed_trade_dates(1)[0]
+        )
         assert target is not None
         db = SessionLocal()
         try:
-            rows = db.execute(
-                text(
-                    """
+            rows = (
+                db.execute(
+                    text(
+                        """
                     SELECT source, COUNT(*) AS n,
                            SUM(CASE WHEN ps_ttm IS NOT NULL THEN 1 ELSE 0 END) AS ps_rows
                     FROM daily_basic_snapshots
                     WHERE trade_date = :trade_date
                     GROUP BY source
                     """
-                ),
-                {"trade_date": target},
-            ).mappings().all()
+                    ),
+                    {"trade_date": target},
+                )
+                .mappings()
+                .all()
+            )
             sample_rows = []
             if sample_online:
                 excluded = self._mcp_filled_ps_ttm_symbols(target.isoformat())
-                candidates = db.execute(
-                    text(
-                        """
+                candidates = (
+                    db.execute(
+                        text(
+                            """
                         SELECT symbol, ps_ttm
                         FROM daily_basic_snapshots
                         WHERE trade_date = :trade_date AND ps_ttm IS NOT NULL
                         ORDER BY symbol
                         LIMIT 200
                         """
-                    ),
-                    {"trade_date": target},
-                ).mappings().all()
+                        ),
+                        {"trade_date": target},
+                    )
+                    .mappings()
+                    .all()
+                )
                 # 排除 MCP 补写行：否则抽到的 ps_ttm 本身来自 MCP，
                 # 再调 MCP 比对必然得到虚假的低差异（自比对）
                 sample_rows = [
@@ -683,9 +891,13 @@ class StockDBMcpShadowService:
             def _quality(entry: Any) -> tuple[int, int]:
                 if not isinstance(entry, dict):
                     return (0, 0)
-                is_ok = 1 if (
-                    entry.get("status") == "ok" and (entry.get("compared") or 0) > 0
-                ) else 0
+                is_ok = (
+                    1
+                    if (
+                        entry.get("status") == "ok" and (entry.get("compared") or 0) > 0
+                    )
+                    else 0
+                )
                 return (is_ok, int(entry.get("compared") or 0))
 
             candidate = {"trade_date": trade_date, **diff}
@@ -721,9 +933,7 @@ class StockDBMcpShadowService:
         """在线抽样值级比对：本地非 MCP 来源 ps_ttm 样本 vs MCP ps_ratio。"""
         if not sample_rows:
             return {"status": "no_local_sample"}
-        local = {
-            str(row["symbol"]): float(row["ps_ttm"]) for row in sample_rows
-        }
+        local = {str(row["symbol"]): float(row["ps_ttm"]) for row in sample_rows}
         result = self._provider.get_valuation_fundamentals(
             sorted(local), target.isoformat()
         )
@@ -799,7 +1009,9 @@ class StockDBMcpShadowService:
         """P1 低频抽查：ST 辅助校验 + 行业三套分类单票诊断（单票串行）。"""
         from app.services.stockdb_mcp_mirror_service import StockDBMcpMirrorService
 
-        target = store.to_date(trade_date) or store.to_date(_completed_trade_dates(1)[0])
+        target = store.to_date(trade_date) or store.to_date(
+            _completed_trade_dates(1)[0]
+        )
         assert target is not None
         service = StockDBMcpMirrorService(provider=self._provider)
         samples = [PROBE_SYMBOL, PROBE_SYMBOL_ALT]
@@ -830,7 +1042,9 @@ class StockDBMcpShadowService:
         blockers: list[str] = []
 
         if not settings.stockdb_mcp_enabled:
-            risks.append("stockdb_mcp_enabled=false：镜像批任务不会运行（当前为观察态）")
+            risks.append(
+                "stockdb_mcp_enabled=false：镜像批任务不会运行（当前为观察态）"
+            )
 
         history = payload.get("probe_history") or []
         rates = [
@@ -849,8 +1063,7 @@ class StockDBMcpShadowService:
                 passes.append(f"5 日按日最终成功率均值 {avg:.2f} ≥ 0.80")
             else:
                 blockers.append(
-                    f"5 日按日最终成功率均值 {avg:.2f} < 0.80"
-                    f"（不含 P2 研究类工具）"
+                    f"5 日按日最终成功率均值 {avg:.2f} < 0.80（不含 P2 研究类工具）"
                 )
 
         # 现有源可用率为 0 的维度按"净改善"评估：任何 >0 的按日成功率都是净改善，
@@ -884,22 +1097,72 @@ class StockDBMcpShadowService:
             risks.append("money_flow 镜像为空；该维度与接入前现状（恒 MISSING）一致")
 
         pool = coverage.get("money_flow_candidate_coverage") or {}
+        # 评审修订 P1-B：凡 pass is not True 一律进 blockers（read_error /
+        # query_error / no_candidate_snapshot / 覆盖率不足全覆盖），一次堵死
+        # “镜像表读取失败在面板静默”这类同型问题。
         if pool.get("pass"):
-            passes.append(
-                f"money_flow 候选池覆盖率 {pool.get('coverage')} ≥ 0.90（Phase 1 验收）"
+            t2 = pool.get("t2") or {}
+            # 评审修订 P2-8：单边市场 n/a 时文案说明无沪深偏差约束，不写死 ≤5pct
+            t2_desc = (
+                "T2 单边市场 n/a（无沪深偏差约束）"
+                if t2.get("status") == "n/a_single_market"
+                else f"T2 沪深差 ≤5pct（实际 {t2.get('gap')}）"
             )
-        elif pool.get("coverage") is not None:
+            passes.append(
+                "money_flow 候选池三层覆盖率达标（T0 持仓 100% / T1 各组 ≥90% / "
+                f"{t2_desc}，coverage={pool.get('coverage')}）"
+            )
+        elif pool.get("status") == "read_error":
             blockers.append(
-                f"money_flow 候选池覆盖率 {pool.get('coverage')} < 0.90（Phase 1 验收）"
+                f"money_flow 公平候选池读取失败：{pool.get('error')}；"
+                "候选池无法构建，消费链不可用"
+            )
+        elif pool.get("status") == "query_error":
+            blockers.append(
+                f"money_flow 镜像表读取失败：{pool.get('error')}；"
+                "覆盖率验收无法核验（区分“读失败”而非“无数据”）"
+            )
+        elif pool.get("status") == "no_candidate_snapshot" or not pool:
+            blockers.append(
+                "money_flow 候选池无可用快照（确认无消费组快照，非读取失败）；"
+                "消费链数据不足"
+            )
+        else:
+            t0 = pool.get("t0") or {}
+            t1 = pool.get("t1") or {}
+            t2 = pool.get("t2") or {}
+            t2_desc = (
+                "T2 单边市场无沪深偏差约束（n/a）"
+                if t2.get("status") == "n/a_single_market"
+                else f"T2 沪深差 {t2.get('gap')}"
+            )
+            blockers.append(
+                "money_flow 候选池覆盖率未达标（T0 "
+                f"{t0.get('coverage')}/{t0.get('held')} 持仓；T1 最低组 "
+                f"{t1.get('min_group_coverage')};{t2_desc}），"
+                "消费链数据不足"
             )
 
         listed_missing = coverage.get("listed_date_missing")
         if listed_missing == 0:
-            passes.append("listed_date 空洞已归零（exclude_new_listing_days_lt 误剔归零）")
+            passes.append(
+                "listed_date 空洞已归零（exclude_new_listing_days_lt 误剔归零）"
+            )
         elif isinstance(listed_missing, int):
             risks.append(f"listed_date 仍有 {listed_missing} 个空洞，存在误剔风险")
 
         billboard = payload.get("billboard_diff") or {}
+        value_compare = billboard.get("value_compare") or {}
+        unit_verified = bool(
+            value_compare.get("unit_consistent", False)
+            or billboard.get("unit_verified") is True
+        )
+        if not unit_verified and (billboard.get("mcp_symbols") is not None):
+            risks.append(
+                "龙虎榜镜像金额单位未与 AkShare 完成值级比对"
+                f"（value_compare={value_compare.get('status') or 'unknown'}），"
+                "禁止切换 stockdb_mcp_billboard_prefer_mirror=true"
+            )
         if billboard.get("reversal_candidate"):
             passes.append(
                 "龙虎榜连续 5 个交易日覆盖不低于 AkShare（且旧源比对成功）"
@@ -915,9 +1178,11 @@ class StockDBMcpShadowService:
 
         # 估值择优需 5 日值级比对证据（抽样已排除 MCP 补写行，非自比对）
         valuation = payload.get("valuation_diff") or {}
-        diff_history = valuation.get("value_diff_history") or payload.get(
-            "value_diff_history"
-        ) or []
+        diff_history = (
+            valuation.get("value_diff_history")
+            or payload.get("value_diff_history")
+            or []
+        )
         diff_pass_days = sum(
             1
             for entry in diff_history
@@ -940,8 +1205,9 @@ class StockDBMcpShadowService:
                     "by_source 无法归因 MCP，勿据其判定）"
                 )
 
-        # money_flow_main 的唯一消费策略 northbound_flow 已于 2026-07-26 退役（DISABLED），
-        # 因子当前不会被任何 ENABLED 策略调用：镜像有数据 ≠ 因子有贡献。
+        # money_flow_main 的消费策略：main_money_flow（ENABLED，plan §5.1）。
+        # 镜像有数据且该策略 ENABLED 时消费链闭合；gap 检查遍历 ENABLED 策略的
+        # factor_dependencies，main_money_flow ENABLED 后自动返回 None。
         consumer_gap = StockDBMcpShadowService._money_flow_consumer_gap()
         if consumer_gap:
             blockers.append(consumer_gap)
@@ -956,7 +1222,13 @@ class StockDBMcpShadowService:
                 "phase0_daily_success_rate": _ACCEPTANCE_DAILY_SUCCESS_RATE,
                 "phase0_required_days": _ACCEPTANCE_REQUIRED_DAYS,
                 "phase0_acceptance_tools": list(ACCEPTANCE_TOOLS),
-                "phase1_money_flow_pool_coverage": 0.9,
+                # 2026-08-03 评审修订：单层 90% 改为三层覆盖率
+                # （T0 持仓 100% / T1 各组 ≥90% / T2 沪深差 ≤5pct）
+                "phase1_money_flow_pool_coverage": {
+                    "t0_held": 1.0,
+                    "t1_group": 0.9,
+                    "t2_sh_sz_gap": 0.05,
+                },
                 "phase1_listed_date_missing": 0,
             },
         }

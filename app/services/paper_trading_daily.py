@@ -236,6 +236,15 @@ class DailyRunService(BasePaperSubService):
 
         self.db.commit()
 
+        # 卖出前再次读取 broker 当前可用量；日级评估耗时较长，不能复用开始时的快照。
+        synced_positions = self._service.reconciler.sync_positions(session_id)
+        bridge_positions_by_symbol = {
+            str(item.get("symbol") or ""): item
+            for item in synced_positions
+            if item.get("symbol")
+        }
+        local_positions = self._service.reconciler.load_local_positions(session_id)
+
         # 3.5 time_stop_days 超时止损
         time_stop_holding_days = self._step_apply_time_stop(
             session=session,
@@ -251,6 +260,7 @@ class DailyRunService(BasePaperSubService):
             group=group,
             trade_date=trade_date,
             local_positions=local_positions,
+            bridge_positions_by_symbol=bridge_positions_by_symbol,
             exit_signals=signals["exit_signals"],
             reduce_signals=signals["reduce_signals"],
             time_stop_holding_days=time_stop_holding_days,
@@ -517,17 +527,12 @@ class DailyRunService(BasePaperSubService):
             sym = getattr(score, "symbol", "")
             scores_by_symbol.setdefault(sym, {})[fp] = score
 
-        # 北向资金标的级
-        try:
-            nb_result = (
-                self._service.provider.market_flow.get_northbound_holdings_today_rank()
-            )
-            if nb_result.available and nb_result.data:
-                day_northbound = nb_result.data
-        except Exception:
-            logger.debug(
-                "模拟盘北向资金加载失败 | trade_date=%s", trade_date, exc_info=True
-            )
+        # 北向资金标的级：2026-08-03 裁决（northbound 方案 B，6.2b）——双源已退役，
+        # 每次日级调用恒失败，移除无条件调用。当前 ENABLED 策略已无任何 northbound
+        # 因子/lane 声明（sector_leader_diffusion/intraday_execution_follow 的 +0.1、
+        # compute_sector_stats_simple 的 +0.5 均已按方案 B 清理）；day_northbound 保留
+        # 空 dict 仅兼容 _simple 形参与跨截面 map 构建的调用面（不传任何北向数据）。
+        day_northbound = {}
 
         # 龙虎榜（T-1）：龙虎榜当日盘后约 17:30 才发布，15:05 日级执行拉当日
         # 榜单必然为空（历史上导致横向分位 100% 冷启动回退）。与盘中 dragon_tiger
@@ -618,6 +623,21 @@ class DailyRunService(BasePaperSubService):
             daily_bars_cache[symbol] = daily_bars
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
+        # plan §5.5：money_flow_main 由本地镜像一次批量读取，不逐 symbol 查询
+        day_money_flow_batch: dict[str, Any] | None = None
+        try:
+            from app.services.data.stockdb_mcp_mirror_store import (
+                load_money_flow_batch,
+                to_date,
+            )
+
+            day_money_flow_batch = load_money_flow_batch(
+                trade_date_upper=to_date(trade_date) or date_type.today(),
+                symbols=runtime_candidates,
+            )
+        except Exception:
+            logger.debug("money_flow 镜像批量读取失败，回退单票 loader", exc_info=True)
+            day_money_flow_batch = None
         cross_section_factors = self._service.candidates.build_cross_section_factors(
             symbols=runtime_candidates,
             day_northbound=day_northbound,
@@ -626,6 +646,7 @@ class DailyRunService(BasePaperSubService):
             industry_map=industry_map,
             daily_bars_cache=daily_bars_cache,
             day_xueqiu_hot_stock=day_xueqiu_hot_stock,
+            day_money_flow_batch=day_money_flow_batch,
         )
 
         return {
@@ -641,6 +662,14 @@ class DailyRunService(BasePaperSubService):
             "daily_bars_cache": daily_bars_cache,
             "day_xueqiu_hot_stock": day_xueqiu_hot_stock,
             "cross_section_factors": cross_section_factors,
+            # 评审修订 P2：stats.usable 不达标（coverage<90% 或沪深差>5pct）时整张
+            # map 弃用，逐票 payload 与横截面 map 同门禁，防止未来只读
+            # extra["money_flow"] 的第二个消费方绕过门禁
+            "money_flow_by_symbol": (
+                (day_money_flow_batch or {}).get("by_symbol") or {}
+            )
+            if (day_money_flow_batch or {}).get("stats", {}).get("usable")
+            else {},
             "runtime_candidates": runtime_candidates,
             "need_minute": need_minute,
         }
@@ -669,6 +698,7 @@ class DailyRunService(BasePaperSubService):
         daily_bars_cache = market_ctx["daily_bars_cache"]
         day_xueqiu_hot_stock = market_ctx["day_xueqiu_hot_stock"]
         cross_section_factors = market_ctx["cross_section_factors"]
+        money_flow_by_symbol = market_ctx.get("money_flow_by_symbol") or {}
         runtime_candidates = market_ctx["runtime_candidates"]
         need_minute = market_ctx["need_minute"]
 
@@ -732,6 +762,7 @@ class DailyRunService(BasePaperSubService):
                         symbol,
                         xueqiu_hot_stock=day_xueqiu_hot_stock,
                         cross_section_factors=cross_section_factors,
+                        money_flow_payload=money_flow_by_symbol.get(symbol),
                     ),
                     strategies=strategies,
                     registry=self._service.registry,
@@ -884,6 +915,7 @@ class DailyRunService(BasePaperSubService):
         group: Any,
         trade_date: str,
         local_positions: dict[str, PaperPosition],
+        bridge_positions_by_symbol: dict[str, dict[str, Any]],
         exit_signals: set[str],
         reduce_signals: set[str],
         time_stop_holding_days: dict[str, int],
@@ -894,14 +926,21 @@ class DailyRunService(BasePaperSubService):
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
                 continue
+            broker_position = bridge_positions_by_symbol.get(symbol) or {}
             sellable_summary = analyze_sellable_quantity_from_trade_log(
-                self._service, session.id, symbol, pos.quantity, trade_date
+                self._service,
+                session.id,
+                symbol,
+                pos.quantity,
+                trade_date,
+                broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
+                broker_volume_today=int(broker_position.get("volume_today") or 0),
             )
             sellable_qty = int(sellable_summary["sellable_qty"] or 0)
             if sellable_qty <= 0:
                 if symbol in time_stop_holding_days:
                     logger.info(
-                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
+                        "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                         session.id,
                         symbol,
                         trade_date,
@@ -910,6 +949,8 @@ class DailyRunService(BasePaperSubService):
                         pos.quantity,
                         sellable_qty,
                         sellable_summary.get("reason"),
+                        sellable_summary.get("broker_sellable_qty"),
+                        sellable_summary.get("broker_volume_today"),
                         sellable_summary.get("bought_today"),
                         sellable_summary.get("sold_today"),
                         sellable_summary.get("open_sell_frozen"),
@@ -938,6 +979,11 @@ class DailyRunService(BasePaperSubService):
                 slot_label=trigger,
             )
             if trade is not None and _counts_as_effective_order(trade):
+                broker_position["sellable_quantity"] = max(
+                    0,
+                    int(broker_position.get("sellable_quantity") or 0)
+                    - int(trade.quantity or 0),
+                )
                 exit_count += 1
                 self._service.snapshot.link_decision_snapshot_to_trade(
                     session.id, trade, trade_date
@@ -951,8 +997,15 @@ class DailyRunService(BasePaperSubService):
             reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
             if reduce_qty <= 0:
                 continue
+            broker_position = bridge_positions_by_symbol.get(symbol) or {}
             sellable_qty = estimate_sellable_quantity_from_trade_log(
-                self._service, session.id, symbol, pos.quantity, trade_date
+                self._service,
+                session.id,
+                symbol,
+                pos.quantity,
+                trade_date,
+                broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
+                broker_volume_today=int(broker_position.get("volume_today") or 0),
             )
             sellable_qty = min(sellable_qty, reduce_qty)
             if sellable_qty <= 0:
@@ -968,6 +1021,11 @@ class DailyRunService(BasePaperSubService):
                 slot_label="reduce_signal",
             )
             if trade is not None and _counts_as_effective_order(trade):
+                broker_position["sellable_quantity"] = max(
+                    0,
+                    int(broker_position.get("sellable_quantity") or 0)
+                    - int(trade.quantity or 0),
+                )
                 exit_count += 1
                 self._service.snapshot.link_decision_snapshot_to_trade(
                     session.id, trade, trade_date

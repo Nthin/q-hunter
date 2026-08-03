@@ -1,8 +1,8 @@
 # StockDB 在线 MCP 数据源落地方案（2026-07-30）
 
-> 状态：**2026-07-31 镜像链路落地；2026-08-02 增量落地 index_rebalance 与受控盘中 tick**。
-> 当前边界：非 tick 维度维持盘后镜像消费；tick 是唯一盘中稀疏直连例外，经 `TickDataCoordinator` 受预算、缓存、新鲜度、轮转和独立失败域保护。`index_rebalance` 已消费 `index_constituent_events` 并启用；4 个 tick 策略已启用。
-> 本文 §1-8 保留原始立项与评审过程，若与 2026-08-02 当前状态冲突，以 §8.5 和权威架构文档为准。
+> 状态：**2026-07-31 镜像链路落地；2026-08-02 增量落地 index_rebalance 与受控盘中 tick；2026-08-03 均衡生产调整（`stockdb-balanced-production-adjustment-plan-20260803.md`）落地**。
+> 当前边界：非 tick 维度维持盘后镜像消费；tick 是唯一盘中稀疏直连例外，经 `TickDataCoordinator` 受预算、缓存、新鲜度、轮转和独立失败域保护。`index_rebalance` 已消费 `index_constituent_events` 并启用；4 个 tick 策略已启用；`main_money_flow` 已 ENABLED 并消费本地镜像；镜像调度 checkpoint 化、候选池公平排序。
+> 本文 §1-8 保留原始立项与评审过程，若与 2026-08-03 当前状态冲突，以 §8.5 和权威架构文档为准；2026-08-03 方案为本文的均衡生产演进，落地面见 `stockdb-balanced-production-adjustment-plan-20260803.md`。
 
 ## 1. 背景
 

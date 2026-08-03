@@ -17,7 +17,7 @@
 | bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
 | bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
 | bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 一次响应两个消费方：筛 `source=ths`+`type=concept` 修复 akshare THS 成分股断链；筛 `type=sw_1` 作为 `get_industry_board_map()` 申万一级主路径 |
-| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | ✅ qh 实测可返回当日/历史 tick，但部分标的和同参调用不稳定 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；2 次/周期、480 次/日、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域；不进入实时行情主链、不落生产表 |
+| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | ✅ qh 实测可返回当日/历史 tick，但部分标的和同参调用不稳定 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域；不进入实时行情主链、不落生产表 |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -413,7 +413,7 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 4. 不得把 `turnover` 百分数直接写成 q-hunter 的小数比例字段。
 5. 不得绕过 `gmtrade_bridge` 从 Linux 容器直接依赖 `stockdb.pyd`。
 6. 不得把现有本地 StockDB provider / bridge 的 base_url 或 `_STOCKDB_HOST` 改指维护者在线 API。本地批量能力继续只打 `127.0.0.1:7899`；在线 MCP 使用独立 `StockDBMcpProvider`。
-   > 非 tick 维度只允许盘后镜像消费；tick 盘中例外只允许 `TickDataCoordinator → ITickProvider → get_ticks`，受 2 次/周期、480 次/日、15 分钟门禁、4 秒请求 timeout、正负缓存、generation 轮转和 `failure_domain=tick` 约束。禁止其它盘中调用方绕过协调器。
+   > 非 tick 维度只允许盘后镜像消费；tick 盘中例外只允许 `TickDataCoordinator → ITickProvider → get_ticks`，受 12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）、15 分钟门禁、4 秒请求 timeout、正负缓存、generation 轮转和 `failure_domain=tick` 约束。禁止其它盘中调用方绕过协调器。
 
 ---
 

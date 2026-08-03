@@ -424,6 +424,7 @@ class _IntradayTickState:
     # --- _step_initial_reconcile 产出 ---
     gateway: Any = None
     local_positions: dict[str, Any] = field(default_factory=dict)
+    bridge_positions_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     load_guard: IntradayLoadGuard | None = None
 
     # --- _step_load_intraday_candidates 产出 ---
@@ -669,13 +670,20 @@ def _step_initial_reconcile(state: _IntradayTickState) -> None:
 
     state.gateway = service._get_realtime_market_provider()
     service.reconciler.reconcile_orders(session_id)
-    service.reconciler.sync_positions(session_id)
+    synced_positions = service.reconciler.sync_positions(session_id)
+    state.bridge_positions_by_symbol = {
+        str(item.get("symbol") or ""): item
+        for item in synced_positions
+        if item.get("symbol")
+    }
     # 拒单自动重试。必须在 reconcile_orders + sync_positions
     # 之后调用，确保候选 trade 状态已最新（broker 反查与持仓同步均已完成）。
     # 失败仅 warning，不阻塞主 tick 链路。
     try:
         retry_results = service.reconciler.retry_rejected_orders(
-            session_id, trade_date=trade_date
+            session_id,
+            trade_date=trade_date,
+            bridge_positions_by_symbol=state.bridge_positions_by_symbol,
         )
         if retry_results:
             logger.info(
@@ -910,7 +918,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     )
     # Phase B-8：通过 meta.intraday_required_lanes 判定是否需要拉取 events lane。
     # 包含 announcement_event / regulatory_risk_suppression / index_rebalance
-    # （index_rebalance 仅依赖 events；northbound 已降为可选加分）。
+    # （index_rebalance 仅依赖 events；北向已按方案 B 彻底移除，不再有可选加分）。
     state.need_events = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "events"
     )
@@ -1093,7 +1101,8 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         candidates = state.candidates
 
     # ------------------------------------------------------------------
-    # 加载板块统计数据（15 分钟 TTL 缓存，依赖 northbound + dragon_tiger）
+    # 加载板块统计数据（15 分钟 TTL 缓存，依赖 dragon_tiger；北向已按方案 B
+    # 移除，sector lane 不再依赖 northbound）
     # 走统一 intraday_lane_call；缓存值为 4-tuple `(industry_map, sector_stats,
     # ths_sector_map, ths_sector_stats)`，TTL / fetched_at 由 IntradayLaneCache 自管。
     # 全空（两套 stats 都没拉到）→ fetch 返回 None，触发 short-circuit failure 并 stale 回退。
@@ -1689,14 +1698,23 @@ def _step_execute_intraday_exits_and_reduces(
         ):
             continue
         priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        broker_position = state.bridge_positions_by_symbol.get(symbol) or {}
+        broker_sellable_qty = int(broker_position.get("sellable_quantity") or 0)
+        broker_volume_today = int(broker_position.get("volume_today") or 0)
         sellable_summary = analyze_sellable_quantity_from_trade_log(
-            service, session.id, symbol, pos.quantity, trade_date
+            service,
+            session.id,
+            symbol,
+            pos.quantity,
+            trade_date,
+            broker_sellable_qty=broker_sellable_qty,
+            broker_volume_today=broker_volume_today,
         )
         sellable_qty = int(sellable_summary["sellable_qty"] or 0)
         if sellable_qty <= 0:
             if symbol in time_stop_holding_days:
                 logger.info(
-                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
+                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                     session.id,
                     now_cst.isoformat(),
                     symbol,
@@ -1705,6 +1723,8 @@ def _step_execute_intraday_exits_and_reduces(
                     pos.quantity,
                     sellable_qty,
                     sellable_summary.get("reason"),
+                    sellable_summary.get("broker_sellable_qty"),
+                    sellable_summary.get("broker_volume_today"),
                     sellable_summary.get("bought_today"),
                     sellable_summary.get("sold_today"),
                     sellable_summary.get("open_sell_frozen"),
@@ -1752,6 +1772,11 @@ def _step_execute_intraday_exits_and_reduces(
                 (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
             ] = True
         if trade is not None and _counts_as_effective_order(trade):
+            broker_position["sellable_quantity"] = max(
+                0,
+                int(broker_position.get("sellable_quantity") or 0)
+                - int(trade.quantity or 0),
+            )
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
@@ -1795,8 +1820,15 @@ def _step_execute_intraday_exits_and_reduces(
         if reduce_qty <= 0:
             continue
         priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
+        broker_position = state.bridge_positions_by_symbol.get(symbol) or {}
         sellable_qty = _estimate_sellable_quantity(
-            service, session.id, symbol, pos.quantity, trade_date
+            service,
+            session.id,
+            symbol,
+            pos.quantity,
+            trade_date,
+            broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
+            broker_volume_today=int(broker_position.get("volume_today") or 0),
         )
         sellable_qty = min(sellable_qty, reduce_qty)
         if sellable_qty <= 0:
@@ -1827,6 +1859,11 @@ def _step_execute_intraday_exits_and_reduces(
                 (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
             ] = True
         if trade is not None and _counts_as_effective_order(trade):
+            broker_position["sellable_quantity"] = max(
+                0,
+                int(broker_position.get("sellable_quantity") or 0)
+                - int(trade.quantity or 0),
+            )
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
@@ -2758,9 +2795,18 @@ def _estimate_sellable_quantity(
     symbol: str,
     current_qty: int,
     trade_date: str,
+    *,
+    broker_sellable_qty: int | None = None,
+    broker_volume_today: int | None = None,
 ) -> int:
     return estimate_sellable_quantity_from_trade_log(
-        service, session_id, symbol, current_qty, trade_date
+        service,
+        session_id,
+        symbol,
+        current_qty,
+        trade_date,
+        broker_sellable_qty=broker_sellable_qty,
+        broker_volume_today=broker_volume_today,
     )
 
 

@@ -21,6 +21,32 @@ from app.services.stockdb_mcp_mirror_service import (
 _TRADE_DATE = date(2026, 7, 30)
 
 
+def _pool_stats(held=(), **kw):
+    """公平候选池 stats 最小构造（mirror_money_flow 走 _candidate_pool_symbols_priority）。"""
+    stats = {
+        "truncated": False,
+        "groups": 1,
+        "coverage": [],
+        "held_symbols": list(held),
+        "groups_detail": [],
+        "error": None,
+    }
+    stats.update(kw)
+    return stats
+
+
+def _pool(symbols, held=()):
+    return (list(symbols), "test_pool", _pool_stats(held=held))
+
+
+def _patch_pool(monkeypatch, symbols, held=()):
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols_priority",
+        staticmethod(lambda limit=0: _pool(symbols, held=held)),
+    )
+
+
 @pytest.fixture()
 def mirror_db(in_memory_db: Session) -> Session:
     """补建 raw DDL 表（security_instruments / daily_bars 不在 ORM metadata 中）。"""
@@ -112,9 +138,7 @@ def test_load_money_flow_latest_ok_when_fresh(mirror_db: Session):
         db=mirror_db,
     )
 
-    result = store.load_money_flow_latest(
-        "000001", ref_date=_TRADE_DATE, db=mirror_db
-    )
+    result = store.load_money_flow_latest("000001", ref_date=_TRADE_DATE, db=mirror_db)
 
     assert result.status == ProviderStatus.OK
     assert result.data["latest"]["main_net_inflow"] == 900.0
@@ -193,9 +217,13 @@ def test_money_flow_upsert_is_idempotent(mirror_db: Session):
     store.upsert_money_flow_rows([record], db=mirror_db)
     store.upsert_money_flow_rows([updated], db=mirror_db)
 
-    rows = mirror_db.execute(
-        text("SELECT net_amount_main FROM money_flow_daily WHERE symbol = '000001'")
-    ).mappings().all()
+    rows = (
+        mirror_db.execute(
+            text("SELECT net_amount_main FROM money_flow_daily WHERE symbol = '000001'")
+        )
+        .mappings()
+        .all()
+    )
     assert len(rows) == 1
     assert rows[0]["net_amount_main"] == 2.0
 
@@ -301,9 +329,7 @@ def test_billboard_replace_is_idempotent_and_dedupes(mirror_db: Session):
     first = store.replace_billboard_rows(_TRADE_DATE, records, db=mirror_db)
     second = store.replace_billboard_rows(_TRADE_DATE, records, db=mirror_db)
 
-    count = mirror_db.execute(
-        text("SELECT COUNT(*) FROM billboard_daily")
-    ).scalar_one()
+    count = mirror_db.execute(text("SELECT COUNT(*) FROM billboard_daily")).scalar_one()
     assert first == 1
     assert second == 1
     assert count == 1
@@ -326,12 +352,20 @@ def test_replace_index_constituent_events_idempotent(mirror_db: Session):
     events = [("000001", "add"), ("600000", "remove")]
     prev = date(2026, 6, 30)
 
-    store.replace_index_constituent_events("000300", prev, _TRADE_DATE, events, db=mirror_db)
-    store.replace_index_constituent_events("000300", prev, _TRADE_DATE, events, db=mirror_db)
+    store.replace_index_constituent_events(
+        "000300", prev, _TRADE_DATE, events, db=mirror_db
+    )
+    store.replace_index_constituent_events(
+        "000300", prev, _TRADE_DATE, events, db=mirror_db
+    )
 
-    rows = mirror_db.execute(
-        text("SELECT symbol, action, data_asof_date FROM index_constituent_events")
-    ).mappings().all()
+    rows = (
+        mirror_db.execute(
+            text("SELECT symbol, action, data_asof_date FROM index_constituent_events")
+        )
+        .mappings()
+        .all()
+    )
     assert len(rows) == 2
     assert {row["action"] for row in rows} == {"add", "remove"}
 
@@ -522,12 +556,10 @@ def _ok(data: Any) -> ProviderResult:
     return ProviderResult(status=ProviderStatus.OK, data=data, query_info={})
 
 
-def test_mirror_money_flow_writes_rows(monkeypatch: pytest.MonkeyPatch, mirror_db: Session):
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001"], "test_pool")),
-    )
+def test_mirror_money_flow_writes_rows(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    _patch_pool(monkeypatch, ["000001"])
     monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
     monkeypatch.setattr(mirror_db, "close", lambda: None)
     provider = _FakeProvider(
@@ -548,31 +580,21 @@ def test_mirror_money_flow_writes_rows(monkeypatch: pytest.MonkeyPatch, mirror_d
 def test_mirror_money_flow_skips_already_mirrored_symbols(
     monkeypatch: pytest.MonkeyPatch, mirror_db: Session
 ):
-    """宽窗重试增量：已镜像标的不再重复调用，避免整夜重刷把预算烧光。"""
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001", "000002"], "test_pool")),
-    )
+    """宽窗重试增量：已镜像（checkpoint completed）标的不再重复调用。"""
+    _patch_pool(monkeypatch, ["000001", "000002"])
     monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
     monkeypatch.setattr(mirror_db, "close", lambda: None)
-    store.upsert_money_flow_rows(
-        [
-            store.normalize_money_flow_row(
-                {"date": "2026-07-30", "net_amount_main": 1.0}, "000001"
-            )
-        ],
-        db=mirror_db,
+    # 去重机制为 checkpoint（plan §7.3）：000001 已 completed，本轮不得再调用
+    store.upsert_task_checkpoint(
+        "money_flow", "000001", _TRADE_DATE, status="completed", db=mirror_db
     )
     provider = _FakeProvider(
-        money_flow=lambda *_: _ok(
-            [{"date": "2026-07-30", "net_amount_main": 2.0}]
-        )
+        money_flow=lambda *_: _ok([{"date": "2026-07-30", "net_amount_main": 2.0}])
     )
 
     summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
 
-    assert summary["already_mirrored"] == 1
+    assert summary["already_done"] == 1
     assert summary["attempted"] == 1
     assert [call[1][0] for call in provider.calls] == ["000002"]
     assert summary["resolve_rate"] == 1.0
@@ -581,22 +603,13 @@ def test_mirror_money_flow_skips_already_mirrored_symbols(
 def test_mirror_money_flow_resolve_rate_ignores_out_of_pool_symbols(
     monkeypatch: pytest.MonkeyPatch, mirror_db: Session
 ):
-    """M1 回归：池外已镜像标的不得抬高 resolve_rate 导致提前停止重试。"""
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001", "000002"], "test_pool")),
-    )
+    """M1 回归：池外已镜像 checkpoint 不得抬高 resolve_rate 导致提前停止重试。"""
+    _patch_pool(monkeypatch, ["000001", "000002"])
     monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
     monkeypatch.setattr(mirror_db, "close", lambda: None)
-    # 池外标的（如上一轮候选池成员）已镜像
-    store.upsert_money_flow_rows(
-        [
-            store.normalize_money_flow_row(
-                {"date": "2026-07-30", "net_amount_main": 1.0}, "600000"
-            )
-        ],
-        db=mirror_db,
+    # 池外标的（如上一轮候选池成员）已镜像：其当日 completed checkpoint 仍在
+    store.upsert_task_checkpoint(
+        "money_flow", "600000", _TRADE_DATE, status="completed", db=mirror_db
     )
     provider = _FakeProvider(
         money_flow=lambda *_: ProviderResult(
@@ -606,8 +619,8 @@ def test_mirror_money_flow_resolve_rate_ignores_out_of_pool_symbols(
 
     summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
 
-    assert summary["already_mirrored"] == 0
-    assert summary["resolve_rate"] == 0.0
+    assert summary["already_done"] == 1  # 池外 checkpoint 可观测但
+    assert summary["resolve_rate"] == 0.0  # 不计入 resolved（池内口径）
     assert summary["retryable"] is True
 
 
@@ -615,17 +628,11 @@ def test_mirror_money_flow_historical_only_rows_stay_retryable(
     monkeypatch: pytest.MonkeyPatch, mirror_db: Session
 ):
     """R2 回归：只返回历史行（上游当日未出数）不算 resolved，保留整夜重试。"""
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001"], "test_pool")),
-    )
+    _patch_pool(monkeypatch, ["000001"])
     monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
     monkeypatch.setattr(mirror_db, "close", lambda: None)
     provider = _FakeProvider(
-        money_flow=lambda *_: _ok(
-            [{"date": "2026-07-28", "net_amount_main": 100.0}]
-        )
+        money_flow=lambda *_: _ok([{"date": "2026-07-28", "net_amount_main": 100.0}])
     )
 
     summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
@@ -638,16 +645,13 @@ def test_mirror_money_flow_historical_only_rows_stay_retryable(
 
 
 def test_mirror_money_flow_all_empty_responses_stay_retryable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
 ):
     """S2 回归：上游异常返回全空（MISSING）时不得把 resolve_rate 拉满后停跑。"""
     pool = [f"{i:06d}" for i in range(1, 13)]  # 12 个样本 ≥ 异常判定门槛
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (list(pool), "test_pool")),
-    )
-    monkeypatch.setattr(store, "load_mirrored_money_flow_symbols", lambda *_, **__: set())
+    _patch_pool(monkeypatch, list(pool))
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
     provider = _FakeProvider(
         money_flow=lambda *_: ProviderResult(
             status=ProviderStatus.MISSING_DATA, query_info={}
@@ -663,16 +667,15 @@ def test_mirror_money_flow_all_empty_responses_stay_retryable(
 
 
 def test_mirror_money_flow_small_missing_remnant_counts_resolved(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
 ):
     """小样本残余（<10）的 MISSING 视为停牌/新股，正常 resolved 不再重试。"""
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001", "000002"], "test_pool")),
-    )
-    monkeypatch.setattr(
-        store, "load_mirrored_money_flow_symbols", lambda *_, **__: {"000001"}
+    _patch_pool(monkeypatch, ["000001", "000002"])
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    # 000001 已镜像（checkpoint completed）→ 本轮只处理 000002
+    store.upsert_task_checkpoint(
+        "money_flow", "000001", _TRADE_DATE, status="completed", db=mirror_db
     )
     provider = _FakeProvider(
         money_flow=lambda *_: ProviderResult(
@@ -689,11 +692,7 @@ def test_mirror_money_flow_small_missing_remnant_counts_resolved(
 
 def test_mirror_money_flow_never_scans_full_market(monkeypatch: pytest.MonkeyPatch):
     """候选池缺失时必须跳过（plan §4.8 禁止全市场逐票扫描），不得回落全量。"""
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: ([], "test_pool")),
-    )
+    _patch_pool(monkeypatch, [])
     provider = _FakeProvider()
 
     summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
@@ -703,13 +702,12 @@ def test_mirror_money_flow_never_scans_full_market(monkeypatch: pytest.MonkeyPat
     assert provider.calls == []
 
 
-def test_mirror_money_flow_stops_on_circuit_open(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(
-        StockDBMcpMirrorService,
-        "_candidate_pool_symbols",
-        staticmethod(lambda: (["000001", "000002", "000003"], "test_pool")),
-    )
-    monkeypatch.setattr(store, "load_mirrored_money_flow_symbols", lambda *_, **__: set())
+def test_mirror_money_flow_stops_on_circuit_open(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    _patch_pool(monkeypatch, ["000001", "000002", "000003"])
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
     provider = _FakeProvider(
         money_flow=lambda *_: ProviderResult(
             status=ProviderStatus.UNAVAILABLE,
@@ -747,7 +745,9 @@ def test_mirror_listed_dates_fills_only_gaps(
         )
     )
 
-    summary = StockDBMcpMirrorService(provider=provider).mirror_listed_dates()
+    summary = StockDBMcpMirrorService(provider=provider).mirror_listed_dates(
+        _TRADE_DATE
+    )
 
     assert summary["status"] == "ok"
     assert summary["missing_before"] == 1
@@ -779,8 +779,8 @@ def test_mirror_listed_dates_runs_once_per_session(
     )
     service = StockDBMcpMirrorService(provider=provider)
 
-    first = service.mirror_listed_dates()
-    second = service.mirror_listed_dates()
+    first = service.mirror_listed_dates(_TRADE_DATE)
+    second = service.mirror_listed_dates(_TRADE_DATE)
 
     assert first["status"] == "ok"
     assert first["missing_after"] == 1
@@ -924,14 +924,18 @@ def test_scheduler_marks_done_when_no_retryable_steps():
 # ---------------------------------------------------------------------------
 
 
-def test_money_flow_loader_not_injected_when_disabled(monkeypatch: pytest.MonkeyPatch):
+def test_money_flow_loader_injected_even_when_mcp_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """一轮开关解耦：loader 恒注入（不前置 stockdb_mcp_enabled）——关闭只停镜像
+    写入，不影响已落地镜像的只读消费（陈旧由 load_money_flow_latest 判 MISSING）。"""
     from app.services.strategy_runtime import _with_money_flow_loader
 
     monkeypatch.setattr(settings, "stockdb_mcp_enabled", False)
 
     extra = _with_money_flow_loader({}, "000001")
 
-    assert "money_flow_loader" not in extra
+    assert callable(extra["money_flow_loader"])
 
 
 def test_money_flow_loader_injected_when_enabled(monkeypatch: pytest.MonkeyPatch):

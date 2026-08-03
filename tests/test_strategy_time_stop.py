@@ -48,8 +48,11 @@ class TestStrategyMetaTimeStopDays:
     def test_default_field_is_zero(self):
         """StrategyMeta.time_stop_days 默认 0 = 不生效，沿用组级。"""
         meta = StrategyMeta(
-            code="x", name="x", category=StrategyCategory.HUNT,
-            status=StrategyStatus.DISABLED, description="",
+            code="x",
+            name="x",
+            category=StrategyCategory.HUNT,
+            status=StrategyStatus.DISABLED,
+            description="",
         )
         assert meta.time_stop_days == 0
 
@@ -90,20 +93,22 @@ class TestStrategyMetaTimeStopDays:
                 f"{meta.code} 是 avoid 策略，不应标注 time_stop_days"
             )
 
-    def test_experimental_hunt_keep_default_zero(self):
-        """experimental hunt 不落地，保持默认 0；避免在 data_source_unavailable 场景
-        被误用到持仓超时判定。"""
-        experimental_codes = {
-            "impact_sweep_recovery",
-            "liquidity_crash_recovery",
-            "intraday_execution_follow",
-            "liquidity_toxicity_alert",
+    def test_tick_strategies_keep_configured_time_stop(self):
+        """4 个 tick 策略 2026-08-02 已由 EXPERIMENTAL 升为 ENABLED，不再保持默认 0：
+        intraday 持仓 → T+1 必退（time_stop_days=1，与 opening_auction_continuation
+        同语义）；alert 型（liquidity_toxicity_alert）不持仓保持 0。"""
+        expected = {
+            "impact_sweep_recovery": 1,
+            "liquidity_crash_recovery": 1,
+            "intraday_execution_follow": 1,
+            "liquidity_toxicity_alert": 0,
         }
-        for code in experimental_codes:
+        for code, want in expected.items():
             meta = get_registry().get_meta(code)
             assert meta is not None
-            # 4 个 tick/L2 experimental 策略保持 0（无真实持仓场景）
-            assert meta.time_stop_days == 0
+            assert meta.time_stop_days == want, (
+                f"{code} time_stop_days 应为 {want}，当前 {meta.time_stop_days}"
+            )
 
 
 # ===========================================================================
@@ -115,8 +120,14 @@ class _FakeTrade:
     """最小化 trade stub，复制 PaperTrade 所需字段。"""
 
     def __init__(
-        self, *, trade_id: int, direction: str, quantity: int, filled_quantity: int,
-        filled_at: datetime, trigger_code: str | None = None,
+        self,
+        *,
+        trade_id: int,
+        direction: str,
+        quantity: int,
+        filled_quantity: int,
+        filled_at: datetime,
+        trigger_code: str | None = None,
         order_status: str = "filled",
     ):
         self.id = trade_id
@@ -131,15 +142,23 @@ class _FakeTrade:
 
 def _buy(ts: datetime, qty: int, trigger: str, trade_id: int = 1):
     return _FakeTrade(
-        trade_id=trade_id, direction="buy", quantity=qty, filled_quantity=qty,
-        filled_at=ts, trigger_code=trigger,
+        trade_id=trade_id,
+        direction="buy",
+        quantity=qty,
+        filled_quantity=qty,
+        filled_at=ts,
+        trigger_code=trigger,
     )
 
 
 def _sell(ts: datetime, qty: int, trade_id: int = 10):
     return _FakeTrade(
-        trade_id=trade_id, direction="sell", quantity=qty, filled_quantity=qty,
-        filled_at=ts, trigger_code=None,
+        trade_id=trade_id,
+        direction="sell",
+        quantity=qty,
+        filled_quantity=qty,
+        filled_at=ts,
+        trigger_code=None,
     )
 
 
@@ -271,8 +290,11 @@ class TestDetectTimeStopExits:
             )
             in_memory_db.add(trade)
             pos = PaperPosition(
-                session_id=session.id, symbol=symbol, quantity=qty,
-                avg_cost=10.0, market_value=qty * 10.0,
+                session_id=session.id,
+                symbol=symbol,
+                quantity=qty,
+                avg_cost=10.0,
+                market_value=qty * 10.0,
             )
             in_memory_db.add(pos)
             in_memory_db.commit()
@@ -297,9 +319,13 @@ class TestDetectTimeStopExits:
             entry_date="2026-05-01",
             qty=100,
         )
-        local_positions = {"SHSE.600001": svc.db.query(
-            __import__("app.db.models", fromlist=["PaperPosition"]).PaperPosition
-        ).filter_by(session_id=session.id, symbol="SHSE.600001").first()}
+        local_positions = {
+            "SHSE.600001": svc.db.query(
+                __import__("app.db.models", fromlist=["PaperPosition"]).PaperPosition
+            )
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # 组级 3 天，但策略级 1 天会覆盖 → 4 天持仓 >= 1 → 触发
         result = svc.daily.detect_time_stop_exits(
@@ -321,8 +347,12 @@ class TestDetectTimeStopExits:
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # 持仓 2 天，组级 10（不会触发），策略级 1 → 触发
         result = svc.daily.detect_time_stop_exits(
@@ -343,8 +373,12 @@ class TestDetectTimeStopExits:
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # 持仓 5 天，组级 3（按组级会触发），策略级 10 覆盖 → 不触发
         result = svc.daily.detect_time_stop_exits(
@@ -369,8 +403,12 @@ class TestDetectTimeStopExits:
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # 组级 0；持仓 3 天；策略级 1 → 触发
         result = svc.daily.detect_time_stop_exits(
@@ -392,8 +430,12 @@ class TestDetectTimeStopExits:
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         result = svc.daily.detect_time_stop_exits(
             session.id, local_positions, "2026-05-30", time_stop_days=0
@@ -410,24 +452,31 @@ class TestDetectTimeStopExits:
         session = make_session()
         # A：opening_auction_continuation meta=1，持仓 2 天 → 触发
         _make_position(
-            session=session, symbol="SHSE.600001",
+            session=session,
+            symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",
-            entry_date="2026-05-01", qty=100,
+            entry_date="2026-05-01",
+            qty=100,
         )
         # B：hidden_accumulation meta=10，持仓 5 天 → 不触发
         _make_position(
-            session=session, symbol="SHSE.600002",
+            session=session,
+            symbol="SHSE.600002",
             trigger_code="hidden_accumulation",
-            entry_date="2026-04-28", qty=100,
+            entry_date="2026-04-28",
+            qty=100,
         )
         # C：announcement_event meta=5，持仓 6 天 → 触发
         _make_position(
-            session=session, symbol="SHSE.600003",
+            session=session,
+            symbol="SHSE.600003",
             trigger_code="announcement_event",
-            entry_date="2026-04-27", qty=100,
+            entry_date="2026-04-27",
+            qty=100,
         )
 
         from app.db.models import PaperPosition as _PP
+
         positions = svc.db.query(_PP).filter_by(session_id=session.id).all()
         local_positions = {p.symbol: p for p in positions}
 
@@ -444,13 +493,19 @@ class TestDetectTimeStopExits:
         """历史 trade 未填 trigger_code → 沿用组级 time_stop_days。"""
         session = make_session()
         _make_position(
-            session=session, symbol="SHSE.600001",
+            session=session,
+            symbol="SHSE.600001",
             trigger_code="",  # 未填
-            entry_date="2026-05-01", qty=100,
+            entry_date="2026-05-01",
+            qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # 组级 2；持仓 3 天 → 按组级触发
         result = svc.daily.detect_time_stop_exits(
@@ -469,13 +524,19 @@ class TestDetectTimeStopExits:
         """如果 registry 中所有策略 meta.time_stop_days 都 = 0，且组级 = 0 → 直接 return 空 dict（保留旧 early-return 优化）。"""
         session = make_session()
         _make_position(
-            session=session, symbol="SHSE.600001",
+            session=session,
+            symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",
-            entry_date="2026-05-01", qty=100,
+            entry_date="2026-05-01",
+            qty=100,
         )
         from app.db.models import PaperPosition as _PP
-        local_positions = {"SHSE.600001": svc.db.query(_PP).filter_by(
-            session_id=session.id, symbol="SHSE.600001").first()}
+
+        local_positions = {
+            "SHSE.600001": svc.db.query(_PP)
+            .filter_by(session_id=session.id, symbol="SHSE.600001")
+            .first()
+        }
 
         # Monkey-patch registry 使所有 meta.time_stop_days=0
         for meta in svc.registry.list_all():

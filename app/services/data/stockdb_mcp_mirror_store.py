@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date, datetime, timedelta
 from typing import Any, Iterable
@@ -142,7 +143,8 @@ def normalize_money_flow_row(row: dict[str, Any], symbol: str) -> dict[str, Any]
     record: dict[str, Any] = {
         "symbol": str(row.get("sec_code") or row.get("code") or symbol)
         .strip()
-        .split(".")[0][-6:],
+        .split(".")[0][-6:]
+        .zfill(6),
         "trade_date": trade_date,
         "data_asof_date": trade_date,
         "source": MIRROR_SOURCE,
@@ -219,7 +221,7 @@ def load_money_flow_latest(
     返回契约与 ``compute_money_flow_main`` 消费口径一致：
     ``{"symbol", "source", "latest": {"main_net_inflow", "ts", ...}}``。
     """
-    normalized = str(symbol).strip().split(".")[0][-6:]
+    normalized = str(symbol).strip().split(".")[0][-6:].zfill(6)
     threshold = (
         max_lag_days
         if max_lag_days is not None
@@ -422,6 +424,279 @@ def load_mirrored_money_flow_symbols(
         _rollback_if_owned(session, owns_session)
         return set()
     finally:
+        if owns_session:
+            session.close()
+
+
+def load_money_flow_batch(
+    *,
+    trade_date_upper: date,
+    symbols: Iterable[str] | None = None,
+    max_lag_days: int | None = None,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """一次 SQL 批量读取候选池资金流镜像（plan §5.5，消除 N+1）。
+
+    返回契约（日级批次横截面 + 逐 symbol 因子 payload 共用）：
+
+    .. code-block:: text
+
+        {
+          "data_asof_date": "2026-07-31",
+          "values": {symbol: net_amount_main},
+          "by_symbol": {
+            symbol: {
+              "symbol": symbol,
+              "source": "stockdb_mcp",
+              "latest": {"ts": "2026-07-31", "main_net_inflow": ...}
+            }
+          },
+          "stats": {"requested", "fresh", "coverage", "sh", "sz", "usable"}
+        }
+
+    ``trade_date_upper`` 是查询上界：历史补跑不读评估日之后的未来镜像。
+    新鲜度采用**逐票判定**（评审修订 P1-3）：每 symbol 以其最新行 data_asof_date
+    计算 lag，lag > 阈值即剔除该票；不得只按全局最新行放行整张 map。
+    ``stats.usable`` 为横截面 map 构建门禁（coverage≥90% 且沪深差≤5pct），
+    供消费方决定整张 map 是否可用。
+    """
+    threshold = (
+        max_lag_days
+        if max_lag_days is not None
+        else settings.stockdb_mcp_money_flow_max_lag_days
+    )
+    symbol_set = {
+        str(s).strip().split(".")[0][-6:].zfill(6)
+        for s in (symbols or [])
+        if s and str(s).strip()
+    }
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        # SQL 下界：只扫描 lag 窗口内的行，避免随 money_flow_daily 累积退化成
+        # 全历史扫描（评审修订 P1-3）。交易日 lag≈threshold 对应约 threshold×7 日历日。
+        lower_bound = trade_date_upper - timedelta(days=max(30, threshold * 7 + 10))
+        params: dict[str, Any] = {"ub": trade_date_upper, "lb": lower_bound}
+        symbol_clause = ""
+        if symbol_set:
+            placeholders = []
+            for i, sym in enumerate(sorted(symbol_set)):
+                key = f"sym_{i}"
+                placeholders.append(f":{key}")
+                params[key] = sym
+            symbol_clause = f"AND symbol IN ({', '.join(placeholders)})"
+        rows = (
+            session.execute(
+                text(
+                    f"""
+                SELECT symbol, trade_date, net_amount_main, net_pct_main,
+                       data_asof_date, source
+                FROM money_flow_daily
+                WHERE trade_date <= :ub
+                  AND trade_date >= :lb
+                  {symbol_clause}
+                ORDER BY symbol, trade_date DESC
+                """
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
+    except Exception as exc:
+        _rollback_if_owned(session, owns_session)
+        logger.warning(
+            "资金流镜像批量读取失败 | ub=%s", trade_date_upper, exc_info=True
+        )
+        if owns_session:
+            session.close()
+        # 异常路径与成功路径同构（评审修订 P2）：含 stats 键，消费方 .get("usable")
+        # 稳定 fail-closed
+        return {
+            "data_asof_date": None,
+            "values": {},
+            "by_symbol": {},
+            "error": str(exc),
+            "stats": {
+                "requested": len(symbol_set),
+                "fresh": 0,
+                "stale_symbols": [],
+                "coverage": 0.0 if symbol_set else None,
+                "sh": {"requested": 0, "covered": 0, "coverage": None},
+                "sz": {"requested": 0, "covered": 0, "coverage": None},
+                "sh_sz_gap": None,
+                "single_market": False,
+                "usable": False,
+            },
+        }
+
+    try:
+        # 逐票 lag 的交易日集合：一次查询（评审修订 P1-G，避免 1800 次 COUNT）
+        trade_days: list[date] = []
+        try:
+            day_rows = (
+                session.execute(
+                    text(
+                        """
+                        SELECT DISTINCT trade_date FROM daily_bars
+                        WHERE trade_date > :lb AND trade_date <= :ub
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+            trade_days = sorted(
+                d
+                for d in (to_date(r.get("trade_date")) for r in day_rows)
+                if d is not None
+            )
+        except Exception:
+            logger.debug(
+                "daily_bars 交易日集合读取失败，回退工作日近似 | ub=%s",
+                trade_date_upper,
+                exc_info=True,
+            )
+
+        # 评审修订 P2-②（六轮）：_lag 按 asof 记忆化——脏数据路径（asof < lb）
+        # 每票调一次 trade_day_lag 会退化为 N 次 COUNT(DISTINCT trade_date)，与
+        # 第三轮 P1-G 消除的 N+1 同类；同 asof 只查一次（脏行 data_asof_date 通常
+        # 来自同一旧批次，unique asof 极少）
+        _lag_cache: dict[date, int] = {}
+
+        def _lag(asof: date) -> int:
+            """与 trade_day_lag 同语义：区间 (asof, ub] 的交易日数，无覆盖回退工作日近似。
+
+            评审修订 P1-①：必须与单票 trade_day_lag 的 "counted > 0 才用" 判定一致——
+            daily_bars 自身落后（当日 K 线未入库/补数据滞后）时 trade_days 内可能没有
+            任何 d > asof，此时返回 0 会把陈旧票误判为 fresh，必须回退工作日近似。
+            评审修订 P2-3：trade_days 查询带 > :lb 下界（防全历史扫描），asof < lb
+            时计数会漏掉 (asof, lb] 的交易日造成低估。
+            评审修订 P2-5（五轮）：asof < lb 分支复用单票 trade_day_lag（全量 COUNT
+            无下界，节假日不再回退工作日近似），只传当前 session 不新开连接；脏数据
+            路径按 unique asof 记忆化收敛（P2-②），非每票一条 COUNT。
+            """
+            cached = _lag_cache.get(asof)
+            if cached is not None:
+                return cached
+            if asof >= trade_date_upper:
+                _lag_cache[asof] = 0
+                return 0
+            if asof < lower_bound:
+                lag = trade_day_lag(asof, trade_date_upper, db=session)
+                _lag_cache[asof] = lag
+                return lag
+            if trade_days:
+                counted = sum(1 for d in trade_days if d > asof)
+                if counted > 0:
+                    _lag_cache[asof] = counted
+                    return counted
+            lag = _weekday_lag(asof, trade_date_upper)
+            _lag_cache[asof] = lag
+            return lag
+
+        # 每 symbol 取 trade_date <= ub 的最新一行
+        latest_by_symbol: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:].zfill(6)
+            if not symbol or symbol in latest_by_symbol:
+                continue
+            latest_by_symbol[symbol] = dict(row)
+
+        values: dict[str, float] = {}
+        by_symbol: dict[str, dict[str, Any]] = {}
+        stale_symbols: list[str] = []
+        for symbol, row in latest_by_symbol.items():
+            main_net = to_float(row.get("net_amount_main"))
+            if main_net is None:
+                stale_symbols.append(symbol)
+                continue
+            asof = to_date(row.get("data_asof_date")) or to_date(row.get("trade_date"))
+            if asof is None:
+                stale_symbols.append(symbol)
+                continue
+            # 逐票新鲜度：该票最新行 lag 超阈值即剔除（评审修订 P1-3）
+            if _lag(asof) > threshold:
+                stale_symbols.append(symbol)
+                continue
+            values[symbol] = main_net
+            by_symbol[symbol] = {
+                "symbol": symbol,
+                "source": str(row.get("source") or MIRROR_SOURCE),
+                "unit": "万元",
+                "latest": {
+                    "main_net_inflow": main_net,
+                    "main_net_pct": to_float(row.get("net_pct_main")),
+                    "unit": "万元",
+                    "ts": asof.isoformat(),
+                },
+            }
+
+        requested = len(symbol_set)
+        fresh = len(values)
+
+        def _market(code: str) -> str:
+            return (
+                "sh"
+                if code.startswith("6")
+                else "sz"
+                if code[:1] in ("0", "3")
+                else "na"
+            )
+
+        sh_cands = sorted(s for s in symbol_set if _market(s) == "sh")
+        sz_cands = sorted(s for s in symbol_set if _market(s) == "sz")
+        sh_hit = len([s for s in sh_cands if s in values])
+        sz_hit = len([s for s in sz_cands if s in values])
+        sh_cov = round(sh_hit / len(sh_cands), 4) if sh_cands else None
+        sz_cov = round(sz_hit / len(sz_cands), 4) if sz_cands else None
+        coverage = round(fresh / requested, 4) if requested else None
+        gap = (
+            round(abs(sh_cov - sz_cov), 4)
+            if sh_cov is not None and sz_cov is not None
+            else None
+        )
+        # 评审修订 P1-B（裁决①）：单边市场（纯沪/纯深候选）忽略 gap 判定，
+        # 与 shadow 侧 n/a 短路同口径——两侧必须同一实现（review 规则第三条）；
+        # 单边时 coverage >= 0.9 仍必须保留
+        single_market = bool(sh_cands) ^ bool(sz_cands)
+        gap_ok = single_market or (gap is not None and gap <= 0.05)
+        usable = bool(requested and coverage is not None and coverage >= 0.9 and gap_ok)
+        asof_dates = [
+            to_date(r.get("data_asof_date")) or to_date(r.get("trade_date"))
+            for r in latest_by_symbol.values()
+        ]
+        asof_dates = [d for d in asof_dates if d is not None]
+        # 评审修订 P2-7：SQL 查询失败走 except 显式 close + 返回错误结构；
+        # 查询成功后处理逻辑在 try/finally 内，任一路径异常都兜底 close
+        return {
+            # 评审修订 P2：日期全不可解析时返回 None，不触发 None.isoformat()
+            "data_asof_date": max(asof_dates).isoformat() if asof_dates else None,
+            "values": values,
+            "by_symbol": by_symbol,
+            "stats": {
+                "requested": requested,
+                "fresh": fresh,
+                "stale_symbols": stale_symbols,
+                "coverage": coverage,
+                "sh": {
+                    "requested": len(sh_cands),
+                    "covered": sh_hit,
+                    "coverage": sh_cov,
+                },
+                "sz": {
+                    "requested": len(sz_cands),
+                    "covered": sz_hit,
+                    "coverage": sz_cov,
+                },
+                "sh_sz_gap": gap,
+                "single_market": single_market,
+                "usable": usable,
+            },
+        }
+    finally:
+        # 评审修订 P2-8：查询/处理任一路径（含处理逻辑抛错）都关闭 session
         if owns_session:
             session.close()
 
@@ -848,3 +1123,671 @@ def _wan_to_unit(value: Any) -> float | None:
     """万股 → 股。"""
     parsed = to_float(value)
     return None if parsed is None else parsed * 10_000.0
+
+
+# ---------------------------------------------------------------------------
+# 持久化 checkpoint（plan §7.3：stockdb_mcp_task_checkpoints）
+# ---------------------------------------------------------------------------
+
+
+def upsert_task_checkpoint(
+    dimension: str,
+    scope_key: str,
+    data_date: date,
+    *,
+    status: str,
+    attempt_count: int | None = None,
+    rows_written: int | None = None,
+    last_error_type: str | None = None,
+    last_error_message: str | None = None,
+    next_retry_at: datetime | None = None,
+    payload_meta: dict[str, Any] | None = None,
+    db: Session | None = None,
+) -> None:
+    """创建或更新一个镜像任务 checkpoint（幂等 upsert，唯一键见表定义）。
+
+    写入失败抛异常（二轮评审修订）：checkpoint 是调度幂等的唯一凭证，失败必须
+    fail-closed 让步骤级异常处理把整步标 retryable，不得伪装成幂等生效。
+    """
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        session.execute(
+            text(
+                """
+                INSERT INTO stockdb_mcp_task_checkpoints (
+                    dimension, scope_key, data_date, status, attempt_count,
+                    rows_written, last_error_type, last_error_message,
+                    last_attempt_at, completed_at, next_retry_at, payload_meta,
+                    created_at, updated_at
+                ) VALUES (
+                    :dimension, :scope_key, :data_date, :status, :attempt_count,
+                    :rows_written, :last_error_type, :last_error_message,
+                    CURRENT_TIMESTAMP,
+                    CASE WHEN :status IN ('completed', 'empty_completed')
+                         THEN CURRENT_TIMESTAMP ELSE NULL END,
+                    :next_retry_at, :payload_meta, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (dimension, scope_key, data_date) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count + 1,
+                    rows_written = EXCLUDED.rows_written,
+                    last_error_type = EXCLUDED.last_error_type,
+                    last_error_message = EXCLUDED.last_error_message,
+                    last_attempt_at = EXCLUDED.last_attempt_at,
+                    completed_at = EXCLUDED.completed_at,
+                    next_retry_at = EXCLUDED.next_retry_at,
+                    payload_meta = EXCLUDED.payload_meta,
+                    updated_at = CURRENT_TIMESTAMP
+                """
+            ),
+            {
+                "dimension": str(dimension)[:32],
+                "scope_key": str(scope_key)[:128],
+                "data_date": data_date,
+                "status": str(status)[:32],
+                "attempt_count": int(attempt_count or 0),
+                "rows_written": int(rows_written or 0),
+                "last_error_type": last_error_type,
+                "last_error_message": last_error_message,
+                "next_retry_at": next_retry_at,
+                "payload_meta": json.dumps(payload_meta or {}, ensure_ascii=False),
+            },
+        )
+        session.commit()
+    except Exception as exc:  # noqa: BLE001
+        session.rollback()
+        logger.error(
+            "镜像 checkpoint upsert 失败（fail-closed，整步重试） | "
+            "dimension=%s scope=%s date=%s err=%s",
+            dimension,
+            scope_key,
+            data_date,
+            exc,
+            exc_info=True,
+        )
+        raise
+    finally:
+        if owns_session:
+            session.close()
+
+
+def load_due_task_checkpoints(
+    *,
+    dimension: str | None = None,
+    now: datetime | None = None,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """读取本轮应执行的 checkpoint：pending / retryable_failed 且已到 next_retry_at。
+
+    进程重启后 completed / empty_completed 不会被重跑（plan §7.3）。
+    """
+    reference = now or datetime.now(_CST)
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        params: dict[str, Any] = {"now": reference}
+        dimension_clause = ""
+        if dimension:
+            params["dimension"] = dimension
+            dimension_clause = "AND dimension = :dimension"
+        rows = (
+            session.execute(
+                text(
+                    f"""
+                    SELECT dimension, scope_key, data_date, status, attempt_count,
+                           rows_written, last_error_type, last_error_message,
+                           last_attempt_at, completed_at, next_retry_at, payload_meta
+                    FROM stockdb_mcp_task_checkpoints
+                    WHERE status IN ('pending', 'retryable_failed')
+                      AND (next_retry_at IS NULL OR next_retry_at <= :now)
+                      {dimension_clause}
+                    ORDER BY dimension, data_date, scope_key
+                    """
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            out.append(
+                {
+                    "dimension": str(row.get("dimension") or ""),
+                    "scope_key": str(row.get("scope_key") or ""),
+                    "data_date": to_date(row.get("data_date")),
+                    "status": str(row.get("status") or "pending"),
+                    "attempt_count": int(row.get("attempt_count") or 0),
+                    "rows_written": int(row.get("rows_written") or 0),
+                    "last_error_type": row.get("last_error_type"),
+                    "last_error_message": row.get("last_error_message"),
+                    "last_attempt_at": row.get("last_attempt_at"),
+                    "completed_at": row.get("completed_at"),
+                    "next_retry_at": row.get("next_retry_at"),
+                    "payload_meta": row.get("payload_meta") or {},
+                }
+            )
+        return out
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        logger.warning("镜像 checkpoint 读取失败", exc_info=True)
+        return []
+    finally:
+        if owns_session:
+            session.close()
+
+
+def get_task_checkpoint(
+    dimension: str,
+    scope_key: str,
+    data_date: date,
+    db: Session | None = None,
+) -> dict[str, Any] | None:
+    """读取单个 checkpoint（供增量恢复/幂等判断）。"""
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        row = (
+            session.execute(
+                text(
+                    """
+                    SELECT dimension, scope_key, data_date, status, attempt_count,
+                           rows_written, last_error_type, last_error_message,
+                           next_retry_at, payload_meta
+                    FROM stockdb_mcp_task_checkpoints
+                    WHERE dimension = :dimension AND scope_key = :scope_key
+                      AND data_date = :data_date
+                    """
+                ),
+                {
+                    "dimension": str(dimension)[:32],
+                    "scope_key": str(scope_key)[:128],
+                    "data_date": data_date,
+                },
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            return None
+        return {
+            "dimension": str(row.get("dimension") or ""),
+            "scope_key": str(row.get("scope_key") or ""),
+            "data_date": to_date(row.get("data_date")),
+            "status": str(row.get("status") or "pending"),
+            "attempt_count": int(row.get("attempt_count") or 0),
+            "rows_written": int(row.get("rows_written") or 0),
+            "last_error_type": row.get("last_error_type"),
+            "last_error_message": row.get("last_error_message"),
+            "next_retry_at": row.get("next_retry_at"),
+            "payload_meta": row.get("payload_meta") or {},
+        }
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        return None
+    finally:
+        if owns_session:
+            session.close()
+
+
+def list_checkpoint_dimensions(data_date: date, db: Session | None = None) -> list[str]:
+    """某目标日期已存在 checkpoint 的维度（调度器跳过已完成维度）。"""
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        rows = session.execute(
+            text(
+                """
+                SELECT DISTINCT dimension FROM stockdb_mcp_task_checkpoints
+                WHERE data_date = :data_date
+                """
+            ),
+            {"data_date": data_date},
+        ).mappings()
+        return sorted(str(row.get("dimension")) for row in rows if row.get("dimension"))
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        return []
+    finally:
+        if owns_session:
+            session.close()
+
+
+# ---------------------------------------------------------------------------
+# 龙虎榜镜像读取（plan §6.3：统一转换到 dragon_tiger 标准契约）
+# ---------------------------------------------------------------------------
+
+
+def load_billboard_daily(
+    trade_date: date,
+    *,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """读取某交易日龙虎榜镜像并聚合为 dragon_tiger 标准契约。
+
+    聚合规则（plan §6.3 步骤 2）：
+    - 优先使用 ``direction='ALL'`` 汇总行（每 symbol 一条），禁止把 ALL 行与
+      营业部 rank 行重复相加；
+    - 缺少 ALL 行时才按去重后的 rank 行聚合（buy 累加买入、sell 累加卖出、
+      net = buy - sell）；
+    - 重复 abnormal/rank 行不放大 ``net_buy``。
+
+    返回：``{"rows": [dragon_tiger 契约行], "unit_verified": False}``。
+    ``unit_verified=False`` 表示镜像金额单位尚未与 AkShare（元）完成值级比对，
+    消费方不得按数值大小猜测单位；横向分位消费不受单位影响，绝对阈值消费
+    需在 5 日比对通过并切换 ``stockdb_mcp_billboard_prefer_mirror=true`` 后使用。
+    """
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        rows = (
+            session.execute(
+                text(
+                    """
+                    SELECT symbol, abnormal_code, sales_depart_name, direction, rank,
+                           buy_value, sell_value, net_value
+                    FROM billboard_daily
+                    WHERE trade_date = :trade_date
+                    ORDER BY symbol, direction, rank
+                    """
+                ),
+                {"trade_date": trade_date},
+            )
+            .mappings()
+            .all()
+        )
+    except Exception as exc:
+        _rollback_if_owned(session, owns_session)
+        logger.warning("龙虎榜镜像读取失败 | trade_date=%s", trade_date, exc_info=True)
+        return {"rows": [], "error": str(exc)}
+    finally:
+        if owns_session:
+            session.close()
+
+    # symbol → ALL 汇总行（优先）；无 ALL 时收集 rank 行聚合
+    all_rows: dict[str, dict[str, Any]] = {}
+    rank_buckets: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:].zfill(6)
+        if not symbol:
+            continue
+        direction = str(row.get("direction") or "ALL").strip().upper()
+        if direction == "ALL" and str(row.get("sales_depart_name") or "").strip() == "":
+            all_rows.setdefault(symbol, dict(row))
+        else:
+            rank_buckets.setdefault(symbol, []).append(dict(row))
+
+    out_rows: list[dict[str, Any]] = []
+    for symbol in sorted(all_rows.keys() | rank_buckets.keys()):
+        if symbol in all_rows:
+            r = all_rows[symbol]
+            buy = to_float(r.get("buy_value"))
+            sell = to_float(r.get("sell_value"))
+            net = to_float(r.get("net_value"))
+            if net is None and buy is not None and sell is not None:
+                net = buy - sell
+            out_rows.append(
+                {
+                    "symbol": symbol,
+                    "code": symbol,
+                    "name": "",
+                    "net_buy": net,
+                    "net_buy_amount": net,
+                    "buy_amount": buy,
+                    "sell_amount": sell,
+                }
+            )
+            continue
+        # 无 ALL 行：去重 rank 行聚合（同 symbol+abnormal_code+rank 去重）
+        seen: set[tuple[str, str]] = set()
+        buy_total = 0.0
+        sell_total = 0.0
+        has_buy = False
+        has_sell = False
+        for r in rank_buckets[symbol]:
+            key = (
+                str(r.get("abnormal_code") or ""),
+                str(r.get("rank") if r.get("rank") is not None else ""),
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            buy_v = to_float(r.get("buy_value"))
+            sell_v = to_float(r.get("sell_value"))
+            if buy_v is not None:
+                buy_total += buy_v
+                has_buy = True
+            if sell_v is not None:
+                sell_total += sell_v
+                has_sell = True
+        net = (buy_total if has_buy else None) - (sell_total if has_sell else None)
+        out_rows.append(
+            {
+                "symbol": symbol,
+                "code": symbol,
+                "name": "",
+                "net_buy": net,
+                "net_buy_amount": net,
+                "buy_amount": buy_total if has_buy else None,
+                "sell_amount": sell_total if has_sell else None,
+            }
+        )
+
+    return {
+        "rows": out_rows,
+        "unit_verified": False,
+        "unit_note": "镜像金额单位未验证，禁止按数值猜测；需与 AkShare(元) 5 日值级比对",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 本地 StockDB 估值基础快照写入（plan §6.4：本地主源先行，MCP 只补空）
+# ---------------------------------------------------------------------------
+
+
+def upsert_basic_snapshot_rows(
+    trade_date: date,
+    rows: Iterable[dict[str, Any]],
+    *,
+    source: str,
+    db: Session | None = None,
+) -> dict[str, int]:
+    """本地 StockDB 全市场截面 → daily_basic_snapshots 基础快照（先 INSERT）。
+
+    与 ``get_daily_basic_batch`` 的雪球链路区分：本函数是本地主源，基础行
+    必须先于 MCP valuation 存在；后续 MCP 只补空，不得覆盖本函数写入的
+    非空值。``source`` 显式区分基础来源（如 ``stockdb_local``），
+    避免用单一 source 掩盖混合来源（plan §6.4 步骤 7）。
+    """
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        symbol = str(row.get("symbol") or "").strip().split(".")[0][-6:]
+        if not symbol:
+            continue
+        payload = {
+            "symbol": symbol,
+            "trade_date": trade_date,
+            "pe_ttm": to_float(row.get("pe_ttm")),
+            "pb": to_float(row.get("pb")),
+            "ps_ttm": None,
+            "total_shares": to_float(row.get("total_shares")),
+            "float_shares": to_float(row.get("float_shares")),
+            "source": str(source or "stockdb_local")[:50],
+        }
+        if not any(
+            payload.get(f) is not None
+            for f in ("pe_ttm", "pb", "total_shares", "float_shares")
+        ):
+            continue
+        records.append(payload)
+    if not records:
+        return {"inserted": 0, "filled": 0}
+
+    owns_session = db is None
+    session = db or SessionLocal()
+    inserted = 0
+    filled = 0
+    try:
+        for record in records:
+            result = session.execute(
+                text(
+                    """
+                    INSERT INTO daily_basic_snapshots (
+                        symbol, trade_date, pe_ttm, pb, ps_ttm,
+                        total_shares, float_shares, source, fetched_at
+                    ) VALUES (
+                        :symbol, :trade_date, :pe_ttm, :pb, :ps_ttm,
+                        :total_shares, :float_shares, :source, CURRENT_TIMESTAMP
+                    )
+                    ON CONFLICT (symbol, trade_date) DO UPDATE SET
+                        pe_ttm = COALESCE(daily_basic_snapshots.pe_ttm, EXCLUDED.pe_ttm),
+                        pb = COALESCE(daily_basic_snapshots.pb, EXCLUDED.pb),
+                        total_shares = COALESCE(
+                            daily_basic_snapshots.total_shares, EXCLUDED.total_shares
+                        ),
+                        float_shares = COALESCE(
+                            daily_basic_snapshots.float_shares, EXCLUDED.float_shares
+                        ),
+                        fetched_at = CURRENT_TIMESTAMP
+                    """
+                ),
+                record,
+            )
+            if result.rowcount:
+                # ON CONFLICT DO UPDATE 无法区分 insert/update，按来源语义计数：
+                # 本函数是基础快照主路径，写入即计入 inserted；补空计入 filled。
+                inserted += 1
+                filled += 1
+        session.commit()
+    except Exception:
+        session.rollback()
+        logger.warning(
+            "本地估值基础快照写入失败 | trade_date=%s", trade_date, exc_info=True
+        )
+        raise
+    finally:
+        if owns_session:
+            session.close()
+    return {"inserted": inserted, "filled": filled}
+
+
+def count_basic_snapshot_rows(trade_date: date, db: Session | None = None) -> int:
+    """某交易日 daily_basic_snapshots 已有基础行数（valuation 前置门禁）。"""
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        row = (
+            session.execute(
+                text(
+                    "SELECT COUNT(*) AS n FROM daily_basic_snapshots "
+                    "WHERE trade_date = :trade_date"
+                ),
+                {"trade_date": trade_date},
+            )
+            .mappings()
+            .first()
+        )
+        return int(row["n"]) if row and row.get("n") is not None else 0
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        return 0
+    finally:
+        if owns_session:
+            session.close()
+
+
+# ---------------------------------------------------------------------------
+# 指数权重读取（plan §6.2：权重横截面分位增强）
+# ---------------------------------------------------------------------------
+
+
+def load_index_weights_for_dates(
+    index_code: str,
+    dates: Iterable[date],
+    db: Session | None = None,
+) -> dict[date, dict[str, float]]:
+    """读取指定指数在若干月末日期的权重快照（当月/上月左连接用）。"""
+    target_dates = sorted({to_date(d) for d in dates if to_date(d) is not None})
+    if not target_dates:
+        return {}
+    owns_session = db is None
+    session = db or SessionLocal()
+    out: dict[date, dict[str, float]] = {}
+    try:
+        for target in target_dates:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT symbol, weight FROM index_weight_snapshots
+                    WHERE index_code = :index_code AND trade_date = :trade_date
+                    """
+                ),
+                {"index_code": str(index_code), "trade_date": target},
+            ).mappings()
+            weights: dict[str, float] = {}
+            for row in rows:
+                symbol = (
+                    str(row.get("symbol") or "").strip().split(".")[0][-6:].zfill(6)
+                )
+                w = to_float(row.get("weight"))
+                if symbol and w is not None:
+                    weights[symbol] = w
+            out[target] = weights
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        logger.warning("指数权重镜像读取失败 | index=%s", index_code, exc_info=True)
+        return {}
+    finally:
+        if owns_session:
+            session.close()
+    return out
+
+
+def upsert_task_checkpoints_batch(
+    records: Iterable[dict[str, Any]],
+    *,
+    db: Session | None = None,
+) -> int:
+    """批量 upsert checkpoint（money_flow 逐票粒度使用；单事务 executemany）。
+
+    ``records`` 元素字段与 :func:`upsert_task_checkpoint` 参数一致（单票粒度
+    每轮数百~数千条，逐条独立事务开销不可接受）。
+    写入失败抛异常（二轮评审修订）：params 构造与事务同处 try/finally，session
+    不再泄漏；失败必须 fail-closed，不得静默吞掉伪装成幂等生效。
+    """
+    batch = [r for r in records if r and r.get("scope_key")]
+    if not batch:
+        return 0
+    owns_session = db is None
+    session = db or SessionLocal()
+    try:
+        params: list[dict[str, Any]] = []
+        for r in batch:
+            status = str(r.get("status") or "pending")[:32]
+            data_date = to_date(r.get("data_date"))
+            if data_date is None:
+                continue
+            params.append(
+                {
+                    "dimension": str(r.get("dimension") or "default")[:32],
+                    "scope_key": str(r.get("scope_key") or "")[:128],
+                    "data_date": data_date,
+                    "status": status,
+                    "attempt_count": int(r.get("attempt_count") or 0),
+                    "rows_written": int(r.get("rows_written") or 0),
+                    "last_error_type": r.get("last_error_type"),
+                    "last_error_message": r.get("last_error_message"),
+                    "next_retry_at": r.get("next_retry_at"),
+                    "payload_meta": json.dumps(
+                        r.get("payload_meta") or {}, ensure_ascii=False
+                    ),
+                    "is_terminal": status in ("completed", "empty_completed"),
+                }
+            )
+        if not params:
+            return 0
+        result = session.execute(
+            text(
+                """
+                INSERT INTO stockdb_mcp_task_checkpoints (
+                    dimension, scope_key, data_date, status, attempt_count,
+                    rows_written, last_error_type, last_error_message,
+                    last_attempt_at, completed_at, next_retry_at, payload_meta,
+                    created_at, updated_at
+                ) VALUES (
+                    :dimension, :scope_key, :data_date, :status, :attempt_count,
+                    :rows_written, :last_error_type, :last_error_message,
+                    CURRENT_TIMESTAMP,
+                    CASE WHEN :is_terminal THEN CURRENT_TIMESTAMP ELSE NULL END,
+                    :next_retry_at, :payload_meta, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (dimension, scope_key, data_date) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count + 1,
+                    rows_written = EXCLUDED.rows_written,
+                    last_error_type = EXCLUDED.last_error_type,
+                    last_error_message = EXCLUDED.last_error_message,
+                    last_attempt_at = EXCLUDED.last_attempt_at,
+                    completed_at = EXCLUDED.completed_at,
+                    next_retry_at = EXCLUDED.next_retry_at,
+                    payload_meta = EXCLUDED.payload_meta,
+                    updated_at = CURRENT_TIMESTAMP
+                """
+            ),
+            params,
+        )
+        session.commit()
+        return result.rowcount if result else 0
+    except Exception as exc:  # noqa: BLE001
+        session.rollback()
+        logger.error(
+            "镜像 checkpoint 批量 upsert 失败（fail-closed） | err=%s",
+            exc,
+            exc_info=True,
+        )
+        raise
+    finally:
+        if owns_session:
+            session.close()
+
+
+def load_task_checkpoints(
+    *,
+    dimension: str,
+    data_date: date,
+    statuses: Iterable[str] | None = None,
+    db: Session | None = None,
+) -> list[dict[str, Any]]:
+    """按 (dimension, data_date) 读取 checkpoint（money_flow 逐票粒度）。"""
+    owns_session = db is None
+    session = db or SessionLocal()
+    status_filter = ""
+    params: dict[str, Any] = {"dimension": str(dimension)[:32], "data_date": data_date}
+    if statuses is not None:
+        # 九轮评审 P2-④：tuple 化（生成器无 len）；空集合显式语义 = 不匹配任何行，
+        # 防「想查这批状态却静默拿到全部」；None 才表示不过滤（保持既有调用方）
+        statuses = tuple(statuses)
+        if not statuses:
+            return []
+        keys = [f"st{i}" for i in range(len(statuses))]
+        status_filter = "AND status IN (" + ", ".join(f":{k}" for k in keys) + ")"
+        params.update({k: str(s) for k, s in zip(keys, statuses)})
+    try:
+        rows = session.execute(
+            text(
+                f"""
+                SELECT dimension, scope_key, data_date, status, attempt_count,
+                       rows_written, last_error_type, last_error_message,
+                       next_retry_at, payload_meta
+                FROM stockdb_mcp_task_checkpoints
+                WHERE dimension = :dimension AND data_date = :data_date
+                  {status_filter}
+                """
+            ),
+            params,
+        ).mappings()
+        return [
+            {
+                "dimension": str(row.get("dimension") or ""),
+                "scope_key": str(row.get("scope_key") or ""),
+                "data_date": to_date(row.get("data_date")),
+                "status": str(row.get("status") or "pending"),
+                "attempt_count": int(row.get("attempt_count") or 0),
+                "rows_written": int(row.get("rows_written") or 0),
+                "last_error_type": row.get("last_error_type"),
+                "last_error_message": row.get("last_error_message"),
+                "next_retry_at": row.get("next_retry_at"),
+                "payload_meta": row.get("payload_meta") or {},
+            }
+            for row in rows
+        ]
+    except Exception:
+        _rollback_if_owned(session, owns_session)
+        logger.warning(
+            "镜像 checkpoint 读取失败 | dimension=%s", dimension, exc_info=True
+        )
+        return []
+    finally:
+        if owns_session:
+            session.close()

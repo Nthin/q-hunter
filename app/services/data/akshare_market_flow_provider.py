@@ -743,14 +743,79 @@ class MarketFlowProvider(BaseAkshareProvider):
         """获取龙虎榜数据并标准化为 list[dict] 格式。
 
         每个 dict 包含: symbol, code, name, net_buy, net_buy_amount 等字段。
-        """
-        raw_result = self.get_dragon_tiger(trade_date)
-        if not raw_result.available or raw_result.data is None:
-            return raw_result
 
-        df = raw_result.data
-        if df.empty:
-            return raw_result
+        消费链（plan §6.3）：
+        - ``stockdb_mcp_billboard_prefer_mirror=true``：StockDB MCP 镜像优先，
+          AkShare/Eastmoney fallback；
+        - 默认（shadow 阶段）：AkShare 主源，MCP 失败/陈旧不覆盖 AkShare 成功；
+          AkShare 全失败时用镜像兜底（``query_info.mirror_fallback=True``，
+          ``unit_verified=False`` 标记金额单位未与 AkShare 值级比对）。
+        """
+        prefer_mirror = bool(
+            settings.stockdb_mcp_billboard_prefer_mirror
+            and settings.stockdb_mcp_billboard_enabled
+        )
+        if prefer_mirror:
+            mirror = self._load_billboard_mirror(trade_date)
+            if mirror is not None:
+                return mirror
+
+        raw_result = self.get_dragon_tiger(trade_date)
+        if raw_result.available and raw_result.data is not None:
+            df = raw_result.data
+            if not df.empty:
+                standardized = self._standardize_dragon_tiger_df(df)
+                if standardized:
+                    return ProviderResult(
+                        status=ProviderStatus.OK,
+                        data=standardized,
+                        query_info={
+                            **raw_result.query_info,
+                            "standardized_count": len(standardized),
+                        },
+                    )
+
+        # AkShare/Eastmoney 全失败 → MCP 镜像兜底（shadow 阶段也允许，但标记单位未验证）
+        if settings.stockdb_mcp_billboard_enabled:
+            mirror = self._load_billboard_mirror(trade_date)
+            if mirror is not None:
+                mirror.query_info["mirror_fallback"] = True
+                return mirror
+        return raw_result
+
+    def _load_billboard_mirror(self, trade_date: str) -> ProviderResult | None:
+        """读取 StockDB MCP billboard 镜像并转换为 dragon_tiger 标准契约。"""
+        try:
+            from app.services.data.stockdb_mcp_mirror_store import (
+                load_billboard_daily,
+                to_date,
+            )
+
+            payload = load_billboard_daily(to_date(trade_date))
+        except Exception:
+            logger.debug(
+                "龙虎榜镜像读取失败 | trade_date=%s", trade_date, exc_info=True
+            )
+            return None
+        rows = payload.get("rows") or []
+        if not rows:
+            return None
+        return ProviderResult(
+            status=ProviderStatus.OK,
+            data=rows,
+            query_info={
+                "provider": "stockdb_mcp_billboard_mirror",
+                "trade_date": trade_date,
+                "mirror": True,
+                "unit_verified": bool(payload.get("unit_verified", False)),
+                "standardized_count": len(rows),
+            },
+        )
+
+    @staticmethod
+    def _standardize_dragon_tiger_df(df: Any) -> list[dict[str, Any]]:
+        """AkShare 龙虎榜 DataFrame → 标准契约行列表。"""
+        import pandas as pd  # noqa: F401
 
         standardized: list[dict[str, Any]] = []
         # 寻找关键列
@@ -769,11 +834,15 @@ class MarketFlowProvider(BaseAkshareProvider):
                 buy_col = col
             elif "卖出" in col_str and "净" not in col_str and not is_ratio:
                 sell_col = col
-            elif "净" in col_str and ("买" in col_str or "额" in col_str) and not is_ratio:
+            elif (
+                "净" in col_str
+                and ("买" in col_str or "额" in col_str)
+                and not is_ratio
+            ):
                 net_col = col
 
         if code_col is None:
-            return raw_result
+            return standardized
 
         for _, row in df.iterrows():
             code = str(row[code_col]).strip().zfill(6)
@@ -802,15 +871,7 @@ class MarketFlowProvider(BaseAkshareProvider):
                     "sell_amount": sell_amt,
                 }
             )
-
-        return ProviderResult(
-            status=ProviderStatus.OK,
-            data=standardized,
-            query_info={
-                **raw_result.query_info,
-                "standardized_count": len(standardized),
-            },
-        )
+        return standardized
 
     # ------------------------------------------------------------------
     # 公告

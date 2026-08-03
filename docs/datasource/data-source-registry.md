@@ -55,9 +55,9 @@
 |---|---|
 | 数据源 | StockDB 在线 MCP `get_ticks`；不经 gmtrade_bridge，不替代实时行情快照主链 |
 | 代码入口 | `ITickProvider.get_tick_data` → `TickDataCoordinator` → tick 专属 `StockDBMcpProvider(failure_domain="tick")` |
-| 缓存与预算 | 正缓存 900s、负缓存 180s；2 次/周期、480 次/日；generation 按已尝试推进并裁剪离开运行池的标的 |
+| 缓存与预算 | 正缓存 900s、负缓存 180s；12 次/周期、2880 次/日（tick 独立日预算 `tick_daily_budget`，KD-5 分域）；generation 按已尝试推进并裁剪离开运行池的标的 |
 | 新鲜度 | 目标日为今日时，最新 tick 相对 CST now 滞后 >15 分钟即 MISSING_DATA；正缓存命中仍重检 |
-| 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 default 镜像熔断/pacing 隔离，日预算和基础最小间隔共享 |
+| 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 default 镜像熔断/pacing 隔离，tick 日预算独立计数（2026-08-03 KD-5），最小间隔共享 |
 | 字段契约 | `volume` 为 StockDB 日内累计成交量，ABR 固定按时间排序后 `diff().clip(lower=0)`；禁止形态猜测或按笔数替代 |
 | 消费方 | `impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`liquidity_toxicity_alert` |
 | 降级 | 超时、错误、陈旧、预算耗尽或轮转未覆盖 → 相关策略 MISSING_DATA；不写生产行情表、不抛主链 |
@@ -269,7 +269,7 @@
 
 | 维度 | MCP 工具 | 角色与消费 | 镜像/缓存 |
 |---|---|---|---|
-| 个股资金流 | `get_money_flow` | 唯一源；`money_flow_main` 当前无 ENABLED 硬消费策略 | `money_flow_daily` |
+| 个股资金流 | `get_money_flow` | 唯一源；唯一硬消费策略 `main_money_flow` 已 ENABLED（plan 2026-08-03 §5.1），日级批量读取消除 N+1 | `money_flow_daily` |
 | listed_date / 退市日 | `get_all_securities` + `get_security_info` | GM 主源补空，不覆盖已有值 | `security_instruments.listed_date` |
 | 龙虎榜 | `get_billboard_list` | 与 AkShare 并行比对，达标后可反转主源 | `billboard_daily` |
 | PE/PB/ps_ttm/市值 | `get_fundamentals(table=valuation)` | 雪球并列补源，只补空 | `daily_basic_snapshots` |
@@ -283,14 +283,15 @@
 - `mirror_index` 读取上月末与当前月末成分；任一端为空时不做 diff。
 - `index_constituent_events.action ∈ {add, remove}`，默认读取窗口 `lookback=10d / lookforward=0`。
 - `EventDataProvider` 转换为 `event_type=index_rebalance`；add=`+0.7`、remove=`-0.55`，
-  `score_method=index_constituent_mirror`，不进入 LLM。
-- `compute_index_rebalance_score` 无事件时返回 0；北向仅可选增强，不是 required lane。
+  `score_method=index_constituent_mirror`；存在当月/上月权重快照时叠加横截面分位 bonus
+  （add `+0.10×pct`、remove `-0.10×pct`，`score_method=index_weight_bonus`），不进入 LLM。
+- `compute_index_rebalance_score` 无事件时返回 0；`ret_20` 仅可选增强（2026-08-03 方案 B：移除北向加分），不是 required lane。
 - `STOCKDB_MCP_INDEX_ENABLED` 未开启、镜像失败或窗口无事件时，策略保持 NOT_TRIGGERED，不阻断主链。
 
 #### 17.3 Tick 护栏契约
 
 - `allow_tick_fetch` 默认 False，仅盘中确认 `tick_data` lane 可用时显式开启。
-- 协调器上限 2 次/周期、480 次/日；正缓存 900s、负缓存 180s。
+- 协调器上限 12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）；正缓存 900s、负缓存 180s。
 - 当前日最新 tick 滞后 >15 分钟时清空数据并返回 MISSING_DATA；缓存命中仍重检。
 - 同步请求 timeout=4s、`max_retries=0`；长期复用 tick 专属 client/session。
 - 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / `default`；日预算和全局最小请求间隔共享。
@@ -306,6 +307,15 @@
 | `tick_data.stockdb_mcp` | 当日最新时刻 lag≤15min；volume=累计量 | 缺失/陈旧/预算/轮转 miss → 4 策略 MISSING_DATA |
 | `daily_basic.ps_ttm` | 写入前交易日 lag≤3 | 只 UPDATE 补空，不 INSERT |
 | `security_instruments.listed_date` | 24h | 只补 NULL，不覆盖 GM |
+
+#### 17.5 调度 checkpoint 与候选公平排序（plan 2026-08-03 §4/§5.6）
+
+- 镜像批任务按 (trade_date, domain, batch_key) 记录 `mirror_batch_checkpoint`：重试窗口内只重试失败
+  维度/批次，成功批次跨夜不重复拉取；index/listed_date/billboard 等低请求量维度优先于 money_flow。
+- money_flow 候选池按持仓优先 + 策略组轮转 + 稳定哈希公平排序，截断至
+  `STOCKDB_MCP_MONEY_FLOW_MAX_SYMBOLS`（默认 1800）；候选超限 fail-closed，不回落全市场。
+- 龙虎榜镜像默认 shadow（`STOCKDB_MCP_BILLBOARD_PREFER_MIRROR=false`）：AkShare 为主源、镜像 fallback；
+  连续 5 日完成覆盖/金额/新鲜度/值级比对（`mean_abs_rel_diff≤10%` 且样本 ≥10）前禁止切 true。
 
 代码默认总开关仍为 false；qh 环境是否启用以部署配置为准。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
 

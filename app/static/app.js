@@ -4084,7 +4084,7 @@ const FACTOR_META = {
 	leader_strength: {
 		label: "龙头强度",
 		desc: "板块龙头综合强度（0~1）",
-		formula: "涨幅×5+龙虎榜×3+北向",
+		formula: "涨幅×5+龙虎榜×3",
 		source: "sector_data",
 	},
 	sector_breadth: {

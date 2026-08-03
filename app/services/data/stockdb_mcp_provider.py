@@ -3,9 +3,11 @@
 镜像消费模式：本 provider 仅供盘后批任务 / 探测脚本 / 研究脚本调用；
 因子、策略、筛选等消费方永远只读本地镜像表，绝不直连 MCP。
 
-护栏（plan §4）：
-- 总开关 ``stockdb_mcp_enabled`` 默认 false；
-- 每日调用预算（默认 4000 次/日）+ 请求间隔 ≥0.5s + 单代码串行；
+护栏（plan §4）:
+- 总开关 ``stockdb_mcp_enabled`` 默认 false;
+- 每日调用预算 KD-5 分域（2026-08-03 修订）：非 tick 总闸 ``daily_budget=5000`` /
+  tick 域独立 ``tick_daily_budget=2880`` / 业务夜镜像 session 预算
+  ``mirror_session_budget=2000``；请求间隔 ≥0.5s + 单代码串行；
 - 单次调用对 500/超时做退避重试（默认 3 次），并按 AIMD 自适应降速；
 - 连续 5 次**逻辑调用**失败（单次调用的重试合并计 1 次）→ 熔断冷却 30 分钟；
 - 不经 gmtrade_bridge、不动现有 StockDBProvider、不改任何 base_url。
@@ -41,10 +43,10 @@ _CST = ZoneInfo("Asia/Shanghai")
 _JSONRPC_VERSION = "2.0"
 _MCP_PROTOCOL_VERSION = "2024-11-05"
 
-# 进程级失败域：熔断 / 自适应 pacing 按 domain 隔离。
-# - "default"：镜像批处理 / 探测等
-# - "tick"：盘中 tick 路径（质量不可靠，不得拖垮镜像）
-# 日预算与最小请求串行间隔仍进程共享（有意共享上游配额）。
+# 进程级失败域：熔断 / 自适应 pacing 按 domain 隔离（plan §7.1）。
+# 非 tick 公共 default 拆分为 7 个独立失败域：一个维度失败不得熔断其它维度。
+# 日预算按 domain 分域（KD-5：tick 独立 2880 / 非 tick 共享 5000 总闸），
+# 最小请求串行间隔仍进程共享（有意共享上游配额）。
 _DOMAIN_LOCK = threading.Lock()
 _FAILURE_DOMAINS: dict[str, dict[str, Any]] = {}
 
@@ -52,10 +54,55 @@ _FAILURE_DOMAINS: dict[str, dict[str, Any]] = {}
 _BUDGET_LOCK = threading.Lock()
 _BUDGET_DAY: str | None = None
 _BUDGET_USED = 0
+# tick 域独立日预算计数（2026-08-03 KD-5 分域：不与镜像/非 tick 共享）。
+# 必须在模块级初始化：global 只声明作用域不创建绑定，未初始化时运行期 NameError
+_BUDGET_TICK_DAY: str | None = None
+_BUDGET_TICK_USED = 0
+_BUDGET_SESSION_KEY: str | None = None
+_BUDGET_SESSION_USED = 0
 _LAST_REQUEST_AT = 0.0
 
 _DEFAULT_FAILURE_DOMAIN = "default"
 _TICK_FAILURE_DOMAIN = "tick"
+
+# 工具 → failure domain 固定映射（plan §7.1 表格）；
+# 未列出的工具（探测等）回落实例 failure_domain。
+_TOOL_TO_FAILURE_DOMAIN: dict[str, str] = {
+    "get_all_securities": "metadata",
+    "get_security_info": "metadata",
+    "get_billboard_list": "billboard",
+    "get_index_stocks": "index",
+    "get_index_weights": "index",
+    "get_fundamentals": "valuation",
+    "get_money_flow": "money_flow",
+    "get_extras": "diagnostic",  # is_st
+    "get_industry": "diagnostic",
+    "get_call_auction": "diagnostic",
+    "get_mtss": "diagnostic",
+    "get_ticks": "tick",
+    "get_last_tick": "tick",
+}
+
+# 错误分类（plan §7.2）：
+# - policy_denied：403 Request denied by policy → 本轮终止、不重试、不计熔断；
+# - rate_limited：429 → 当前 domain 停止、读取 Retry-After；
+# - session_expired：401/403(非 policy)/404 → 重建 session 后最多重试 1 次；
+# - retryable_server：500/502/503/504/连接超时 → 按上限退避重试；
+# - contract_error：业务参数错误 → 非重试、记录契约错误。
+_ERROR_TYPE_RETRYABLE_SERVER = "retryable_server"
+
+# 镜像批处理线程级业务夜会话标记：provider 调用自动带上业务夜镜像预算
+# （threading.local 保证盘中 tick 等其它线程不受影响）。
+_mirror_session_local = threading.local()
+
+
+def set_mirror_session_key(key: str | None) -> None:
+    """设置当前线程的镜像业务夜 key（由镜像调度器在批任务执行期间设置）。"""
+    _mirror_session_local.key = str(key) if key else None
+
+
+def _current_mirror_session_key() -> str | None:
+    return getattr(_mirror_session_local, "key", None)
 
 
 def _domain_state(domain: str) -> dict[str, Any]:
@@ -75,12 +122,17 @@ def _domain_state(domain: str) -> dict[str, Any]:
 
 def _reset_runtime_state() -> None:
     """仅供测试复位进程级熔断/预算状态。"""
-    global _BUDGET_DAY, _BUDGET_USED, _LAST_REQUEST_AT
+    global _BUDGET_DAY, _BUDGET_USED, _BUDGET_TICK_DAY, _BUDGET_TICK_USED
+    global _BUDGET_SESSION_KEY, _BUDGET_SESSION_USED, _LAST_REQUEST_AT
     with _DOMAIN_LOCK:
         _FAILURE_DOMAINS.clear()
     with _BUDGET_LOCK:
         _BUDGET_DAY = None
         _BUDGET_USED = 0
+        _BUDGET_TICK_DAY = None
+        _BUDGET_TICK_USED = 0
+        _BUDGET_SESSION_KEY = None
+        _BUDGET_SESSION_USED = 0
         _LAST_REQUEST_AT = 0.0
 
 
@@ -88,11 +140,19 @@ class StockDBMcpError(Exception):
     """MCP 调用失败（HTTP/JSON-RPC/工具层错误统一包装）。"""
 
     def __init__(
-        self, message: str, *, retryable: bool = False, status_code: int | None = None
+        self,
+        message: str,
+        *,
+        retryable: bool = False,
+        status_code: int | None = None,
+        error_type: str = _ERROR_TYPE_RETRYABLE_SERVER,
+        retry_after_seconds: float | None = None,
     ):
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
+        self.error_type = error_type
+        self.retry_after_seconds = retry_after_seconds
 
 
 def _budget_snapshot() -> dict[str, Any]:
@@ -104,13 +164,41 @@ def _budget_snapshot() -> dict[str, Any]:
         }
 
 
-def _acquire_budget() -> bool:
+def _tick_budget_snapshot() -> dict[str, Any]:
+    with _BUDGET_LOCK:
+        return {
+            "budget_day": _BUDGET_TICK_DAY,
+            "budget_used": _BUDGET_TICK_USED,
+            "budget_total": settings.stockdb_mcp_tick_daily_budget,
+        }
+
+
+def _acquire_budget(
+    domain: str = _DEFAULT_FAILURE_DOMAIN, session_key: str | None = None
+) -> bool:
     """占用一次当日调用预算；耗尽返回 False。
 
     以 CST 日界计数：镜像业务夜跨零点（19:30→次日 08:30），若用容器本地/UTC
-    日界会把同一业务夜切成两个预算日，"每日预算"可被翻倍突破。
+    日界会把同一业务夜切成两个预算日，“每日预算”可被翻倍突破。
+    tick 域使用独立日预算（``stockdb_mcp_tick_daily_budget``），不与镜像/非
+    tick 共享（2026-08-03 KD-5 分域）；其余域共享 ``stockdb_mcp_daily_budget``。
+
+    评审修订 P2：非 tick 域在**同一把锁内**先扣日预算再判 session 预算，
+    session 拒绝时原子回滚日计数（不再先扣后判造成轻度泄漏）。
     """
-    global _BUDGET_DAY, _BUDGET_USED
+    if domain == "tick":
+        # tick 域不占 session 预算（KD-5：tick 只受 tick_daily_budget 约束）
+        global _BUDGET_TICK_DAY, _BUDGET_TICK_USED
+        today = datetime.now(_CST).date().isoformat()
+        with _BUDGET_LOCK:
+            if _BUDGET_TICK_DAY != today:
+                _BUDGET_TICK_DAY = today
+                _BUDGET_TICK_USED = 0
+            if _BUDGET_TICK_USED >= settings.stockdb_mcp_tick_daily_budget:
+                return False
+            _BUDGET_TICK_USED += 1
+            return True
+    global _BUDGET_DAY, _BUDGET_USED, _BUDGET_SESSION_KEY, _BUDGET_SESSION_USED
     today = datetime.now(_CST).date().isoformat()
     with _BUDGET_LOCK:
         if _BUDGET_DAY != today:
@@ -119,7 +207,46 @@ def _acquire_budget() -> bool:
         if _BUDGET_USED >= settings.stockdb_mcp_daily_budget:
             return False
         _BUDGET_USED += 1
+        if session_key:
+            if session_key != _BUDGET_SESSION_KEY:
+                _BUDGET_SESSION_KEY = session_key
+                _BUDGET_SESSION_USED = 0
+            if _BUDGET_SESSION_USED >= settings.stockdb_mcp_mirror_session_budget:
+                _BUDGET_USED -= 1  # 原子回滚：session 拒绝不浪费日计数
+                return False
+            _BUDGET_SESSION_USED += 1
         return True
+
+
+def _acquire_session_budget(session_key: str | None) -> bool:
+    """占用一次业务夜镜像预算；耗尽返回 False（plan §5.6/§7.1）。
+
+    按同一 mirror_session_key（19:30–次日 08:30）计数，午夜不重置；
+    tick 的 2880 次上限按交易日独立计数（tick_daily_budget），不占用
+    业务夜镜像预算（KD-5 分域，2026-08-03）。
+    注：非 tick 域已在 :func:`_acquire_budget` 内原子合并判定（P2 修订），
+    本函数保留为独立判定入口（无当前调用方，供外部探测脚本使用）。
+    """
+    if not session_key:
+        return True
+    global _BUDGET_SESSION_KEY, _BUDGET_SESSION_USED
+    with _BUDGET_LOCK:
+        if _BUDGET_SESSION_KEY != str(session_key):
+            _BUDGET_SESSION_KEY = str(session_key)
+            _BUDGET_SESSION_USED = 0
+        if _BUDGET_SESSION_USED >= settings.stockdb_mcp_mirror_session_budget:
+            return False
+        _BUDGET_SESSION_USED += 1
+        return True
+
+
+def _session_budget_snapshot() -> dict[str, Any]:
+    with _BUDGET_LOCK:
+        return {
+            "mirror_session_key": _BUDGET_SESSION_KEY,
+            "mirror_session_used": _BUDGET_SESSION_USED,
+            "mirror_session_total": settings.stockdb_mcp_mirror_session_budget,
+        }
 
 
 def _respect_min_interval(*, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
@@ -167,15 +294,24 @@ def pacing_extra_seconds(domain: str = _DEFAULT_FAILURE_DOMAIN) -> float:
 
 
 def _circuit_state(domain: str = _DEFAULT_FAILURE_DOMAIN) -> tuple[bool, float]:
-    """返回 (open, retry_after_seconds)；冷却到期时复位该 domain 失败计数。"""
+    """返回 (open, 剩余秒)；冷却到期时复位该 domain 失败计数。
+
+    两类冷却：5 次失败熔断（circuit_open_until）与 429 Retry-After
+    （retry_after_cooldown_until，P2-5 独立字段）。任一未过期即 open。
+    """
     st = _domain_state(domain)
     with _DOMAIN_LOCK:
         now = time.monotonic()
         open_until = float(st.get("circuit_open_until") or 0.0)
-        if open_until > now:
-            return True, open_until - now
+        cooldown_until = float(st.get("retry_after_cooldown_until") or 0.0)
+        remaining = max(open_until, cooldown_until) - now
+        if remaining > 0:
+            return True, remaining
         if open_until:
             st["circuit_open_until"] = 0.0
+        if cooldown_until:
+            st["retry_after_cooldown_until"] = 0.0
+        if open_until or cooldown_until:
             st["consecutive_failures"] = 0
         return False, 0.0
 
@@ -201,10 +337,34 @@ def _record_failure(
             )
 
 
+def _set_domain_cooldown(
+    domain: str = _DEFAULT_FAILURE_DOMAIN, cooldown_seconds: float | None = None
+) -> None:
+    """按上游 Retry-After 设置当前 domain 冷却到期（评审修订 P3）。
+
+    429 的 Retry-After 冷却独立于 5 次失败熔断（评审修订 P2-5）：写入独立字段
+    ``retry_after_cooldown_until``，使 _record_success 的并发成功不会误清冷却。
+    """
+    if not cooldown_seconds or cooldown_seconds <= 0:
+        return
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        until = time.monotonic() + float(cooldown_seconds)
+        if until > float(st.get("retry_after_cooldown_until") or 0.0):
+            st["retry_after_cooldown_until"] = until
+            logger.warning(
+                "StockDB MCP 429 Retry-After 冷却 domain=%s：%.0fs",
+                domain,
+                cooldown_seconds,
+            )
+
+
 def _record_success(*, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
     st = _domain_state(domain)
     with _DOMAIN_LOCK:
         st["consecutive_failures"] = 0
+        # 只清 5 次失败熔断；不动 retry_after_cooldown_until（P2-5：并发成功
+        # 不得误清 429 Retry-After 冷却）
         st["circuit_open_until"] = 0.0
         st["last_retryable_error"] = None
 
@@ -279,19 +439,55 @@ class StockDBMcpClient:
         if session_id:
             self._session_id = session_id
 
+        # 错误分类（plan §7.2）：403 policy denied 与普通会话失效区分；
+        # 429 读取 Retry-After 并停止当前 domain；5xx/超时才退避重试。
+        if resp.status_code == 403 and "Request denied by policy" in resp.text:
+            raise StockDBMcpError(
+                "MCP 策略拒绝 HTTP 403 Request denied by policy",
+                retryable=False,
+                status_code=403,
+                error_type="policy_denied",
+            )
+        if resp.status_code == 429:
+            retry_after_raw = resp.headers.get("Retry-After")
+            retry_after: float | None = None
+            if retry_after_raw:
+                # RFC 7231：Retry-After 可以是秒数（纯数字）或 HTTP-date
+                try:
+                    retry_after = float(retry_after_raw)
+                except (TypeError, ValueError):
+                    try:
+                        parsed = datetime.strptime(
+                            retry_after_raw, "%a, %d %b %Y %H:%M:%S GMT"
+                        )
+                        retry_after = max(
+                            0.0, (parsed - datetime.utcnow()).total_seconds()
+                        )
+                    except (TypeError, ValueError):
+                        retry_after = None
+            raise StockDBMcpError(
+                "MCP 限流 HTTP 429"
+                + (f" Retry-After={retry_after_raw}" if retry_after_raw else ""),
+                retryable=False,
+                status_code=429,
+                error_type="rate_limited",
+                retry_after_seconds=retry_after,
+            )
         if resp.status_code >= 500:
             raise StockDBMcpError(
                 f"MCP 服务端错误 HTTP {resp.status_code}",
                 retryable=True,
                 status_code=resp.status_code,
+                error_type="retryable_server",
             )
         if resp.status_code in (401, 403, 404):
-            # 会话失效（部分实现用 404 表示 session 过期）→ 允许上层重握手
+            # 会话失效（部分实现用 404 表示 session 过期）→ 重建 session 后重试 1 次
             self._session_id = None
             raise StockDBMcpError(
                 f"MCP 会话/鉴权错误 HTTP {resp.status_code}",
                 retryable=True,
                 status_code=resp.status_code,
+                error_type="session_expired",
             )
         if not expect_response or resp.status_code == 202 or not resp.content:
             return None
@@ -452,7 +648,8 @@ class StockDBMcpProvider:
         # 探测本身不落库；不旁路则默认配置下 9 个验收工具最多成功 5 个。
         # 总开关/预算/熔断/限速护栏不受影响。
         self._bypass_dimension_switches = bool(bypass_dimension_switches)
-        # 熔断/自适应 pacing 失败域；tick 与镜像隔离，预算仍共享。
+        # 熔断/自适应 pacing 失败域；tick 与镜像隔离，日预算 KD-5 分域独立计数
+        # （2026-08-03 修订，最小串行间隔仍进程共享）。
         self.failure_domain = str(failure_domain or _DEFAULT_FAILURE_DOMAIN)
 
     # -- 通用 ---------------------------------------------------------------
@@ -472,6 +669,15 @@ class StockDBMcpProvider:
             degrade_reason=reason,
         )
 
+    def _resolve_domain(self, resolved_tool: str) -> str:
+        """工具 → failure domain 固定映射（plan §7.1）；未列出的回落实例 domain。"""
+        bare = str(resolved_tool)
+        if bare.startswith("stockdb_"):
+            bare = bare[len("stockdb_") :]
+        return _TOOL_TO_FAILURE_DOMAIN.get(
+            bare, self.failure_domain or _DEFAULT_FAILURE_DOMAIN
+        )
+
     def _call(
         self,
         query: str,
@@ -480,11 +686,13 @@ class StockDBMcpProvider:
         *,
         max_retries: int | None = None,
         request_timeout_seconds: float | None = None,
+        mirror_session_key: str | None = None,
     ) -> ProviderResult:
         """带护栏的工具调用：开关/熔断/预算/限速/退避重试。
 
         ``max_retries`` / ``request_timeout_seconds`` 仅供 tick 等盘中路径收紧：
         默认仍走 settings 全局值，不影响镜像批处理。
+        ``mirror_session_key`` 由镜像批处理传入，用于业务夜镜像预算（午夜不重置）。
         """
         if not self._is_enabled():
             return self._unavailable(query, "stockdb_mcp_enabled=false")
@@ -502,7 +710,7 @@ class StockDBMcpProvider:
             except (TypeError, ValueError):
                 req_timeout = None
 
-        domain = self.failure_domain
+        domain = self._resolve_domain(resolved_tool)
         circuit_open, retry_after = _circuit_state(domain)
         if circuit_open:
             return ProviderResult(
@@ -526,6 +734,7 @@ class StockDBMcpProvider:
             retry_limit=retry_limit,
             request_timeout_seconds=req_timeout,
             domain=domain,
+            mirror_session_key=mirror_session_key,
         )
 
     def _call_with_retries(
@@ -537,10 +746,14 @@ class StockDBMcpProvider:
         retry_limit: int,
         request_timeout_seconds: float | None = None,
         domain: str = _DEFAULT_FAILURE_DOMAIN,
+        mirror_session_key: str | None = None,
     ) -> ProviderResult:
         last_error: StockDBMcpError | None = None
         for attempt in range(retry_limit + 1):
-            if not _acquire_budget():
+            session_key = mirror_session_key or _current_mirror_session_key()
+            # 评审修订 P2：日预算+session 预算在同一把锁内原子合并判定
+            # （tick 域 session_key 仍为 None，只受 tick 日预算约束）
+            if not _acquire_budget(domain=domain, session_key=session_key):
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE,
                     query_info={
@@ -548,9 +761,20 @@ class StockDBMcpProvider:
                         "query": query,
                         "failure_domain": domain,
                         "budget_exhausted": True,
-                        **_budget_snapshot(),
+                        "mirror_session_budget_exhausted": (
+                            session_key is not None and domain != "tick"
+                        ),
+                        **(
+                            _tick_budget_snapshot()
+                            if domain == "tick"
+                            else _budget_snapshot()
+                        ),
                     },
-                    degrade_reason="MCP 每日调用预算已耗尽",
+                    degrade_reason=(
+                        "MCP tick 日预算已耗尽"
+                        if domain == "tick"
+                        else "MCP 每日/业务夜镜像预算已耗尽"
+                    ),
                 )
             _respect_min_interval(domain=domain)
             started = time.monotonic()
@@ -562,6 +786,60 @@ class StockDBMcpProvider:
                 )
             except StockDBMcpError as e:
                 last_error = e
+                # 403 policy denied：当前 domain/步骤本轮终止，不重试、不计熔断
+                if e.error_type == "policy_denied":
+                    _adjust_pacing(failed=True, domain=domain)
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info={
+                            "provider": "stockdb_mcp",
+                            "query": query,
+                            "tool": resolved_tool,
+                            "failure_domain": domain,
+                            "policy_denied": True,
+                            "upstream_error": str(e),
+                            "pacing_extra_seconds": pacing_extra_seconds(domain),
+                        },
+                        error_message=str(e),
+                        degrade_reason="MCP 策略拒绝（Request denied by policy），本轮终止",
+                    )
+                # 429：读取 Retry-After，当前 domain 停止，禁止继续撞击；
+                # 并按 Retry-After 设置该 domain 冷却到期（评审修订 P3：只塞进
+                # query_info 不会阻止下一轮立刻再撞，必须让 _circuit_state 直接
+                # 放行冷却判断）。
+                if e.error_type == "rate_limited":
+                    _record_failure(str(e), domain=domain)
+                    _adjust_pacing(failed=True, domain=domain)
+                    # 评审修订 P1-③：Retry-After 为 0/负值（过去 HTTP-date、"0"）时
+                    # 同样归一兜底——_set_domain_cooldown 对 <=0 直接 return，
+                    # 0.0 is not None 会绕过 None 兜底分支造成无冷却
+                    ra = e.retry_after_seconds
+                    if ra is None or ra <= 0:
+                        ra = settings.stockdb_mcp_mirror_retry_interval_minutes * 60
+                    _set_domain_cooldown(domain, ra)
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info={
+                            "provider": "stockdb_mcp",
+                            "query": query,
+                            "tool": resolved_tool,
+                            "failure_domain": domain,
+                            "rate_limited": True,
+                            # 评审修订 P2-2：回写实际生效的冷却秒数（归一后的 ra），
+                            # 与 _set_domain_cooldown 写入值一致，避免观测/告警被误导
+                            "retry_after_seconds": ra,
+                            "upstream_error": str(e),
+                        },
+                        error_message=str(e),
+                        degrade_reason="MCP 限流 HTTP 429，当前 domain 停止",
+                    )
+                # 401/403(非 policy)/404 会话失效：重建 session 后最多重试 1 次
+                if e.error_type == "session_expired":
+                    self._client.close()
+                    if attempt >= min(retry_limit, 1):
+                        break
+                    time.sleep(min(2.0**attempt, 8.0))
+                    continue
                 if e.retryable:
                     # 降速但不计熔断：熔断按"逻辑调用"计数，整次调用（含重试）
                     # 耗尽后才记一次失败。否则 max_retries=3 时单个坏代码就吃掉
@@ -571,13 +849,15 @@ class StockDBMcpProvider:
                         break
                     time.sleep(min(2.0**attempt, 8.0))
                     continue
-                # 工具层/参数错误：不计熔断、不重试
+                # 工具层/参数错误（contract_error）：不计熔断、不重试
                 return ProviderResult(
                     status=ProviderStatus.ERROR,
                     query_info={
                         "provider": "stockdb_mcp",
                         "query": query,
                         "tool": resolved_tool,
+                        "failure_domain": domain,
+                        "contract_error": e.error_type == "contract_error" or None,
                     },
                     error_message=str(e),
                 )
@@ -1068,7 +1348,7 @@ class StockDBMcpProvider:
                 },
                 degrade_reason=f"MCP 熔断冷却中 domain={domain}",
             )
-        if not _acquire_budget():
+        if not _acquire_budget(domain=domain):
             return ProviderResult(
                 status=ProviderStatus.UNAVAILABLE,
                 query_info={
@@ -1076,9 +1356,17 @@ class StockDBMcpProvider:
                     "query": "tools_list",
                     "failure_domain": domain,
                     "budget_exhausted": True,
-                    **_budget_snapshot(),
+                    **(
+                        _tick_budget_snapshot()
+                        if domain == "tick"
+                        else _budget_snapshot()
+                    ),
                 },
-                degrade_reason="MCP 每日调用预算已耗尽",
+                degrade_reason=(
+                    "MCP tick 日预算已耗尽"
+                    if domain == "tick"
+                    else "MCP 每日调用预算已耗尽"
+                ),
             )
         _respect_min_interval(domain=domain)
         started = time.monotonic()

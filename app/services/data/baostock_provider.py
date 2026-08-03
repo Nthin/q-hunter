@@ -3,6 +3,7 @@
 提供 5 分钟线历史数据，用于 dev_vwap / tail_volume_ratio 等因子计算。
 查询链路：TimescaleDB minute_bars → BaoStock API → 写回 minute_bars。
 """
+
 from __future__ import annotations
 
 import logging
@@ -23,6 +24,7 @@ def _get_gm_provider():
     global _gm_provider_instance
     if _gm_provider_instance is None:
         from app.services.data.gm_provider import GmProvider
+
         _gm_provider_instance = GmProvider()
     return _gm_provider_instance
 
@@ -109,15 +111,21 @@ class BaostockProvider:
             return dt.replace(tzinfo=_CST)
         return dt.astimezone(_CST)
 
-    def _normalize_df(self, df: pd.DataFrame, trade_date: str, symbol: str) -> pd.DataFrame:
+    def _normalize_df(
+        self, df: pd.DataFrame, trade_date: str, symbol: str
+    ) -> pd.DataFrame:
         normalized = df.copy()
         for col in ["open", "high", "low", "close", "volume", "amount"]:
             if col in normalized.columns:
                 normalized[col] = pd.to_numeric(normalized[col], errors="coerce")
         if "time" in normalized.columns:
-            normalized["time"] = [self._parse_bar_time(v, trade_date) for v in normalized["time"]]
+            normalized["time"] = [
+                self._parse_bar_time(v, trade_date) for v in normalized["time"]
+            ]
         elif "bar_time" in normalized.columns:
-            normalized["time"] = [self._parse_bar_time(v, trade_date) for v in normalized["bar_time"]]
+            normalized["time"] = [
+                self._parse_bar_time(v, trade_date) for v in normalized["bar_time"]
+            ]
         else:
             normalized["time"] = pd.NaT
         normalized["date"] = trade_date
@@ -125,16 +133,19 @@ class BaostockProvider:
         normalized = normalized.sort_values("time").reset_index(drop=True)
         return normalized
 
-    def _read_cache(self, symbol: str, trade_date: str, freq: str) -> pd.DataFrame | None:
+    def _read_cache(
+        self, symbol: str, trade_date: str, freq: str
+    ) -> pd.DataFrame | None:
         """从 minute_bars 读取缓存的分钟线。"""
         try:
             from app.db.engine import SessionLocal
 
             db = SessionLocal()
             try:
-                rows = db.execute(
-                    text(
-                        """
+                rows = (
+                    db.execute(
+                        text(
+                            """
                         SELECT
                             trade_date AS date,
                             (bar_time AT TIME ZONE 'Asia/Shanghai') AS time,
@@ -150,9 +161,12 @@ class BaostockProvider:
                           AND freq = :freq
                         ORDER BY bar_time
                         """
-                    ),
-                    {"symbol": symbol, "trade_date": trade_date, "freq": freq},
-                ).mappings().all()
+                        ),
+                        {"symbol": symbol, "trade_date": trade_date, "freq": freq},
+                    )
+                    .mappings()
+                    .all()
+                )
                 if not rows:
                     return None
                 return self._normalize_df(pd.DataFrame(rows), trade_date, symbol)
@@ -162,7 +176,9 @@ class BaostockProvider:
             logger.debug("分钟线缓存读取失败", exc_info=True)
             return None
 
-    def _write_cache(self, symbol: str, trade_date: str, freq: str, df: pd.DataFrame) -> None:
+    def _write_cache(
+        self, symbol: str, trade_date: str, freq: str, df: pd.DataFrame
+    ) -> None:
         """将分钟线写入 minute_bars。"""
         try:
             from app.db.engine import SessionLocal
@@ -183,12 +199,24 @@ class BaostockProvider:
                         "trade_date": trade_date,
                         "bar_time": storage_bar_time,
                         "freq": freq,
-                        "open": None if pd.isna(row.get("open")) else float(row.get("open")),
-                        "high": None if pd.isna(row.get("high")) else float(row.get("high")),
-                        "low": None if pd.isna(row.get("low")) else float(row.get("low")),
-                        "close": None if pd.isna(row.get("close")) else float(row.get("close")),
-                        "volume": None if pd.isna(row.get("volume")) else int(float(row.get("volume"))),
-                        "amount": None if pd.isna(row.get("amount")) else float(row.get("amount")),
+                        "open": None
+                        if pd.isna(row.get("open"))
+                        else float(row.get("open")),
+                        "high": None
+                        if pd.isna(row.get("high"))
+                        else float(row.get("high")),
+                        "low": None
+                        if pd.isna(row.get("low"))
+                        else float(row.get("low")),
+                        "close": None
+                        if pd.isna(row.get("close"))
+                        else float(row.get("close")),
+                        "volume": None
+                        if pd.isna(row.get("volume"))
+                        else int(float(row.get("volume"))),
+                        "amount": None
+                        if pd.isna(row.get("amount"))
+                        else float(row.get("amount")),
                     }
                 )
             if not payload:
@@ -209,7 +237,8 @@ class BaostockProvider:
                             low,
                             close,
                             volume,
-                            amount
+                            amount,
+                            cached_at
                         ) VALUES (
                             :symbol,
                             :trade_date,
@@ -220,7 +249,8 @@ class BaostockProvider:
                             :low,
                             :close,
                             :volume,
-                            :amount
+                            :amount,
+                            CURRENT_TIMESTAMP
                         )
                         ON CONFLICT (symbol, bar_time, freq) DO UPDATE SET
                             trade_date = EXCLUDED.trade_date,
@@ -271,15 +301,27 @@ class BaostockProvider:
         try:
             gm = _get_gm_provider()
             gm_result = gm.get_minute_bars(code6, trade_date, freq=freq)
-            if gm_result.available and gm_result.data is not None and not gm_result.data.empty:
+            if (
+                gm_result.available
+                and gm_result.data is not None
+                and not gm_result.data.empty
+            ):
                 self._write_cache(code6, trade_date, freq, gm_result.data)
                 return ProviderResult(
                     status=ProviderStatus.OK,
                     data=gm_result.data,
-                    query_info={**query_info, "source": "gm_provider", "rows": len(gm_result.data)},
+                    query_info={
+                        **query_info,
+                        "source": "gm_provider",
+                        "rows": len(gm_result.data),
+                    },
                 )
         except Exception as exc:
-            logger.debug("get_minute_bars GM 前置失败，降级 BaoStock | symbol=%s err=%s", code6, exc)
+            logger.debug(
+                "get_minute_bars GM 前置失败，降级 BaoStock | symbol=%s err=%s",
+                code6,
+                exc,
+            )
 
         try:
             self._ensure_login()
@@ -327,10 +369,17 @@ class BaostockProvider:
                 error_message=f"BaoStock 调用异常: {e}",
             )
 
-    def predownload_minute_bars(self, symbols: list[str], trade_date: str, freq: str = "5") -> None:
+    def predownload_minute_bars(
+        self, symbols: list[str], trade_date: str, freq: str = "5"
+    ) -> None:
         """预下载当日候选池分钟线，写入 minute_bars。"""
         for symbol in symbols:
             try:
                 self.get_minute_bars(symbol, trade_date, freq=freq)
             except Exception:
-                logger.debug("分钟线预下载失败 | symbol=%s trade_date=%s", symbol, trade_date, exc_info=True)
+                logger.debug(
+                    "分钟线预下载失败 | symbol=%s trade_date=%s",
+                    symbol,
+                    trade_date,
+                    exc_info=True,
+                )

@@ -1,10 +1,11 @@
 # 模拟盘浮盈落袋（Profit Sweep）设计方案（最终版·编码落地指导）
 
-- 日期：2026-07-30
-- 版本：v7 Final（v6 已整体通过设计评审：Phase 1 与 Phase 2 均具备实施条件；本版并入终审提出的四项实施硬约束与实施门禁，作为编码落地唯一依据）
-- 状态：**已通过设计评审，可实施**
+- 日期：2026-07-30（门禁修订：2026-08-03）
+- 版本：v7.1 Final（在 v7 资金算法与硬约束不变前提下，按现网决策将 disabled 影子期由 ≥3 交易日缩短为 **≥1 交易日**，并明确快节奏上线顺序）
+- 状态：**已通过设计评审，可实施；现网按 §11.1 快节奏推进**
 - 评审通过依据（终审结论摘录）：账户级高水位/当前权益支撑/单调目标/统一现金池闭环，无横盘重复锁定或回撤锁本金；结算时窗+订单静默+严格查询+同日重试+告警事务分支，失败不误判成功；提现实体申请+六项护栏+真实出金确认+唯一活跃+超时保护；DB-first 与 `inflight → reserved → locked` 迁移保证资金占用连续；累计金额求差解决均价增量错误。
 - 已接受剩余风险（仅两项）：单次可能多变现不足一个 `sweep_step` 的持仓；锁定利润导致上行期跑输满复利。
+- 现网决策（2026-08-03）：影子期 **1 个交易日（当日）**；**下一交易日** `POST /api/paper-trading/sweep/enable` 启用 Phase 1；提现/背书路径与 Phase 2 仍按门禁顺序快节奏推进，不因缩短影子期而合并跳过。
 
 ---
 
@@ -326,16 +327,34 @@ T6 10:00-10:05 窗口内即使 bridge 现金已到账，`capital_hold` 始终覆
 
 结算后统一回填会话快照五列（非加总）；comparison/前端双线展示；事件流展示。
 
-### 实施门禁（终审要求的上线顺序）
+### 实施门禁（上线顺序）
 
-1. **先落地 Phase 1**：在 qh 完成 disabled 影子期（≥3 交易日行为一致）、提现状态机全流程、背书告警恢复重试三项验收后，方可视为 Phase 1 稳定；
-2. **Phase 1 稳定后再启用 Phase 2**：首次启用保持**小额缺口**（建议临时调低单日变现上限），重点核对四项——`realization_inflight = Σ occupied_amount`、成交-对账窗口内盘中不回买、累计净额增量正确（两笔不同价格部分成交场景）、日终转正金额与真实现金一致；
-3. 已接受的剩余风险仅两项（见文档头部），此外任何新发现的资金重复使用/锁定本金/重复提交/状态不可恢复问题均须回到设计评审。
+1. **先落地 Phase 1 代码**（表结构、结算、sizing 扣减、API、调度钩子）——现网已完成。
+2. **disabled 影子期（≥1 交易日）**：台账不存在或 `status=disabled`；`capital_hold` 恒 0；结算入口对 missing/disabled 仅 skip，不改权益/订单/持仓。**现网起算日：2026-08-03（当日 1 日即满门禁）**。
+3. **下一交易日启用 Phase 1**：`POST /api/paper-trading/sweep/enable`（建议显式传入 `principal` 冻结本金；未传则取当时 `total_assets`）。启用后首个 ≥15:30 结算窗口观察 `settlement` / `lockable_total`；`lockable_total=0`（未达 trigger 或自由现金不足）仍属正确行为。
+4. **Phase 1 稳定判定**（enable 后快节奏完成，不要求再等 3 日影子）：
+   - 至少 1 次正常日终 settle（含 `lockable_total=0` 的正确不锁定）；
+   - 提现状态机在有锁定额后跑通 request →（真实出金）→ confirm/cancel/expire 之一；
+   - 背书告警路径：出现 `alarm_readonly` 后补足现金可当日重试结算，或静态+接口护栏路径已验证且现网无异常占用。
+5. **Phase 1 稳定后再启用 Phase 2**（`paper_trading_sweep_realization_enabled`）：首次保持**小额缺口**（建议临时调低单日变现上限），重点核对四项——`realization_inflight = Σ occupied_amount`、成交-对账窗口内盘中不回买、累计净额增量正确（两笔不同价格部分成交场景）、日终转正金额与真实现金一致。
+6. 已接受的剩余风险仅两项（见文档头部），此外任何新发现的资金重复使用/锁定本金/重复提交/状态不可恢复问题均须回到设计评审。
+
+### 11.1 现网快节奏推进（2026-08-03 决策）
+
+| 交易日 | 动作 | 通过标准 |
+|---|---|---|
+| D0 = 2026-08-03 | disabled 影子（不 enable） | 无台账或 disabled；无 sweep 事件；盘中无误扣 sizing；无异常拒单归因于 sweep |
+| D1 = 下一交易日 | enable Phase 1 | ledger `status=enabled`；本金/ratio/trigger/step 已冻结；≥15:30 后 settle 有结果或明确 skip 原因 |
+| D1 起 | 观察锁定与 sizing | 首次 `lockable_total>0` 当晚核对日志 `capital_hold` 与买入 qty 缩小 |
+| 有锁定额后尽早 | 提现 + 背书路径 | 状态机与 alarm 恢复满足上节第 4 条 |
+| Phase 1 稳定后 | 再开 Phase 2 | 小额缺口试跑，不与 D1 enable 同日合并 |
+
+说明：缩短影子期**不**等于跳过提现/背书/Phase 2 门禁；只是把“disabled 空转”从 ≥3 日压到 ≥1 日，加快进入 **enable Phase 1**。
 
 ### 验收方式（静态审查 + qh 部署场景）
 
 - **静态审查清单**：单调不变量与 CHECK 全套；`lockable_total ≤ min(effective_delta, funding_cash)`；转正后 `locked + reserved ≤ available_cash`；单池一次取整可组合零头；`realization_inflight = Σ occupied_amount`；sizing 扣减含 inflight、背书判定不含 inflight（两口径显式区分）；**先现金后占用的读取顺序**；成交增量 = 累计净额差值且**单调校验在先**；**均价缺失走 `reconcile_pending_price` 不释放**；epoch_reset 九项前置条件 + 必填 note + 前后快照；config 变更仅限当日已结算 + 订单静默时窗；告警分支直接 COMMIT 不推进幂等日期；strict 失败保守停摆；backfill 零结算；台账未启用 diff 零变化。
-- **qh 场景验收**：影子期一致性；横盘/回撤不补锁；手工 settle/withdraw-request/config 护栏拒绝路径逐一验证；提现三阶段 + 过期联动；背书告警当日恢复重试；bridge 查询失败停摆验证；Phase 2：部分成交两笔不同价格核对 delta（期望值由 `estimate_sell_fees()` 现算）、成交-对账窗口内验证盘中不回买、构造均价缺失场景验证占用不释放；20 交易日 sizing 基数不放大。
+- **qh 场景验收**：D0 影子期一致性（1 交易日）；D1 enable 后横盘/回撤不补锁；手工 settle/withdraw-request/config 护栏拒绝路径逐一验证；提现三阶段 + 过期联动；背书告警当日恢复重试；bridge 查询失败停摆验证；Phase 2：部分成交两笔不同价格核对 delta（期望值由 `estimate_sell_fees()` 现算）、成交-对账窗口内验证盘中不回买、构造均价缺失场景验证占用不释放；enable 后持续观察 sizing 基数不放大。
 
 ---
 

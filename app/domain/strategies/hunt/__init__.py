@@ -11,6 +11,7 @@ from app.domain.strategies.hunt.intraday_execution_follow import (
 from app.domain.strategies.hunt.liquidity_crash_recovery import (
     LiquidityCrashRecoveryStrategy,
 )
+from app.domain.strategies.hunt.main_money_flow import MainMoneyFlowStrategy
 from app.domain.strategies.hunt.northbound_flow import NorthboundFlowStrategy
 from app.domain.strategies.hunt.opening_auction import (
     OpeningAuctionContinuationStrategy,
@@ -29,6 +30,7 @@ __all__ = [
     "NorthboundFlowStrategy",
     "DragonTigerStrategy",
     "SectorLeaderDiffusionStrategy",
+    "MainMoneyFlowStrategy",
     "ImpactSweepRecoveryStrategy",
     "LiquidityCrashRecoveryStrategy",
     "IntradayExecutionFollowStrategy",

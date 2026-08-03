@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -61,6 +61,7 @@ from app.services.paper_trading_helpers import (
     _RECONCILE_PENDING_CANCEL_MIN_AGE,
     _RECONCILE_PENDING_CANCEL_REASON_KEY,
     _coerce_positive_int,
+    _counts_as_effective_order,
     _is_open_buy_order_status,
     _is_open_sell_order_status,
     _is_retry_backoff_satisfied,
@@ -78,6 +79,11 @@ from app.services.paper_trading_helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+_LEGACY_PENDING_NEW_RECOVERY_ATTEMPTED_AT_KEY = (
+    "legacy_pending_new_recovery_attempted_at"
+)
+_LEGACY_PENDING_NEW_RECOVERY_RETRY_COOLDOWN = timedelta(minutes=30)
 
 
 class OrderReconcilerService(BasePaperSubService):
@@ -204,6 +210,9 @@ class OrderReconcilerService(BasePaperSubService):
                 seen_symbols.add(symbol)
 
                 qty = int(float(bp.get("quantity") or 0))
+                sellable_qty = int(float(bp.get("sellable_quantity") or 0))
+                volume_today = int(float(bp.get("volume_today") or 0))
+                order_frozen = int(float(bp.get("order_frozen") or 0))
                 avg_cost = float(bp.get("avg_cost") or 0.0)
                 market_value = float(bp.get("market_value") or 0.0)
                 unrealized_pnl = float(bp.get("unrealized_pnl") or 0.0)
@@ -236,6 +245,9 @@ class OrderReconcilerService(BasePaperSubService):
                     {
                         "symbol": symbol,
                         "quantity": qty,
+                        "sellable_quantity": sellable_qty,
+                        "volume_today": volume_today,
+                        "order_frozen": order_frozen,
                         "avg_cost": avg_cost,
                         "market_value": market_value,
                     }
@@ -259,6 +271,42 @@ class OrderReconcilerService(BasePaperSubService):
 
     # ---- 订单对账 -----------------------------------------------------------
 
+    def _load_legacy_pending_new_recovery_candidates(
+        self, session_id: int
+    ) -> list[PaperTrade]:
+        now_cst = _utc_now().astimezone(ZoneInfo("Asia/Shanghai"))
+        cutoff = now_cst.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(
+            ZoneInfo("UTC")
+        )
+        rows = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.order_status == "expired",
+                PaperTrade.filled_quantity == 0,
+                PaperTrade.submitted_at >= cutoff,
+            )
+            .all()
+        )
+        candidates = []
+        now = _utc_now()
+        for trade in rows:
+            extra = trade.extra if isinstance(trade.extra, dict) else {}
+            if _to_normalized_text(extra.get("submission_status")) != "accepted":
+                continue
+            attempted_at = _parse_optional_datetime(
+                extra.get(_LEGACY_PENDING_NEW_RECOVERY_ATTEMPTED_AT_KEY)
+            )
+            if attempted_at is not None:
+                if now.tzinfo is None and attempted_at.tzinfo is not None:
+                    attempted_at = attempted_at.replace(tzinfo=None)
+                elif now.tzinfo is not None and attempted_at.tzinfo is None:
+                    attempted_at = attempted_at.replace(tzinfo=now.tzinfo)
+                if now - attempted_at < _LEGACY_PENDING_NEW_RECOVERY_RETRY_COOLDOWN:
+                    continue
+            candidates.append(trade)
+        return candidates
+
     def reconcile_orders(self, session_id: int) -> list[dict[str, Any]]:
         """检查未终态订单，从 bridge 查询最新状态并更新。"""
         self._service.lifecycle.get_session(session_id)  # 校验存在
@@ -273,36 +321,72 @@ class OrderReconcilerService(BasePaperSubService):
         )
 
         bridge = self._service.bridge
+        legacy_recovery_trades = self._load_legacy_pending_new_recovery_candidates(
+            session_id
+        )
+        legacy_recovery_ids = {trade.id for trade in legacy_recovery_trades}
+        pending_trades.extend(legacy_recovery_trades)
+        if not pending_trades:
+            return []
+
+        if legacy_recovery_trades:
+            attempted_at = _utc_now().isoformat()
+            for trade in legacy_recovery_trades:
+                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+                extra[_LEGACY_PENDING_NEW_RECOVERY_ATTEMPTED_AT_KEY] = attempted_at
+                trade.extra = extra
+
+        query_result = bridge.query_orders_strict()
+        if not query_result.success:
+            logger.warning(
+                "paper order reconcile skipped because bridge query failed: session=%s error=%s",
+                session_id,
+                query_result.error,
+            )
+            self.db.commit()
+            return []
+
+        orders_by_provider_id: dict[str, dict[str, Any]] = {}
+        orders_by_client_id: dict[str, dict[str, Any]] = {}
+        for item in query_result.items:
+            provider_order_id = str(item.get("provider_order_id") or "").strip()
+            client_order_id = str(item.get("client_order_id") or "").strip()
+            if provider_order_id:
+                orders_by_provider_id[provider_order_id] = item
+            if client_order_id:
+                orders_by_client_id[client_order_id] = item
+
         updated = []
         recovered_trade_ids: set[int] = set()
         for trade in pending_trades:
-            order_info = None
-            if trade.bridge_order_id:
-                order_info = bridge.get_order(trade.bridge_order_id)
-            else:
-                extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
-                client_order_id = str(
-                    extra.get("client_order_id") or trade.idempotency_key or ""
+            is_legacy_recovery = trade.id in legacy_recovery_ids
+            extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
+            provider_order_id = str(trade.bridge_order_id or "").strip()
+            client_order_id = str(
+                extra.get("client_order_id") or trade.idempotency_key or ""
+            ).strip()
+            order_info = orders_by_provider_id.get(
+                provider_order_id
+            ) or orders_by_client_id.get(client_order_id)
+            if order_info is not None and not provider_order_id:
+                recovered_provider_order_id = str(
+                    order_info.get("provider_order_id") or ""
                 ).strip()
-                if client_order_id:
-                    order_info = bridge.get_order_by_client_order_id(client_order_id)
-                    if order_info is not None:
-                        provider_order_id = str(
-                            order_info.get("provider_order_id") or ""
-                        ).strip()
-                        if provider_order_id:
-                            trade.bridge_order_id = provider_order_id
-                            recovered_trade_ids.add(trade.id)
-                            updated.append(
-                                {
-                                    "trade_id": trade.id,
-                                    "bridge_order_id": provider_order_id,
-                                    "old_status": trade.order_status,
-                                    "new_status": trade.order_status,
-                                    "filled_quantity": int(trade.filled_quantity or 0),
-                                }
-                            )
+                if recovered_provider_order_id:
+                    trade.bridge_order_id = recovered_provider_order_id
+                    recovered_trade_ids.add(trade.id)
+                    updated.append(
+                        {
+                            "trade_id": trade.id,
+                            "bridge_order_id": recovered_provider_order_id,
+                            "old_status": trade.order_status,
+                            "new_status": trade.order_status,
+                            "filled_quantity": int(trade.filled_quantity or 0),
+                        }
+                    )
             if order_info is None:
+                if is_legacy_recovery:
+                    continue
                 extra = trade.extra.copy() if isinstance(trade.extra, dict) else {}
                 miss_count = (
                     _coerce_positive_int(extra.get(_RECONCILE_MISSING_ORDER_COUNT_KEY))
@@ -582,6 +666,7 @@ class OrderReconcilerService(BasePaperSubService):
         trade_date: str | None = None,
         *,
         now: datetime | None = None,
+        bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         """扫描会话内可重试的拒单 / 未确认 trade，按指数退避节奏触发新一轮重试。
 
@@ -666,7 +751,11 @@ class OrderReconcilerService(BasePaperSubService):
 
             try:
                 child_trade = self._dispatch_retry_for_trade(
-                    trade, root_trade, next_attempt, trade_date
+                    trade,
+                    root_trade,
+                    next_attempt,
+                    trade_date,
+                    bridge_positions_by_symbol=bridge_positions_by_symbol,
                 )
             except Exception:
                 logger.warning(
@@ -708,6 +797,8 @@ class OrderReconcilerService(BasePaperSubService):
         root_trade: PaperTrade,
         attempt: int,
         trade_date: str,
+        *,
+        bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
     ) -> PaperTrade | None:
         """根据 trade 方向调用 :class:`OrderPlacementService`，并把失败的父 trade 透传。
 
@@ -716,10 +807,15 @@ class OrderReconcilerService(BasePaperSubService):
         """
         session = self._service.lifecycle.get_session(trade.session_id)
         symbol = trade.symbol
-        quantity = int(trade.quantity or 0)
+        quantity = max(
+            0,
+            int(trade.quantity or 0) - int(trade.filled_quantity or 0),
+        )
         if quantity <= 0:
             return None
-        trigger_code = trade.trigger_strategy_code or root_trade.trigger_strategy_code or "retry"
+        trigger_code = (
+            trade.trigger_strategy_code or root_trade.trigger_strategy_code or "retry"
+        )
 
         prev_close = self._service.orders.get_prev_close(symbol, trade_date)
 
@@ -739,12 +835,21 @@ class OrderReconcilerService(BasePaperSubService):
                 parent_trade=trade,
             )
         if trade.direction == "sell":
+            broker_position = (bridge_positions_by_symbol or {}).get(symbol)
+            if broker_position is None:
+                return None
+            quantity = min(
+                quantity,
+                max(0, int(broker_position.get("sellable_quantity") or 0)),
+            )
+            if quantity <= 0:
+                return None
             price = (
                 float(trade.submitted_price)
                 if trade.submitted_price and trade.submitted_price > 0
                 else None
             )
-            return self._service.orders.place_sell_order(
+            child_trade = self._service.orders.place_sell_order(
                 session=session,
                 symbol=symbol,
                 quantity=quantity,
@@ -755,6 +860,13 @@ class OrderReconcilerService(BasePaperSubService):
                 retry_attempt=attempt,
                 parent_trade=trade,
             )
+            if child_trade is not None and _counts_as_effective_order(child_trade):
+                broker_position["sellable_quantity"] = max(
+                    0,
+                    int(broker_position.get("sellable_quantity") or 0)
+                    - int(child_trade.quantity or 0),
+                )
+            return child_trade
         return None
 
     @staticmethod

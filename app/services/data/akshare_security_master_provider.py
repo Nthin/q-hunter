@@ -942,8 +942,7 @@ class SecurityMasterProvider(BaseAkshareProvider):
                     missing = int(metrics.get("missing") or 0)
                     stockdb_batch_failed = bool(
                         metrics.get("batch_failed")
-                        or metrics.get("mode")
-                        in {"batch_unavailable", "circuit_open"}
+                        or metrics.get("mode") in {"batch_unavailable", "circuit_open"}
                         or (
                             requested > 0
                             and errors >= requested
@@ -957,20 +956,20 @@ class SecurityMasterProvider(BaseAkshareProvider):
                 stockdb_batch_failed = True
         summary["stockdb_batch_failed"] = stockdb_batch_failed
         if stockdb_batch_failed:
-            logger.warning(
-                "StockDB 股本批量补源不可用，本轮逐票回填跳过 StockDB"
-            )
+            logger.warning("StockDB 股本批量补源不可用，本轮逐票回填跳过 StockDB")
 
         for symbol in symbols:
             stockdb_rec = stockdb_rows.get(symbol)
             missing_row = missing_by_symbol.get(symbol, {})
             if stockdb_rec and missing_row.get("listed_date") is not None:
-                total_ready = missing_row.get("total_shares") is not None or stockdb_rec.get(
-                    "total_shares"
-                ) is not None
-                float_ready = missing_row.get("float_shares") is not None or stockdb_rec.get(
-                    "float_shares"
-                ) is not None
+                total_ready = (
+                    missing_row.get("total_shares") is not None
+                    or stockdb_rec.get("total_shares") is not None
+                )
+                float_ready = (
+                    missing_row.get("float_shares") is not None
+                    or stockdb_rec.get("float_shares") is not None
+                )
                 if total_ready and float_ready:
                     summary["processed"] += 1
                     continue
@@ -1176,7 +1175,11 @@ class SecurityMasterProvider(BaseAkshareProvider):
 
         # 2. 本地补源：StockDB（PE/PB/股本）
         still_missing = [s for s in missing if s not in result_map]
-        if still_missing and settings.stockdb_enabled and settings.stockdb_share_info_enabled:
+        if (
+            still_missing
+            and settings.stockdb_enabled
+            and settings.stockdb_share_info_enabled
+        ):
             try:
                 stockdb_rows = _get_stockdb_provider().batch_get_share_info(
                     still_missing,
@@ -1218,7 +1221,8 @@ class SecurityMasterProvider(BaseAkshareProvider):
                                         ps_ttm,
                                         total_shares,
                                         float_shares,
-                                        source
+                                        source,
+                                        fetched_at
                                     ) VALUES (
                                         :symbol,
                                         :trade_date,
@@ -1227,7 +1231,8 @@ class SecurityMasterProvider(BaseAkshareProvider):
                                         :ps_ttm,
                                         :total_shares,
                                         :float_shares,
-                                        :source
+                                        :source,
+                                        CURRENT_TIMESTAMP
                                     )
                                     ON CONFLICT (symbol, trade_date) DO UPDATE SET
                                         pe_ttm = COALESCE(EXCLUDED.pe_ttm, daily_basic_snapshots.pe_ttm),

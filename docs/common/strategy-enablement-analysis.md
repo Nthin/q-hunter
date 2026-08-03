@@ -1,13 +1,13 @@
 # 策略启用与盘中接入事实状态
 
-更新时间：2026-08-02
+更新时间：2026-08-03
 
 > 本文只回答两件事：策略在 registry 中是否启用，以及它是否真实进入模拟盘执行链并拿到所需数据。
 > 权威注册状态以 `app/domain/strategies/registry.py` 为准；会话运行成员以创建时冻结的 `group_snapshot.members` 为准。
 
 ## 1. 总览
 
-当前注册表：**17 个内置策略 = 16 ENABLED + 0 EXPERIMENTAL + 1 DISABLED**。
+当前注册表：**18 个内置策略 = 17 ENABLED + 0 EXPERIMENTAL + 1 DISABLED**。
 
 | # | 策略 code | 状态 | 盘中执行 | 核心数据与边界 |
 |---|---|---|---|---|
@@ -16,18 +16,19 @@
 | 3 | `hidden_accumulation` | ENABLED | 条件性 | `minute_bars` lane |
 | 4 | `index_rebalance` | ENABLED | 是 | `events` lane；指数成分月末 diff 镜像 |
 | 5 | `announcement_event` | ENABLED | 是 | 公告事件 + 关键词/LLM 评分 |
-| 6 | `northbound_flow` | DISABLED | 否 | 北向双源退役；实现类保留但不加载 |
-| 7 | `dragon_tiger` | ENABLED | 是 | `dragon_tiger` lane，T-1 静态数据 |
-| 8 | `sector_leader_diffusion` | ENABLED | 是 | `sector_data` lane；北向/龙虎榜软依赖 |
-| 9 | `impact_sweep_recovery` | ENABLED | 是 | `tick_data`；daily 跳过 |
-| 10 | `liquidity_crash_recovery` | ENABLED | 是 | `tick_data`；daily 跳过 |
-| 11 | `intraday_execution_follow` | ENABLED | 是 | `tick_data`；daily 跳过 |
-| 12 | `false_breakout_trap` | ENABLED | 是 | 日线 + 实时快照 |
-| 13 | `high_distribution_divergence` | ENABLED | 条件性 | `minute_bars` lane |
-| 14 | `crowded_momentum_terminal` | ENABLED | 否 | `intraday_executable=False`，仅 daily |
-| 15 | `machine_oscillation_harvest` | ENABLED | 条件性 | `minute_bars` lane |
-| 16 | `regulatory_risk_suppression` | ENABLED | 是 | `events` lane；hard exit |
-| 17 | `liquidity_toxicity_alert` | ENABLED | 是 | `tick_data`；daily 跳过；缺数不升级 strict avoid |
+| 6 | `main_money_flow` | ENABLED | 否 | `money_flow`；只读本地镜像，绝无 MCP 直连；陈旧→MISSING_DATA（plan 2026-08-03 §5.1） |
+| 7 | `northbound_flow` | DISABLED | 否 | 北向双源退役；实现类保留但不加载 |
+| 8 | `dragon_tiger` | ENABLED | 是 | `dragon_tiger` lane，T-1 静态数据；AkShare 主源、镜像 shadow |
+| 9 | `sector_leader_diffusion` | ENABLED | 是 | `sector_data` lane；龙虎榜软依赖（北向已按方案 B 移除） |
+| 10 | `impact_sweep_recovery` | ENABLED | 是 | `tick_data`；daily 跳过 |
+| 11 | `liquidity_crash_recovery` | ENABLED | 是 | `tick_data`；daily 跳过 |
+| 12 | `intraday_execution_follow` | ENABLED | 是 | `tick_data`；daily 跳过 |
+| 13 | `false_breakout_trap` | ENABLED | 是 | 日线 + 实时快照 |
+| 14 | `high_distribution_divergence` | ENABLED | 条件性 | `minute_bars` lane |
+| 15 | `crowded_momentum_terminal` | ENABLED | 否 | `intraday_executable=False`，仅 daily |
+| 16 | `machine_oscillation_harvest` | ENABLED | 条件性 | `minute_bars` lane |
+| 17 | `regulatory_risk_suppression` | ENABLED | 是 | `events` lane；hard exit |
+| 18 | `liquidity_toxicity_alert` | ENABLED | 是 | `tick_data`；daily 跳过；缺数不升级 strict avoid |
 
 结论：
 
@@ -35,6 +36,8 @@
 2. 4 个 tick 策略已有独立实现并真实进入盘中评估链，不再是占位实现。
 3. `index_rebalance` 已有真实事件输入并正式启用，不再依赖北向 lane 才能运行。
 4. `ENABLED` 不代表旧 session 自动执行；冻结 session 只有 `group_snapshot.members` 中已有的成员。
+5. `main_money_flow`（2026-08-03 新增）唯一消费 `money_flow_main` 因子，镜像闭源；
+   该策略的 N+1 单票查询已由日级批次 `load_money_flow_batch` 消除（plan §5.5）。
 
 ## 2. Tick 策略真实消费链
 
@@ -57,13 +60,16 @@ paper_trading_intraday
 
 ### 2.2 `TickDataCoordinator` 约束
 
-- 周期远程上限：2 次。
-- 日远程上限：480 次，按约 240 个一分钟交易周期配置。
+- 周期远程上限：12 次。
+- 日远程上限：2880 次（12 × 240 个一分钟交易周期；tick 域独立日预算，
+  2026-08-03 起不再与镜像/非 tick 共享单一日计数器）。
 - 正缓存 TTL：900 秒；命中时仍按 `latest_tick_ts` 重检 15 分钟滞后门禁。
 - 负缓存 TTL：180 秒；失败标的不每周期重复烧预算。
 - 请求：同步请求级 timeout=4 秒，`max_retries=0`，无 ThreadPool 后台残留请求。
 - client：协调器长期复用一个 `ITickProvider`；内部 tick client/session 与盘后镜像单例隔离。
-- failure domain：tick 与 default 的熔断、自适应 pacing 隔离；全局日预算和最小请求间隔仍共享。
+- failure domain：tick 与 default 的熔断、自适应 pacing 隔离；最小请求间隔仍共享，
+  日预算按域独立计数（tick 域 `stockdb_mcp_tick_daily_budget`，非 tick 域
+  `stockdb_mcp_daily_budget`）。
 - generation 轮转：每个 pass 按“已尝试”推进；成功、失败和正负缓存命中均可完成 attempt；
   `end_cycle` 根据 `_seen_this_cycle` 剔除已离开运行池的标的，避免坏标的或候选变化卡死轮转。
 
@@ -87,7 +93,7 @@ StockDB MCP `volume` 经 qh 实测为日内累计成交量，计算固定为：
 |---|---|---|
 | `impact_sweep_recovery` | 高 ABR + VWAP 结构恢复 | tick 或 `dev_vwap` 缺失 → MISSING_DATA |
 | `liquidity_crash_recovery` | 高 ABR + 低振幅恢复 | tick 或 `amp_5` 缺失 → MISSING_DATA |
-| `intraday_execution_follow` | 主动买优势 + VWAP 跟随 | tick 或 `dev_vwap` 缺失 → MISSING_DATA；北向仅软依赖 |
+| `intraday_execution_follow` | 主动买优势 + VWAP 跟随 | tick 或 `dev_vwap` 缺失 → MISSING_DATA（北向软依赖已按方案 B 移除） |
 | `liquidity_toxicity_alert` | 低 ABR + 高振幅阻断新仓 | tick 或 `amp_5` 缺失 → MISSING_DATA；`missing_data_escalatable=False` |
 
 四者均为 `execute_in_daily_flow=False`，只在盘中且 `tick_data` lane 可用时评估。
@@ -125,7 +131,7 @@ StockDB MCP `volume` 经 qh 实测为日内累计成交量，计算固定为：
 - 纯调出或缺少有效方向评分时不触发 hunt；
 - 无事件返回 0 分；
 - 默认阈值 `rebalance_score_min=0.5`；
-- 北向和 `ret_20` 只作可选增强，各最多 `+0.1`；北向不可用不会让策略 MISSING。
+- `ret_20` 只作可选增强（2026-08-03 方案 B：移除北向加分，各最多 `+0.1` 改为 `ret_20` 方向加成）；北向不可用不影响该策略。
 
 策略 `intraday_required_lanes=("events",)`，镜像读取失败或无匹配事件时保持 `NOT_TRIGGERED`，不阻断其它策略。
 

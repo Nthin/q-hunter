@@ -86,6 +86,8 @@ _OPEN_BUY_ORDER_STATUSES = {
     "submitted",
     "pending",
     "pending_new",
+    "pending_trigger",
+    "triggered",
     "partially_filled",
     "pending_cancel",
     ORDER_STATUS_SUBMISSION_UNKNOWN,
@@ -170,6 +172,8 @@ _POSITION_INSUFFICIENT_HINTS = {
     "可卖数量不足",
 }
 
+_POSITION_INSUFFICIENT_REASON_CODES = {"3"}
+
 _FUNDS_INSUFFICIENT_HINTS = {
     "funds_insufficient",
     "insufficient_funds",
@@ -181,6 +185,8 @@ _FUNDS_INSUFFICIENT_HINTS = {
     "余额不足",
     "购买力不足",
 }
+
+_FUNDS_INSUFFICIENT_REASON_CODES = {"2"}
 
 _RATE_LIMIT_HINTS = {
     "rate limit",
@@ -255,12 +261,16 @@ def classify_trade_submission_result(
     )
     if broker_reject_semantic:
         ord_reason_blob = " ".join([ord_rej_reason, ord_rej_reason_detail, error_code])
-        if _contains_any(ord_reason_blob, _POSITION_INSUFFICIENT_HINTS):
+        if ord_rej_reason in _POSITION_INSUFFICIENT_REASON_CODES or _contains_any(
+            ord_reason_blob, _POSITION_INSUFFICIENT_HINTS
+        ):
             return (
                 REJECTION_CATEGORY_POSITION_INSUFFICIENT,
                 RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
             )
-        if _contains_any(ord_reason_blob, _FUNDS_INSUFFICIENT_HINTS):
+        if ord_rej_reason in _FUNDS_INSUFFICIENT_REASON_CODES or _contains_any(
+            ord_reason_blob, _FUNDS_INSUFFICIENT_HINTS
+        ):
             return (
                 REJECTION_CATEGORY_FUNDS_INSUFFICIENT,
                 RECOMMENDED_ACTION_DISPLAY_ONLY,
@@ -504,8 +514,11 @@ def _counts_as_effective_order(trade: "PaperTrade | None") -> bool:
         "submitted",
         "pending",
         "pending_new",
+        "pending_trigger",
+        "triggered",
         "partially_filled",
         "pending_cancel",
+        "suspended",
         ORDER_STATUS_SUBMISSION_UNKNOWN,
         "filled",
     }:
@@ -814,9 +827,13 @@ def resolve_remaining_position_entry_info(
 
 
 def summarize_sellable_quantity(
-    today_trades: list[Any], current_qty: int
+    today_trades: list[Any],
+    current_qty: int,
+    *,
+    broker_sellable_qty: int | None = None,
+    broker_volume_today: int | None = None,
 ) -> dict[str, int | str | None]:
-    """汇总当日可卖数量及阻塞原因，用于 T+1/在途卖单保护。"""
+    """汇总当日可卖数量，并以 broker 当前可用仓位作为最终上限。"""
     bought_today = sum(
         _filled_trade_quantity(trade)
         for trade in today_trades
@@ -851,27 +868,44 @@ def summarize_sellable_quantity(
         and not _is_open_sell_order_status(getattr(trade, "order_status", None))
     )
     total_sell_frozen = open_sell_frozen + uncertain_sell_frozen
-    sellable_qty = max(
+    net_bought_today = max(0, bought_today - sold_today)
+    local_sellable_qty = max(
         0,
-        int(current_qty) - max(0, bought_today - sold_today) - total_sell_frozen,
+        int(current_qty) - net_bought_today - total_sell_frozen,
     )
+    normalized_broker_sellable = (
+        None
+        if broker_sellable_qty is None
+        else min(int(current_qty), max(0, int(broker_sellable_qty)))
+    )
+    sellable_qty = local_sellable_qty
+    if normalized_broker_sellable is not None:
+        sellable_qty = min(sellable_qty, normalized_broker_sellable)
 
     reason: str | None = None
     if sellable_qty <= 0:
-        net_bought_today = max(0, bought_today - sold_today)
+        normalized_broker_volume_today = max(0, int(broker_volume_today or 0))
         if current_qty <= 0:
             reason = "no_position"
-        elif net_bought_today >= int(current_qty):
+        elif net_bought_today >= int(current_qty) or (
+            normalized_broker_sellable == 0
+            and normalized_broker_volume_today >= int(current_qty)
+        ):
             reason = "bought_today_t_plus_1"
         elif uncertain_sell_frozen > 0:
             reason = "submission_unknown_sell_frozen"
         elif open_sell_frozen > 0:
             reason = "open_sell_frozen"
+        elif normalized_broker_sellable == 0:
+            reason = "broker_no_sellable_qty"
         else:
             reason = "insufficient_sellable_qty"
 
     return {
         "sellable_qty": sellable_qty,
+        "local_sellable_qty": local_sellable_qty,
+        "broker_sellable_qty": normalized_broker_sellable,
+        "broker_volume_today": broker_volume_today,
         "bought_today": bought_today,
         "sold_today": sold_today,
         "open_sell_frozen": open_sell_frozen,
@@ -886,6 +920,9 @@ def analyze_sellable_quantity_from_trade_log(
     symbol: str,
     current_qty: int,
     trade_date: str,
+    *,
+    broker_sellable_qty: int | None = None,
+    broker_volume_today: int | None = None,
 ) -> dict[str, int | str | None]:
     idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
     today_trades = (
@@ -897,7 +934,12 @@ def analyze_sellable_quantity_from_trade_log(
         )
         .all()
     )
-    return summarize_sellable_quantity(today_trades, current_qty)
+    return summarize_sellable_quantity(
+        today_trades,
+        current_qty,
+        broker_sellable_qty=broker_sellable_qty,
+        broker_volume_today=broker_volume_today,
+    )
 
 
 def estimate_sellable_quantity_from_trade_log(
@@ -906,10 +948,19 @@ def estimate_sellable_quantity_from_trade_log(
     symbol: str,
     current_qty: int,
     trade_date: str,
+    *,
+    broker_sellable_qty: int | None = None,
+    broker_volume_today: int | None = None,
 ) -> int:
     """基于当日买卖记录估算可卖数量，避免 T+1 当日买入仓位被误卖出。"""
     summary = analyze_sellable_quantity_from_trade_log(
-        service, session_id, symbol, current_qty, trade_date
+        service,
+        session_id,
+        symbol,
+        current_qty,
+        trade_date,
+        broker_sellable_qty=broker_sellable_qty,
+        broker_volume_today=broker_volume_today,
     )
     return int(summary["sellable_qty"] or 0)
 

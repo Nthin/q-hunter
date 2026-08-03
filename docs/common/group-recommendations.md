@@ -1,9 +1,10 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-08-02
+更新时间：2026-08-03
 
-> 当前 registry：**16 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。`northbound_flow` 已退役为 DISABLED；
-> `index_rebalance` 已接入指数成分月末 diff 镜像并启用；4 个 tick 策略已接入盘中模拟盘并启用。
+> 当前 registry：**17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。`northbound_flow` 已退役为 DISABLED；
+> `index_rebalance` 已接入指数成分月末 diff 镜像并启用；4 个 tick 策略已接入盘中模拟盘并启用；
+> `main_money_flow`（plan 2026-08-03 §5.1）已 ENABLED 并加入默认三策略组。
 >
 > 本文中的激进/保守 JSON 继续采用“默认组不自动扩张”的原则：
 >
@@ -27,15 +28,16 @@
 
 ### 1. 当前 registry 可用策略
 
-当前 ENABLED 策略共 **16 个**。
+当前 ENABLED 策略共 **17 个**。
 
-#### Hunt（10 个 ENABLED）
+#### Hunt（11 个 ENABLED）
 
 - `tail_execution_continuation`
 - `opening_auction_continuation`
 - `hidden_accumulation`
 - `index_rebalance`
 - `announcement_event`
+- `main_money_flow`（主力资金趋势跟随；只读本地镜像，陈旧→MISSING_DATA）
 - `dragon_tiger`
 - `sector_leader_diffusion`
 - `impact_sweep_recovery`
@@ -98,6 +100,7 @@
 - `announcement_event`
 - `dragon_tiger`
 - `index_rebalance`
+- `main_money_flow`（2026-08-03 加入默认组：均衡档参数 300 万/0.80，见 §三；只读本地镜像）
 
 这与当前可用数据链一致：
 
@@ -105,6 +108,7 @@
 - 公告事件驱动
 - 龙虎榜机构席位追踪
 - 指数调仓确定性事件
+- 主力资金净流入（StockDB 镜像）
 
 也就是说，均衡组不是广撒网，而是优先做“有资金、有事件、有承接”的机会。
 
@@ -397,6 +401,18 @@
       "enabled": false
     },
     {
+      "strategy_code": "main_money_flow",
+      "weight": 1.3,
+      "params_override": {
+        "main_net_inflow_min": 200,
+        "cross_section_pct_min": 0.70
+      },
+      "role": "hunt_core",
+      "notes": "激进型（plan §5.3 噪声地板 200）：放宽资金流地板，横截面分位承担主筛选；只读本地镜像，陈旧→MISSING_DATA。",
+      "display_order": 45,
+      "enabled": true
+    },
+    {
       "strategy_code": "opening_auction_continuation",
       "weight": 1.0,
       "params_override": {
@@ -648,6 +664,18 @@
       "notes": "[northbound_source_retired @ 2026-07-26] 北向双源已退役，registry status=DISABLED；保留历史参数仅作配置追溯。",
       "display_order": 20,
       "enabled": false
+    },
+    {
+      "strategy_code": "main_money_flow",
+      "weight": 1.4,
+      "params_override": {
+        "main_net_inflow_min": 500,
+        "cross_section_pct_min": 0.90
+      },
+      "role": "hunt_core",
+      "notes": "保守型（plan §5.3 噪声地板 500）：较高资金流地板 + 高分位双约束；只读本地镜像，陈旧→MISSING_DATA。",
+      "display_order": 25,
+      "enabled": true
     },
     {
       "strategy_code": "hidden_accumulation",

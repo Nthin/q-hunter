@@ -56,6 +56,16 @@ _LEGACY_NORTHBOUND = {"northbound_flow"}  # index_rebalance 已移出
 _LEGACY_DRAGON_TIGER = {"dragon_tiger"}
 _LEGACY_SECTOR = {"sector_leader_diffusion"}
 
+# 2026-08-02：4 个 tick 策略由 EXPERIMENTAL 升为 ENABLED（ITickProvider→MCP 懒加载），
+# intraday_executable=True + intraday_required_lanes=("tick_data",)，为拆分后新增、
+# 显式纳入盘中 union（九轮评审：既有欠账中 registry 新增策略未同步旧硬编码集合）。
+_LEGACY_TICK = {
+    "impact_sweep_recovery",
+    "liquidity_crash_recovery",
+    "intraday_execution_follow",
+    "liquidity_toxicity_alert",
+}
+
 _LEGACY_INTRADAY_UNION = (
     _LEGACY_BASE
     | _LEGACY_EXTENDED
@@ -63,6 +73,7 @@ _LEGACY_INTRADAY_UNION = (
     | _LEGACY_NORTHBOUND
     | _LEGACY_DRAGON_TIGER
     | _LEGACY_SECTOR
+    | _LEGACY_TICK
 )
 
 # 2026-08：index_rebalance 正式 ENABLED；northbound_flow 仍 DISABLED。
@@ -99,10 +110,12 @@ def test_intraday_executable_set_matches_legacy_union():
         f"  仅在实际中: {sorted(enabled_intraday - _CURRENT_ENABLED_INTRADAY_UNION)}\n"
         f"  仅在预期中: {sorted(_CURRENT_ENABLED_INTRADAY_UNION - enabled_intraday)}"
     )
-    # 拆分前明确不参与盘中的 enabled 策略（现仅剩 crowded_momentum_terminal：1d 纯日线规避）。
+    # 拆分前明确不参与盘中的 enabled 策略（crowded_momentum_terminal：1d 纯日线规避；
+    # main_money_flow：2026-08-03 新增镜像消费策略，仅日级评估）。
     # tail_execution_continuation 从 2026-05-08 Phase B-12 起升级为盘中策略（intraday_executable=True）。
     assert enabled_not_intraday == {
         "crowded_momentum_terminal",
+        "main_money_flow",
     }
     # 非 enabled 但保留 intraday 注解：仅 northbound_flow（DISABLED，便于历史对照）
     assert non_enabled_intraday == _RETIRED_INTRADAY, (
@@ -162,7 +175,7 @@ def test_required_lane_annotation_matches_legacy_drop_semantics():
 
 
 def test_required_lanes_subset_of_known_lanes():
-    """所有声明的 lane 必须在已知 5 lane 列表内，避免拼写错误。"""
+    """所有声明的 lane 必须在已知 6 lane 列表内，避免拼写错误。"""
     reg = get_registry()
     known_lanes = {
         "minute_bars",
@@ -170,6 +183,7 @@ def test_required_lanes_subset_of_known_lanes():
         "northbound",
         "dragon_tiger",
         "sector_data",
+        "tick_data",  # 2026-08-02：4 个 tick 策略（ITickProvider→MCP）引入
     }
     for meta in reg.list_all():
         unknown = set(meta.intraday_required_lanes) - known_lanes
@@ -323,6 +337,7 @@ def test_filter_intraday_executable_strategy_codes():
             "northbound",
             "dragon_tiger",
             "sector_data",
+            "tick_data",
         ],
     )
     assert set(result) == _CURRENT_ENABLED_INTRADAY_UNION
@@ -414,13 +429,16 @@ def test_load_intraday_strategies_excludes_non_intraday_and_disabled_members():
             "crowded_momentum_terminal", enabled=True
         ),  # intraday=False（1d 纯日线）
         _make_member("false_breakout_trap", enabled=False),  # member.enabled=False
-        _make_member("impact_sweep_recovery", enabled=True),  # status!=ENABLED
+        _make_member(
+            "impact_sweep_recovery", enabled=True
+        ),  # 2026-08-02 起 ENABLED 盘中策略
         _make_member("__unknown__", enabled=True),
     ]
     strategies, _, _ = _load_intraday_strategies(service, members)
     assert set(strategies.keys()) == {
         "opening_auction_continuation",
         "tail_execution_continuation",
+        "impact_sweep_recovery",
     }
 
 
@@ -525,13 +543,14 @@ def test_drop_strategies_for_disabled_lanes_sector_data():
 
 def test_drop_strategies_for_disabled_lanes_minute_bars():
     """minute_bars 剖除涵盖 EXTENDED 策略 + 任何 data_dependencies 包含 minute_bars 的策略。
-    在当前注册表中，EXTENDED 集合（含 Phase B-12 加入的 tail_execution_continuation）
-    的 data_dependencies 都包含 minute_bars，最终结果与 EXTENDED 集合一致。"""
+    当前注册表中，EXTENDED 集合（含 Phase B-12 加入的 tail_execution_continuation）
+    的 data_dependencies 都包含 minute_bars；4 个 tick 策略（2026-08-02 ENABLED）的
+    data_dependencies 同样含 minute_bars → 一并剖除。"""
     service, strategies, weights, params = _bootstrap_loaded(pytdx_enabled=True)
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("minute_bars",)
     )
-    assert removed == _LEGACY_EXTENDED
+    assert removed == _LEGACY_EXTENDED | _LEGACY_TICK
 
 
 def test_drop_strategies_for_disabled_lanes_multiple_lanes_union():
@@ -571,12 +590,14 @@ def test_drop_strategies_for_disabled_lanes_idempotent():
 
 
 def test_drop_strategies_for_disabled_lanes_pytdx_disabled_environment():
-    """pytdx 关闭时 EXTENDED 不会被加载，minute_bars 被禁也不应试图剖除它们。"""
+    """pytdx 关闭时 EXTENDED 不会被加载，minute_bars 被禁也不应试图剖除它们；
+    但 4 个 tick 策略 required lane 是 tick_data（不随 pytdx 跳过加载），
+    data_dependencies 含 minute_bars → minute_bars 禁用时仍被剖除。"""
     service, strategies, weights, params = _bootstrap_loaded(pytdx_enabled=False)
     # 确认 EXTENDED 没被加载
     assert _LEGACY_EXTENDED.isdisjoint(strategies.keys())
     removed = _drop_strategies_for_disabled_lanes(
         service, strategies, weights, params, ("minute_bars",)
     )
-    # 没有任何策略需要 minute_bars，所以 removed 为空
-    assert removed == set()
+    # 只剩 tick 4 被剖除（data_dependencies 含 minute_bars）
+    assert removed == _LEGACY_TICK

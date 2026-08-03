@@ -55,6 +55,37 @@ def _enrich_member_dto(dto: StrategyGroupMemberDTO) -> StrategyGroupMemberDTO:
 router = APIRouter(prefix="/strategy-groups", tags=["strategy-groups"])
 
 
+@router.post(
+    "/migrate-main-money-flow",
+    response_model=dict[str, list[str]],
+)
+def migrate_default_groups_main_money_flow(
+    db: Session = Depends(get_db),
+) -> dict[str, list[str]]:
+    """幂等迁移：默认三个生产策略组新增 ``main_money_flow`` 成员（plan §5.7）。
+
+    - 成员存在即跳过（含被手动禁用的成员，不重插；评审修订 P2-9：
+      与服务层“存在即跳过”一致，不再写“已存在 enabled”旧口径）；
+    - 旧 ``northbound_flow`` 成员置 enabled=False、weight=0（成员已存在时
+      也会补执行该动作，幂等）；
+    - 顺带幂等补 ``action_policy.min_triggered_hunts_for_open``
+      （缺省或 < 该组 target 时补齐：保守 3 / 均衡 2 / 激进 2，已满足不降级，
+      裁决② 兜底）；非默认名组兜底边界（2026-08-03 裁决 a）：仅当组内
+      ``main_money_flow`` 成员 enabled 且该 key 缺省时补 2，不覆盖运维显式配置值；
+    - 只动 strategy_group_members / strategy_groups.action_policy，
+      不触碰旧 session 冻结快照；
+    - 若 errors 非空返回 500（评审修订 P2-9：失败不谎报 200）。
+    """
+    from app.services.stockdb_mcp_group_migration import (
+        migrate_default_groups_add_main_money_flow,
+    )
+
+    result = migrate_default_groups_add_main_money_flow(db=db)
+    if result.get("errors"):
+        raise HTTPException(status_code=500, detail=result)
+    return result
+
+
 @router.get("/candidate-summary", response_model=StrategyGroupCandidateSummaryResponse)
 def get_strategy_group_candidate_summary(
     group_ids: str | None = None,

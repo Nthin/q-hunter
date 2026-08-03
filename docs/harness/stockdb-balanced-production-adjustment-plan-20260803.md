@@ -112,7 +112,7 @@ Windows `stockdb.exe` 恢复后 qh 实测：
 
 - `index_rebalance` 已 ENABLED，真实消费 `index_constituent_events`；当前权重表尚未进入评分；
 - `index_weights` 调用量极低，应保留并作为调仓强度补充；
-- 4 个 tick 策略已 ENABLED，当前受 `TickDataCoordinator` 保护：每周期最多 2 次、每日最多 480 次、正缓存 900 秒、负缓存 180 秒、timeout=4 秒、`max_retries=0`；
+- 4 个 tick 策略已 ENABLED，当前受 `TickDataCoordinator` 保护：每周期最多 12 次、每日最多 2880 次（tick 独立日预算，KD-5 分域）、正缓存 900 秒、负缓存 180 秒、timeout=4 秒、`max_retries=0`；
 - 官方明确提供 ticks/实时能力，因此当前受控稀疏模型保留；非交易时段返回收盘附近数据不能证明交易时段不实时，必须盘中观察时间戳；
 - `is_st` 和 `industry` 当前是按需诊断，不是夜间自动批量任务。
 
@@ -184,57 +184,70 @@ StockDB money flow 是 T-1 日频镜像，盘中每分钟重复评估不会产�
 
 ### 5.3 参数与初始校准
 
-注册表默认参数建议：
+注册表默认参数建议（2026-08-03 裁决：噪声地板，registry 默认 300 万元）：
 
 ```json
 {
-  "main_net_inflow_min": 800,
+  "main_net_inflow_min": 300,
   "cross_section_pct_min": 0.80,
   "ret_20_min": -0.05,
   "ma20_floor_ratio": 0.97
 }
 ```
 
-默认组初始覆盖参数：
+默认组初始覆盖参数（2026-08-03 裁决：噪声地板 500/300/200，替代旧 2600/800/300）：
 
 | 策略组 | `main_net_inflow_min`（万元） | `cross_section_pct_min` | 初始 weight |
 |---|---:|---:|---:|
-| 保守型主策略组 | 2600 | 0.90 | 1.4 |
-| 均衡型主策略组 | 800 | 0.80 | 1.1 |
-| 激进型主策略组 | 300 | 0.70 | 1.3 |
+| 保守型主策略组 | 500 | 0.90 | 1.4 |
+| 均衡型主策略组 | 300 | 0.80 | 1.1 |
+| 激进型主策略组 | 200 | 0.70 | 1.3 |
 
-这些值来自当前 6 个交易日的启动样本，只是生产初始值，不是长期最优结论。所有参数必须保留配置能力，并在积累至少 20 个交易日后重新评估。
+> 噪声地板修订原因（评审结论）：旧 2600/800/300 为绝对硬阈值，实测 6 日中保守组 2600
+> 有 4 天高于当日 P90（07-24 P90=644、07-28 P90=1148、07-30 P90=690），分位门禁被绝对
+> 阈值完全遮蔽，缩量日触发数结构性归零。地板只滤除噪声单，跨截面分位承担主筛选。
+> 这些值仍是生产初始值，不是长期最优结论。所有参数必须保留配置能力，并在积累至少
+> 20 个交易日后重新评估。
 
 ### 5.4 触发和评分契约
 
-对每个 symbol：
+对每个 symbol（门禁顺序：资金流地板 → 价格趋势 → 动量 → 横截面）：
 
 1. `money_flow_main` 缺失、陈旧或不可解析：`MISSING_DATA`；
 2. `ret_20` 或 `ma_20` 缺失：`MISSING_DATA`；
 3. 从 `cross_section_factors["money_flow_main"]` 计算同日候选池分位；有效样本少于 30 或当前 symbol 不在分布中：`MISSING_DATA`，不得退回未经校准的固定阈值评分；
-4. 价格趋势门禁：最后收盘价必须 `>= ma_20 × ma20_floor_ratio`；
-5. 动量门禁：`ret_20 >= ret_20_min`；
-6. 资金流门禁：`money_flow_main >= main_net_inflow_min`；
+4. 资金流地板：`money_flow_main >= main_net_inflow_min`（只滤噪声单，不承担主筛选）；
+5. 价格趋势门禁：最后收盘价必须 `>= ma_20 × ma20_floor_ratio`；
+6. 动量门禁：`ret_20 >= ret_20_min`；
 7. 横截面门禁：分位 `>= cross_section_pct_min`；
 8. 全部满足才 `TRIGGERED`。
 
-评分建议保持透明和确定性：
+评分采用区间归一化（2026-08-03 裁决）：以横截面分位为 base，动量方向贡献固定 10%：
 
 ```text
-score = min(1.0, cross_section_pct + (0.05 if ret_20 > 0 else 0.0))
-score_method = money_flow_cross_section_pct
+score = 0.90 × cross_section_pct + 0.10 × (1 if ret_20 > 0 else 0)
+score_method = money_flow_xs_pct_norm
 ```
+
+> 替代旧公式 `min(1.0, pct + 0.05×[ret20>0])` 的原因（评审结论）：旧公式下保守组
+> 分数恒 ≥0.90 且 `pct≥0.95 且 ret20>0` 全部并列 1.0，三组尺度不可比，进
+> `absolute_contribution` 加权必然失真。区间归一化保证 0~1 分布连续、三组可比。
+>
+> 说明（2026-08-03 三轮评审裁决）：“单策略独立开仓”不由评分公式承担，而由
+> `action_policy.min_triggered_hunts_for_open` 控制：迁移脚本幂等补三组目标值
+> （保守 3 / 均衡 2 / 激进 2，缺省或 < 该组 target 时补齐，已满足不降级），verdict 不再依赖
+> 人工核对；公式不再为该项调整。
 
 `detail` 至少包含：
 
 - `money_flow_main`；
-- `money_flow_pct_xs`；
-- `ret_20`；
-- `ma_20`；
-- `last_close`；
+- `money_flow_pct_xs`（= 评分 base）；
+- `ret_20`、`ma_20`、`last_close`；
 - 四个门禁阈值；
 - `data_asof_date`；
-- `score_method`。
+- `xs_sample_count`（横截面有效样本数）；
+- `gate_binding`（四门禁 0/1 与最终 triggered 标记，供 floor 否决占比归因）；
+- `score_method`（`money_flow_xs_pct_norm`）。
 
 ### 5.5 横截面数据构建
 
@@ -243,7 +256,14 @@ score_method = money_flow_cross_section_pct
 - 新增 `money_flow_main` map；
 - 从本地 `money_flow_daily` 一次性批量加载，不得逐 symbol 查询数据库；
 - 查询上界必须是当前评估 `trade_date`，历史补跑不得读取未来镜像；
-- 数据 lag 超过 `stockdb_mcp_money_flow_max_lag_days` 时整张 map 不可用；
+- 批量读取采用**逐票新鲜度判定**：每只 symbol 以其最新行的 `data_asof_date` 与 `trade_date`
+  计算 lag，lag > `stockdb_mcp_money_flow_max_lag_days` 的 symbol 从横截面 map 与
+  by_symbol 中剔除（不得只按全局最新行放行整张 map，否则某票陈旧值会混入横截面）；
+- **横截面 map 构建门禁**：剔除陈旧票后的有效覆盖数 < 90% 候选或沪深两市覆盖率差
+  > 5pct 时，整张 map 标记不可用，策略走 `MISSING_DATA`（有偏样本算出的分位是错误
+  信号，比没有信号更危险）；
+  单边市场 n/a（2026-08-03 裁决① 统一口径）：候选只有沪或只有深时忽略沪深差判定，
+  只要求覆盖数 ≥90%——与 §11.2 的 T2 单边短路同一实现（两侧必须一致）；
 - 日级和盘中公共上下文均可识别该 map，但 `main_money_flow` 自身只在日级运行。
 
 新增 store 批量读取接口时，应一次查询同时返回横截面值和逐 symbol 因子 payload，例如：
@@ -271,21 +291,32 @@ score_method = money_flow_cross_section_pct
 
 只镜像**包含 `main_money_flow` 且成员 enabled 的策略组**最新 execution candidate snapshot，并合并这些组的 held symbols。不得使用所有策略组的无差别并集，也不得回落全市场。
 
-当前按 symbol 排序后直接截取前 800 会产生代码字典序偏差，必须改为：
+公平排序（替代字典序截断）：
 
 1. 当前持仓优先；
 2. 各消费策略组按组轮转；
 3. 组内使用 `(trade_date, group_id, symbol)` 稳定哈希排序；
-4. 在预算不足时保持各组覆盖比例公平；
-5. 每组单独统计 requested、resolved、coverage，不能只统计截断后 pool 的“伪 100%”。
+4. 轮转取数必须使用稳定哈希排序后的组内顺序（评审修订：此前实现轮转误读未排序原列表，
+   截断顺序仍为快照 JSON 原始顺序，字典序偏置实际未消除）；
+5. 每组单独统计 requested、resolved、coverage（分母为完整组候选，截断前统计），
+   不能只统计截断后 pool 的“伪 100%”；
+6. 截断后回传 `truncated` 标记，供覆盖率验收区分“完整覆盖”与“截断后覆盖”。
 
-生产初始预算建议：
+生产初始预算建议（2026-08-03 评审修订，KD-5 分域）：
 
-- 全局 `stockdb_mcp_daily_budget=2500`；
+- 全局总闸 `stockdb_mcp_daily_budget=5000`（CST 自然日，仅非 tick 域共享）；
+- tick 独立日预算 `stockdb_mcp_tick_daily_budget=2880`（= 12 次/周期 × 240 周期，
+  与 `TickDataCoordinator` 实际配额一致，独立计数，不再与镜像/非 tick 共享）；
+- 业务夜镜像预算 `stockdb_mcp_mirror_session_budget=2000`（19:30–次日 08:30 同
+  `mirror_session_key` 计数，午夜不重置）；
 - money flow 每日最多 1800 个实际消费候选；
-- tick 继续保留最多 480 次；
 - 其余维度预留至少 100 次；
 - 成功取得目标交易日数据的 symbol 当晚不得重复调用。
+
+> 预算分域原因（评审结论）：tick 实际配额为 2880（`DEFAULT_MAX_FETCHES_PER_CYCLE`
+> × 240），但旧单一日计数器上限 2500 会让 tick 下午撞限、4 个 tick 策略后半场静默
+> MISSING_DATA，且 coordinator 自认为还剩额度、事后无法归因；19:30–24:00 镜像还与
+> 当日 tick 抢同一份额度。分域后 tick、镜像互不蚕食，`daily_budget` 只作非 tick 总闸。
 
 若实际消费候选超过 1800：不得提高到全市场无界扫描；按上述公平顺序截取，并对覆盖不足的 symbol fail-closed。后续是否提高上限必须依据 qh 的 429、403、延迟和当日成功率观测单独决定。
 
@@ -294,7 +325,8 @@ score_method = money_flow_cross_section_pct
 | 配置 | 代码默认/生产目标 |
 |---|---|
 | `stockdb_mcp_enabled` | 代码默认仍为 false；qh 显式为 true |
-| `stockdb_mcp_daily_budget` | 2500，按 CST 自然日计数的全局安全上限 |
+| `stockdb_mcp_daily_budget` | 5000，按 CST 自然日计数的**非 tick 域**总闸 |
+| `stockdb_mcp_tick_daily_budget` | 新增，2880，tick 域独立日预算 |
 | `stockdb_mcp_mirror_session_budget` | 新增，2000；按 19:30–次日 08:30 的同一 `mirror_session_key` 计数，午夜不重置 |
 | `stockdb_mcp_money_flow_max_symbols` | 1800 |
 | `stockdb_mcp_money_flow_enabled` | Phase A/B 验收后为 true |
@@ -312,9 +344,17 @@ score_method = money_flow_cross_section_pct
 2. 使用 §5.3 的新参数，不复制旧 `flow_threshold_m`；
 3. 初始 weight 沿用现有 `northbound_flow` 成员 weight，以减少组合权重结构突变；
 4. 将旧 `northbound_flow` 成员设为 `enabled=false`、`weight=0`，但不删除；
-5. 自定义策略组不自动改写，由 API/UI 显式选择是否加入新策略；
+5. 自定义策略组不自动改写**成员**，由 API/UI 显式选择是否加入新策略；唯一例外：
+   含 `main_money_flow` 且该成员 `enabled=True` 的非默认名组（如默认组改名后）会被
+   幂等补 `action_policy.min_triggered_hunts_for_open=2`，且仅在 key 缺省时补、不覆盖
+   运维显式配置的值（2026-08-03 五轮裁决 a：收窄兜底边界）；
 6. 迁移必须幂等；
-7. 旧 session 快照不变，新 session 才读取新成员。
+7. 旧 session 快照不变，新 session 才读取新成员；
+8. 迁移动作（评审补充，2026-08-03）还包括幂等补 `min_triggered_hunts_for_open`
+   （保守 3 / 均衡 2 / 激进 2，缺省或 < 该组 target 时补齐，已满足不降级，见 §5.4 注），摘要新增
+   `updated_policy` 字段区分「新增成员」与「仅补 policy」；默认组改名导致名称不匹配时
+   记 warning + `skipped` 说明，不再整组静默跳过；
+9. 端点幂等可重复执行；`errors` 非空时返回 500 且 `detail=result` 保留全量摘要。
 
 ## 6. 平衡后的处理结论
 
@@ -322,10 +362,13 @@ score_method = money_flow_cross_section_pct
 
 保持 4 个 tick 策略和现有协调器，不因维护者的非硬性提醒全面停用：
 
-- 每周期最多 2 次、每日最多 480 次；
+- 每周期最多 12 次、每日最多 2880 次（`12 × 240` 分钟周期，与 `TickDataCoordinator`
+  `DEFAULT_MAX_FETCHES_PER_DAY` 一致）；
 - 只访问实际运行池候选；
 - 正负缓存、generation 轮转、4 秒 timeout、0 重试保持；
 - tick 使用独立 failure domain；
+- tick 日预算独立计数（`stockdb_mcp_tick_daily_budget=2880`），不与镜像/非 tick 域
+  共享单一日计数器（2026-08-03 评审修订，见 §5.6）；
 - 新增独立子开关 `stockdb_mcp_tick_enabled`，避免关闭镜像时只能连带关闭 tick；
 - 交易时段连续观察 `latest_tick_ts` 滞后分布；当前 15 分钟门禁在没有盘中证据前不直接收紧或放宽；
 - 若 lag 超阈值，只移除当轮 tick 策略，不影响其它策略和订单退出链。
@@ -344,6 +387,29 @@ score_method = money_flow_cross_section_pct
 - 事件 detail 记录 current/previous weight、weight percentile 和评分方法。
 
 权重不通过数值阈值猜测单位；上线前必须核对 MCP 原始字段契约，权重增强只使用同指数横截面分位。
+
+### 6.2b Northbound 方案 B：移除北向增强与日级北向调用（2026-08-03 裁决；2026-08-03 七轮评审扩范围）
+
+北向双源已退役，`northbound_flow` 保持 DISABLED。为彻底清理死代码与无效调用，范围覆盖
+`index_rebalance` 及全部 ENABLED 策略的北向软依赖：
+
+1. `index_rebalance` 策略移除 `northbound_flow` 因子读取与 `+0.1` boost（`nb_flow` 恒 None，
+   纯死代码 + 误导性 null 输出）；保留 `ret_20` 动量 `+0.1` 增强；
+2. `index_rebalance.factor_dependencies` 精确为 `index_rebalance_score/ret_20`，移除 `northbound_flow`；
+3. `paper_trading_daily` 移除每交易日一次的无条件 `get_northbound_holdings_today_rank()` 调用
+   （恒失败且无 ENABLED 消费方）；`day_northbound` 保留为空 dict 以兼容现有调用面；
+4. 因子 `compute_northbound_flow` 与 `northbound_flow` 策略实现保留（历史语义），但不再有
+   生产调用方；
+5. `sector_leader_diffusion`（ENABLED）移除 legacy 与横截面两条评分路径的北向 `+0.1`
+   （`nb_flow` 恒 0 的死分支），龙虎榜/动量增强保留；
+6. `intraday_execution_follow`（ENABLED）移除北向 `+0.1` 与 detail 的 `northbound_flow` 字段
+   （恒 None 的死输出），`score_method=abr_follow_rule_0_1` 不变；
+7. `compute_sector_stats_simple`（日级/盘中板块龙头热路径）移除北向 `+0.5` 与
+   `has_northbound` 字段（`day_northbound` 恒空，恒不触发的死分支）；形参暂留兼容
+   四个调用点，随调用面清理后移除；
+8. 两个 ENABLED 策略的 `factor_dependencies` 移除 `northbound_flow`（ENABLED 集合中北向
+   依赖为 ∅）；`northbound_flow` 策略（DISABLED）自身元数据完整保留；
+9. 跨截面因子 map 仍构建空 `northbound_flow`（无 ENABLED 消费方，兼容残留，不属本方案范围）。
 
 ### 6.3 Billboard：保留并接入现有策略
 
@@ -431,7 +497,7 @@ tick
 
 每个 domain 独立维护：连续失败数、熔断时间、最后错误、自适应 pacing。全局只共享预算，不共享连续失败计数。valuation 或 money_flow 熔断不得使 index/listed_date/billboard 返回 circuit open。
 
-预算必须同时满足自然日全局上限和业务夜镜像上限。`mirror_session_key` 从当日 19:30 延续到次日 08:30，午夜不得把同一业务夜的镜像预算清零；tick 的 480 次上限按交易日独立计数。任何一项预算耗尽时只停止相应 MCP 调用，不影响本地 StockDB 和模拟盘主链。
+预算必须同时满足自然日全局上限和业务夜镜像上限。`mirror_session_key` 从当日 19:30 延续到次日 08:30，午夜不得把同一业务夜的镜像预算清零；tick 的 2880 次上限按交易日独立计数（KD-5 分域，与镜像不共享）。任何一项预算耗尽时只停止相应 MCP 调用，不影响本地 StockDB 和模拟盘主链。
 
 ### 7.2 错误分类
 
@@ -594,15 +660,27 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 
 ### 11.2 Money Flow 数据验收
 
+三层覆盖率验收（2026-08-03 评审修订，替代单层 ≥90%）：
+
+- **T0 持仓覆盖**：镜像集合 ⊇ 全部持仓 symbol，持仓覆盖 = 100%；
+- **T1 组级覆盖**：每个启用 `main_money_flow` 的默认策略组候选覆盖率 >=90%（分母为完整
+  组候选，截断前统计）；
+- **T2 沪深均衡**：沪市组与深市组镜像覆盖率差 <=5pct（唯一能自动检出字典序偏置的断言；
+  `6xxxxx` 计沪市，`0/3xxxxx` 计深市，无板块归属不计）；
+  **单边市场 n/a**（2026-08-03 三轮裁决）：候选天然只有沪或只有深时 T2 无意义，
+  `pass=None` 顶层短路，不再恒 False 造成持续假失败；有双侧数据时照常判定；
+
+其它验收项：
+
 - 最新数据 `trade_day_lag <= 2`；
-- 每个启用 `main_money_flow` 的默认策略组候选覆盖率 >=90%；
-- coverage 分母为完整消费候选，不得使用截断后 pool；
+- coverage 分母为完整消费候选，不得使用截断后 pool；顶层 pass 必须是 T0/T1/T2 同时达标；
 - 持仓 symbol 优先覆盖；
 - 同一 symbol/目标交易日成功后当晚调用次数为 0；
 - 候选池缺失时不回落全市场；
-- 不再出现 `sorted(symbols)[:limit]` 的字典序偏置；
+- 不再出现 `sorted(symbols)[:limit]` 的字典序偏置（轮转取稳定哈希排序后的组内顺序）；
 - 每个日级批次只进行一次 money_flow 批量 DB 查询，不随候选数形成 N+1；
-- MCP 失败时因子为 MISSING_DATA，模拟盘其它策略继续执行。
+- MCP 失败时因子为 MISSING_DATA，模拟盘其它策略继续执行；
+- 批量读取逐票新鲜度：任一 symbol 最新行 lag > 阈值即剔除该票，不得只按全局最新放行。
 
 ### 11.3 策略行为验收
 
@@ -614,18 +692,24 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 - MA20 或 ret20 不可用 → MISSING_DATA；
 - money flow 陈旧/缺失 → MISSING_DATA；
 - 样本数 <30 → MISSING_DATA；
-- detail 字段和 score_method 完整；
+- detail 字段和 score_method 完整（含 `gate_binding`/`base`/`xs_sample_count`，
+  `score_method=money_flow_xs_pct_norm`）；
+- `NOT_TRIGGERED` 时 score 保持 0（聚合契约不变），但 detail 携带 `score_if_triggered`
+  潜在分，供观察期比较“差多远”；
 - 日级流程可评估，盘中运行集合不加载该策略；
 - 新 session 包含新策略，旧 session 冻结快照不变。
 
-5 日生产观察期间，按组记录：评估数、MISSING_DATA 比例、触发数、触发率、资金流分位分布。若某组单日触发率连续 3 日 >30% 或始终为 0，参数不得视为验收通过，需重新校准。
+5 日生产观察期间，按组记录：评估数、MISSING_DATA 比例、触发数、触发率、资金流分位分布，
+以及 `gate_binding` 的 floor 否决占比（§11.3 验收：floor 否决占比 ≤50%，归一化 score 无
+大面积并列）。若某组单日触发率连续 3 日 >30% 或始终为 0，参数不得视为验收通过，需重新校准。
 
 ### 11.4 MCP 稳定性验收
 
 - valuation 连续失败不会使 index/listed/billboard 显示 circuit_open；
 - money_flow 熔断不会影响 tick domain；
 - `Request denied by policy` 每个步骤最多执行会话重建后的 1 次重试；
-- 429 后当前 domain 不再继续请求；
+- 429 后当前 domain 不再继续请求，且按 `Retry-After` 设置该 domain 冷却到期
+  （下一轮调用直接放行冷却判断，不得只把 retry-after 塞进 query_info）；
 - 500/超时才进入退避重试；
 - completed/empty_completed checkpoint 在进程重启后仍生效；
 - 同一 19:30–08:30 业务夜的 mirror session budget 在午夜不重置；
@@ -668,7 +752,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 - listed_date 空洞从当前 4 降为 0，已有非空值不被覆盖；
 - 全量 securities 同一业务夜成功后不重复调用；
 - is_st/industry 只在 observe 显式参数下调用；
-- tick 每周期远程调用 <=2、每日 <=480；
+- tick 每周期远程调用 <=12、每日 <=2880（tick 独立日预算，KD-5 分域）；
 - tick 超时、陈旧或预算耗尽只影响 4 个 tick 策略；
 - 连续 5 个交易日记录交易时段 `latest_tick_ts` lag P50/P90/P99、timeouts、stale_rejected、策略 MISSING_DATA 比例；
 - 在获得盘中分布证据前，不修改 15 分钟新鲜度门禁。

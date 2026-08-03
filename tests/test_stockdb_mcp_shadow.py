@@ -75,9 +75,14 @@ def test_valuation_sample_excludes_mcp_filled_symbols(
     """S1 回归：抽样排除 MCP 补写行，避免 MCP 与自身比对得到虚假低差异。"""
 
     class _Rows:
-        def __init__(self, rows): self._rows = rows
-        def mappings(self): return self
-        def all(self): return self._rows
+        def __init__(self, rows):
+            self._rows = rows
+
+        def mappings(self):
+            return self
+
+        def all(self):
+            return self._rows
 
     class _Db:
         def execute(self, clause, *a, **k):
@@ -91,8 +96,11 @@ def test_valuation_sample_excludes_mcp_filled_symbols(
                 ]
             )
 
-        def rollback(self): pass
-        def close(self): pass
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
 
     monkeypatch.setattr(shadow, "SessionLocal", _Db)
     monkeypatch.setattr(
@@ -228,7 +236,8 @@ def _probe_entry(**ok_flags: bool) -> dict[str, Any]:
     for name, ok in ok_flags.items():
         probes[name] = {"ok": ok}
     ok_count = sum(
-        1 for name, entry in probes.items()
+        1
+        for name, entry in probes.items()
         if name in shadow.ACCEPTANCE_TOOLS and entry["ok"]
     )
     return {
@@ -291,15 +300,37 @@ def test_verdict_reports_net_improvement_for_zero_availability_dimensions(
     assert any("净改善" in p for p in verdict["passes"])
 
 
-def test_verdict_flags_money_flow_consumer_gap(monkeypatch: pytest.MonkeyPatch):
-    """northbound_flow 已退役 → money_flow_main 无 ENABLED 消费方，必须显式阻塞。"""
+def test_verdict_no_money_flow_consumer_gap_when_main_money_flow_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """main_money_flow 已 ENABLED 且消费 money_flow_main → 不得产生"无 ENABLED
+    消费策略" blocker（旧断言于 2026-08-03 启用 main_money_flow 后过期）。"""
     monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
 
     verdict = shadow.StockDBMcpShadowService._build_verdict(
         {"probe_history": [], "mirror_coverage": {}}
     )
 
-    assert any("无 ENABLED 消费策略" in b for b in verdict["blockers"])
+    assert not any("无 ENABLED 消费策略" in b for b in verdict["blockers"])
+
+
+def test_verdict_flags_money_flow_consumer_gap_when_no_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """九轮评审 P2-①：_money_flow_consumer_gap 返回非 None 的正向防线仍须触发
+    blocker（上一轮改造只保留反向断言，此分支一度零覆盖）。"""
+    gap_msg = "money_flow_main 当前无 ENABLED 消费策略"
+    monkeypatch.setattr(
+        shadow.StockDBMcpShadowService,
+        "_money_flow_consumer_gap",
+        staticmethod(lambda: gap_msg),
+    )
+
+    verdict = shadow.StockDBMcpShadowService._build_verdict(
+        {"probe_history": [], "mirror_coverage": {}}
+    )
+
+    assert any(gap_msg in b for b in verdict["blockers"])
 
 
 def test_verdict_notes_disabled_switch_as_risk(monkeypatch: pytest.MonkeyPatch):
@@ -409,9 +440,7 @@ def test_compare_billboard_persists_daily_evidence(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(
         shadow.StockDBMcpShadowService,
         "load_billboard_diff_history",
-        staticmethod(
-            lambda max_days=5: [{"daily_pass": True}] * 5
-        ),
+        staticmethod(lambda max_days=5: [{"daily_pass": True}] * 5),
     )
 
     class _Rows:
@@ -478,8 +507,10 @@ def test_enabled_snapshot_exposes_all_guardrails():
         "money_flow",
         "listed_date",
         "billboard",
+        "billboard_prefer_mirror",
         "valuation",
         "index",
         "st_check",
         "industry_diag",
+        "tick",
     }

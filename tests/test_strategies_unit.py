@@ -284,18 +284,18 @@ class TestIndexRebalance:
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.NOT_TRIGGERED
 
-    def test_triggered_with_boost_from_northbound_and_momentum(self):
+    def test_triggered_with_momentum_boost_only(self):
         ctx = _build_ctx(
             factors={
                 "index_rebalance_score": 0.6,
-                "northbound_flow": 1000.0,  # 正流入 +0.1
+                "northbound_flow": 1000.0,  # 方案 B 已删北向 boost（保留输入验证不读取）
                 "ret_20": 0.08,  # 正动量 +0.1
             }
         )
         result = _get_strategy(self.CODE).evaluate(ctx, _SYMBOL)
         assert result.status == StrategyResultStatus.TRIGGERED
-        # 0.6 + 0.1 + 0.1 = 0.8
-        assert abs((result.score or 0) - 0.8) < 1e-6
+        # 0.6 + 0.1（ret_20 动量）= 0.7；北向 +0.1 已按 2026-08-03 方案 B 移除
+        assert abs((result.score or 0) - 0.7) < 1e-6
 
 
 # ---------------------------------------------------------------------------

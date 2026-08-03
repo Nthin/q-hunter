@@ -28,6 +28,16 @@ from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.itick")
 
+
+def _tick_backend_enabled() -> bool:
+    """tick 子开关（plan §7.1）：总开关 + ``stockdb_mcp_tick_enabled``。
+
+    tick 与镜像解耦：镜像开启而 tick 关闭时，tick 策略 registry 保持 ENABLED
+    但运行时恒 MISSING（缺数 fail-closed），不占用 tick 周期预算。
+    """
+    return bool(settings.stockdb_mcp_enabled and settings.stockdb_mcp_tick_enabled)
+
+
 _BACKEND = "stockdb_mcp"
 _CST = ZoneInfo("Asia/Shanghai")
 # last_tick / 无明确目标日时的最大可接受日历日滞后（含周末约等于 2 个交易日）
@@ -111,10 +121,10 @@ class ITickProvider:
         盘中协调器应传 ``max_retries=0`` + 短 ``request_timeout_seconds``，
         避免默认 30s×4 重试拖死 60s 周期。
         """
-        if not settings.stockdb_mcp_enabled:
+        if not _tick_backend_enabled():
             return self._unavailable(
                 "tick_data",
-                reason="stockdb_mcp_enabled=false，tick 后端未启用",
+                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
             )
         try:
             # 盘中收紧超时：走专属 client，禁止碰共享 MCP 单例状态
@@ -153,10 +163,10 @@ class ITickProvider:
 
     def get_last_tick(self, symbol: str, *, count: int = 1) -> ProviderResult:
         """最新 tick 快照；时间滞后超阈值则 MISSING_DATA，不进入实时主链。"""
-        if not settings.stockdb_mcp_enabled:
+        if not _tick_backend_enabled():
             return self._unavailable(
                 "last_tick",
-                reason="stockdb_mcp_enabled=false，tick 后端未启用",
+                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
             )
         try:
             provider = self._get_mcp()
@@ -187,10 +197,10 @@ class ITickProvider:
         trade_date: str,
     ) -> ProviderResult:
         """用集合竞价五档近似盘口快照；日期不匹配则清空 data 降级。"""
-        if not settings.stockdb_mcp_enabled:
+        if not _tick_backend_enabled():
             return self._unavailable(
                 "order_book_snapshot",
-                reason="stockdb_mcp_enabled=false，tick 后端未启用",
+                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
             )
         try:
             provider = self._get_mcp()
@@ -220,7 +230,7 @@ class ITickProvider:
 
     def backend_status(self) -> str:
         """会话 manifest 用：只读配置，不发网络请求。"""
-        if not settings.stockdb_mcp_enabled:
+        if not _tick_backend_enabled():
             return "unavailable"
         return "degraded"  # MCP tick 可用但非实时保证，不以 active 误导
 
@@ -236,7 +246,8 @@ class ITickProvider:
 
         - 与 get_stockdb_mcp_provider() 单例隔离（timeout / session）；
         - 熔断与自适应 pacing 走 tick 失败域，不拖垮镜像 default 域；
-        - 日预算与最小串行间隔仍进程共享。
+        - tick 日预算独立计数（tick_daily_budget=2880，KD-5 分域），
+          不占镜像 session 预算；最小串行间隔仍进程共享。
         """
         if self._tick_mcp is None:
             from app.services.data.stockdb_mcp_provider import (

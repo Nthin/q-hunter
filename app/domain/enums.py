@@ -46,6 +46,8 @@ class TradeOrderStatus(StrEnum):
     PENDING = "pending"
     SUBMITTED = "submitted"
     PENDING_NEW = "pending_new"
+    PENDING_TRIGGER = "pending_trigger"
+    TRIGGERED = "triggered"
     PARTIALLY_FILLED = "partially_filled"
     FILLED = "filled"
     PENDING_CANCEL = "pending_cancel"

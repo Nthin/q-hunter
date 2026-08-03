@@ -1,6 +1,10 @@
-"""策略注册表：17 个内置策略的完整元数据目录。
+"""策略注册表：18 个内置策略的完整元数据目录。
 
-状态：16 个 enabled，0 个 experimental，1 个 disabled（northbound_flow）。
+状态：17 个 enabled，0 个 experimental，1 个 disabled（northbound_flow）。
+2026-08-03：新增 ``main_money_flow``（主力资金趋势跟随，StockDB MCP 镜像主源），
+registry 由 17 → 18 个策略；northbound_flow 保持 DISABLED（北向源已退役事实不变），
+新 code 避免与历史归因/旧 session 快照混淆（stockdb-balanced-production-adjustment-plan §5.1）。
+
 2026-08-02：4 个 tick 策略（impact_sweep_recovery / liquidity_crash_recovery /
 intraday_execution_follow / liquidity_toxicity_alert）由 EXPERIMENTAL 升为 ENABLED，
 经 ITickProvider→StockDB MCP 懒加载 tick；缺数 fail-closed，不拖垮模拟盘主链。
@@ -11,7 +15,9 @@ intraday_execution_follow / liquidity_toxicity_alert）由 EXPERIMENTAL 升为 E
   * 雪球 ``hsgt/top_list.json`` 稳定 403（同 session 其它端点正常 → 端点已下线）；
   * EM ``RPT_MUTUAL_STOCK_NORTHSTA`` 对含历史日期在内的所有查询返回
     success=false（报表已从 EM 数据中心移除）。
-  运行时北向因子链保留优雅降级（sector_leader_diffusion 缺失计 0）。
+   运行时北向因子链：2026-08-03 方案 B 已移除 sld / ief / 板块统计的北向软依赖与
+   boost（northbound 双源退役），因子实现与 DISABLED 的 northbound_flow 保留仅供
+   历史语义与归因，不再参与任何 ENABLED 策略评分。
 
 2026-08 ``index_rebalance`` 正式启用：
 - 事件源 = ``index_constituent_events`` 镜像（add/remove → event_type=index_rebalance）；
@@ -48,13 +54,14 @@ from app.domain.strategies.hunt import (
     NorthboundFlowStrategy,
     DragonTigerStrategy,
     SectorLeaderDiffusionStrategy,
+    MainMoneyFlowStrategy,
     ImpactSweepRecoveryStrategy,
     LiquidityCrashRecoveryStrategy,
     IntradayExecutionFollowStrategy,
 )
 
 # ---------------------------------------------------------------------------
-# 17 个内置策略元数据定义
+# 18 个内置策略元数据定义
 # ---------------------------------------------------------------------------
 
 _BUILTIN_METAS: list[StrategyMeta] = [
@@ -133,14 +140,16 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         status=StrategyStatus.ENABLED,
         description=(
             "在指数成分股调整窗口期捕获被动资金流入预期。"
-            "事件源=index_constituent_events 镜像（add/remove）；北向仅可选加分；"
-            "镜像缺失时降级为 NOT_TRIGGERED，不阻断模拟盘。"
+            "事件源=index_constituent_events 镜像（add/remove）；镜像缺失时降级为 "
+            "NOT_TRIGGERED，不阻断模拟盘。"
         ),
-        factor_dependencies=["index_rebalance_score", "northbound_flow", "ret_20"],
+        # 2026-08-03 裁决（northbound 方案 B）：北向源退役后 boost 恒 None，
+        # 移除 northbound_flow 依赖；保留 ret_20 动量增强。
+        factor_dependencies=["index_rebalance_score", "ret_20"],
         data_dependencies=["daily_bars", "events"],
         holding_period="5-10d",
         default_params={"rebalance_score_min": 0.5},
-        # 核心 lane 仅 events；northbound 为 optional boost。
+        # 核心 lane 仅 events。
         intraday_executable=True,
         intraday_required_lanes=("events",),
         # holding_period=5-10d，指数调仓生效邻域，time_stop_days=10。
@@ -191,6 +200,36 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         intraday_required_lanes=("northbound",),
         # Phase B-15：holding_period=2-3d，北向资金跟踪短周期，time_stop_days=3。
         time_stop_days=3,
+    ),
+    StrategyMeta(
+        code="main_money_flow",
+        name="主力资金趋势跟随",
+        category=StrategyCategory.HUNT,
+        status=StrategyStatus.ENABLED,
+        description=(
+            "主力资金净流入 + 趋势/动量/横截面四重门禁后触发（StockDB MCP 镜像主源）。"
+            "只读本地 money_flow_daily 镜像，绝不直连 MCP；镜像陈旧/无分位样本时 "
+            "MISSING_DATA，不退回未经校准的固定阈值评分。"
+        ),
+        factor_dependencies=["money_flow_main", "ret_20", "ma_20"],
+        data_dependencies=["daily_bars", "money_flow"],
+        holding_period="2-3d",
+        default_params={
+            # 2026-08-03 裁决：噪声地板 300（万元），替代旧绝对阈值 800；
+            # 只滤噪声单，主筛选由 cross_section_pct_min 承担
+            "main_net_inflow_min": 300,
+            "cross_section_pct_min": 0.80,
+            "ret_20_min": -0.05,
+            "ma20_floor_ratio": 0.97,
+        },
+        # T-1 日频镜像：盘中每分钟重复评估不产生新信息，仅日级流程运行；
+        # 不新增 northbound lane，也不在盘中直连 MCP（plan §5.2）。
+        intraday_executable=False,
+        intraday_required_lanes=(),
+        # holding_period=2-3d，主力资金趋势短中周期，time_stop_days=3。
+        time_stop_days=3,
+        # 评分口径：横截面分位主导（percentile_preferred 声明 + score_method）。
+        score_normalization="percentile_preferred",
     ),
     StrategyMeta(
         code="dragon_tiger",
@@ -342,15 +381,17 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
         description=(
-            "跟随日内主动买优势（abr）与 VWAP 结构。"
-            "northbound 为软依赖；tick 缺失时 MISSING_DATA。"
+            "跟随日内主动买优势（abr）与 VWAP 结构。tick 缺失时 MISSING_DATA。"
         ),
-        factor_dependencies=["abr", "northbound_flow", "vwap"],
+        # 2026-08-03 方案 B（6.2b 第 6/8 条）：北向源退役，northbound_flow 软依赖
+        # 与 +0.1 已移除（nb 恒 None 的死分支），description 同步（对外 API 回显字段）；
+        # tick 缺失时 MISSING_DATA。
+        factor_dependencies=["abr", "vwap"],
         data_dependencies=["minute_bars", "tick_data"],
         holding_period="intraday",
         default_params={"abr_min": 0.56, "dev_vwap_min": 0.0},
         intraday_executable=True,
-        # northbound 软依赖，不进 required_lanes，避免北向源缺失时整策略被剖除
+        # 只依赖 tick_data lane；northbound 已无任何依赖（方案 B）
         intraday_required_lanes=("tick_data",),
         execute_in_daily_flow=False,
         time_stop_days=1,
@@ -364,12 +405,11 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         description="龙头股异动后识别板块内扩散传导路径，捕获补涨机会。",
         factor_dependencies=[
             "ret_20",
-            "northbound_flow",
             "dragon_tiger_strength",
             "leader_strength",
             "sector_breadth",
         ],
-        data_dependencies=["daily_bars", "northbound", "dragon_tiger", "sector_data"],
+        data_dependencies=["daily_bars", "dragon_tiger", "sector_data"],
         holding_period="2-3d",
         default_params={
             "min_breadth": 0.20,
@@ -377,8 +417,9 @@ _BUILTIN_METAS: list[StrategyMeta] = [
             "max_follower_ret": 0.06,
         },
         # 依赖 sector_data lane（板块统计 = industry_map + ths_sector_map）。
-        # 说明：northbound / dragon_tiger 以 “如果可用会补足信号强度” 的软依赖驱动，
-        # 以及 minute_bars 仅作为 daily_bars 不足时的降级补充，都不作为 required_lane；
+        # 2026-08-03 方案 B（6.2b 第 5/8 条）：北向软依赖与 +0.1 已移除；
+        # dragon_tiger 以“如果可用会补足信号强度”的软依赖驱动，以及 minute_bars
+        # 仅作为 daily_bars 不足时的降级补充，都不作为 required_lane；
         # 这与拆分前仅出现于 _SECTOR_INTRADAY_STRATEGIES 的行为完全一致。
         intraday_executable=True,
         intraday_required_lanes=("sector_data",),
@@ -422,6 +463,7 @@ _ENABLED_STRATEGY_FACTORIES: dict[str, type] = {
     "northbound_flow": NorthboundFlowStrategy,
     "dragon_tiger": DragonTigerStrategy,
     "sector_leader_diffusion": SectorLeaderDiffusionStrategy,
+    "main_money_flow": MainMoneyFlowStrategy,
     "impact_sweep_recovery": ImpactSweepRecoveryStrategy,
     "liquidity_crash_recovery": LiquidityCrashRecoveryStrategy,
     "intraday_execution_follow": IntradayExecutionFollowStrategy,

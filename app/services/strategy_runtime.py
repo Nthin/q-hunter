@@ -20,10 +20,7 @@ from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyResult
 from app.domain.strategies.registry import StrategyRegistry
 from app.domain.strategies.signal_aggregator import AggregatedSignal, aggregate_signals
-from app.services.field_data_contracts import (
-    build_field_contract_dicts,
-    build_field_contract_runtime_dict,
-)
+from app.services.field_data_contracts import build_field_contract_runtime_dict
 
 logger = logging.getLogger("strategy_runtime")
 
@@ -932,13 +929,16 @@ def _with_money_flow_loader(
 ) -> dict[str, Any]:
     """为 money_flow_main 注入镜像只读 loader（消费方绝不直连 MCP）。
 
-    镜像陈旧（lag 超阈值）时 loader 返回 MISSING_DATA，因子按缺失处理，
-    与关闭 ``stockdb_mcp_enabled`` 时的行为一致。
+    main_money_flow ENABLED 后（plan §5.1）loader **始终注入**，不再以在线 MCP
+    开关作为前置：表存在性与新鲜度由 ``load_money_flow_latest`` 内部判定（陈旧
+    → MISSING_DATA），关闭 ``stockdb_mcp_enabled`` 只停镜像写入、不影响已落地
+    镜像的只读消费。日级批次已注入 ``extra["money_flow"]`` 时不重复注入。
     ``trade_date`` 作为查询上界，历史补跑不读未来镜像行。
+    惰性闭包：loader 仅当策略真正调用时才查库（无消费方不产生 DB 读）；
+    与 ``_with_tick_data_loader`` 的 need_tick 门控形态不同，但同为惰性，
+    二者并存非缺陷（九轮评审 P2-⑥）。
     """
     if "money_flow" in extra or "money_flow_loader" in extra:
-        return extra
-    if not (settings.stockdb_mcp_enabled and settings.stockdb_mcp_money_flow_enabled):
         return extra
 
     def _loader() -> Any:
@@ -1188,83 +1188,6 @@ def build_group_snapshot(
         ).hexdigest()
 
     return group_snapshot, strategy_fingerprints
-
-
-def compute_sector_stats(
-    trade_date: str,
-    date_index: dict[str, Any],
-    industry_map: dict[str, Any],
-    northbound: dict[str, float],
-    dragon_tiger: list[dict[str, Any]],
-) -> dict[str, dict[str, Any]]:
-    """预计算当日各行业板块统计：breadth、leader、returns。"""
-    industry_to_symbols = industry_map.get("industry_to_symbols", {})
-
-    dt_lookup: dict[str, float] = {}
-    for entry in dragon_tiger:
-        sym = entry.get("symbol", entry.get("code", ""))
-        dt_lookup[sym] = dt_lookup.get(sym, 0.0) + float(
-            entry.get("net_buy", entry.get("net_buy_amount", 0))
-        )
-
-    stats: dict[str, dict[str, Any]] = {}
-    for industry, symbols in industry_to_symbols.items():
-        if len(symbols) < 3:
-            continue
-
-        rets: list[tuple[str, float]] = []
-        for sym in symbols:
-            info = date_index.get(sym)
-            if info is None:
-                continue
-            date_keys = info["date_keys"]
-            close_arr = info["close"]
-            if len(close_arr) < 2:
-                continue
-            end_idx = int(date_keys.searchsorted(trade_date, side="right"))
-            if end_idx < 2:
-                continue
-            try:
-                close_today = float(close_arr[end_idx - 1])
-                close_prev = float(close_arr[end_idx - 2])
-                if close_prev > 0:
-                    rets.append((sym, (close_today - close_prev) / close_prev))
-            except (IndexError, ValueError, TypeError):
-                continue
-
-        if not rets:
-            continue
-
-        rising = sum(1 for _, ret in rets if ret > 0.005)
-        breadth = rising / len(rets)
-        rets_sorted = sorted(rets, key=lambda item: item[1], reverse=True)
-
-        leader = None
-        best_score = -1.0
-        for sym, ret in rets_sorted[:10]:
-            score = max(0.0, ret) * 5.0
-            if sym in dt_lookup and dt_lookup[sym] > 0:
-                score += min(1.0, dt_lookup[sym] / 50000000) * 3.0
-            if sym in northbound and northbound[sym] > 0:
-                score += 0.5
-            if score > best_score:
-                best_score = score
-                leader = {
-                    "symbol": sym,
-                    "ret": ret,
-                    "strength": min(1.0, score / 5.0),
-                    "has_dragon_tiger": sym in dt_lookup,
-                    "has_northbound": sym in northbound and northbound[sym] > 0,
-                }
-
-        stats[industry] = {
-            "breadth": breadth,
-            "leader": leader,
-            "size": len(rets),
-            "returns_sorted": rets_sorted,
-        }
-
-    return stats
 
 
 def _resolve_sector_rank(

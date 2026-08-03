@@ -35,7 +35,9 @@ class FakeSession:
         self._responses = list(responses)
         self.requests: list[dict[str, Any]] = []
 
-    def post(self, url: str, json: Any = None, headers: Any = None, timeout: Any = None):
+    def post(
+        self, url: str, json: Any = None, headers: Any = None, timeout: Any = None
+    ):
         self.requests.append({"url": url, "json": json, "headers": dict(headers or {})})
         if not self._responses:
             raise AssertionError("FakeSession 预设响应已耗尽")
@@ -157,7 +159,8 @@ def test_valuation_uses_fundamentals_with_suffixed_codes():
     call = fake.requests[2]["json"]["params"]
     assert call["name"] == "stockdb_get_fundamentals"
     assert call["arguments"]["table"] == "valuation"
-    assert call["arguments"]["filters"][0]["values"] == ["600633.XSHG", "000001.XSHE"]
+    # 2026-08-03 qh 实测 MCP 过滤契约：键为 value（column/values 会报 field 非法）
+    assert call["arguments"]["filters"][0]["value"] == ["600633.XSHG", "000001.XSHE"]
     assert result.data[0]["symbol"] == "600633"
 
 
@@ -240,23 +243,32 @@ def test_daily_budget_exhausted_blocks_calls(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_circuit_opens_after_consecutive_failures(monkeypatch: pytest.MonkeyPatch):
+    """熔断按逻辑调用计数（provider :844 注释）：每次整次调用（含重试）记 1 次失败，
+    threshold=2 需两次整次失败才开熔断。"""
     monkeypatch.setattr(settings, "stockdb_mcp_circuit_failure_threshold", 2)
     monkeypatch.setattr(settings, "stockdb_mcp_max_retries", 1)
     provider, _ = _build_provider(
         [
             *_initialize_responses(),
             FakeResponse(status_code=500, raw_text="boom"),
+            FakeResponse(status_code=500, raw_text="boom"),  # first：整次调用（含重试）
             FakeResponse(status_code=500, raw_text="boom"),
+            FakeResponse(status_code=500, raw_text="boom"),  # second：整次调用
         ]
     )
 
     first = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
     assert first.status == ProviderStatus.ERROR
 
+    # 第 2 次整次失败后 consecutive=2 ≥ threshold，熔断在本次结束后开启；
+    # 本次调用开始时 circuit 尚未开，故仍返回 ERROR（旧断言 second=UNAVAILABLE 过期）
     second = provider.get_money_flow("000002", "2026-07-23", "2026-07-29")
-    assert second.status == ProviderStatus.UNAVAILABLE
-    assert second.query_info["circuit_open"] is True
-    assert second.query_info["retry_after_seconds"] > 0
+    assert second.status == ProviderStatus.ERROR
+
+    third = provider.get_money_flow("000003", "2026-07-23", "2026-07-29")
+    assert third.status == ProviderStatus.UNAVAILABLE
+    assert third.query_info["circuit_open"] is True
+    assert third.query_info["retry_after_seconds"] > 0
 
 
 def test_jsonrpc_param_error_is_not_retried_and_not_counted_for_circuit():
@@ -387,7 +399,7 @@ def test_circuit_resets_failure_budget_after_cooldown(monkeypatch: pytest.Monkey
     provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
     # 冷却时长为 0 → 立即到期，_circuit_state 应清零计数并放行
     assert mcp._circuit_state()[0] is False
-    assert mcp._CONSECUTIVE_FAILURES == 0
+    assert mcp._FAILURE_DOMAINS["default"]["consecutive_failures"] == 0
 
     result = provider.get_money_flow("000002", "2026-07-23", "2026-07-29")
     assert result.status == ProviderStatus.ERROR

@@ -44,9 +44,11 @@ _GM_ORDER_STATUS_MAP: dict[int, str] = {
     6: "cancelled",
     8: "rejected",
     9: "suspended",
-    10: "expired",
+    10: "pending_new",
     11: "pending",
-    12: "pending_cancel",
+    12: "expired",
+    15: "pending_trigger",
+    16: "triggered",
 }
 
 # 终态集合（不再需要对账更新）
@@ -78,8 +80,13 @@ def _to_float(value: Any) -> float:
     return 0.0
 
 
+def _raw_order_status(payload: dict[str, Any]) -> Any:
+    raw = payload.get("order_status")
+    return payload.get("status") if raw is None else raw
+
+
 def _normalize_order_status(raw: Any, payload: dict[str, Any] | None = None) -> str:
-    """将掘金 SDK 原始 order_status 值标准化为可读字符串。"""
+    """将掘金 SDK 原始 status/order_status 值标准化为可读字符串。"""
     status_code: int | None = None
     if isinstance(raw, int):
         status_code = raw
@@ -248,7 +255,7 @@ class BridgeAdapter:
                 data = {}
 
             # 标准化 order_status
-            raw_status = data.get("order_status")
+            raw_status = _raw_order_status(data)
             normalized = (
                 _normalize_order_status(raw_status, data)
                 if raw_status is not None
@@ -307,7 +314,7 @@ class BridgeAdapter:
             for item in items:
                 if isinstance(item, dict):
                     item["order_status"] = _normalize_order_status(
-                        item.get("order_status"), item
+                        _raw_order_status(item), item
                     )
             return [item for item in items if isinstance(item, dict)]
         except Exception as exc:
@@ -343,7 +350,7 @@ class BridgeAdapter:
                 return None
             item = matched_items[0]
             item["order_status"] = _normalize_order_status(
-                item.get("order_status"), item
+                _raw_order_status(item), item
             )
             return item
         except Exception as exc:
@@ -370,7 +377,7 @@ class BridgeAdapter:
                 if not isinstance(item, dict):
                     continue
                 item["order_status"] = _normalize_order_status(
-                    item.get("order_status"), item
+                    _raw_order_status(item), item
                 )
                 normalized.append(item)
             return OrderQueryResult(
@@ -412,7 +419,7 @@ class BridgeAdapter:
             ]
             for item in matched_items:
                 item["order_status"] = _normalize_order_status(
-                    item.get("order_status"), item
+                    _raw_order_status(item), item
                 )
             return OrderQueryResult(
                 success=True,
@@ -481,7 +488,7 @@ class BridgeAdapter:
             if not isinstance(data, dict):
                 data = {}
 
-            normalized = data.get("order_status")
+            normalized = _raw_order_status(data)
             data["order_status"] = (
                 _normalize_order_status(normalized, data)
                 if normalized is not None
@@ -600,7 +607,7 @@ class BridgeAdapter:
             item = items[0]
             # 标准化 order_status
             item["order_status"] = _normalize_order_status(
-                item.get("order_status"), item
+                _raw_order_status(item), item
             )
             return item
         except Exception as exc:

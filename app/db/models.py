@@ -28,6 +28,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -890,7 +891,10 @@ class IndexConstituentEvent(Base):
     __tablename__ = "index_constituent_events"
     __table_args__ = (
         UniqueConstraint(
-            "index_code", "effective_date", "symbol", "action",
+            "index_code",
+            "effective_date",
+            "symbol",
+            "action",
             name="uq_index_cons_event",
         ),
         Index("ix_index_cons_event_index_date", "index_code", "effective_date"),
@@ -910,4 +914,77 @@ class IndexConstituentEvent(Base):
     )
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class StockDBMcpTaskCheckpoint(Base):
+    """StockDB MCP 非 tick 镜像任务持久化 checkpoint（plan §7.3）。
+
+    唯一键 (dimension, scope_key, data_date)：调度器每轮只执行 pending /
+    retryable_failed 且到达 next_retry_at 的任务；进程重启后不得重跑
+    completed / empty_completed。empty_completed 仅用于请求成功且目标日期
+    已确认发布、业务结果合法为空的情况。
+    """
+
+    __tablename__ = "stockdb_mcp_task_checkpoints"
+    __table_args__ = (
+        UniqueConstraint(
+            "dimension",
+            "scope_key",
+            "data_date",
+            name="uq_stockdb_mcp_task_ckpt",
+        ),
+        Index("ix_smtc_dimension_status", "dimension", "status"),
+        Index("ix_smtc_next_retry_at", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dimension: Mapped[str] = mapped_column(String(32), nullable=False)
+    scope_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    data_date: Mapped[date] = mapped_column(Date, nullable=False)
+    # pending | running | completed | empty_completed | retryable_failed | terminal_failed
+    # server_default 与 engine.py 显式 DDL 对齐（八轮评审 P0：ORM 仅有 Python 侧
+    # default 对 text() 原生 INSERT 无效；同表双 DDL 必须同口径，否则 create_all
+    # 先跑、CREATE TABLE IF NOT EXISTS 永远被跳过时原生 INSERT 缺列必炸）
+    status: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="pending",
+        server_default=text("'pending'"),
+        index=True,
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rows_written: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    payload_meta: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+        # 跨方言写法：PG 的 JSON/JSONB 列对 '{}' 隐式转型，等价 engine.py
+        # 显式 DDL 的 '{}'::jsonb；不能用 :: 语法（sqlite 测试套件建表即炸）
+        server_default=text("'{}'"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        # PG NOW() 与 CURRENT_TIMESTAMP 语义等价；跨方言选后者（sqlite 兼容）
+        server_default=text("CURRENT_TIMESTAMP"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+        server_default=text("CURRENT_TIMESTAMP"),
     )

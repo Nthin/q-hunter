@@ -474,6 +474,10 @@ _INDEX_REBALANCE_ACTION_SCORE: dict[str, float] = {
 }
 
 SCORE_METHOD_INDEX_CONSTITUENT_MIRROR = "index_constituent_mirror"
+# 权重分位增强（plan §6.2）：add/remove 基线 + 当月权重横截面分位 bonus。
+SCORE_METHOD_INDEX_WEIGHT_BONUS = "index_constituent_mirror_weight_bonus"
+# 权重分位有效样本下限（低于该样本数回落基线，避免少数权重样本噪声）
+_INDEX_WEIGHT_BONUS_MIN_SAMPLES = 30
 
 
 def _index_label(index_code: str) -> str:
@@ -1138,9 +1142,29 @@ class EventDataProvider:
         # remove：命中「成分股调出」(-0.55)
         return f"成分股调出 {label} 生效日{eff}".strip()
 
+    @staticmethod
+    def _weight_percentile(weights: dict[str, float], symbol: str) -> float | None:
+        """当月指数权重横截面分位（0~1，保守取下界 rank）。
+
+        样本 <30 或无该 symbol 权重 → None（回落基线，plan §6.2）。
+        """
+        if (
+            not weights
+            or symbol not in weights
+            or len(weights) < _INDEX_WEIGHT_BONUS_MIN_SAMPLES
+        ):
+            return None
+        value = weights[symbol]
+        rank = sum(1 for w in weights.values() if w < value)
+        n = len(weights)
+        return (rank / (n - 1)) if n > 1 else 0.5
+
     @classmethod
     def _row_to_index_rebalance_item(
-        cls, row: dict[str, Any]
+        cls,
+        row: dict[str, Any],
+        *,
+        weight_pct: float | None = None,
     ) -> tuple[RawEventItem, EventScoreResult] | None:
         symbol = _normalize_symbol_text(row.get("symbol"))
         action = str(row.get("action") or "").strip().lower()
@@ -1160,7 +1184,21 @@ class EventDataProvider:
             f"index_rebalance|{index_code}|{action}|{eff_str}",
             eff_str or "unknown",
         )
-        score = float(_INDEX_REBALANCE_ACTION_SCORE[action])
+        # 权重分位增强（plan §6.2）：add = 0.70 + 0.10×weight_pct；
+        # remove = -0.55 - 0.10×weight_pct；权重缺失/样本不足回落基线。
+        base = float(_INDEX_REBALANCE_ACTION_SCORE[action])
+        if weight_pct is not None:
+            weight_pct = max(0.0, min(1.0, float(weight_pct)))
+            score = (
+                base + 0.10 * weight_pct
+                if action == "add"
+                else base - 0.10 * weight_pct
+            )
+            score = round(score, 4)
+            score_method = SCORE_METHOD_INDEX_WEIGHT_BONUS
+        else:
+            score = base
+            score_method = SCORE_METHOD_INDEX_CONSTITUENT_MIRROR
         event = RawEventItem(
             event_fingerprint=fp,
             symbol=symbol,
@@ -1173,7 +1211,8 @@ class EventDataProvider:
                 "action": action,
                 "prev_date": row.get("prev_date"),
                 "effective_date": eff_str or None,
-                "score_method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
+                "weight_pct": weight_pct,
+                "score_method": score_method,
             },
         )
         score_result = EventScoreResult(
@@ -1184,10 +1223,11 @@ class EventDataProvider:
             risk_flag=False,
             llm_model="index_constituent_mirror_v1",
             llm_response={
-                "method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
-                "score_method": SCORE_METHOD_INDEX_CONSTITUENT_MIRROR,
+                "method": score_method,
+                "score_method": score_method,
                 "action": action,
                 "index_code": index_code,
+                "weight_pct": weight_pct,
             },
             frozen=False,
             scored_at=datetime.now(timezone.utc).isoformat(),
@@ -1206,8 +1246,11 @@ class EventDataProvider:
 
         返回 ``(events, scores)``：
         - event_type 固定 ``index_rebalance``
-        - add 分 = +0.7，remove 分 = -0.55（与关键词表对齐）
-        - 不走 LLM；``score_method=index_constituent_mirror``
+        - add 基线分 = +0.7，remove 基线分 = -0.55（与关键词表对齐）
+        - 当月权重横截面分位可用时加 bonus（plan §6.2）：
+          add = 0.70 + 0.10×weight_pct；remove = -0.55 - 0.10×weight_pct；
+          权重缺失/样本 <30 回落基线（``score_method=index_constituent_mirror``）
+        - 不走 LLM；``score_method=index_constituent_mirror(_weight_bonus)``
         - 默认窗口 lookback=10d / lookforward=0（禁未来事件）
         """
         try:
@@ -1221,6 +1264,8 @@ class EventDataProvider:
         try:
             from app.services.data.stockdb_mcp_mirror_store import (
                 load_index_constituent_events,
+                load_index_weights_for_dates,
+                to_date,
             )
 
             rows = load_index_constituent_events(
@@ -1239,8 +1284,28 @@ class EventDataProvider:
 
         events: list[RawEventItem] = []
         scores: dict[str, EventScoreResult] = {}
+        # 权重分位缓存：同一 (index_code, effective_date) 只查一次当月权重快照
+        weight_cache: dict[tuple[str, str], dict[str, float]] = {}
         for row in rows:
-            converted = self._row_to_index_rebalance_item(row)
+            weight_pct: float | None = None
+            try:
+                index_code = str(row.get("index_code") or "").strip()
+                eff = to_date(row.get("effective_date"))
+                if index_code and eff is not None:
+                    cache_key = (index_code, eff.isoformat())
+                    if cache_key not in weight_cache:
+                        weights = load_index_weights_for_dates(index_code, [eff]).get(
+                            eff, {}
+                        )
+                        weight_cache[cache_key] = weights
+                    weights = weight_cache[cache_key]
+                    symbol = _normalize_symbol_text(row.get("symbol"))
+                    if symbol:
+                        weight_pct = self._weight_percentile(weights, symbol)
+            except Exception:
+                logger.debug("指数权重分位计算失败", exc_info=True)
+                weight_pct = None
+            converted = self._row_to_index_rebalance_item(row, weight_pct=weight_pct)
             if converted is None:
                 continue
             event, score_result = converted

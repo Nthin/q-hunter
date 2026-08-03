@@ -767,6 +767,16 @@ def list_positions(
                     row.symbol,
                     quantity,
                     trade_date,
+                    broker_sellable_qty=(
+                        int(live_position.get("sellable_quantity") or 0)
+                        if live_position
+                        else None
+                    ),
+                    broker_volume_today=(
+                        int(live_position.get("volume_today") or 0)
+                        if live_position
+                        else None
+                    ),
                 ),
                 "latest_price": latest_price,
                 "cost_amount": cost_amount,

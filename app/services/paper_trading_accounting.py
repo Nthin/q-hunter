@@ -16,7 +16,7 @@ def _coerce_float(*values: Any) -> float | None:
     return None
 
 
-def _coerce_int(*values: Any) -> int:
+def _coerce_optional_int(*values: Any) -> int | None:
     for value in values:
         if value is None or value == "":
             continue
@@ -24,7 +24,11 @@ def _coerce_int(*values: Any) -> int:
             return int(float(value))
         except (TypeError, ValueError):
             continue
-    return 0
+    return None
+
+
+def _coerce_int(*values: Any) -> int:
+    return _coerce_optional_int(*values) or 0
 
 
 def _normalize_symbol(value: Any) -> str:
@@ -47,15 +51,29 @@ def normalize_bridge_position(raw_position: dict[str, Any]) -> dict[str, Any]:
         raw_position.get("quantity"),
         raw_position.get("last_volume") if has_position_balance_fields else None,
     )
-    sellable_quantity = _coerce_int(
+    volume_today = max(0, _coerce_int(raw_position.get("volume_today")))
+    order_frozen = max(0, _coerce_int(raw_position.get("order_frozen")))
+    # 掘金 Position.available 仅扣挂单冻结，不代表股票 T+1 可卖量；优先使用 available_now。
+    available_now = _coerce_optional_int(raw_position.get("available_now"))
+    explicit_sellable = _coerce_optional_int(
         raw_position.get("available_volume"),
         raw_position.get("available_quantity"),
         raw_position.get("available_qty"),
         raw_position.get("can_sell_volume"),
         raw_position.get("sellable_quantity"),
         raw_position.get("sellable_volume"),
-        raw_position.get("available"),
     )
+    if available_now is not None:
+        sellable_quantity = max(0, min(quantity, available_now))
+    elif "volume_today" in raw_position or "order_frozen" in raw_position:
+        sellable_quantity = max(0, quantity - volume_today - order_frozen)
+    elif explicit_sellable is not None:
+        sellable_quantity = max(0, min(quantity, explicit_sellable))
+    else:
+        sellable_quantity = max(
+            0,
+            min(quantity, _coerce_int(raw_position.get("available"))),
+        )
     latest_price = _coerce_float(
         raw_position.get("price"),
         raw_position.get("market_price"),
@@ -89,6 +107,9 @@ def normalize_bridge_position(raw_position: dict[str, Any]) -> dict[str, Any]:
         "symbol": symbol,
         "quantity": quantity,
         "sellable_quantity": sellable_quantity,
+        "volume_today": volume_today,
+        "order_frozen": order_frozen,
+        "available_now": available_now,
         "latest_price": None if latest_price is None else round(latest_price, 4),
         "avg_cost": None if avg_cost is None else round(avg_cost, 4),
         "cost_amount": None if cost_amount is None else round(cost_amount, 2),

@@ -24,8 +24,6 @@ class IntradayExecutionFollowStrategy:
 
         abr_r = ctx.get_factor("abr")
         dev_r = ctx.get_factor("dev_vwap")
-        # northbound 为软依赖：缺失不阻断
-        nb_r = ctx.get_factor("northbound_flow")
 
         if not abr_r.available:
             return StrategyResult(
@@ -47,15 +45,13 @@ class IntradayExecutionFollowStrategy:
 
         abr = float(abr_r.value)
         dev_vwap = float(dev_r.value)
-        nb = float(nb_r.value) if nb_r.available and nb_r.value is not None else None
 
         flow_ok = abr >= abr_min
         above_vwap = dev_vwap >= dev_vwap_min
 
         if flow_ok and above_vwap:
+            # 2026-08-03 方案 B：移除北向 +0.1（北向源退役，nb 恒 None 的死分支）
             score = min(1.0, 0.5 + 0.4 * ((abr - 0.5) / 0.5))
-            if nb is not None and nb > 0:
-                score = min(1.0, score + 0.1)
             return StrategyResult(
                 strategy_code=self.meta.code,
                 symbol=symbol,
@@ -66,7 +62,6 @@ class IntradayExecutionFollowStrategy:
                 detail={
                     "abr": abr,
                     "dev_vwap": dev_vwap,
-                    "northbound_flow": nb,
                     "score_method": "abr_follow_rule_0_1",
                 },
             )
@@ -83,5 +78,5 @@ class IntradayExecutionFollowStrategy:
             status=StrategyResultStatus.NOT_TRIGGERED,
             score=0.0,
             reason="；".join(parts),
-            detail={"abr": abr, "dev_vwap": dev_vwap, "northbound_flow": nb},
+            detail={"abr": abr, "dev_vwap": dev_vwap},
         )

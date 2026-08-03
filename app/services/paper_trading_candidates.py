@@ -266,6 +266,7 @@ class CandidatePoolService(BasePaperSubService):
         quote_snapshot: dict[str, Any] | None = None,
         xueqiu_hot_stock: dict[str, Any] | None = None,
         cross_section_factors: dict[str, dict[str, float]] | None = None,
+        money_flow_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         extra_context: dict[str, Any] = {}
         if xueqiu_hot_stock is not None:
@@ -276,6 +277,10 @@ class CandidatePoolService(BasePaperSubService):
             extra_context["quote_snapshot"] = quote_snapshot
         if cross_section_factors is not None:
             extra_context["cross_section_factors"] = cross_section_factors
+        # 日级批次注入的 money_flow payload（plan §5.5）：
+        # 避免 N+1 单票查询；未注入时由 _with_money_flow_loader 兜底。
+        if money_flow_payload is not None:
+            extra_context["money_flow"] = money_flow_payload
         return extra_context
 
     def build_cross_section_factors(
@@ -288,14 +293,16 @@ class CandidatePoolService(BasePaperSubService):
         industry_map: dict[str, Any] | None,
         daily_bars_cache: dict[str, Any],
         day_xueqiu_hot_stock: dict[str, Any] | None,
+        day_money_flow_batch: dict[str, Any] | None = None,
     ) -> dict[str, dict[str, float]]:
         """聚合当日候选池所有 symbol 的截面/单点因子值，供策略层做横向分位。
 
-        覆盖 4 个截面因子：
+        覆盖 5 个截面因子：
         - northbound_flow（万元）
         - dragon_tiger_strength（净买入额，元；负值代表净卖出）
         - leader_strength（板块龙头分配的 strength，仅龙头 symbol 有非零值）
         - crowding_score（同 compute_crowding_score 公式按个股算一次）
+        - money_flow_main（主力净流入，万元；StockDB MCP 镜像，plan §5.5）
         """
         from app.domain.factors.base import FactorContext
         from app.domain.factors.momentum import compute_crowding_score
@@ -305,7 +312,31 @@ class CandidatePoolService(BasePaperSubService):
             "dragon_tiger_strength": {},
             "leader_strength": {},
             "crowding_score": {},
+            "money_flow_main": {},
         }
+
+        # 0) money_flow_main：镜像批量读取结果（一次 SQL，plan §5.5）。
+        # 横截面 map 构建门禁（评审修订 P1-4）：剔除陈旧票后的有效覆盖 <90%
+        # 或沪深覆盖率差 >5pct 时整张 map 不可用（有偏样本算出的分位是错误信号），
+        # 不灌入 map → 策略侧 money_flow_main MISSING_DATA。
+        if day_money_flow_batch is not None:
+            stats = day_money_flow_batch.get("stats") or {}
+            if stats.get("usable"):
+                values = day_money_flow_batch.get("values") or {}
+                for sym, val in values.items():
+                    try:
+                        result["money_flow_main"][sym] = float(val)
+                    except (TypeError, ValueError):
+                        continue
+            else:
+                logger.debug(
+                    "money_flow 横截面 map 不可用：requested=%s fresh=%s "
+                    "coverage=%s gap=%s（有偏样本，整张 map 弃用）",
+                    stats.get("requested"),
+                    stats.get("fresh"),
+                    stats.get("coverage"),
+                    stats.get("sh_sz_gap"),
+                )
 
         # 1) northbound_flow：day_northbound 已经是 {symbol: value(万元)}
         for sym, val in (day_northbound or {}).items():
@@ -942,8 +973,9 @@ class CandidatePoolService(BasePaperSubService):
                 score = max(0.0, ret) * 5.0
                 if sym in dt_lookup and dt_lookup[sym] > 0:
                     score += min(1.0, dt_lookup[sym] / 50000000) * 3.0
-                if sym in day_northbound and day_northbound[sym] > 0:
-                    score += 0.5
+                # 2026-08-03 方案 B（6.2b 第 7 条）：移除北向 +0.5——day_northbound
+                # 日级恒空 dict、盘中无 ENABLED 策略声明 northbound lane，恒不触发的
+                # 死分支（与 sector_leader_diffusion/intraday_execution_follow 同步清理）
                 if score > best_score:
                     best_score = score
                     leader = {
@@ -951,8 +983,6 @@ class CandidatePoolService(BasePaperSubService):
                         "ret": ret,
                         "strength": min(1.0, score / 5.0),
                         "has_dragon_tiger": sym in dt_lookup,
-                        "has_northbound": sym in day_northbound
-                        and day_northbound[sym] > 0,
                     }
 
             stats[industry] = {
