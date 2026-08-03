@@ -1,8 +1,10 @@
 """Tick 数据协调器：周期/日预算 + generation 轮转 + 请求级超时。
 
-设计约束（2026-08-02 评审 P1/P2）：
+设计约束（2026-08-02 评审 P1/P2；2026-08-03 覆盖校准）：
 - 同步请求级 timeout + tick 专属 client/失败域；无 ThreadPool 假硬超时；
-- 日预算按约 240 分钟周期（2×240=480）；
+- 日预算按约 240 分钟周期（12×240=2880）；稳态覆盖约等于
+  ``max_fetches_per_cycle × (cache_ttl_seconds / interval_seconds)``，
+  默认 12×15≈180 只运行池标的/15 分钟，覆盖现网 150–250 量级运行池；
 - **generation 轮转（按已尝试推进）**：
   - 每个 pass 内每个标的最多远程尝试 1 次（成功/失败都算尝试）；
   - 失败由负缓存控重试频率，不得因持续失败卡住 pass；
@@ -26,7 +28,8 @@ logger = logging.getLogger("data.tick_coordinator")
 _CST = ZoneInfo("Asia/Shanghai")
 
 _A_SHARE_MINUTE_CYCLES = 240
-DEFAULT_MAX_FETCHES_PER_CYCLE = 2
+# 运行池 150–250、正缓存 900s、周期 60s 时，12 次/周期可在约 15 分钟内轮转约 180 只。
+DEFAULT_MAX_FETCHES_PER_CYCLE = 12
 DEFAULT_MAX_FETCHES_PER_DAY = DEFAULT_MAX_FETCHES_PER_CYCLE * _A_SHARE_MINUTE_CYCLES
 DEFAULT_CACHE_TTL_SECONDS = 900.0
 DEFAULT_NEGATIVE_CACHE_TTL_SECONDS = 180.0

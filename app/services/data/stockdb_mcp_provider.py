@@ -5,7 +5,7 @@
 
 护栏（plan §4）：
 - 总开关 ``stockdb_mcp_enabled`` 默认 false；
-- 每日调用预算（默认 2000 次/日）+ 请求间隔 ≥0.5s + 单代码串行；
+- 每日调用预算（默认 4000 次/日）+ 请求间隔 ≥0.5s + 单代码串行；
 - 单次调用对 500/超时做退避重试（默认 3 次），并按 AIMD 自适应降速；
 - 连续 5 次**逻辑调用**失败（单次调用的重试合并计 1 次）→ 熔断冷却 30 分钟；
 - 不经 gmtrade_bridge、不动现有 StockDBProvider、不改任何 base_url。
@@ -108,7 +108,7 @@ def _acquire_budget() -> bool:
     """占用一次当日调用预算；耗尽返回 False。
 
     以 CST 日界计数：镜像业务夜跨零点（19:30→次日 08:30），若用容器本地/UTC
-    日界会把同一业务夜切成两个预算日，"每日 ≤2000"可被翻倍突破。
+    日界会把同一业务夜切成两个预算日，"每日预算"可被翻倍突破。
     """
     global _BUDGET_DAY, _BUDGET_USED
     today = datetime.now(_CST).date().isoformat()
@@ -849,6 +849,9 @@ class StockDBMcpProvider:
         """估值 14 字段（pe/pb/ps_ratio/市值/换手等），支持多代码 in_ 过滤。
 
         code 必须带 .XSHE/.XSHG 后缀（裸代码返回空）；此处自动补后缀。
+        MCP 过滤契约（qh 2026-08-03 实测）：filters 使用
+        ``{"field":"code","op":"in_","value":[...]}``；
+        ``column`` / ``values`` 会报 ``field 非法: None`` 或得到空结果。
         """
         if not self._dimension_enabled(settings.stockdb_mcp_valuation_enabled):
             return self._unavailable("valuation", "stockdb_mcp_valuation_enabled=false")
@@ -858,7 +861,7 @@ class StockDBMcpProvider:
             "get_fundamentals",
             {
                 "table": "valuation",
-                "filters": [{"column": "code", "op": "in_", "values": codes}],
+                "filters": [{"field": "code", "op": "in_", "value": codes}],
                 "date": str(trade_date),
             },
         )

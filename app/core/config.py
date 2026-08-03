@@ -145,8 +145,9 @@ class Settings(BaseSettings):
     stockdb_mcp_enabled: bool = False
     stockdb_mcp_base_url: str = "http://8.138.149.215:7898/mcp"
     stockdb_mcp_timeout: int = 30
-    # 每日调用预算（plan §4.4 建议 ≤2000 次/日）
-    stockdb_mcp_daily_budget: int = 2000
+    # 每日调用预算（CST 自然日）。tick 12×240≈2880 与夜间镜像共享，
+    # 过低会让盘中 tick 抽干后镜像/估值补源无额度；默认 4000 覆盖两者。
+    stockdb_mcp_daily_budget: int = 4000
     # 单代码串行 + 请求间隔 ≥0.5s；上游抖动时自适应降速，上限 8s
     stockdb_mcp_min_interval_seconds: float = 0.5
     stockdb_mcp_max_interval_seconds: float = 8.0
