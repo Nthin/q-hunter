@@ -188,7 +188,7 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 | MCP 故障时行为与关闭开关一致 | 消费侧 loader 受总开关 + 子开关 + lag 三重门控；镜像空/陈旧一律 MISSING_DATA |
 | **money_flow_main 是否真有消费方** | `verdict.blockers` 中的消费方缺口项（见 §8.5 第 1 条），由 registry 实时检查得出 |
 
-### 8.4 测试覆盖（`tests/test_stockdb_mcp_{provider,mirror,shadow}.py`，共 84 例，离线可跑）
+### 8.4 测试覆盖（`tests/test_stockdb_mcp_{provider,mirror,shadow}.py`，共 86 例，离线可跑）
 
 - provider：握手与 `Mcp-Session-Id` 透传、SSE 解析、list 参数契约（money_flow 与 ticks）、`.XSHG/.XSHE/.BJSE` 映射、预算耗尽（结构化 `budget_exhausted` 标记）、`probe_tools` 受预算约束、熔断开启与**冷却到期复位**、-32602 不重试不计熔断、工具级 `isError`、空返回 → MISSING_DATA、列式返回归一化、成分列表 `{"data": [...]}` 包装解套。
 - mirror：归一化与 `data_asof_date`、幂等重跑、lag 超阈值 → MISSING_DATA、**`daily_bars` 为空时不误判为新鲜**、listed_date 只补空不覆盖、龙虎榜去重、成分 diff、空成分不产虚假事件、估值只补空不插新行 + 万股换算、增量重试跳过已镜像标的、**resolve_rate 分子与本轮 pool 求交（池外已镜像标的不抬高覆盖率）**、候选池缺失不扫全市场、熔断即停、调度窗口与重试语义、因子降级链路、`main_net_inflow` 单位契约（万元）。
@@ -228,7 +228,7 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 
 ### 8.5 2026-08-02 后续观测项
 
-1. `money_flow_main` 仍无 ENABLED 硬消费策略；`northbound_flow` 已 DISABLED，镜像有数据不等于因子有贡献。
+1. `money_flow_main` 唯一硬消费策略 `main_money_flow` 已于 2026-08-03 ENABLED 并迁入三个默认策略组（plan 2026-08-03 §5.1）：镜像 fresh 时策略才有信号，镜像缺失/陈旧时策略 `MISSING_DATA` 是预期 fail-closed；消费方缺口由 `verdict.blockers` 的 registry 实时检查兜底（§8.3 末行），无需手工断言。
 2. `index_rebalance` 已启用：持续观察 `index_constituent_events` 新鲜度、add/remove 分布和 `index_rebalance_score > 0` 占比。
 3. 4 个 tick 策略已启用：交易日盘中观察 `tick_data_coordinator.remote_fetches/timeouts/rr_*`、各策略 MISSING_DATA 占比及候选覆盖。
 4. 龙虎榜主源反转、估值主次定序仍需 5 日比对证据。
