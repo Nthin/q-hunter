@@ -1130,6 +1130,69 @@ def _wan_to_unit(value: Any) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def _session_dialect_name(session: Session) -> str:
+    bind = session.get_bind() if hasattr(session, "get_bind") else None
+    if bind is None:
+        bind = getattr(session, "bind", None)
+    try:
+        return str(bind.dialect.name) if bind is not None else "postgresql"
+    except Exception:  # noqa: BLE001
+        return "postgresql"
+
+
+def _encode_payload_meta(payload_meta: dict[str, Any] | None) -> str:
+    return json.dumps(payload_meta or {}, ensure_ascii=False)
+
+
+def _decode_payload_meta(raw: Any) -> dict[str, Any]:
+    """统一反序列化 payload_meta；兼容 dict / JSON 字符串 / 损坏值。
+
+    SQLite 上 CAST(... AS jsonb) 曾把 JSON 文本变成整数 0；读回时不得静默成 {}
+    掩盖写入错误——整数 0 / 空值仍归一为 {}，但字符串必须 json.loads。
+    """
+    if raw is None or raw == "" or raw is False:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        # 历史 SQLite CAST 损坏值
+        return {}
+    if isinstance(raw, (bytes, bytearray)):
+        try:
+            raw = raw.decode("utf-8")
+        except Exception:  # noqa: BLE001
+            return {}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _resolve_attempt_delta(attempt_count: int | None) -> int:
+    """本写入对应的 attempt 增量。
+
+    - None：默认 1（本写入代表一次实际调度/远程尝试）；
+    - 显式 0：无远程调用（如空洞已为 0 直接 completed）；
+    - 正整数：按该增量累加。
+    """
+    if attempt_count is None:
+        return 1
+    return max(0, int(attempt_count))
+
+
+def _checkpoint_payload_sql(session: Session) -> str:
+    """方言安全的 payload_meta 绑定表达式。
+
+    PG 需 CAST 到 jsonb；SQLite 的 CAST(... AS jsonb) 会把 JSON 文本变成 0。
+    """
+    if _session_dialect_name(session) == "sqlite":
+        return ":payload_meta"
+    return "CAST(:payload_meta AS jsonb)"
+
+
 def upsert_task_checkpoint(
     dimension: str,
     scope_key: str,
@@ -1148,13 +1211,29 @@ def upsert_task_checkpoint(
 
     写入失败抛异常（二轮评审修订）：checkpoint 是调度幂等的唯一凭证，失败必须
     fail-closed 让步骤级异常处理把整步标 retryable，不得伪装成幂等生效。
+
+    attempt_count 语义 = **逻辑 provider 调用次数增量**（与 summary.actual_attempted
+    同口径）：一次 get_xxx 计 1，不论内部 HTTP 退避重试几次。
+
+    与 provider 预算增量的关系（§13.6.4 口径澄清）：
+    - policy/429 等无重试路径：budget_delta ≈ actual_attempted；
+    - 5xx/timeout 路径：单次逻辑调用可扣多次日预算，budget_delta 可 > actual_attempted，
+      不得要求二者数值相等；验收时分别核对「逻辑调用」与「预算/HTTP 尝试」。
+
+    - None：默认 1；
+    - 正整数：按该次数累加；
+    - 0：无远程调用，不推进 attempt_count，不刷新 last_attempt_at。
     """
     owns_session = db is None
     session = db or SessionLocal()
+    attempt_delta = _resolve_attempt_delta(attempt_count)
     try:
+        payload_expr = _checkpoint_payload_sql(session)
+        # 无远程调用时 last_attempt_at 不伪造成“刚尝试”
+        last_attempt_sql = "CURRENT_TIMESTAMP" if attempt_delta > 0 else "NULL"
         session.execute(
             text(
-                """
+                f"""
                 INSERT INTO stockdb_mcp_task_checkpoints (
                     dimension, scope_key, data_date, status, attempt_count,
                     rows_written, last_error_type, last_error_message,
@@ -1163,18 +1242,24 @@ def upsert_task_checkpoint(
                 ) VALUES (
                     :dimension, :scope_key, :data_date, :status, :attempt_count,
                     :rows_written, :last_error_type, :last_error_message,
-                    CURRENT_TIMESTAMP,
-                    CASE WHEN :status IN ('completed', 'empty_completed')
-                         THEN CURRENT_TIMESTAMP ELSE NULL END,
-                    :next_retry_at, :payload_meta, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    {last_attempt_sql},
+                    -- 禁止在 CASE 中复用 status 绑定名（PG AmbiguousParameter）。
+                    -- SQL 注释内不得出现冒号绑定名，否则 SA/SQLite 会多算占位符。
+                    CASE WHEN :is_terminal THEN CURRENT_TIMESTAMP ELSE NULL END,
+                    :next_retry_at, {payload_expr},
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
                 )
                 ON CONFLICT (dimension, scope_key, data_date) DO UPDATE SET
                     status = EXCLUDED.status,
-                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count + 1,
+                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count
+                        + EXCLUDED.attempt_count,
                     rows_written = EXCLUDED.rows_written,
                     last_error_type = EXCLUDED.last_error_type,
                     last_error_message = EXCLUDED.last_error_message,
-                    last_attempt_at = EXCLUDED.last_attempt_at,
+                    last_attempt_at = CASE
+                        WHEN EXCLUDED.attempt_count > 0 THEN CURRENT_TIMESTAMP
+                        ELSE stockdb_mcp_task_checkpoints.last_attempt_at
+                    END,
                     completed_at = EXCLUDED.completed_at,
                     next_retry_at = EXCLUDED.next_retry_at,
                     payload_meta = EXCLUDED.payload_meta,
@@ -1186,12 +1271,13 @@ def upsert_task_checkpoint(
                 "scope_key": str(scope_key)[:128],
                 "data_date": data_date,
                 "status": str(status)[:32],
-                "attempt_count": int(attempt_count or 0),
+                "is_terminal": str(status) in ("completed", "empty_completed"),
+                "attempt_count": attempt_delta,
                 "rows_written": int(rows_written or 0),
                 "last_error_type": last_error_type,
                 "last_error_message": last_error_message,
                 "next_retry_at": next_retry_at,
-                "payload_meta": json.dumps(payload_meta or {}, ensure_ascii=False),
+                "payload_meta": _encode_payload_meta(payload_meta),
             },
         )
         session.commit()
@@ -1265,7 +1351,7 @@ def load_due_task_checkpoints(
                     "last_attempt_at": row.get("last_attempt_at"),
                     "completed_at": row.get("completed_at"),
                     "next_retry_at": row.get("next_retry_at"),
-                    "payload_meta": row.get("payload_meta") or {},
+                    "payload_meta": _decode_payload_meta(row.get("payload_meta")),
                 }
             )
         return out
@@ -1294,7 +1380,7 @@ def get_task_checkpoint(
                     """
                     SELECT dimension, scope_key, data_date, status, attempt_count,
                            rows_written, last_error_type, last_error_message,
-                           next_retry_at, payload_meta
+                           last_attempt_at, next_retry_at, payload_meta
                     FROM stockdb_mcp_task_checkpoints
                     WHERE dimension = :dimension AND scope_key = :scope_key
                       AND data_date = :data_date
@@ -1320,8 +1406,9 @@ def get_task_checkpoint(
             "rows_written": int(row.get("rows_written") or 0),
             "last_error_type": row.get("last_error_type"),
             "last_error_message": row.get("last_error_message"),
+            "last_attempt_at": row.get("last_attempt_at"),
             "next_retry_at": row.get("next_retry_at"),
-            "payload_meta": row.get("payload_meta") or {},
+            "payload_meta": _decode_payload_meta(row.get("payload_meta")),
         }
     except Exception:
         _rollback_if_owned(session, owns_session)
@@ -1668,28 +1755,34 @@ def upsert_task_checkpoints_batch(
             data_date = to_date(r.get("data_date"))
             if data_date is None:
                 continue
+            # 批量项未显式传 attempt_count 时默认增量 1（一次远程尝试）
+            attempt_delta = _resolve_attempt_delta(r.get("attempt_count"))
             params.append(
                 {
                     "dimension": str(r.get("dimension") or "default")[:32],
                     "scope_key": str(r.get("scope_key") or "")[:128],
                     "data_date": data_date,
                     "status": status,
-                    "attempt_count": int(r.get("attempt_count") or 0),
+                    "attempt_count": attempt_delta,
                     "rows_written": int(r.get("rows_written") or 0),
                     "last_error_type": r.get("last_error_type"),
                     "last_error_message": r.get("last_error_message"),
                     "next_retry_at": r.get("next_retry_at"),
-                    "payload_meta": json.dumps(
-                        r.get("payload_meta") or {}, ensure_ascii=False
+                    "payload_meta": _encode_payload_meta(
+                        r.get("payload_meta")
+                        if isinstance(r.get("payload_meta"), dict)
+                        else None
                     ),
                     "is_terminal": status in ("completed", "empty_completed"),
                 }
             )
         if not params:
             return 0
+        payload_expr = _checkpoint_payload_sql(session)
+        # 批量路径默认每条至少 1 次尝试；last_attempt_at 仅在 attempt>0 时刷新
         result = session.execute(
             text(
-                """
+                f"""
                 INSERT INTO stockdb_mcp_task_checkpoints (
                     dimension, scope_key, data_date, status, attempt_count,
                     rows_written, last_error_type, last_error_message,
@@ -1698,17 +1791,22 @@ def upsert_task_checkpoints_batch(
                 ) VALUES (
                     :dimension, :scope_key, :data_date, :status, :attempt_count,
                     :rows_written, :last_error_type, :last_error_message,
-                    CURRENT_TIMESTAMP,
+                    CASE WHEN :attempt_count > 0 THEN CURRENT_TIMESTAMP ELSE NULL END,
                     CASE WHEN :is_terminal THEN CURRENT_TIMESTAMP ELSE NULL END,
-                    :next_retry_at, :payload_meta, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    :next_retry_at, {payload_expr},
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
                 )
                 ON CONFLICT (dimension, scope_key, data_date) DO UPDATE SET
                     status = EXCLUDED.status,
-                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count + 1,
+                    attempt_count = stockdb_mcp_task_checkpoints.attempt_count
+                        + EXCLUDED.attempt_count,
                     rows_written = EXCLUDED.rows_written,
                     last_error_type = EXCLUDED.last_error_type,
                     last_error_message = EXCLUDED.last_error_message,
-                    last_attempt_at = EXCLUDED.last_attempt_at,
+                    last_attempt_at = CASE
+                        WHEN EXCLUDED.attempt_count > 0 THEN CURRENT_TIMESTAMP
+                        ELSE stockdb_mcp_task_checkpoints.last_attempt_at
+                    END,
                     completed_at = EXCLUDED.completed_at,
                     next_retry_at = EXCLUDED.next_retry_at,
                     payload_meta = EXCLUDED.payload_meta,
@@ -1778,7 +1876,7 @@ def load_task_checkpoints(
                 "last_error_type": row.get("last_error_type"),
                 "last_error_message": row.get("last_error_message"),
                 "next_retry_at": row.get("next_retry_at"),
-                "payload_meta": row.get("payload_meta") or {},
+                "payload_meta": _decode_payload_meta(row.get("payload_meta")),
             }
             for row in rows
         ]

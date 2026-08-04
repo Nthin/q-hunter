@@ -1,9 +1,10 @@
 # 策略启用与盘中接入事实状态
 
-更新时间：2026-08-03
+更新时间：2026-08-04
 
 > 本文只回答两件事：策略在 registry 中是否启用，以及它是否真实进入模拟盘执行链并拿到所需数据。
 > 权威注册状态以 `app/domain/strategies/registry.py` 为准；会话运行成员以创建时冻结的 `group_snapshot.members` 为准。
+> 08-04 source cooldown/upstream_status 为已通过本地测试的待部署代码基线，qh 运行态仍须完成方案 §13.6.3–4 验收。
 
 ## 1. 总览
 
@@ -33,7 +34,7 @@
 结论：
 
 1. registry 已不存在 EXPERIMENTAL 策略；`northbound_flow` 是唯一 DISABLED 策略。
-2. 4 个 tick 策略已有独立实现并真实进入盘中评估链，不再是占位实现。
+2. 4 个 tick 策略已有独立实现并真实进入盘中评估链，不再是占位实现；ENABLED 表示链路已接入，不代表在线 MCP 当前健康，08-04 实时可用性须读取 `upstream_status/runtime`。
 3. `index_rebalance` 已有真实事件输入并正式启用，不再依赖北向 lane 才能运行。
 4. `ENABLED` 不代表旧 session 自动执行；冻结 session 只有 `group_snapshot.members` 中已有的成员。
 5. `main_money_flow`（2026-08-03 新增）唯一消费 `money_flow_main` 因子，镜像闭源；
@@ -67,13 +68,13 @@ paper_trading_intraday
 - 负缓存 TTL：180 秒；失败标的不每周期重复烧预算。
 - 请求：同步请求级 timeout=4 秒，`max_retries=0`，无 ThreadPool 后台残留请求。
 - client：协调器长期复用一个 `ITickProvider`；内部 tick client/session 与盘后镜像单例隔离。
-- failure domain：tick 与 default 的熔断、自适应 pacing 隔离；最小请求间隔仍共享，
-  日预算按域独立计数（tick 域 `stockdb_mcp_tick_daily_budget`，非 tick 域
-  `stockdb_mcp_daily_budget`）。
+- failure domain：tick 与 metadata/index/billboard/valuation/money_flow 等镜像 domain 的熔断、policy/429 冷却和自适应 pacing 相互隔离；最小请求间隔仍共享，日预算分为 tick 与非 tick 两类（`stockdb_mcp_tick_daily_budget` / `stockdb_mcp_daily_budget`）。
+- source cooldown：provider 返回 policy_denied/domain_blocked/rate_limited/circuit_open 时，协调器进入数据源级冷却；冷却内其它 symbol 不调用 provider、不增加 cycle/day remote fetch、不新增 symbol 负缓存，已有正缓存仍可读。
+- 可观测性：load guard 关闭 `tick_data` 与 MCP source cooldown 分层报告；observe HTTP 200 不代表 MCP healthy，新进程无时效内正向证据时 `upstream_status=unknown`。
 - generation 轮转：每个 pass 按“已尝试”推进；成功、失败和正负缓存命中均可完成 attempt；
   `end_cycle` 根据 `_seen_this_cycle` 剔除已离开运行池的标的，避免坏标的或候选变化卡死轮转。
 
-预算耗尽、轮转让路、超时、业务错误、日期不符或陈旧结果统一返回 miss，相关策略为 `MISSING_DATA`，不抛到模拟盘主链。
+预算耗尽、source cooldown、轮转让路、超时、业务错误、日期不符或陈旧结果统一返回 miss，相关策略为 `MISSING_DATA`，不抛到模拟盘主链；`end_cycle()` 通过 `outcome_counts` 区分 policy_denied/source_cooldown/timeout/stale_rejected 等原因。
 
 ### 2.3 `abr` 契约
 

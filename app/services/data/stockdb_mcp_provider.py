@@ -113,10 +113,24 @@ def _domain_state(domain: str) -> dict[str, Any]:
             st = {
                 "consecutive_failures": 0,
                 "circuit_open_until": 0.0,
+                "retry_after_cooldown_until": 0.0,
+                "policy_cooldown_until": 0.0,
+                "cooldown_reason": None,
+                "last_error_type": None,
+                "last_error_message": None,
                 "last_retryable_error": None,
+                "last_success_at": None,  # wall-clock epoch；仅 _record_success 写入
                 "pacing_extra_seconds": 0.0,
             }
             _FAILURE_DOMAINS[key] = st
+        else:
+            # 兼容旧 state 键（进程热升级路径）
+            st.setdefault("retry_after_cooldown_until", 0.0)
+            st.setdefault("policy_cooldown_until", 0.0)
+            st.setdefault("cooldown_reason", None)
+            st.setdefault("last_error_type", None)
+            st.setdefault("last_error_message", None)
+            st.setdefault("last_success_at", None)
         return st
 
 
@@ -157,26 +171,37 @@ class StockDBMcpError(Exception):
 
 def _budget_snapshot() -> dict[str, Any]:
     with _BUDGET_LOCK:
+        total = int(settings.stockdb_mcp_daily_budget)
+        used = int(_BUDGET_USED or 0)
         return {
             "budget_day": _BUDGET_DAY,
-            "budget_used": _BUDGET_USED,
-            "budget_total": settings.stockdb_mcp_daily_budget,
+            "budget_used": used,
+            "budget_total": total,
+            "budget_remaining": max(0, total - used),
         }
 
 
 def _tick_budget_snapshot() -> dict[str, Any]:
     with _BUDGET_LOCK:
+        total = int(settings.stockdb_mcp_tick_daily_budget)
+        used = int(_BUDGET_TICK_USED or 0)
         return {
             "budget_day": _BUDGET_TICK_DAY,
-            "budget_used": _BUDGET_TICK_USED,
-            "budget_total": settings.stockdb_mcp_tick_daily_budget,
+            "budget_used": used,
+            "budget_total": total,
+            "budget_remaining": max(0, total - used),
         }
 
 
 def _acquire_budget(
     domain: str = _DEFAULT_FAILURE_DOMAIN, session_key: str | None = None
-) -> bool:
-    """占用一次当日调用预算；耗尽返回 False。
+) -> str | None:
+    """占用一次当日调用预算；成功返回 None，耗尽返回原因字符串。
+
+    返回值：
+    - None：已占用成功；
+    - ``budget_exhausted``：非 tick 日闸或 tick 日预算耗尽；
+    - ``mirror_session_budget_exhausted``：业务夜 session 预算耗尽（日计数已回滚）。
 
     以 CST 日界计数：镜像业务夜跨零点（19:30→次日 08:30），若用容器本地/UTC
     日界会把同一业务夜切成两个预算日，“每日预算”可被翻倍突破。
@@ -195,9 +220,9 @@ def _acquire_budget(
                 _BUDGET_TICK_DAY = today
                 _BUDGET_TICK_USED = 0
             if _BUDGET_TICK_USED >= settings.stockdb_mcp_tick_daily_budget:
-                return False
+                return "budget_exhausted"
             _BUDGET_TICK_USED += 1
-            return True
+            return None
     global _BUDGET_DAY, _BUDGET_USED, _BUDGET_SESSION_KEY, _BUDGET_SESSION_USED
     today = datetime.now(_CST).date().isoformat()
     with _BUDGET_LOCK:
@@ -205,7 +230,7 @@ def _acquire_budget(
             _BUDGET_DAY = today
             _BUDGET_USED = 0
         if _BUDGET_USED >= settings.stockdb_mcp_daily_budget:
-            return False
+            return "budget_exhausted"
         _BUDGET_USED += 1
         if session_key:
             if session_key != _BUDGET_SESSION_KEY:
@@ -213,9 +238,9 @@ def _acquire_budget(
                 _BUDGET_SESSION_USED = 0
             if _BUDGET_SESSION_USED >= settings.stockdb_mcp_mirror_session_budget:
                 _BUDGET_USED -= 1  # 原子回滚：session 拒绝不浪费日计数
-                return False
+                return "mirror_session_budget_exhausted"
             _BUDGET_SESSION_USED += 1
-        return True
+        return None
 
 
 def _acquire_session_budget(session_key: str | None) -> bool:
@@ -242,10 +267,13 @@ def _acquire_session_budget(session_key: str | None) -> bool:
 
 def _session_budget_snapshot() -> dict[str, Any]:
     with _BUDGET_LOCK:
+        total = int(settings.stockdb_mcp_mirror_session_budget)
+        used = int(_BUDGET_SESSION_USED or 0)
         return {
             "mirror_session_key": _BUDGET_SESSION_KEY,
-            "mirror_session_used": _BUDGET_SESSION_USED,
-            "mirror_session_total": settings.stockdb_mcp_mirror_session_budget,
+            "mirror_session_used": used,
+            "mirror_session_total": total,
+            "mirror_session_remaining": max(0, total - used),
         }
 
 
@@ -293,27 +321,199 @@ def pacing_extra_seconds(domain: str = _DEFAULT_FAILURE_DOMAIN) -> float:
         return round(float(st.get("pacing_extra_seconds") or 0.0), 3)
 
 
-def _circuit_state(domain: str = _DEFAULT_FAILURE_DOMAIN) -> tuple[bool, float]:
-    """返回 (open, 剩余秒)；冷却到期时复位该 domain 失败计数。
+def _expire_domain_cooldowns_unlocked(st: dict[str, Any], now: float) -> None:
+    """清理已到期的冷却字段（调用方持有 _DOMAIN_LOCK）。"""
+    policy_until = float(st.get("policy_cooldown_until") or 0.0)
+    retry_until = float(st.get("retry_after_cooldown_until") or 0.0)
+    circuit_until = float(st.get("circuit_open_until") or 0.0)
+    cleared_circuit = False
+    if policy_until and policy_until <= now:
+        st["policy_cooldown_until"] = 0.0
+        if st.get("cooldown_reason") == "policy_denied":
+            st["cooldown_reason"] = None
+        policy_until = 0.0
+    if retry_until and retry_until <= now:
+        st["retry_after_cooldown_until"] = 0.0
+        if st.get("cooldown_reason") == "rate_limited":
+            st["cooldown_reason"] = None
+        retry_until = 0.0
+    if circuit_until and circuit_until <= now:
+        st["circuit_open_until"] = 0.0
+        if st.get("cooldown_reason") == "circuit_open":
+            st["cooldown_reason"] = None
+        cleared_circuit = True
+        circuit_until = 0.0
+    # 5xx 熔断到期后重新给满连续失败额度
+    if cleared_circuit:
+        st["consecutive_failures"] = 0
 
-    两类冷却：5 次失败熔断（circuit_open_until）与 429 Retry-After
-    （retry_after_cooldown_until，P2-5 独立字段）。任一未过期即 open。
+
+def _domain_block_state(domain: str = _DEFAULT_FAILURE_DOMAIN) -> dict[str, Any] | None:
+    """domain 冷却短路：返回阻断 query_info 片段，未阻断返回 None。
+
+    三类原因可区分，优先级 policy_denied > rate_limited > circuit_open。
+    短路发生在预算扣减与 HTTP 之前（plan §13.3.1）。
     """
     st = _domain_state(domain)
     with _DOMAIN_LOCK:
         now = time.monotonic()
-        open_until = float(st.get("circuit_open_until") or 0.0)
-        cooldown_until = float(st.get("retry_after_cooldown_until") or 0.0)
-        remaining = max(open_until, cooldown_until) - now
-        if remaining > 0:
-            return True, remaining
-        if open_until:
-            st["circuit_open_until"] = 0.0
-        if cooldown_until:
-            st["retry_after_cooldown_until"] = 0.0
-        if open_until or cooldown_until:
-            st["consecutive_failures"] = 0
+        _expire_domain_cooldowns_unlocked(st, now)
+        policy_until = float(st.get("policy_cooldown_until") or 0.0)
+        retry_until = float(st.get("retry_after_cooldown_until") or 0.0)
+        circuit_until = float(st.get("circuit_open_until") or 0.0)
+
+        for reason, cooldown_until in (
+            ("policy_denied", policy_until),
+            ("rate_limited", retry_until),
+            ("circuit_open", circuit_until),
+        ):
+            if cooldown_until > now:
+                return _domain_block_payload(
+                    st,
+                    reason=reason,
+                    cooldown_until=cooldown_until,
+                    now=now,
+                )
+        return None
+
+
+def _domain_block_payload(
+    st: dict[str, Any], *, reason: str, cooldown_until: float, now: float
+) -> dict[str, Any]:
+    """构造处于冷却期的 domain query_info。"""
+    last_error = st.get("last_error_message")
+    last_retryable_error = st.get("last_retryable_error")
+    last_upstream_error = (
+        last_retryable_error or last_error
+        if reason == "circuit_open"
+        else last_error or last_retryable_error
+    )
+    reason_flag = {
+        "policy_denied": "policy_denied",
+        "rate_limited": "rate_limited",
+        "circuit_open": "circuit_open",
+    }[reason]
+    return {
+        "domain_blocked": True,
+        reason_flag: True,
+        "cooldown_reason": reason,
+        "retry_after_seconds": round(cooldown_until - now, 1),
+        "last_error_type": st.get("last_error_type") or reason,
+        "last_error_message": last_error,
+        "last_upstream_error": last_upstream_error,
+        "consecutive_failures": int(st.get("consecutive_failures") or 0),
+        "pacing_extra_seconds": round(float(st.get("pacing_extra_seconds") or 0.0), 3),
+    }
+
+
+def _cooldown_degrade_reason(domain: str, block: dict[str, Any]) -> str:
+    reason = block.get("cooldown_reason") or "circuit_open"
+    prefix = {
+        "policy_denied": "MCP policy_denied 冷却中",
+        "rate_limited": "MCP 429 冷却中",
+        "circuit_open": "MCP 熔断冷却中",
+    }.get(reason, "MCP 熔断冷却中")
+    return f"{prefix} domain={domain}"
+
+
+def _blocked_provider_result(
+    *, query: str, domain: str, block: dict[str, Any]
+) -> ProviderResult:
+    return ProviderResult(
+        status=ProviderStatus.UNAVAILABLE,
+        query_info={
+            "provider": "stockdb_mcp",
+            "query": query,
+            "failure_domain": domain,
+            **block,
+        },
+        degrade_reason=_cooldown_degrade_reason(domain, block),
+    )
+
+
+def _budget_unavailable_result(
+    *,
+    query: str,
+    domain: str,
+    session_budget_exhausted: bool = False,
+    include_session_snapshot: bool = False,
+) -> ProviderResult:
+    """返回预算耗尽结果，并按调用入口保留原有 query_info 字段。"""
+    if domain == "tick":
+        snapshot = _tick_budget_snapshot()
+        degrade_reason = "MCP tick 日预算已耗尽"
+    else:
+        snapshot = _budget_snapshot()
+        if include_session_snapshot:
+            snapshot = {**snapshot, **_session_budget_snapshot()}
+        degrade_reason = "MCP 每日调用预算已耗尽"
+        if session_budget_exhausted:
+            degrade_reason = "MCP 业务夜镜像预算已耗尽"
+
+    query_info: dict[str, Any] = {
+        "provider": "stockdb_mcp",
+        "query": query,
+        "failure_domain": domain,
+        "budget_exhausted": not session_budget_exhausted,
+        **snapshot,
+    }
+    if include_session_snapshot:
+        query_info["mirror_session_budget_exhausted"] = session_budget_exhausted
+    return ProviderResult(
+        status=ProviderStatus.UNAVAILABLE,
+        query_info=query_info,
+        degrade_reason=degrade_reason,
+    )
+
+
+def _cooldown_error_result(
+    *,
+    query: str,
+    domain: str,
+    error: StockDBMcpError,
+    reason: str,
+    cooldown_seconds: float,
+    tool: str | None = None,
+) -> ProviderResult:
+    """返回 policy/429 冷却错误，保留业务调用与探测调用的字段契约。"""
+    message = str(error)
+    query_info: dict[str, Any] = {
+        "provider": "stockdb_mcp",
+        "query": query,
+        "failure_domain": domain,
+        reason: True,
+        "domain_blocked": True,
+        "cooldown_reason": reason,
+        "retry_after_seconds": cooldown_seconds,
+        "upstream_error": message,
+        "last_error_type": reason,
+        "last_error_message": message,
+    }
+    if tool is not None:
+        query_info["tool"] = tool
+    if reason == "policy_denied":
+        query_info["pacing_extra_seconds"] = pacing_extra_seconds(domain)
+    return ProviderResult(
+        status=ProviderStatus.ERROR,
+        query_info=query_info,
+        error_message=message,
+        degrade_reason={
+            "policy_denied": "MCP 策略拒绝（Request denied by policy），本轮终止",
+            "rate_limited": "MCP 限流 HTTP 429，当前 domain 停止",
+        }[reason],
+    )
+
+
+def _circuit_state(domain: str = _DEFAULT_FAILURE_DOMAIN) -> tuple[bool, float]:
+    """返回 (open, 剩余秒)；兼容旧调用面。
+
+    open=True 表示任一类冷却未到期（policy / 429 / 5xx 熔断）。
+    新代码优先用 :func:`_domain_block_state` 区分原因。
+    """
+    block = _domain_block_state(domain)
+    if not block:
         return False, 0.0
+    return True, float(block.get("retry_after_seconds") or 0.0)
 
 
 def _record_failure(
@@ -324,11 +524,15 @@ def _record_failure(
         st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
         if error_message:
             st["last_retryable_error"] = error_message
+            st["last_error_message"] = error_message
+            st["last_error_type"] = st.get("last_error_type") or "retryable_server"
         failures = int(st["consecutive_failures"])
         if failures >= settings.stockdb_mcp_circuit_failure_threshold:
             st["circuit_open_until"] = (
                 time.monotonic() + settings.stockdb_mcp_circuit_cooldown_seconds
             )
+            st["cooldown_reason"] = "circuit_open"
+            st["last_error_type"] = "circuit_open"
             logger.warning(
                 "StockDB MCP 熔断开启 domain=%s：连续 %s 次失败，冷却 %ss",
                 domain,
@@ -338,12 +542,16 @@ def _record_failure(
 
 
 def _set_domain_cooldown(
-    domain: str = _DEFAULT_FAILURE_DOMAIN, cooldown_seconds: float | None = None
+    domain: str = _DEFAULT_FAILURE_DOMAIN,
+    cooldown_seconds: float | None = None,
+    *,
+    error_message: str | None = None,
 ) -> None:
     """按上游 Retry-After 设置当前 domain 冷却到期（评审修订 P3）。
 
     429 的 Retry-After 冷却独立于 5 次失败熔断（评审修订 P2-5）：写入独立字段
     ``retry_after_cooldown_until``，使 _record_success 的并发成功不会误清冷却。
+    不增加 consecutive_failures。
     """
     if not cooldown_seconds or cooldown_seconds <= 0:
         return
@@ -352,6 +560,11 @@ def _set_domain_cooldown(
         until = time.monotonic() + float(cooldown_seconds)
         if until > float(st.get("retry_after_cooldown_until") or 0.0):
             st["retry_after_cooldown_until"] = until
+            st["cooldown_reason"] = "rate_limited"
+            st["last_error_type"] = "rate_limited"
+            if error_message:
+                st["last_error_message"] = error_message
+                st["last_retryable_error"] = error_message
             logger.warning(
                 "StockDB MCP 429 Retry-After 冷却 domain=%s：%.0fs",
                 domain,
@@ -359,20 +572,147 @@ def _set_domain_cooldown(
             )
 
 
+def _set_policy_cooldown(
+    domain: str = _DEFAULT_FAILURE_DOMAIN,
+    cooldown_seconds: float | None = None,
+    *,
+    error_message: str | None = None,
+) -> float:
+    """policy_denied 独立 domain 冷却（plan §13.3.1）。
+
+    - 不增加 consecutive_failures；
+    - 不写入 5xx circuit_open_until；
+    - 默认时长使用 stockdb_mcp_circuit_cooldown_seconds。
+    返回实际生效的冷却秒数。
+    """
+    seconds = (
+        float(settings.stockdb_mcp_circuit_cooldown_seconds)
+        if cooldown_seconds is None or cooldown_seconds <= 0
+        else float(cooldown_seconds)
+    )
+    if seconds <= 0:
+        return 0.0
+    st = _domain_state(domain)
+    with _DOMAIN_LOCK:
+        until = time.monotonic() + seconds
+        if until > float(st.get("policy_cooldown_until") or 0.0):
+            st["policy_cooldown_until"] = until
+        st["cooldown_reason"] = "policy_denied"
+        st["last_error_type"] = "policy_denied"
+        if error_message:
+            st["last_error_message"] = error_message
+            st["last_retryable_error"] = error_message
+        logger.warning(
+            "StockDB MCP policy_denied 冷却 domain=%s：%.0fs",
+            domain,
+            seconds,
+        )
+    return seconds
+
+
 def _record_success(*, domain: str = _DEFAULT_FAILURE_DOMAIN) -> None:
     st = _domain_state(domain)
     with _DOMAIN_LOCK:
         st["consecutive_failures"] = 0
-        # 只清 5 次失败熔断；不动 retry_after_cooldown_until（P2-5：并发成功
-        # 不得误清 429 Retry-After 冷却）
+        # 成功清理本 domain 的 5xx 熔断与 policy 冷却；不动 429 Retry-After
+        # （P2-5：并发成功不得误清限流冷却）
         st["circuit_open_until"] = 0.0
+        st["policy_cooldown_until"] = 0.0
+        if st.get("cooldown_reason") in ("policy_denied", "circuit_open"):
+            st["cooldown_reason"] = None
         st["last_retryable_error"] = None
+        st["last_error_type"] = None
+        st["last_error_message"] = None
+        # 进程内正向健康证据：仅真实成功更新，禁止从预算消耗反推
+        st["last_success_at"] = time.time()
 
 
 def _last_retryable_error(domain: str = _DEFAULT_FAILURE_DOMAIN) -> str | None:
     st = _domain_state(domain)
     with _DOMAIN_LOCK:
-        return st.get("last_retryable_error")
+        return st.get("last_retryable_error") or st.get("last_error_message")
+
+
+def get_runtime_snapshot() -> dict[str, Any]:
+    """只读 runtime 快照：预算 + 各 domain 冷却/错误（plan §13.3.1/§13.5）。
+
+    时间字段只暴露剩余秒数，不暴露 time.monotonic() 原始值。
+    """
+    non_tick = _budget_snapshot()
+    tick = _tick_budget_snapshot()
+    session = _session_budget_snapshot()
+    domains: dict[str, Any] = {}
+    with _DOMAIN_LOCK:
+        now = time.monotonic()
+        for name, st in list(_FAILURE_DOMAINS.items()):
+            _expire_domain_cooldowns_unlocked(st, now)
+            policy_until = float(st.get("policy_cooldown_until") or 0.0)
+            retry_until = float(st.get("retry_after_cooldown_until") or 0.0)
+            circuit_until = float(st.get("circuit_open_until") or 0.0)
+            policy_rem = max(0.0, policy_until - now) if policy_until else 0.0
+            retry_rem = max(0.0, retry_until - now) if retry_until else 0.0
+            circuit_rem = max(0.0, circuit_until - now) if circuit_until else 0.0
+            reason = st.get("cooldown_reason")
+            if not reason:
+                if policy_rem > 0:
+                    reason = "policy_denied"
+                elif retry_rem > 0:
+                    reason = "rate_limited"
+                elif circuit_rem > 0:
+                    reason = "circuit_open"
+            success_at = st.get("last_success_at")
+            success_iso = None
+            success_age = None
+            if success_at:
+                try:
+                    success_iso = datetime.fromtimestamp(
+                        float(success_at), tz=_CST
+                    ).isoformat(timespec="seconds")
+                    success_age = round(max(0.0, time.time() - float(success_at)), 1)
+                except (TypeError, ValueError, OSError):
+                    success_iso = None
+                    success_age = None
+            domains[name] = {
+                "last_error_type": st.get("last_error_type"),
+                "last_error_message": st.get("last_error_message")
+                or st.get("last_retryable_error"),
+                "last_success_at": success_iso,
+                "last_success_age_seconds": success_age,
+                "cooldown_reason": reason,
+                "policy_cooldown_remaining_seconds": round(policy_rem, 1),
+                "rate_limit_cooldown_remaining_seconds": round(retry_rem, 1),
+                "circuit_open_remaining_seconds": round(circuit_rem, 1),
+                "cooldown_remaining_seconds": round(
+                    max(policy_rem, retry_rem, circuit_rem), 1
+                ),
+                "consecutive_failures": int(st.get("consecutive_failures") or 0),
+                "pacing_extra_seconds": round(
+                    float(st.get("pacing_extra_seconds") or 0.0), 3
+                ),
+            }
+    return {
+        "budgets": {
+            "non_tick": {
+                "used": non_tick.get("budget_used"),
+                "total": non_tick.get("budget_total"),
+                "remaining": non_tick.get("budget_remaining"),
+                "day": non_tick.get("budget_day"),
+            },
+            "tick": {
+                "used": tick.get("budget_used"),
+                "total": tick.get("budget_total"),
+                "remaining": tick.get("budget_remaining"),
+                "day": tick.get("budget_day"),
+            },
+            "session": {
+                "key": session.get("mirror_session_key"),
+                "used": session.get("mirror_session_used"),
+                "total": session.get("mirror_session_total"),
+                "remaining": session.get("mirror_session_remaining"),
+            },
+        },
+        "domains": domains,
+    }
 
 
 def _to_jq_code(symbol: str) -> str:
@@ -711,21 +1051,10 @@ class StockDBMcpProvider:
                 req_timeout = None
 
         domain = self._resolve_domain(resolved_tool)
-        circuit_open, retry_after = _circuit_state(domain)
-        if circuit_open:
-            return ProviderResult(
-                status=ProviderStatus.UNAVAILABLE,
-                query_info={
-                    "provider": "stockdb_mcp",
-                    "query": query,
-                    "failure_domain": domain,
-                    "circuit_open": True,
-                    "retry_after_seconds": round(retry_after, 1),
-                    "last_upstream_error": _last_retryable_error(domain),
-                    "pacing_extra_seconds": pacing_extra_seconds(domain),
-                },
-                degrade_reason=f"MCP 熔断冷却中 domain={domain}",
-            )
+        # 冷却短路必须在预算扣减 / 限速 / HTTP 之前（plan §13.3.1）
+        block = _domain_block_state(domain)
+        if block:
+            return _blocked_provider_result(query=query, domain=domain, block=block)
 
         return self._call_with_retries(
             query=query,
@@ -753,28 +1082,14 @@ class StockDBMcpProvider:
             session_key = mirror_session_key or _current_mirror_session_key()
             # 评审修订 P2：日预算+session 预算在同一把锁内原子合并判定
             # （tick 域 session_key 仍为 None，只受 tick 日预算约束）
-            if not _acquire_budget(domain=domain, session_key=session_key):
-                return ProviderResult(
-                    status=ProviderStatus.UNAVAILABLE,
-                    query_info={
-                        "provider": "stockdb_mcp",
-                        "query": query,
-                        "failure_domain": domain,
-                        "budget_exhausted": True,
-                        "mirror_session_budget_exhausted": (
-                            session_key is not None and domain != "tick"
-                        ),
-                        **(
-                            _tick_budget_snapshot()
-                            if domain == "tick"
-                            else _budget_snapshot()
-                        ),
-                    },
-                    degrade_reason=(
-                        "MCP tick 日预算已耗尽"
-                        if domain == "tick"
-                        else "MCP 每日/业务夜镜像预算已耗尽"
-                    ),
+            budget_deny = _acquire_budget(domain=domain, session_key=session_key)
+            if budget_deny is not None:
+                is_session = budget_deny == "mirror_session_budget_exhausted"
+                return _budget_unavailable_result(
+                    query=query,
+                    domain=domain,
+                    session_budget_exhausted=is_session,
+                    include_session_snapshot=True,
                 )
             _respect_min_interval(domain=domain)
             started = time.monotonic()
@@ -786,29 +1101,25 @@ class StockDBMcpProvider:
                 )
             except StockDBMcpError as e:
                 last_error = e
-                # 403 policy denied：当前 domain/步骤本轮终止，不重试、不计熔断
+                # 403 policy denied：不重试、不计 consecutive_failures/5xx 熔断，
+                # 写入独立 policy 冷却（plan §13.3.1）
                 if e.error_type == "policy_denied":
                     _adjust_pacing(failed=True, domain=domain)
-                    return ProviderResult(
-                        status=ProviderStatus.ERROR,
-                        query_info={
-                            "provider": "stockdb_mcp",
-                            "query": query,
-                            "tool": resolved_tool,
-                            "failure_domain": domain,
-                            "policy_denied": True,
-                            "upstream_error": str(e),
-                            "pacing_extra_seconds": pacing_extra_seconds(domain),
-                        },
-                        error_message=str(e),
-                        degrade_reason="MCP 策略拒绝（Request denied by policy），本轮终止",
+                    ra = _set_policy_cooldown(domain, error_message=str(e))
+                    return _cooldown_error_result(
+                        query=query,
+                        tool=resolved_tool,
+                        domain=domain,
+                        error=e,
+                        reason="policy_denied",
+                        cooldown_seconds=ra,
                     )
                 # 429：读取 Retry-After，当前 domain 停止，禁止继续撞击；
                 # 并按 Retry-After 设置该 domain 冷却到期（评审修订 P3：只塞进
                 # query_info 不会阻止下一轮立刻再撞，必须让 _circuit_state 直接
                 # 放行冷却判断）。
                 if e.error_type == "rate_limited":
-                    _record_failure(str(e), domain=domain)
+                    # 429 不计入 consecutive_failures / 5xx 熔断（三类冷却独立）
                     _adjust_pacing(failed=True, domain=domain)
                     # 评审修订 P1-③：Retry-After 为 0/负值（过去 HTTP-date、"0"）时
                     # 同样归一兜底——_set_domain_cooldown 对 <=0 直接 return，
@@ -816,22 +1127,14 @@ class StockDBMcpProvider:
                     ra = e.retry_after_seconds
                     if ra is None or ra <= 0:
                         ra = settings.stockdb_mcp_mirror_retry_interval_minutes * 60
-                    _set_domain_cooldown(domain, ra)
-                    return ProviderResult(
-                        status=ProviderStatus.ERROR,
-                        query_info={
-                            "provider": "stockdb_mcp",
-                            "query": query,
-                            "tool": resolved_tool,
-                            "failure_domain": domain,
-                            "rate_limited": True,
-                            # 评审修订 P2-2：回写实际生效的冷却秒数（归一后的 ra），
-                            # 与 _set_domain_cooldown 写入值一致，避免观测/告警被误导
-                            "retry_after_seconds": ra,
-                            "upstream_error": str(e),
-                        },
-                        error_message=str(e),
-                        degrade_reason="MCP 限流 HTTP 429，当前 domain 停止",
+                    _set_domain_cooldown(domain, ra, error_message=str(e))
+                    return _cooldown_error_result(
+                        query=query,
+                        tool=resolved_tool,
+                        domain=domain,
+                        error=e,
+                        reason="rate_limited",
+                        cooldown_seconds=ra,
                     )
                 # 401/403(非 policy)/404 会话失效：重建 session 后最多重试 1 次
                 if e.error_type == "session_expired":
@@ -1333,47 +1636,50 @@ class StockDBMcpProvider:
         if not self._is_enabled():
             return self._unavailable("tools_list", "stockdb_mcp_enabled=false")
         domain = self.failure_domain
-        circuit_open, retry_after = _circuit_state(domain)
-        if circuit_open:
-            return ProviderResult(
-                status=ProviderStatus.UNAVAILABLE,
-                query_info={
-                    "provider": "stockdb_mcp",
-                    "query": "tools_list",
-                    "failure_domain": domain,
-                    "circuit_open": True,
-                    "retry_after_seconds": round(retry_after, 1),
-                    "last_upstream_error": _last_retryable_error(domain),
-                    "pacing_extra_seconds": pacing_extra_seconds(domain),
-                },
-                degrade_reason=f"MCP 熔断冷却中 domain={domain}",
+        block = _domain_block_state(domain)
+        if block:
+            return _blocked_provider_result(
+                query="tools_list", domain=domain, block=block
             )
-        if not _acquire_budget(domain=domain):
-            return ProviderResult(
-                status=ProviderStatus.UNAVAILABLE,
-                query_info={
-                    "provider": "stockdb_mcp",
-                    "query": "tools_list",
-                    "failure_domain": domain,
-                    "budget_exhausted": True,
-                    **(
-                        _tick_budget_snapshot()
-                        if domain == "tick"
-                        else _budget_snapshot()
-                    ),
-                },
-                degrade_reason=(
-                    "MCP tick 日预算已耗尽"
-                    if domain == "tick"
-                    else "MCP 每日调用预算已耗尽"
-                ),
+        budget_deny = _acquire_budget(domain=domain)
+        if budget_deny is not None:
+            return _budget_unavailable_result(
+                query="tools_list",
+                domain=domain,
             )
         _respect_min_interval(domain=domain)
         started = time.monotonic()
         try:
             tools = self._client.list_tools()
         except StockDBMcpError as e:
-            _record_failure(str(e), domain=domain)
+            # 与 _call_with_retries 统一：policy/429 不累计 consecutive_failures
+            if e.error_type == "policy_denied":
+                _adjust_pacing(failed=True, domain=domain)
+                ra = _set_policy_cooldown(domain, error_message=str(e))
+                return _cooldown_error_result(
+                    query="tools_list",
+                    domain=domain,
+                    error=e,
+                    reason="policy_denied",
+                    cooldown_seconds=ra,
+                )
+            if e.error_type == "rate_limited":
+                _adjust_pacing(failed=True, domain=domain)
+                ra = e.retry_after_seconds
+                if ra is None or ra <= 0:
+                    ra = settings.stockdb_mcp_mirror_retry_interval_minutes * 60
+                _set_domain_cooldown(domain, ra, error_message=str(e))
+                return _cooldown_error_result(
+                    query="tools_list",
+                    domain=domain,
+                    error=e,
+                    reason="rate_limited",
+                    cooldown_seconds=ra,
+                )
+            if e.error_type == "session_expired":
+                self._client.close()
+            if e.retryable or e.error_type == "session_expired":
+                _record_failure(str(e), domain=domain)
             _adjust_pacing(failed=True, domain=domain)
             return ProviderResult(
                 status=ProviderStatus.ERROR,
@@ -1381,6 +1687,9 @@ class StockDBMcpProvider:
                     "provider": "stockdb_mcp",
                     "query": "tools_list",
                     "failure_domain": domain,
+                    "last_error_type": e.error_type,
+                    "last_error_message": str(e),
+                    "contract_error": e.error_type == "contract_error" or None,
                 },
                 error_message=str(e),
             )

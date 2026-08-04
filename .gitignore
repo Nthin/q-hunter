@@ -22,8 +22,6 @@ requirements.deploy.txt
 node_modules/
 dist/
 
-.agent/
-.agents/
 .claude/
 .cursor/
 .opencode/

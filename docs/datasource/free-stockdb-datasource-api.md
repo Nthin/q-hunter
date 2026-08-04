@@ -1,12 +1,13 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-08-02（本地 StockDB P3 + 在线 MCP 镜像/index/tick 受控接入）
+> 更新时间：2026-08-04（本地 StockDB 重大架构升级 + 在线 MCP policy_denied 故障修正代码落地）
 > 本地链路：qh `q_hunter_app` → Windows `gmtrade_bridge` → `stockdb.exe`；在线链路：qh 容器直连 StockDB MCP。
 > q-hunter 不加载 `stockdb.pyd`，本地库与在线 MCP 使用独立 provider 和护栏。
+> 当前状态：08-04 本地 StockDB 升级后 qh 端到端探针仍健康；在线 MCP 在 qh 新进程稳定返回 `HTTP 403 Request denied by policy`。在线能力“已接入”不等于上游“当前健康”，实时状态以 observe 的 `upstream_status/runtime` 为准。本轮冷却与可观测性修正已完成代码和测试，仍待 qh 部署后按方案 §13.6.3–4 读回验收。
 
 ## 1. 实测结论总览
 
-### 1.1 当前可用并已接入的接口
+### 1.1 当前已接入主链的接口（实时可用性动态）
 
 | 接口 | 用途 | qh 实测结果 | 接入判断 |
 |---|---|---|---|
@@ -17,7 +18,7 @@
 | bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
 | bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
 | bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 一次响应两个消费方：筛 `source=ths`+`type=concept` 修复 akshare THS 成分股断链；筛 `type=sw_1` 作为 `get_industry_board_map()` 申万一级主路径 |
-| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | ✅ qh 实测可返回当日/历史 tick，但部分标的和同参调用不稳定 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域；不进入实时行情主链、不落生产表 |
+| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | 能力历史实测可返回当日/历史 tick；08-04 qh 新进程连续 3 次为 `policy_denied`，当前可用性为 blocked/unknown 而非健康 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；12 次/周期、2880 次/日、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域和 source cooldown；不进入实时行情主链、不落生产表 |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -32,11 +33,11 @@
 ### 1.3 总体判断
 
 1. 本地 free-stockdb 继续作为历史行情、股本估值和板块补源，不替代实时行情或交易事实源。
-2. 在线 MCP 的非 tick 维度采用盘后镜像消费；`index_constituent_events` 已成为 `index_rebalance` 的真实事件输入。
-3. 在线 MCP tick 是唯一盘中直连例外，只允许通过 `TickDataCoordinator` 稀疏消费；失败只影响 4 个 tick 策略。
+2. 在线 MCP 的非 tick 维度采用盘后镜像消费；`index_constituent_events` 已成为 `index_rebalance` 的真实事件输入。能力接入状态与上游实时可用性必须分开报告。
+3. 在线 MCP tick 是唯一盘中直连例外，只允许通过 `TickDataCoordinator` 稀疏消费；policy_denied 等明确阻断进入 source cooldown，失败只影响 4 个 tick 策略。
 4. StockDB 日线固定为原始未复权；`turnover` 为百分数，写入 `turnover_rate` 前必须除以 100。
 5. 本地库不提供已验证 `listed_date`；在线 MCP `get_all_securities/get_security_info.start_date` 只补空，不覆盖 GM。
-6. 本地通配只支持尾部前缀；能力判断以 qh 端到端实测为准。
+6. 本地通配只支持尾部前缀；能力判断和实时可用性均以 qh 端到端实测为准，observe HTTP 200 不代表 MCP healthy。
 
 ### 1.4 v0.2.1"全量数据"升级核查（2026-07-30，qh + Windows 双端实测）
 
@@ -49,15 +50,22 @@
 4. **当时结论（已失效）**：在线 API 全面禁入、4 个 tick 策略冻结；当前已改为“非 tick 镜像消费 + tick 协调器受控直连”。
 5. 升级操作本身有暂时性回归：解压覆盖后引擎处于重同步/压实期，qh 经 bridge 全部查询 503 约 15 分钟，随后自愈（daily-bars 70ms、5 探针 ok、lag=0、1337 板块）。后续升级应在盘后执行并预留恢复窗口。
 
-### 1.5 在线 MCP 晚间复测（2026-07-30 22:10–23:15，mac 直连初测 + qh 容器复测确认）
+### 1.5 在线 MCP 晚间复测（2026-07-30 22:10–23:15，历史能力证据）
 
-> 上游 07-27 公告"全功能 mcp 免费使用"后重测。关键结论（tick 可用、valuation 仅单日快照、`get_fundamentals(valuation)` 多代码可用、money_flow/security_info 可用）已在 qh 容器（`q_hunter_app` 直连 MCP）逐项复测一致，满足"数据源状态以 qh 实测为准"约定。完整实测矩阵与落地方案见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`。
+> 上游 07-27 公告"全功能 mcp 免费使用"后重测。关键结论（tick 可用、valuation 仅单日快照、`get_fundamentals(valuation)` 多代码可用、money_flow/security_info 可用）已在 qh 容器（`q_hunter_app` 直连 MCP）逐项复测一致，证明接口能力和字段契约；**该历史成功不代表 08-04 当前可用性**。完整实测矩阵与落地方案见 `docs/harness/stockdb-mcp-integration-plan-20260730.md`。
 
 1. **tick 已可用**（推翻 §1.4 第 3 条）：`get_last_tick('000001')` 返回 20260730 15:30 收盘快照；`get_ticks(count=3, end_dt=...)` 返回真实历史逐笔快照。tick 为盘后 15:00 更新的历史数据，不是盘中实时流。
 2. MCP 工具数 36 → **40**（新增 `stockdb_run_query`/`stockdb_list_query_tables` 等）；`get_money_flow`/`get_mtss`/`get_billboard_list`/`get_call_auction`/`get_index_weights`/`get_index_stocks`/`get_security_info`（含真实 `start_date` 上市日期）/`get_all_securities`（全市场 622KB 单次）/`get_industry`（聚宽+申万三级+证监会）/`get_extras(is_st)` 均实测可用。
 3. 仍受限：`get_valuation` 为"退化可用"——仅 `count=1` 单日快照可返回 9 字段，`count≥2`/日期区间报"请求参数错误"、多代码丢行；估值批量/历史的**正确路径是 `get_fundamentals(table=valuation)`**（多代码 `in_` + `date`，14 字段含 `ps_ratio`/`turnover_ratio`/`pe_ratio_lyr`，code 必须带 `.XSHE/.XSHG` 后缀，裸代码返回空）。`security_list` ≥2 个代码触发"宽带限制批量请求"（事实单代码/次，`get_fundamentals` 的 `in_` 过滤不受此限）；MCP 参数校验要求 list 形态。
 4. **稳定性警示**：22:14–22:37 全部工具持续 500 约 23 分钟后自愈；本轮约 45 次调用未再触发 2000 次额度报错。
 5. **口径修订**：在线 MCP 由“全面禁入”改为“受控接入”。非 tick 维度仅允许盘后镜像；2026-08-02 起 tick 允许作为盘中稀疏直连例外，但必须经过 `TickDataCoordinator`，禁止全市场无界逐票扫描或替换现有 provider base_url。
+
+### 1.6 08-04 本地架构升级与在线 MCP 故障边界
+
+1. 上游公告的多数据库/多数据源、私有 `rd.set` 本地缓存、日线/分钟/tick/财务按需更新、热更新、分区存储与定时同步属于新版 **本地 StockDB** 能力；q-hunter 当前仍通过 bridge 既有只读契约访问，不直接接管 `rd.set/mydb`，也不据公告自行放开并发。
+2. 08-04 11:57 qh 读回本地链：`data_asof_date=20260803`、5/5 探针成功，日线约 0.049 秒，批量股本 4/4 命中。升级未破坏现有 bridge 消费边界。
+3. 同期在线 MCP 新进程 `initialize` 返回 HTTP 403，`get_ticks` 连续 3 次 `policy_denied`；该地址、协议、provider 与本地 `stockdb.exe` 完全独立，禁止把在线故障归因于本地升级。
+4. 当前生产裁决保持“本地 StockDB 继续稳定补源 + 在线 MCP 受控降级”：policy_denied 独立 domain 冷却，镜像首拒即停，tick 使用 source cooldown；上游恢复后再通过 qh 受控探针和持久状态读回确认，不切换为本地双写镜像。
 
 ---
 

@@ -88,6 +88,61 @@ def _iso(value: date | str) -> str:
     return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}" if len(raw) == 8 else str(value)
 
 
+# 硬停止原因：收到后终止当前步骤循环，不再逐 scope 放大（plan §13.3.2）
+_HARD_STOP_REASONS = (
+    "policy_denied",
+    "domain_blocked",
+    "rate_limited",
+    "circuit_open",
+    "budget_exhausted",
+    "mirror_session_budget_exhausted",
+)
+# 全局预算类：允许跳过后续独立在线步骤
+_GLOBAL_BUDGET_STOP_REASONS = (
+    "budget_exhausted",
+    "mirror_session_budget_exhausted",
+)
+
+
+def _classify_hard_stop(query_info: dict[str, Any] | None) -> str | None:
+    """从 provider query_info 识别是否应终止当前步骤；返回 stop_reason 或 None。"""
+    info = query_info or {}
+    if info.get("policy_denied"):
+        return "policy_denied"
+    if info.get("rate_limited"):
+        return "rate_limited"
+    if info.get("circuit_open"):
+        return "circuit_open"
+    # session 预算必须优先于日预算：provider 曾同时打两个 flag
+    if info.get("mirror_session_budget_exhausted"):
+        return "mirror_session_budget_exhausted"
+    if info.get("budget_exhausted"):
+        return "budget_exhausted"
+    if info.get("domain_blocked"):
+        # 冷却短路但未带细分 flag 时的兜底
+        return str(info.get("cooldown_reason") or "domain_blocked")
+    return None
+
+
+def _error_type_from_result(result: Any) -> str:
+    info = getattr(result, "query_info", None) or {}
+    if info.get("policy_denied"):
+        return "policy_denied"
+    if info.get("rate_limited"):
+        return "rate_limited"
+    if info.get("circuit_open"):
+        return "circuit_open"
+    if info.get("budget_exhausted"):
+        return "budget_exhausted"
+    if info.get("mirror_session_budget_exhausted"):
+        return "mirror_session_budget_exhausted"
+    if info.get("contract_error"):
+        return "contract_error"
+    if info.get("last_error_type"):
+        return str(info["last_error_type"])
+    return str(info.get("failure_domain") or "error")
+
+
 class StockDBMcpMirrorService:
     """盘后 MCP 镜像批任务编排。"""
 
@@ -115,20 +170,34 @@ class StockDBMcpMirrorService:
             return summary
 
         # 业务夜镜像预算：provider 调用按线程自动带上 session key（午夜不重置）。
-        set_mirror_session_key(mirror_session_key(datetime.now(_CST)))
+        session_key = mirror_session_key(datetime.now(_CST))
+        summary["mirror_session_key"] = session_key
+        set_mirror_session_key(session_key)
         try:
-            # 顺序：先跑单次全量的便宜步骤（各 1 次调用），最后跑逐票的 money_flow，
-            # 否则预算/熔断被 money_flow 吃掉后便宜步骤会被饿死（plan §4.4）。
+            # 固定优先级 index → listed_date → billboard → valuation → money_flow
+            # （plan §4 / §13.3.2 T6）：高调用量 money_flow 不得饿死低调用量高价值步骤。
             # checkpoint 化后（plan §7.3）每轮只执行 pending/retryable_failed 步骤，
             # completed/empty_completed 步骤不再重复调用。
+            # policy_denied 只停当前 domain/步骤；全局预算耗尽才跳过后续在线步骤。
             steps = (
+                ("index", lambda: self.mirror_index(target)),
                 ("listed_date", lambda: self.mirror_listed_dates(target)),
                 ("billboard", lambda: self.mirror_billboard(target)),
-                ("index", lambda: self.mirror_index(target)),
                 ("valuation", lambda: self.mirror_valuation(target)),
                 ("money_flow", lambda: self.mirror_money_flow(target)),
             )
+            global_budget_stop = False
             for name, runner in steps:
+                if global_budget_stop:
+                    step_summary = {
+                        "status": "skipped",
+                        "reason": "global_budget_exhausted",
+                        "stop_reason": "budget_exhausted",
+                        "retryable": True,
+                    }
+                    summary["steps"][name] = step_summary
+                    summary["retryable_steps"].append(name)
+                    continue
                 try:
                     step_summary = runner()
                 except Exception as exc:
@@ -141,6 +210,9 @@ class StockDBMcpMirrorService:
                 summary["steps"][name] = step_summary
                 if step_summary.get("retryable"):
                     summary["retryable_steps"].append(name)
+                stop_reason = step_summary.get("stop_reason")
+                if stop_reason in _GLOBAL_BUDGET_STOP_REASONS:
+                    global_budget_stop = True
         finally:
             set_mirror_session_key(None)
 
@@ -189,6 +261,7 @@ class StockDBMcpMirrorService:
             )
         }
         pending = [symbol for symbol in pool if symbol not in done]
+        pending_count = len(pending)
 
         start = (trade_date - timedelta(days=7)).isoformat()
         end = trade_date.isoformat()
@@ -197,8 +270,13 @@ class StockDBMcpMirrorService:
         failed = 0
         stale_only = 0
         rows_written = 0
+        actual_attempted = 0
         error_samples: list[str] = []
         circuit_open = False
+        stop_reason: str | None = None
+        stop_failure_domain: str | None = None
+        last_error_type: str | None = None
+        last_error_message: str | None = None
         checkpoint_updates: list[dict[str, Any]] = []
 
         # 评审修订 P1-C：empty_completed 不参与循环内增量 flush，必须等整轮
@@ -238,10 +316,18 @@ class StockDBMcpMirrorService:
                 "pool_source": pool_source,
                 "pool_size": len(pool),
                 "already_done": len(done),
+                "pending_count": pending_count,
+                "actual_attempted": actual_attempted,
+                "attempted": actual_attempted,
                 "ok": ok,
                 "missing": missing,
                 "failed": failed,
                 "stale_only": stale_only,
+                "stop_reason": stop_reason,
+                "stop_failure_domain": stop_failure_domain,
+                "last_error_type": last_error_type or "checkpoint_flush",
+                "last_error_message": last_error_message
+                or f"{type(exc).__name__}: {exc}",
                 "rows_written": rows_written,
                 "error": f"checkpoint flush 失败: {type(exc).__name__}: {exc}",
                 "retryable": True,
@@ -255,6 +341,7 @@ class StockDBMcpMirrorService:
 
         for symbol in pending:
             result = self._provider.get_money_flow(symbol, start, end)
+            actual_attempted += 1
             if result.status == ProviderStatus.OK:
                 records = [
                     store.normalize_money_flow_row(row, symbol)
@@ -317,23 +404,25 @@ class StockDBMcpMirrorService:
                 failed += 1
                 # 先采样再判断中止：熔断/预算 break 早于采样会让 error_samples
                 # 恒为空，整夜看不到上游真实报错
+                err_msg = (
+                    result.query_info.get("last_upstream_error")
+                    or result.query_info.get("last_error_message")
+                    or result.error_message
+                    or result.degrade_reason
+                    or "unknown"
+                )
                 if len(error_samples) < 5:
-                    error_samples.append(
-                        result.query_info.get("last_upstream_error")
-                        or result.error_message
-                        or result.degrade_reason
-                        or "unknown"
-                    )
-                if (
-                    result.query_info.get("circuit_open")
-                    or result.query_info.get("budget_exhausted")
-                    or result.query_info.get("mirror_session_budget_exhausted")
-                ):
-                    circuit_open = True
-                    break
-                # 契约错误（上游参数/代码缺陷）不可重试；其余失败可重试
-                error_type = str(result.query_info.get("contract_error") or "")
-                if error_type and error_type != "None":
+                    error_samples.append(err_msg)
+                hard_stop = _classify_hard_stop(result.query_info)
+                err_type = _error_type_from_result(result)
+                last_error_type = err_type
+                last_error_message = str(err_msg)[:500]
+                # 契约错误（上游参数/代码缺陷）不可重试；硬停止一律 retryable_failed
+                # （已调用 scope 可写 checkpoint，未调用 scope 不得伪造）
+                is_contract = (
+                    bool(result.query_info.get("contract_error")) and not hard_stop
+                )
+                if is_contract:
                     checkpoint_updates.append(
                         {
                             "dimension": _MONEY_FLOW_CKPT_DIMENSION,
@@ -351,12 +440,17 @@ class StockDBMcpMirrorService:
                             "scope_key": symbol,
                             "data_date": trade_date,
                             "status": "retryable_failed",
-                            "last_error_type": result.query_info.get("failure_domain")
-                            or "",
-                            "last_error_message": result.error_message,
+                            "last_error_type": err_type,
+                            "last_error_message": result.error_message
+                            or last_error_message,
                             "next_retry_at": retry_in,
                         }
                     )
+                if hard_stop:
+                    stop_reason = hard_stop
+                    stop_failure_domain = result.query_info.get("failure_domain")
+                    circuit_open = True
+                    break
             # 评审修订 P2-3：每 200 条增量 flush，避免进程中断/批量失败时
             # 整轮进度丢失（数据行已逐票落库，浪费的是最多 1800 次 MCP 配额）
             # 评审修订 P2-①（六轮）：触发条件只数非 empty 项——empty_completed
@@ -421,7 +515,11 @@ class StockDBMcpMirrorService:
             "truncated": truncated,
             "already_done": len(done),
             "already_done_in_pool": done_in_pool,
-            "attempted": len(pending),
+            # pending_count=进入本轮未完成数；actual_attempted=本轮实际调 provider 数
+            # attempted 兼容字段必须等于 actual_attempted（plan §13.3.2）
+            "pending_count": pending_count,
+            "actual_attempted": actual_attempted,
+            "attempted": actual_attempted,
             "ok": ok,
             "missing": missing,
             "failed": failed,
@@ -430,6 +528,10 @@ class StockDBMcpMirrorService:
             "resolve_rate": resolve_rate,
             "empty_anomaly": empty_anomaly,
             "circuit_or_budget_stop": circuit_open,
+            "stop_reason": stop_reason,
+            "stop_failure_domain": stop_failure_domain,
+            "last_error_type": last_error_type,
+            "last_error_message": last_error_message,
             "pacing_extra_seconds": pacing_extra_seconds(),
             "error_samples": error_samples,
             "retryable": retryable,
@@ -455,7 +557,12 @@ class StockDBMcpMirrorService:
         missing_before = store.count_missing_listed_dates()
         if missing_before == 0:
             store.upsert_task_checkpoint(
-                "listed_date", "all", trade_date, status="completed", rows_written=0
+                "listed_date",
+                "all",
+                trade_date,
+                status="completed",
+                rows_written=0,
+                attempt_count=0,  # 无远程调用
             )
             return {
                 "status": "ok",
@@ -465,13 +572,17 @@ class StockDBMcpMirrorService:
             }
 
         result = self._provider.get_all_securities()
+        actual_attempted = 1
         if result.status != ProviderStatus.OK:
+            hard_stop = _classify_hard_stop(result.query_info)
+            err_type = _error_type_from_result(result)
             store.upsert_task_checkpoint(
                 "listed_date",
                 "all",
                 trade_date,
                 status="retryable_failed",
-                last_error_type=result.query_info.get("failure_domain") or "",
+                attempt_count=actual_attempted,
+                last_error_type=err_type,
                 last_error_message=result.error_message,
                 next_retry_at=datetime.now(_CST)
                 + timedelta(
@@ -483,7 +594,13 @@ class StockDBMcpMirrorService:
             return {
                 "status": "unavailable",
                 "reason": result.degrade_reason or result.error_message,
-                "missing_before": missing_before,
+                "pending_count": 1,
+                "actual_attempted": actual_attempted,
+                "attempted": actual_attempted,
+                "stop_reason": hard_stop,
+                "stop_failure_domain": result.query_info.get("failure_domain"),
+                "last_error_type": err_type,
+                "last_error_message": result.error_message or result.degrade_reason,
                 "retryable": True,
             }
 
@@ -500,8 +617,15 @@ class StockDBMcpMirrorService:
         missing_after = store.count_missing_listed_dates()
 
         # 单票兜底（plan §3 P0）：全量接口未覆盖的残余空洞逐个补，限量避免逐票扫描
+        # 任一 ProviderStatus.ERROR（含 503 等普通暂态）→ aggregate retryable_failed；
+        # MISSING_DATA 视为业务空结果，可继续；hard-stop 立即终止循环。
         fallback_updated = 0
         fallback_attempted = 0
+        fallback_errors = 0
+        stop_reason: str | None = None
+        stop_failure_domain: str | None = None
+        last_error_type: str | None = None
+        last_error_message: str | None = None
         if missing_after > 0:
             residual = store.load_missing_listed_date_symbols(
                 limit=_LISTED_DATE_FALLBACK_LIMIT
@@ -509,35 +633,95 @@ class StockDBMcpMirrorService:
             for symbol in residual:
                 fallback_attempted += 1
                 info = self._provider.get_security_info(symbol)
-                if info.status != ProviderStatus.OK:
-                    if info.query_info.get("circuit_open"):
-                        break
-                    continue
-                rows = info.data if isinstance(info.data, list) else []
-                start_date = None
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    start_date = store.to_date(row.get("start_date"))
+                actual_attempted += 1
+                if info.status == ProviderStatus.OK:
+                    rows = info.data if isinstance(info.data, list) else []
+                    start_date = None
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        start_date = store.to_date(row.get("start_date"))
+                        if start_date is not None:
+                            break
                     if start_date is not None:
-                        break
-                if start_date is not None:
-                    fallback_updated += store.fill_missing_listed_dates(
-                        {symbol: start_date.isoformat()}
-                    )
+                        fallback_updated += store.fill_missing_listed_dates(
+                            {symbol: start_date.isoformat()}
+                        )
+                    continue
+                hard_stop = _classify_hard_stop(info.query_info)
+                if hard_stop:
+                    stop_reason = hard_stop
+                    stop_failure_domain = info.query_info.get("failure_domain")
+                    last_error_type = _error_type_from_result(info)
+                    last_error_message = info.error_message or info.degrade_reason
+                    fallback_errors += 1
+                    break
+                if info.status == ProviderStatus.ERROR:
+                    # 普通暂态（503 等）：aggregate 必须 retryable，禁止 completed
+                    fallback_errors += 1
+                    last_error_type = _error_type_from_result(info)
+                    last_error_message = info.error_message or info.degrade_reason
+                    continue
+                # MISSING_DATA / 软 UNAVAILABLE（无 hard-stop）：业务永久空洞，可 completed
             missing_after = store.count_missing_listed_dates()
 
-        # 残余空洞多为全量接口永久不覆盖的代码：本轮完成即标记，避免宽窗重试
-        # 期间反复全量拉取（形似对全量 API 的批量扫描）
+        # hard-stop 或普通 ERROR 均不得 completed，否则空洞/失败永久跳过
+        if stop_reason or fallback_errors > 0:
+            store.upsert_task_checkpoint(
+                "listed_date",
+                "all",
+                trade_date,
+                status="retryable_failed",
+                attempt_count=actual_attempted,
+                rows_written=updated + fallback_updated,
+                last_error_type=last_error_type or (stop_reason or "fallback_error"),
+                last_error_message=last_error_message,
+                next_retry_at=datetime.now(_CST)
+                + timedelta(
+                    minutes=max(
+                        1, int(settings.stockdb_mcp_mirror_retry_interval_minutes)
+                    )
+                ),
+                payload_meta={
+                    "missing_after": missing_after,
+                    "securities": len(listed_dates),
+                    "fallback_attempted": fallback_attempted,
+                    "fallback_errors": fallback_errors,
+                    "stop_reason": stop_reason,
+                    "actual_attempted": actual_attempted,
+                },
+            )
+            return {
+                "status": "degraded",
+                "securities": len(listed_dates),
+                "missing_before": missing_before,
+                "updated": updated,
+                "fallback_attempted": fallback_attempted,
+                "fallback_updated": fallback_updated,
+                "fallback_errors": fallback_errors,
+                "missing_after": missing_after,
+                "pending_count": 1,
+                "actual_attempted": actual_attempted,
+                "attempted": actual_attempted,
+                "stop_reason": stop_reason,
+                "stop_failure_domain": stop_failure_domain,
+                "last_error_type": last_error_type,
+                "last_error_message": last_error_message,
+                "retryable": True,
+            }
+
+        # 无 ERROR：残余空洞多为全量接口永久不覆盖代码，本轮 completed
         store.upsert_task_checkpoint(
             "listed_date",
             "all",
             trade_date,
             status="completed",
+            attempt_count=actual_attempted,
             rows_written=updated + fallback_updated,
             payload_meta={
                 "missing_after": missing_after,
                 "securities": len(listed_dates),
+                "actual_attempted": actual_attempted,
             },
         )
         return {
@@ -547,7 +731,10 @@ class StockDBMcpMirrorService:
             "updated": updated,
             "fallback_attempted": fallback_attempted,
             "fallback_updated": fallback_updated,
+            "fallback_errors": 0,
             "missing_after": missing_after,
+            "actual_attempted": actual_attempted,
+            "attempted": actual_attempted,
         }
 
     # ------------------------------------------------------------------
@@ -574,21 +761,30 @@ class StockDBMcpMirrorService:
         )
         if result.status == ProviderStatus.MISSING_DATA:
             store.upsert_task_checkpoint(
-                "billboard", "all", trade_date, status="empty_completed"
+                "billboard",
+                "all",
+                trade_date,
+                status="empty_completed",
+                attempt_count=1,
             )
             return {
                 "status": "missing_data",
                 "trade_date": trade_date.isoformat(),
                 "checkpoint": "empty_completed",
+                "actual_attempted": 1,
+                "attempted": 1,
                 "retryable": False,
             }
         if result.status != ProviderStatus.OK:
+            hard_stop = _classify_hard_stop(result.query_info)
+            err_type = _error_type_from_result(result)
             store.upsert_task_checkpoint(
                 "billboard",
                 "all",
                 trade_date,
                 status="retryable_failed",
-                last_error_type=result.query_info.get("failure_domain") or "",
+                attempt_count=1,
+                last_error_type=err_type,
                 last_error_message=result.error_message,
                 next_retry_at=datetime.now(_CST)
                 + timedelta(
@@ -600,6 +796,13 @@ class StockDBMcpMirrorService:
             return {
                 "status": "unavailable",
                 "reason": result.degrade_reason or result.error_message,
+                "pending_count": 1,
+                "actual_attempted": 1,
+                "attempted": 1,
+                "stop_reason": hard_stop,
+                "stop_failure_domain": result.query_info.get("failure_domain"),
+                "last_error_type": err_type,
+                "last_error_message": result.error_message or result.degrade_reason,
                 "retryable": True,
             }
         records = [store.normalize_billboard_row(row) for row in (result.data or [])]
@@ -610,6 +813,7 @@ class StockDBMcpMirrorService:
             "all",
             trade_date,
             status="completed",
+            attempt_count=1,
             rows_written=written,
             payload_meta={"symbols": len({r["symbol"] for r in records})},
         )
@@ -618,6 +822,8 @@ class StockDBMcpMirrorService:
             "rows_returned": len(result.data or []),
             "rows_written": written,
             "symbols": len({r["symbol"] for r in records}),
+            "actual_attempted": 1,
+            "attempted": 1,
         }
 
     # ------------------------------------------------------------------
@@ -682,21 +888,36 @@ class StockDBMcpMirrorService:
         skipped_no_base_row = 0
         rows_returned = 0
         failed_chunks = 0
+        actual_attempted = 0
         circuit_open = False
+        stop_reason: str | None = None
+        stop_failure_domain: str | None = None
+        last_error_type: str | None = None
+        last_error_message: str | None = None
         filled_fields: dict[str, int] = {}
         ps_ttm_filled_symbols: list[str] = []
-        for index in range(0, len(symbols), _VALUATION_CHUNK_SIZE):
-            chunk = symbols[index : index + _VALUATION_CHUNK_SIZE]
+        chunks = [
+            symbols[i : i + _VALUATION_CHUNK_SIZE]
+            for i in range(0, len(symbols), _VALUATION_CHUNK_SIZE)
+        ]
+        pending_count = len(chunks)
+        for chunk in chunks:
             result = self._provider.get_valuation_fundamentals(
                 chunk, trade_date.isoformat()
             )
+            actual_attempted += 1
             if result.status != ProviderStatus.OK:
                 failed_chunks += 1
-                if (
-                    result.query_info.get("circuit_open")
-                    or result.query_info.get("budget_exhausted")
-                    or result.query_info.get("mirror_session_budget_exhausted")
-                ):
+                hard_stop = _classify_hard_stop(result.query_info)
+                last_error_type = _error_type_from_result(result)
+                last_error_message = (
+                    result.error_message
+                    or result.degrade_reason
+                    or result.query_info.get("last_error_message")
+                )
+                if hard_stop:
+                    stop_reason = hard_stop
+                    stop_failure_domain = result.query_info.get("failure_domain")
                     circuit_open = True
                     break
                 continue
@@ -712,38 +933,53 @@ class StockDBMcpMirrorService:
         self._persist_valuation_fill(
             trade_date, filled_fields, ps_ttm_filled_symbols, updated
         )
-        total_chunks = (
-            len(symbols) + _VALUATION_CHUNK_SIZE - 1
-        ) // _VALUATION_CHUNK_SIZE
+        total_chunks = pending_count
         retryable = circuit_open or (
             total_chunks > 0 and failed_chunks / total_chunks > 0.1
         )
-        store.upsert_task_checkpoint(
-            "valuation",
-            "all",
-            trade_date,
-            status="retryable_failed" if retryable else "completed",
-            rows_written=updated,
-            last_error_type=None if not retryable else "chunk_failures",
-            last_error_message=None
-            if not retryable
-            else f"failed_chunks={failed_chunks}/{total_chunks}",
-            next_retry_at=None
-            if not retryable
-            else datetime.now(_CST)
-            + timedelta(
-                minutes=max(1, int(settings.stockdb_mcp_mirror_retry_interval_minutes))
-            ),
-            payload_meta={
-                "base_rows": base_rows,
-                "local_base_written": locals().get("base_written"),
-            },
-        )
+        # 仅在实际发起过 MCP 时写 checkpoint；attempt_count=本轮 chunk 调用数
+        if actual_attempted > 0:
+            checkpoint_status = "completed"
+            checkpoint_error_type = None
+            checkpoint_error_message = None
+            next_retry_at = None
+            if retryable:
+                checkpoint_status = "retryable_failed"
+                checkpoint_error_type = last_error_type or "chunk_failures"
+                checkpoint_error_message = (
+                    last_error_message
+                    or f"failed_chunks={failed_chunks}/{total_chunks}"
+                )
+                next_retry_at = datetime.now(_CST) + timedelta(
+                    minutes=max(
+                        1, int(settings.stockdb_mcp_mirror_retry_interval_minutes)
+                    )
+                )
+            store.upsert_task_checkpoint(
+                "valuation",
+                "all",
+                trade_date,
+                status=checkpoint_status,
+                attempt_count=actual_attempted,
+                rows_written=updated,
+                last_error_type=checkpoint_error_type,
+                last_error_message=checkpoint_error_message,
+                next_retry_at=next_retry_at,
+                payload_meta={
+                    "base_rows": base_rows,
+                    "local_base_written": locals().get("base_written"),
+                    "actual_attempted": actual_attempted,
+                    "pending_count": pending_count,
+                },
+            )
         return {
             "status": "ok" if not retryable else "degraded",
             "pool_source": pool_source,
             "symbols": len(symbols),
             "chunks": total_chunks,
+            "pending_count": pending_count,
+            "actual_attempted": actual_attempted,
+            "attempted": actual_attempted,
             "failed_chunks": failed_chunks,
             "rows_returned": rows_returned,
             "updated": updated,
@@ -754,6 +990,10 @@ class StockDBMcpMirrorService:
             "skipped_no_base_row": skipped_no_base_row,
             "base_rows": base_rows,
             "circuit_or_budget_stop": circuit_open,
+            "stop_reason": stop_reason,
+            "stop_failure_domain": stop_failure_domain,
+            "last_error_type": last_error_type,
+            "last_error_message": last_error_message,
             "retryable": retryable,
         }
 
@@ -852,8 +1092,91 @@ class StockDBMcpMirrorService:
         prev_month_end = self._previous_month_end(current_month_end)
         per_index: dict[str, Any] = {}
         retryable = False
+        actual_attempted = 0
+        stop_reason: str | None = None
+        stop_failure_domain: str | None = None
+        last_error_type: str | None = None
+        last_error_message: str | None = None
+        retry_in = datetime.now(_CST) + timedelta(
+            minutes=max(1, int(settings.stockdb_mcp_mirror_retry_interval_minutes))
+        )
+        # pending_count = 进入本轮全部未完成指数数（非循环中途累计）
+        pending_indexes = 0
+        for index_code in index_codes:
+            ckpt0 = store.get_task_checkpoint("index", index_code, current_month_end)
+            if not (ckpt0 and ckpt0["status"] == "completed"):
+                pending_indexes += 1
+
+        def _write_index_ckpt(
+            *,
+            index_code: str,
+            status: str,
+            index_attempted: int,
+            rows_written: int = 0,
+            err_type: str | None = None,
+            err_msg: str | None = None,
+            payload_meta: dict[str, Any] | None = None,
+        ) -> None:
+            """已调用 scope 才写；attempt_count=本指数本轮 provider 调用数。"""
+            if index_attempted <= 0:
+                return
+            store.upsert_task_checkpoint(
+                "index",
+                index_code,
+                current_month_end,
+                status=status,
+                attempt_count=index_attempted,
+                rows_written=rows_written,
+                last_error_type=err_type,
+                last_error_message=err_msg,
+                next_retry_at=None if status == "completed" else retry_in,
+                payload_meta={
+                    **(payload_meta or {}),
+                    "index_attempted": index_attempted,
+                },
+            )
+
+        def _record_index_hard_stop(
+            result: Any,
+            entry: dict[str, Any],
+            index_attempted: int,
+            *,
+            constituents_status: str | None = None,
+        ) -> bool:
+            """持久化已调用指数的硬停止状态，并通知外层终止循环。"""
+            nonlocal retryable, stop_reason, stop_failure_domain
+            nonlocal last_error_type, last_error_message
+            hard_stop = _classify_hard_stop(result.query_info)
+            if not hard_stop:
+                return False
+
+            stop_reason = hard_stop
+            stop_failure_domain = result.query_info.get("failure_domain")
+            last_error_type = _error_type_from_result(result)
+            last_error_message = result.error_message or result.degrade_reason
+            if constituents_status is None:
+                entry["weights_status"] = result.status.value
+                entry["weights_reason"] = last_error_message
+            else:
+                entry["constituents_status"] = constituents_status
+            entry["stop_reason"] = hard_stop
+            entry["index_attempted"] = index_attempted
+            _write_index_ckpt(
+                index_code=index_code,
+                status="retryable_failed",
+                index_attempted=index_attempted,
+                rows_written=int(entry.get("weights_written") or 0),
+                err_type=last_error_type,
+                err_msg=last_error_message,
+                payload_meta={"stop_reason": hard_stop},
+            )
+            per_index[index_code] = entry
+            retryable = True
+            return True
+
         for index_code in index_codes:
             entry: dict[str, Any] = {}
+            index_attempted = 0
             # 月末 checkpoint：completed 不重拉（宽窗重试期间权重/成分已成功即跳过）
             ckpt = store.get_task_checkpoint("index", index_code, current_month_end)
             if ckpt and ckpt["status"] == "completed":
@@ -863,34 +1186,76 @@ class StockDBMcpMirrorService:
                 entry["removes"] = ckpt.get("payload_meta", {}).get("removes")
                 per_index[index_code] = entry
                 continue
+
+            # 必需子步骤：weights + current 成分 + previous 成分
+            # completed 仅当三者均 OK 且 diff 可执行；weights ERROR/MISSING 均 retryable
+            weights_ok = False
             weights = self._provider.get_index_weights(
                 index_code, current_month_end.isoformat()
             )
+            index_attempted += 1
+            actual_attempted += 1
+            if _record_index_hard_stop(weights, entry, index_attempted):
+                break
             if weights.status == ProviderStatus.OK:
+                weights_ok = True
                 entry["weights_written"] = store.replace_index_weights(
                     index_code, current_month_end, weights.data or []
                 )
             else:
+                # ERROR / MISSING_DATA / UNAVAILABLE：均不可 completed（现网 weights=0
+                # 时 MISSING 也应宽窗重试，而非伪装完成）
                 entry["weights_status"] = weights.status.value
                 entry["weights_reason"] = (
                     weights.degrade_reason or weights.error_message
                 )
-                if weights.status not in (ProviderStatus.MISSING_DATA,):
-                    retryable = True
+                retryable = True
+                if weights.status == ProviderStatus.ERROR:
+                    # 普通 ERROR：仍可拉成分作辅助，但 checkpoint 必 retryable
+                    last_error_type = last_error_type or _error_type_from_result(
+                        weights
+                    )
+                    last_error_message = (
+                        last_error_message
+                        or weights.error_message
+                        or weights.degrade_reason
+                    )
 
             current = self._provider.get_index_stocks(
                 index_code, current_month_end.isoformat()
             )
+            index_attempted += 1
+            actual_attempted += 1
+            if _record_index_hard_stop(
+                current,
+                entry,
+                index_attempted,
+                constituents_status=f"current={current.status.value}",
+            ):
+                break
+
             previous = self._provider.get_index_stocks(
                 index_code, prev_month_end.isoformat()
             )
+            index_attempted += 1
+            actual_attempted += 1
+            if _record_index_hard_stop(
+                previous,
+                entry,
+                index_attempted,
+                constituents_status=(
+                    f"current={current.status.value},prev={previous.status.value}"
+                ),
+            ):
+                break
+
             current_symbols = (
                 current.data if current.status == ProviderStatus.OK else None
             )
             prev_symbols = (
                 previous.data if previous.status == ProviderStatus.OK else None
             )
-            index_ok = False
+            constituents_ok = False
             adds = 0
             removes = 0
             if current_symbols and prev_symbols:
@@ -902,7 +1267,7 @@ class StockDBMcpMirrorService:
                 removes = sum(1 for _, action in events if action == "remove")
                 entry["adds"] = adds
                 entry["removes"] = removes
-                index_ok = True
+                constituents_ok = True
             else:
                 # 任一端为空即跳过：空列表做 diff 会产出整指数规模的虚假调仓事件
                 entry["constituents_status"] = (
@@ -911,12 +1276,16 @@ class StockDBMcpMirrorService:
                 )
                 if ProviderStatus.ERROR in (current.status, previous.status):
                     retryable = True
-            if index_ok:
-                store.upsert_task_checkpoint(
-                    "index",
-                    index_code,
-                    current_month_end,
+                elif not current_symbols or not prev_symbols:
+                    # 成分 MISSING/空：本月末数据未齐，宽窗重试
+                    retryable = True
+            entry["index_attempted"] = index_attempted
+            # completed 必须 weights 与成分双端均成功；任一失败 → retryable
+            if weights_ok and constituents_ok:
+                _write_index_ckpt(
+                    index_code=index_code,
                     status="completed",
+                    index_attempted=index_attempted,
                     rows_written=int(entry.get("weights_written") or 0),
                     payload_meta={
                         "adds": adds,
@@ -924,20 +1293,23 @@ class StockDBMcpMirrorService:
                         "events_written": int(entry.get("events_written") or 0),
                     },
                 )
-            elif ckpt is not None:
-                # 已有 checkpoint 但本轮失败：保留重试状态
-                store.upsert_task_checkpoint(
-                    "index",
-                    index_code,
-                    current_month_end,
+            else:
+                if not weights_ok:
+                    retryable = True
+                _write_index_ckpt(
+                    index_code=index_code,
                     status="retryable_failed",
-                    last_error_type=entry.get("constituents_status") or "",
-                    last_error_message=entry.get("weights_reason") or "成分/权重未取全",
-                    next_retry_at=datetime.now(_CST)
-                    + timedelta(
-                        minutes=max(
-                            1, int(settings.stockdb_mcp_mirror_retry_interval_minutes)
-                        )
+                    index_attempted=index_attempted,
+                    rows_written=int(entry.get("weights_written") or 0),
+                    err_type=(
+                        last_error_type
+                        or str(entry.get("constituents_status") or "")[:64]
+                        or entry.get("weights_status")
+                    ),
+                    err_msg=(
+                        last_error_message
+                        or entry.get("weights_reason")
+                        or "成分/权重未取全"
                     ),
                 )
             per_index[index_code] = entry
@@ -947,6 +1319,13 @@ class StockDBMcpMirrorService:
             "current_month_end": current_month_end.isoformat(),
             "prev_month_end": prev_month_end.isoformat(),
             "indexes": per_index,
+            "pending_count": pending_indexes,
+            "actual_attempted": actual_attempted,
+            "attempted": actual_attempted,
+            "stop_reason": stop_reason,
+            "stop_failure_domain": stop_failure_domain,
+            "last_error_type": last_error_type,
+            "last_error_message": last_error_message,
             "retryable": retryable,
         }
 

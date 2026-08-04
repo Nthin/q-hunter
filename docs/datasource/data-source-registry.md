@@ -1,15 +1,16 @@
 # 数据源全景登记表
 
-更新时间：2026-08-02
+更新时间：2026-08-04
 
 > 本文记录系统当前实际消费的数据源链路、缓存、入口、字段契约和降级边界；数据源状态只以 qh 环境实测为准。
+> 2026-08-04 policy/source cooldown 与分层可观测已在待部署代码基线落地并通过本地测试，qh 运行态是否生效仍以方案 §13.6.3–4 的部署后读回为准。
 >
 > 当前策略相关状态：
 >
 > - `northbound_flow`：北向双源已退役，策略 `status=DISABLED`；provider/因子仅作为软依赖兼容能力保留。
 > - `index_rebalance`：已启用。StockDB MCP 月末成分 diff 写入 `index_constituent_events`，经事件链确定性评分消费。
 > - 4 个 tick 策略：已启用并进入模拟盘盘中链；StockDB MCP tick 质量不可靠，统一由 `TickDataCoordinator`
->   进行预算、缓存、新鲜度、generation 轮转与 failure-domain 隔离，缺数 fail-closed。
+>   进行预算、缓存、新鲜度、generation 轮转、failure-domain 隔离与 source cooldown，缺数 fail-closed；能力已接入不代表上游当前健康。
 >
 > 与本文件配套阅读：`data-source-blocklist.md` 记录已下线/不接入/验真失败的数据源；
 > `free-stockdb-datasource-api.md` 记录本地 StockDB 与在线 MCP 的实测契约。
@@ -57,10 +58,10 @@
 | 代码入口 | `ITickProvider.get_tick_data` → `TickDataCoordinator` → tick 专属 `StockDBMcpProvider(failure_domain="tick")` |
 | 缓存与预算 | 正缓存 900s、负缓存 180s；12 次/周期、2880 次/日（tick 独立日预算 `tick_daily_budget`，KD-5 分域）；generation 按已尝试推进并裁剪离开运行池的标的 |
 | 新鲜度 | 目标日为今日时，最新 tick 相对 CST now 滞后 >15 分钟即 MISSING_DATA；正缓存命中仍重检 |
-| 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 default 镜像熔断/pacing 隔离，tick 日预算独立计数（2026-08-03 KD-5），最小间隔共享 |
+| 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 metadata/index/billboard/valuation/money_flow 等镜像 domain 的熔断、policy/429 冷却和 pacing 隔离；tick 日预算独立计数，最小间隔共享；source cooldown 内不换 symbol 放大、不增协调器远程计数 |
 | 字段契约 | `volume` 为 StockDB 日内累计成交量，ABR 固定按时间排序后 `diff().clip(lower=0)`；禁止形态猜测或按笔数替代 |
 | 消费方 | `impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`liquidity_toxicity_alert` |
-| 降级 | 超时、错误、陈旧、预算耗尽或轮转未覆盖 → 相关策略 MISSING_DATA；不写生产行情表、不抛主链 |
+| 降级 | policy_denied/source cooldown、超时、错误、陈旧、预算耗尽或轮转未覆盖 → 相关策略 MISSING_DATA；load guard 与上游冷却分层报告，不写生产行情表、不抛主链 |
 
 ### 3. 5 分钟线
 
@@ -294,9 +295,12 @@
 - 协调器上限 12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）；正缓存 900s、负缓存 180s。
 - 当前日最新 tick 滞后 >15 分钟时清空数据并返回 MISSING_DATA；缓存命中仍重检。
 - 同步请求 timeout=4s、`max_retries=0`；长期复用 tick 专属 client/session。
-- 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / `default`；日预算和全局最小请求间隔共享。
+- 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / 镜像各 domain；日预算分域（tick 独立）。
+- **source cooldown（2026-08-04 §13.3.3）**：provider 返回 policy_denied/domain_blocked/rate_limited/circuit_open 时同步到协调器；冷却内其它 symbol 返回 `source_cooldown`，不调 ITickProvider、不增 cycle/day remote 计数、不写新的 symbol 负缓存；正缓存仍可读。单票 stale/timeout 仍只做 symbol 负缓存。
+- `end_cycle()` 报告 `outcome_counts`（fresh/cache/negative_cache/stale_rejected/timeout/policy_denied/circuit_open/source_cooldown/budget_exhausted）与 source cooldown 插桩。
 - generation 以“本 pass 已尝试”推进；成功、失败和缓存命中都不阻塞 pass，`end_cycle` 裁剪已离开运行池的标的。
 - `liquidity_toxicity_alert.missing_data_escalatable=False`，tick 缺失不能在 strict 模式下升级为全组 BLOCK/EXIT。
+- load guard 关闭 `tick_data` 与 MCP 上游冷却必须分层，禁止合并成笼统 MISSING_DATA。
 
 #### 17.4 字段契约与降级
 
@@ -308,14 +312,17 @@
 | `daily_basic.ps_ttm` | 写入前交易日 lag≤3 | 只 UPDATE 补空，不 INSERT |
 | `security_instruments.listed_date` | 24h | 只补 NULL，不覆盖 GM |
 
-#### 17.5 调度 checkpoint 与候选公平排序（plan 2026-08-03 §4/§5.6）
+#### 17.5 调度 checkpoint 与候选公平排序（plan 2026-08-03 §4/§5.6；2026-08-04 §13）
 
-- 镜像批任务按 (trade_date, domain, batch_key) 记录 `mirror_batch_checkpoint`：重试窗口内只重试失败
-  维度/批次，成功批次跨夜不重复拉取；index/listed_date/billboard 等低请求量维度优先于 money_flow。
+- 持久 checkpoint 表 `stockdb_mcp_task_checkpoints`：重试窗口内只重试失败 scope，成功跨夜不重拉。
+- 调度顺序固定：**index → listed_date → billboard → valuation → money_flow**。
+- 步骤摘要字段：`pending_count` / `actual_attempted`（=`attempted`）/ `stop_reason` / `stop_failure_domain` / `last_error_*`；首个 policy_denied 后当前步骤停止放大。
+- policy_denied 写独立 domain 冷却，冷却期内不发 HTTP、不扣预算；domain 间隔离。
 - money_flow 候选池按持仓优先 + 策略组轮转 + 稳定哈希公平排序，截断至
   `STOCKDB_MCP_MONEY_FLOW_MAX_SYMBOLS`（默认 1800）；候选超限 fail-closed，不回落全市场。
 - 龙虎榜镜像默认 shadow（`STOCKDB_MCP_BILLBOARD_PREFER_MIRROR=false`）：AkShare 为主源、镜像 fallback；
   连续 5 日完成覆盖/金额/新鲜度/值级比对（`mean_abs_rel_diff≤10%` 且样本 ≥10）前禁止切 true。
+- 观察：`upstream_status` 与 `runtime`（预算/domain 冷却/tick coordinator）；observe 200 ≠ MCP healthy。
 
 代码默认总开关仍为 false；qh 环境是否启用以部署配置为准。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
 

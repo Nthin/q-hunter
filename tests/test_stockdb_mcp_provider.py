@@ -416,3 +416,185 @@ def test_column_oriented_payload_normalized():
         {"date": "2026-07-29", "net_amount_main": 10.0},
         {"date": "2026-07-28", "net_amount_main": -5.0},
     ]
+
+
+def test_policy_denied_sets_domain_cooldown_and_short_circuits_budget(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """§13.3.1：首次 policy_denied 写冷却；同 domain 第二次不发 HTTP、预算不增。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_circuit_cooldown_seconds", 1800)
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    provider, fake = _build_provider(
+        [
+            *_initialize_responses(),
+            FakeResponse(
+                status_code=403,
+                raw_text="Request denied by policy",
+            ),
+        ]
+    )
+    before = mcp._budget_snapshot()["budget_used"]
+
+    first = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    assert first.status == ProviderStatus.ERROR
+    assert first.query_info.get("policy_denied") is True
+    assert first.query_info.get("domain_blocked") is True
+    assert first.query_info.get("cooldown_reason") == "policy_denied"
+    assert first.query_info.get("retry_after_seconds", 0) > 0
+    after_first = mcp._budget_snapshot()["budget_used"]
+    assert after_first == before + 1  # 首次调用占预算
+
+    tool_calls_1 = [
+        r for r in fake.requests if (r["json"] or {}).get("method") == "tools/call"
+    ]
+    assert len(tool_calls_1) == 1
+
+    # 同 domain 第二次：短路，不增预算、不增 consecutive_failures
+    second = provider.get_money_flow("000002", "2026-07-23", "2026-07-29")
+    assert second.status == ProviderStatus.UNAVAILABLE
+    assert second.query_info.get("policy_denied") is True
+    assert second.query_info.get("domain_blocked") is True
+    assert second.query_info.get("cooldown_reason") == "policy_denied"
+    assert mcp._budget_snapshot()["budget_used"] == after_first
+    tool_calls_2 = [
+        r for r in fake.requests if (r["json"] or {}).get("method") == "tools/call"
+    ]
+    assert len(tool_calls_2) == 1  # 无新增 HTTP
+    st = mcp._FAILURE_DOMAINS["money_flow"]
+    assert int(st.get("consecutive_failures") or 0) == 0
+
+
+def test_policy_denied_does_not_block_other_domain(monkeypatch: pytest.MonkeyPatch):
+    """domain A policy 冷却不得阻断 domain B。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_circuit_cooldown_seconds", 1800)
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    provider, fake = _build_provider(
+        [
+            *_initialize_responses(),
+            FakeResponse(status_code=403, raw_text="Request denied by policy"),
+            # index domain 仍可成功（需重新 initialize 若 session 已有则直接 tools/call）
+            _tool_response(["600519.XSHG"]),
+        ]
+    )
+    mf = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    assert mf.query_info.get("policy_denied") is True
+
+    idx = provider.get_index_stocks("000300", "2026-07-30")
+    assert idx.status == ProviderStatus.OK
+    assert idx.data == ["600519"]
+    assert mcp._domain_block_state("index") is None
+    assert mcp._domain_block_state("money_flow") is not None
+
+
+def test_runtime_snapshot_reports_budget_and_domain_state(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "stockdb_mcp_circuit_cooldown_seconds", 600)
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    provider, _ = _build_provider(
+        [
+            *_initialize_responses(),
+            FakeResponse(status_code=403, raw_text="Request denied by policy"),
+        ]
+    )
+    provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    snap = mcp.get_runtime_snapshot()
+    assert snap["budgets"]["non_tick"]["used"] == 1
+    assert snap["budgets"]["non_tick"]["remaining"] == settings.stockdb_mcp_daily_budget - 1
+    mf = snap["domains"]["money_flow"]
+    assert mf["cooldown_reason"] == "policy_denied"
+    assert mf["policy_cooldown_remaining_seconds"] > 0
+    assert mf["consecutive_failures"] == 0
+    assert mf["last_error_type"] == "policy_denied"
+
+
+def test_rate_limited_does_not_increment_consecutive_failures(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1：429 不得污染 5xx consecutive_failures / circuit。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_circuit_failure_threshold", 2)
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_mirror_retry_interval_minutes", 30)
+    provider, _ = _build_provider(
+        [
+            *_initialize_responses(),
+            FakeResponse(
+                status_code=429, raw_text="rate limit", headers={"Retry-After": "60"}
+            ),
+            FakeResponse(
+                status_code=429, raw_text="rate limit", headers={"Retry-After": "60"}
+            ),
+            FakeResponse(
+                status_code=429, raw_text="rate limit", headers={"Retry-After": "60"}
+            ),
+        ]
+    )
+    first = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    assert first.query_info.get("rate_limited") is True
+    st = mcp._FAILURE_DOMAINS["money_flow"]
+    assert int(st.get("consecutive_failures") or 0) == 0
+    # 冷却内短路，不累计
+    second = provider.get_money_flow("000002", "2026-07-23", "2026-07-29")
+    assert second.query_info.get("rate_limited") is True
+    assert second.query_info.get("domain_blocked") is True
+    assert int(mcp._FAILURE_DOMAINS["money_flow"].get("consecutive_failures") or 0) == 0
+    assert mcp._domain_block_state("money_flow") is not None
+    assert mcp._domain_block_state("money_flow").get("cooldown_reason") == "rate_limited"
+
+
+def test_session_budget_exhausted_flag_is_distinct(monkeypatch: pytest.MonkeyPatch):
+    """session 预算耗尽不得伪装成日预算 budget_exhausted。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_daily_budget", 100)
+    monkeypatch.setattr(settings, "stockdb_mcp_mirror_session_budget", 0)
+    provider, fake = _build_provider([])
+    mcp.set_mirror_session_key("2026-08-03")
+    try:
+        result = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    finally:
+        mcp.set_mirror_session_key(None)
+    assert result.status == ProviderStatus.UNAVAILABLE
+    assert result.query_info.get("mirror_session_budget_exhausted") is True
+    assert result.query_info.get("budget_exhausted") is False
+    assert fake.requests == []
+
+
+def test_record_success_sets_last_success_at(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "stockdb_mcp_money_flow_enabled", True)
+    provider, _ = _build_provider(
+        [*_initialize_responses(), _tool_response([{"date": "2026-07-29"}])]
+    )
+    result = provider.get_money_flow("000001", "2026-07-23", "2026-07-29")
+    assert result.status == ProviderStatus.OK
+    snap = mcp.get_runtime_snapshot()
+    mf = snap["domains"]["money_flow"]
+    assert mf.get("last_success_at") is not None
+    assert mf.get("last_success_age_seconds") is not None
+    assert float(mf["last_success_age_seconds"]) >= 0
+
+
+def test_probe_tools_policy_denied_sets_cooldown(monkeypatch: pytest.MonkeyPatch):
+    """probe_tools 与 _call 同语义：policy 写冷却，不计 consecutive_failures。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_circuit_cooldown_seconds", 600)
+    provider, fake = _build_provider(
+        [
+            *_initialize_responses(),
+            FakeResponse(status_code=403, raw_text="Request denied by policy"),
+        ]
+    )
+    result = provider.probe_tools()
+    assert result.status == ProviderStatus.ERROR
+    assert result.query_info.get("policy_denied") is True
+    assert result.query_info.get("cooldown_reason") == "policy_denied"
+    st = mcp._FAILURE_DOMAINS.get(provider.failure_domain) or {}
+    assert int(st.get("consecutive_failures") or 0) == 0
+    # 第二次短路
+    second = provider.probe_tools()
+    assert second.status == ProviderStatus.UNAVAILABLE
+    assert second.query_info.get("policy_denied") is True
+    tool_calls = [
+        r for r in fake.requests if (r["json"] or {}).get("method") == "tools/call"
+    ]
+    # probe 走 list_tools，非 tools/call；仅确认无无限放大
+    assert len(fake.requests) >= 2

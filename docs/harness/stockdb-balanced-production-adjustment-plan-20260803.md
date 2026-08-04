@@ -1,8 +1,8 @@
 # StockDB 能力平衡使用与模拟盘策略调整方案（2026-08-03）
 
-> 状态：待编码落地。  
+> 状态：08-03 主体能力已编码并部署；**08-04 现网故障修正（§13）已编码并通过本地完整 pytest（新打红=0）；qh 部署与持久状态读回待运维执行**。
 > 目标：在不把 StockDB 在线 MCP 当成无界全市场扫描器的前提下，充分使用本地 `stockdb.exe` 与在线 MCP/API 能力，恢复有真实消费价值的数据链，隔离单维度故障，保证模拟盘主链可用性与策略信号准确性。  
-> 本文是 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 的后续纠偏与生产化方案；旧文保留为历史设计和实测记录，若口径冲突，以本文为准。
+> 本文是 `docs/harness/stockdb-mcp-integration-plan-20260730.md` 的后续纠偏与生产化方案；旧文保留为历史设计和实测记录，若口径冲突，以本文为准。2026-08-04 故障修正以本文 §13 为最高优先级；§13 与前文冲突时以 §13 为准。
 
 参考依据：
 
@@ -11,7 +11,9 @@
 - 上游仓库：https://github.com/hello245m/free-stockdb；
 - 现有接入计划：`docs/harness/stockdb-mcp-integration-plan-20260730.md`；
 - 当前策略事实：`docs/common/strategy-enablement-analysis.md`；
-- 本地 StockDB 契约：`docs/datasource/free-stockdb-datasource-api.md`。
+- 本地 StockDB 契约：`docs/datasource/free-stockdb-datasource-api.md`；
+- 维护者 2026-08-04 多数据库、多数据源、私有写入、按需更新、分区存储、定时同步与热更新公告；
+- qh 2026-08-04 新进程 MCP 复现、`stockdb_mcp_task_checkpoints` 持久状态及 daily-ops 现网采集证据（详见 §13.1）。
 
 ## 1. 任务背景
 
@@ -51,7 +53,7 @@ q-hunter 已同时接入两条完全不同的 StockDB 链路：
 5. 不修改原始 PRD：`docs/q_hunter/q_hunter.md`、`docs/q_hunter/q_hunter-*.md`。
 6. 已运行 session 继续使用冻结 `group_snapshot`；策略组迁移只影响新建 session。
 7. 新表/列必须同步在 `app/db/engine.py:init_db()` 增加幂等 DDL，不能依赖 `create_all` 自动迁移现网结构。
-8. 本地不新增测试文件、不运行测试；验收以静态审查和 qh 部署后真实状态为准。若用户另行授权，可同步已有测试断言。
+8. 方案文档更新阶段不运行测试；本轮用户已明确要求编码 agent 执行测试验证。编码完成后必须更新相关自动化断言、运行既有 pytest 套件，并按 §13.6 与 `git archive HEAD` 干净基线比较新打红；涉及 TickDataCoordinator 且无既有承载文件时允许新增最小测试文件。
 
 ## 3. 当前事实基线（2026-08-03）
 
@@ -331,7 +333,7 @@ score_method = money_flow_xs_pct_norm
 | `stockdb_mcp_money_flow_max_symbols` | 1800 |
 | `stockdb_mcp_money_flow_enabled` | Phase A/B 验收后为 true |
 | `stockdb_mcp_tick_enabled` | 新增，默认 true；实际生效仍要求全局开关为 true |
-| `stockdb_mcp_valuation_enabled` | 消费方未批准前为 false |
+| `stockdb_mcp_valuation_enabled` | qh 当前显式为 true，仅用于候选范围内基础快照补空/比对；不得据此宣称已有正式估值策略消费 |
 | `stockdb_mcp_billboard_prefer_mirror` | 初始 false，5 日比对通过后再切 true |
 
 同步修正 `app/core/config.py` 和 `StockDBMcpProvider` 中“盘中一律不调用/盘后专用”的旧注释：该限制适用于非 tick 工具；tick 是唯一受协调器保护的盘中 MCP 例外。在线采集开关只控制 provider/mirror service，不得用于屏蔽本地镜像读取。
@@ -443,12 +445,7 @@ score_method = money_flow_xs_pct_norm
 6. 修正当前“表为空但 MCP 仍扫描”的无效路径：没有基础行时 valuation 必须 skipped，而不是发送在线请求；
 7. `daily_basic_snapshots` 必须能区分基础来源和字段补充来源，至少保留字段级 fill 统计，不能用单一 `source` 掩盖混合来源。
 
-**消费门禁**：当前没有策略或筛选调用 `get_daily_basic_batch()`，因此不得仅因数据写入成功宣称 valuation 已进入正式策略链。编码 agent 不得自行发明估值策略。自动生产 valuation 镜像只有在以下任一条件满足后才能开启：
-
-- 已有策略明确声明并消费估值因子；或
-- 用户另行批准新增估值策略/过滤规则。
-
-在消费方未确定前，valuation 仅允许手动 shadow/observe，不进入夜间正式自动任务。
+**消费门禁**：当前没有策略或筛选调用 `get_daily_basic_batch()`，因此不得仅因数据写入成功宣称 valuation 已进入正式策略链，编码 agent 也不得自行发明估值策略。2026-08-03 后续裁决已允许 qh 开启 valuation 自动镜像，用于候选范围内的本地基础快照补空、字段级来源统计和比对；这属于数据维护链启用，不等于估值策略启用。observe/verdict 必须继续显式报告 `consumer_missing`，且不得新增无消费方字段。
 
 ### 6.5 Listed Date：保留补空
 
@@ -504,7 +501,7 @@ tick
 | 错误 | 行为 |
 |---|---|
 | 401/403 session 失效类 | 重建 session 后最多重试 1 次 |
-| 403 `Request denied by policy` | 当前 domain/步骤本轮终止，记录 policy_denied，不做指数退避重试 |
+| 403 `Request denied by policy` | 当前 domain 立即进入独立冷却（不累计连续失败、不伪装 5xx 熔断）；当前步骤/批次收到首个 policy_denied 后立即终止，冷却期间不得继续发 HTTP 请求或逐票消耗预算 |
 | 429 | 读取 `Retry-After`；当前 domain 停止，禁止继续撞击 |
 | 500/502/503/504、连接超时 | 按现有上限退避重试，并只累计当前 domain 失败 |
 | 业务参数错误 | 非重试，记录 contract_error |
@@ -586,7 +583,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 1. 本地 StockDB 基础快照写库；
 2. MCP 和雪球字段级补空/比对；
 3. 无基础行不发送 MCP；
-4. 在没有批准消费方前保持自动任务关闭。
+4. qh 保持当前受控自动镜像：仅候选范围、只补空 `ps_ttm`、无基础行不调用 MCP；无命名策略消费方时保持 `consumer_missing`，不得扩展字段或宣称策略已启用。
 
 ### Phase E：qh 部署后观察
 
@@ -707,7 +704,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 
 - valuation 连续失败不会使 index/listed/billboard 显示 circuit_open；
 - money_flow 熔断不会影响 tick domain；
-- `Request denied by policy` 每个步骤最多执行会话重建后的 1 次重试；
+- `Request denied by policy` 首次出现后当前步骤立即停止；同一 domain 进入独立冷却，冷却期间第二个 symbol/chunk 不发 HTTP、不消耗 provider 或 coordinator 远程预算；
 - 429 后当前 domain 不再继续请求，且按 `Retry-After` 设置该 domain 冷却到期
   （下一轮调用直接放行冷却判断，不得只把 retry-after 塞进 query_info）；
 - 500/超时才进入退避重试；
@@ -745,7 +742,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 - 本地 StockDB PE/PB/股本字段不被 MCP/雪球非空值覆盖；
 - MCP 在本任务内只补空 `ps_ttm`；不得顺带新增无消费方的 PCF 等字段；
 - 雪球当前可用性只作为 fallback/比对证据，不宣称稳定主源；
-- 没有命名消费方时，生产自动 valuation 开关保持 false，verdict 明确显示 consumer_missing。
+- qh 生产 valuation 自动镜像开关保持当前 true，仅在候选范围内补空和比对；没有命名消费方时 verdict 必须显示 `consumer_missing`，不得宣称估值策略已启用。
 
 ### 11.8 Listed Date、诊断和 Tick 验收
 
@@ -766,7 +763,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 3. 开启 money flow，确认 >=90% 每组覆盖；
 4. 开启/恢复 index、listed_date、billboard shadow；
 5. tick 保持现有受控运行；
-6. valuation 仅运行本地基础快照和手动 shadow，等待消费方决策。
+6. valuation 保持当前受控自动镜像：本地基础快照先行、MCP 只补空 `ps_ttm`、无基础行不调用；正式策略消费仍等待单独决策。
 
 ### 12.2 回滚开关
 
@@ -791,6 +788,317 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 - 非 tick MCP 失败域已隔离，403/429 不再放大；
 - billboard、index、listed_date 按本文形成真实消费或明确诊断链；
 - tick 继续受控且不阻断模拟盘；
-- valuation 不再无基础行空跑，未确定消费方前不伪装正式启用；
+- valuation 不再无基础行空跑；自动镜像启用与正式估值策略消费严格区分，未确定消费方前不伪装策略已启用；
 - qh 连续 5 个交易日没有因 StockDB/MCP 故障中断日级或盘中模拟交易；
 - 相关事实文档已同步，原始 PRD 未修改。
+
+
+## 13. 2026-08-04 现网故障修正任务（本轮编码依据）
+
+### 13.1 任务背景与现网证据
+
+2026-08-04 开盘后，在线 StockDB MCP 的 money flow 与 tick 能力持续不可用。该故障不能归因于同日升级后的本地 `stockdb.exe`：两条链路地址、协议、调用方和失败域均独立。
+
+截至 2026-08-04 11:57，qh 证据如下：
+
+| 证据层 | 结果 | 裁决 |
+|---|---|---|
+| 本地 StockDB `/stockdb/health` | `data_asof_date=20260803`、`trade_day_lag=1`、5/5 探针成功 | 本地数据层当前健康 |
+| 本地轻量读取 | 日线约 0.049 秒；批量股本 4/4 命中 | 08-04 本地升级未造成当前 MCP 故障 |
+| qh 新进程 MCP `initialize` | HTTP 403，约 0.122 秒，正文 `Request denied by policy` | 拒绝发生在握手层，不是工具参数或旧 session 问题 |
+| qh 新进程 `get_ticks` | 连续 3 次均为 `policy_denied` | tick 不可用可在应用进程外稳定复现 |
+| money flow 持久 checkpoint | 260 completed、891 retryable_failed | 覆盖不足是持久事实，不以调用日志代替 |
+| checkpoint 错误分布 | 884 policy_denied、4 HTTP 503、3 ConnectTimeout | 主故障为策略拒绝，另有少量服务端/网络故障 |
+| money flow 候选覆盖 | 最低组约 17.02%，镜像业务夜预算在 08:29 耗尽 | 现有宽窗重试放大了上游拒绝并耗尽预算 |
+| tick 运行态 | 09:46、10:49 两次打开 tick domain 熔断；盘中 load guard 多轮关闭 `tick_data` | MCP 失败与运行时负载保护叠加 |
+| tick 策略结果 | 三类可统计策略最新 253/253 为 MISSING_DATA | fail-closed 生效，但上游失败原因未被验收面板明确展示 |
+
+**根因裁决**：上游在线 MCP 当前拒绝访问只能由上游恢复；q-hunter 本轮不承诺“绕过 403 后重新取得数据”。本轮编码目标是修复 q-hunter 对明确上游拒绝的放大、预算浪费、盘中阻塞和静默观测缺口，使一次明确拒绝快速收敛为可解释、可恢复、不中断主链的 domain 级降级。
+
+### 13.2 上下文与架构边界
+
+#### 13.2.1 08-04 本地 StockDB 新架构
+
+维护者公告新增：
+
+- 多数据库、多数据源；
+- `rd.set()` 写入 `./mydb` 私有数据；
+- 日线、分钟、tick、财务按需勾选更新；
+- 多数据源同步与分区存储；
+- `数据更新.exe -run 16:00` 定时更新；
+- 多个 `data-N` 目录热插拔/共享；
+- 更新期间 `stockdb.exe` 无需关闭，完成后无感重载；
+- 多 socket 并发与模糊/范围读取优化。
+
+本轮边界：
+
+1. 这些能力属于 Windows 本地 StockDB 链，不改变 `http://8.138.149.215:7898/mcp` 的在线策略、可用性或配额。
+2. q-hunter 已用 PostgreSQL 持久化 MCP 镜像；本轮不使用 `rd.set()/mydb` 再建第二套镜像，不引入跨 Windows/PostgreSQL 双写一致性问题。
+3. 本轮不因“128 进程无卡顿”宣传直接移除 bridge `_STOCKDB_REQUEST_LOCK` 或把 `STOCKDB_BATCH_MAX_WORKERS` 从 1 放大。并发调整必须在收盘后另做轻/重查询分级验收。
+4. 可在 Windows 运维层采用 16:00 定时更新和热重载，但验收仍以 qh 读回 `/stockdb/health.data_asof_date`、轻量查询和持久数据为准，不能只看更新进程退出码。
+5. 公告虽提到 tick 可选更新，但当前未证明本地 tick 的 HTTP/SDK 查询契约、交易时段时效和 q-hunter 消费适配；本轮不把 ITickProvider 切到本地 StockDB，也不新增未经验证的 fallback。
+
+#### 13.2.2 当前已落地主体
+
+Phase A-E 的主体代码已部署，包括 failure domain、预算分域、checkpoint、`main_money_flow`、候选公平排序、基础快照、tick 协调器及 observe。编码 agent 必须在现有实现上做最小修正，不得重写整条镜像链、回退现有策略 API 或改变已冻结 session 语义。
+
+当前需要修复的代码事实：
+
+1. `StockDBMcpClient._post()` 已能识别 `policy_denied`。
+2. `StockDBMcpProvider._call_with_retries()` 对 policy_denied 直接返回，但没有写 domain 冷却状态。
+3. `mirror_money_flow()` 仅在 `circuit_open/budget_exhausted` 时中止，未在 policy_denied 首次出现时停止逐票循环。
+4. TickDataCoordinator 仅做 `(trade_date, symbol)` 负缓存；明确的数据源级拒绝仍会换 symbol 继续请求并消耗周期/日预算。
+5. 镜像摘要的 `attempted=len(pending)` 不是实际远程调用数；现网出现“attempted=1268、failed=1”的矛盾输出。
+6. observe 主要返回配置上限、镜像覆盖和 scheduler 摘要，不包含各 domain 当前冷却、最后错误、实际预算已用量和 tick 数据源级停止原因。
+7. §4 固定优先级为 index → listed_date → billboard → valuation → money_flow；当前 `run_daily_mirror()` 顺序为 listed_date → billboard → index → valuation → money_flow，需按本文恢复一致。
+
+### 13.3 必须实现的改动点
+
+#### 13.3.1 Provider：policy_denied 独立 domain 冷却
+
+在 `app/services/data/stockdb_mcp_provider.py` 完成：
+
+1. 为 domain runtime state 增加可观测字段，命名可等价但语义必须包含：
+   - `last_error_type`；
+   - `last_error_message`；
+   - `cooldown_reason`；
+   - policy/429/连续失败熔断各自的冷却截止或剩余秒数；
+   - `consecutive_failures`；
+   - `pacing_extra_seconds`。
+2. policy_denied 首次出现时：
+   - 不增加 `consecutive_failures`；
+   - 不标成 5xx circuit failure；
+   - 使用现有 `stockdb_mcp_circuit_cooldown_seconds` 作为初始 domain 冷却时长，`cooldown_reason=policy_denied`；
+   - 返回 `policy_denied=true`、`domain_blocked=true`、`failure_domain`、`retry_after_seconds` 和上游错误。
+3. 冷却期内后续调用在预算扣减和 `_respect_min_interval()` 之前返回，不发送 HTTP，不增加 provider 日预算或镜像 session 预算。
+4. 429 继续使用 `Retry-After` 独立冷却；5xx/超时继续按连续逻辑调用阈值熔断。三类原因必须可区分，不得统一伪装成 `circuit_open` 后丢失原始原因。
+5. domain A 的 policy 冷却不得阻断 domain B；tick 与 money_flow 必须继续独立。
+6. 增加只读 runtime snapshot 方法，返回预算和所有已出现 domain 的状态；时间字段只暴露剩余秒数或 ISO 时间，不暴露 `time.monotonic()` 原始值。
+
+#### 13.3.2 Mirror：首次明确拒绝立即终止当前步骤
+
+在 `app/services/stockdb_mcp_mirror_service.py` 完成：
+
+1. 提取统一停止判定，至少识别：
+   - `policy_denied` / `domain_blocked`；
+   - `rate_limited`；
+   - `circuit_open`；
+   - `budget_exhausted`；
+   - `mirror_session_budget_exhausted`。
+2. money_flow 收到首个 policy_denied 后立即 break，禁止继续遍历 1800 个 symbol。
+3. valuation 收到首个 domain 阻断后立即停止后续 chunk；index/listed/billboard 的组合循环按同一语义处理。
+4. policy_denied 仍是外部可恢复错误：当前已调用 scope 可写 `retryable_failed`，未调用 scope 不得伪造 attempt/checkpoint。
+5. 摘要字段改为：
+   - `pending_count`：进入本轮时未完成 scope 数；
+   - `actual_attempted`：本轮实际调用 provider 的 scope 数；
+   - `failed` / `ok` / `missing` / `stale_only`；
+   - `stop_reason`；
+   - `stop_failure_domain`；
+   - `last_error_type` / `last_error_message`；
+   - 保留兼容字段 `attempted` 时，其值必须等于 `actual_attempted`，不得再等于 pending 数。
+6. `run_daily_mirror()` 顺序调整为 index → listed_date → billboard → valuation → money_flow；completed/empty_completed 仍按 checkpoint 跳过。
+7. 任一步骤 policy_denied 只停止该 domain/步骤，不得提前终止其它独立低调用量步骤；全局预算耗尽时才允许停止所有后续在线步骤。
+
+#### 13.3.3 TickDataCoordinator：数据源级冷却与预算正确性
+
+在 `app/services/data/tick_data_coordinator.py` 完成：
+
+1. 增加 coordinator 级上游冷却状态，至少记录：
+   - `source_cooldown_reason`；
+   - `source_cooldown_remaining_seconds`；
+   - `last_upstream_error_type`；
+   - `last_upstream_error_message`；
+   - `last_upstream_failure_at`。
+2. `_do_fetch()` 返回 policy_denied/domain_blocked/rate_limited/circuit_open 时，将 provider 的剩余冷却同步到 coordinator。
+3. source cooldown 内对其它 symbol 返回 `source_cooldown`：
+   - 不调用 ITickProvider；
+   - 不增加 `_cycle_fetch_count` / `_day_fetch_count`；
+   - 不把每个 symbol 写成新的远程失败负缓存；
+   - 不影响已有新鲜正缓存读取。
+4. timeout、陈旧、合法单票缺失仍按现有 symbol 级负缓存处理，不能因本轮修复扩大成数据源级停摆。
+5. `end_cycle()` 增加 outcome 统计，至少区分 `fresh/cache/negative_cache/stale_rejected/timeout/policy_denied/circuit_open/source_cooldown/budget_exhausted`；当前只报告 remote_fetches/timeouts 不足以判断数据源真实状态。
+6. load guard 关闭 `tick_data` 时继续 fail-closed；但 manifest 必须区分“load guard 禁用”和“MCP 上游冷却”，禁止把二者合并成笼统 MISSING_DATA。
+
+#### 13.3.4 Observe、verdict 与 daily-ops
+
+在 `app/services/data/stockdb_mcp_shadow_service.py`、`app/api/system_health.py` 和 `.agents/skills/q-hunter-daily-ops/` 完成：
+
+1. `GET /api/system/stockdb-mcp-observe` 新增只读 `runtime`：
+   - provider 非 tick/tick 日预算 `used/total/remaining`；
+   - 当前业务夜 session budget `key/used/total/remaining`；
+   - 各 domain 状态、最后错误与冷却剩余时间；
+   - 不发起在线 MCP 探测。
+2. `mirror_scheduler.last_summary` 必须保留 §13.3.2 的实际尝试和停止字段。
+3. verdict 遇到以下状态必须形成明确 risk/blocker，不能只写“继续观察宽窗补齐”：
+   - `policy_denied`；
+   - domain 冷却反复；
+   - session/daily budget exhausted；
+   - money_flow 覆盖不足且本业务夜已经停止；
+   - tick policy/circuit 与 load guard 同时出现。
+4. observe HTTP 200 只代表观察 API 可读，不能被解释为在线 MCP healthy；增加独立 `upstream_status=ok/degraded/blocked/unknown`。
+5. daily-ops 输出必须分别报告：本地 StockDB、在线 MCP 镜像新鲜度、在线 MCP runtime、tick coordinator；不得将其中任一链路状态互相推断。
+6. Phase 0 连续 5 日证据继续作为趋势观察，不再作为生产开关是否允许开启的阻断项；verdict 不得重新加入已裁决取消的前置门槛。
+
+#### 13.3.5 本地 StockDB 08-04 能力的有限运维增强
+
+本轮代码不得扩大 bridge 并发。允许的最小调整仅包括：
+
+1. 文档/巡检识别“热更新后服务不重启”属于正常路径；数据更新完成后读回 `data_asof_date` 验收。
+2. 若 Windows 已配置 `数据更新.exe -run 16:00`，记录计划任务状态和最近更新时间；q-hunter 不远程执行或修改 Windows 定时任务。
+3. 保留端口可达但查询超时的深度健康检查；热更新能力不等于永久不会再假死。
+4. 并发锁放宽、本地 tick 接入、`rd.set()/mydb` 私有镜像均列为后续独立任务，不进入本轮提交。
+
+### 13.4 编码任务顺序
+
+编码 agent 必须按以下顺序执行，前一项未完成不得先改策略或数据源角色：
+
+1. **T1 Provider domain gate**：实现 policy 独立冷却、预算前短路、runtime snapshot。
+2. **T2 Mirror stop semantics**：统一 stop 判定，修复 money_flow/valuation 循环和实际计数。
+3. **T3 Tick source cooldown**：实现不耗 coordinator 预算的数据源级冷却及 outcome 统计。
+4. **T4 Observe/verdict**：暴露 runtime、预算、错误和 stop_reason，消除 observe 200 的健康误判。
+5. **T5 Daily-ops**：新增 policy/budget/circuit/load-guard 分层裁决。
+6. **T6 Scheduler priority**：恢复 index → listed_date → billboard → valuation → money_flow。
+7. **T7 文档同步**：更新事实型架构、数据源注册表和运维技能口径；禁止修改原始 PRD。
+8. **T8 自动化与 qh 验收**：按 §13.6 完成测试、基线对比、新进程复现和持久状态读回。
+
+预期主要影响文件：
+
+- `app/services/data/stockdb_mcp_provider.py`；
+- `app/services/stockdb_mcp_mirror_service.py`；
+- `app/services/data/tick_data_coordinator.py`；
+- `app/services/data/stockdb_mcp_shadow_service.py`；
+- `app/api/system_health.py`；
+- `.agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py`；
+- `.agents/skills/q-hunter-daily-ops/SKILL.md`；
+- `tests/test_stockdb_mcp_provider.py`；
+- `tests/test_stockdb_mcp_mirror.py`；
+- `tests/test_tick_data_coordinator.py`（当前无既有承载文件，允许新增最小测试文件）；
+- 受事实变化影响的 `docs/common/`、`docs/datasource/` 文档。
+
+不得为了覆盖清单改动没有实际需要的文件。
+
+### 13.5 插桩证据表
+
+编码完成后，下列字段必须能从 API/持久状态读取，不接受仅凭调用 mock 顺序宣称通过：
+
+| 观察面 | 必须字段 | 验收用途 |
+|---|---|---|
+| provider runtime | domain、last_error_type/message、cooldown_reason、cooldown_remaining_seconds、consecutive_failures、pacing | 区分 policy/429/5xx，证明失败域隔离 |
+| provider budget | non_tick/tick/session 的 used/total/remaining、session_key | 证明冷却短路不消耗预算 |
+| mirror step | pending_count、actual_attempted、ok/missing/failed、stop_reason/domain、last_error | 证明首个明确拒绝后停止，消除 attempted 伪数 |
+| checkpoint DB | status、attempt_count、last_error_type/message、next_retry_at | 证明重启后进度和失败状态仍在 |
+| tick coordinator | outcome_counts、source_cooldown_reason/remaining、last_upstream_error、remote_fetches/day_remote_fetches | 证明数据源冷却不按 symbol 放大且不耗额度 |
+| load guard | disabled_lanes、state、reason | 区分上游不可用和运行时过载 |
+| observe verdict | upstream_status、risks/blockers/passes | 防止 observe 200 被误判为 MCP healthy |
+| 本地 StockDB | data_asof_date、trade_day_lag、5 个 probe、轻量查询耗时 | 证明本地与在线故障分离 |
+
+### 13.6 测试与验证方法
+
+#### 13.6.1 自动化测试
+
+编码 agent 必须补齐并运行：
+
+1. `tests/test_stockdb_mcp_provider.py`
+   - 第一次 policy_denied 发送 1 次 HTTP 并写入 policy cooldown；
+   - 同 domain 第二次调用不触发 client、预算不增加，返回原始 cooldown reason；
+   - 另一个 domain 仍可调用；
+   - policy 不增加 consecutive_failures；
+   - 429、5xx/timeout、session_expired 原有语义不漂移；
+   - runtime snapshot 的 used/remaining 与真实调用一致。
+2. `tests/test_stockdb_mcp_mirror.py`
+   - N 个 pending symbol 中首个 policy_denied 时 provider 调用数为 1；
+   - `pending_count=N`、`actual_attempted=attempted=1`、`stop_reason=policy_denied`；
+   - 未调用 symbol 不新增 checkpoint/attempt；
+   - valuation 首个 domain block 后不请求后续 chunk；
+   - 一个 domain 被拒绝不阻止后续独立步骤；
+   - 调度顺序精确为 index/listed_date/billboard/valuation/money_flow。
+3. `tests/test_tick_data_coordinator.py`
+   - 首个 policy_denied 后其它 symbol 返回 source_cooldown，`_do_fetch` 只调用 1 次；
+   - source_cooldown 不增加 cycle/day remote fetch；
+   - 正缓存仍可读；
+   - 单票 stale/timeout 仍只做 symbol 负缓存；
+   - `end_cycle()` outcome_counts 与 source cooldown 插桩完整。
+4. observe/daily-ops 相关既有测试
+   - API 200 且 `upstream_status=blocked` 可同时成立；
+   - policy、budget exhausted、tick+load-guard 组合能产生明确 risk/blocker；
+   - 不再因缺 Phase 0 五日证据阻止已裁决启用维度。
+
+#### 13.6.2 pytest 基线比较
+
+必须遵守项目 review 规则：
+
+1. 在当前工作树运行完整既有 pytest 套件；
+2. 用 `git archive HEAD` 创建干净副本，在相同 Python/依赖/数据库条件下运行同一套件；
+3. 报告“HEAD 红几项 / 当前红几项 / 新打红几项”；
+4. **新打红必须为 0**，不允许将失败留给下一轮；
+5. ORM/DDL 或 checkpoint SQL 若有改动，必须包含按 ORM DDL 建表后写入并从数据库读回的断言，不能只验证函数调用顺序；
+6. 不得用 `py_compile`、import 或 FakeSession 代替 pytest 和持久状态读回。
+
+#### 13.6.3 qh 新进程复现与部署后验证
+
+部署前先保留故障基线；部署后使用新的容器进程执行受控探针：
+
+1. 新进程第一次 `initialize/get_ticks` 若上游仍 403，应得到 `policy_denied` 并建立 domain cooldown。
+2. 同一新进程立即发起第二个同 domain 调用：
+   - 不新增 HTTP 请求；
+   - 返回 `domain_blocked/source_cooldown`；
+   - provider 与 coordinator 预算均不增加；
+   - 耗时应为本地短路级，而不是再次等待网络 timeout/pacing。
+3. 另一个 domain 的受控单次探针不应因 tick policy cooldown 显示同 domain blocked；若上游也独立返回 403，应形成其自己的 domain 状态。
+4. 盘中不得手工触发全量 mirror；tick 探针只允许最小次数。镜像 step-stop 验收在收盘后或隔离环境执行。
+5. 部署前后的探针必须报告 HTTP 实际调用数、状态、耗时、failure_domain、cooldown_reason 和预算变化。
+
+#### 13.6.4 持久状态读回
+
+部署后必须从 qh PostgreSQL 和 observe API 读回：
+
+1. `stockdb_mcp_task_checkpoints` 按 status/attempt_count/last_error_type 聚合；
+2. 首个 policy_denied 后，未实际调用 scope 的 attempt_count 不增加；
+3. completed/empty_completed 在应用重启后仍跳过；
+4. mirror summary 的 `actual_attempted` 与本轮新增 checkpoint `attempt_count` 相互一致（**逻辑 provider 调用次数**：一次 `get_xxx` 计 1）。provider **日预算增量**在 policy/429 无重试路径上可与之对齐；5xx/timeout 退避重试会使 budget_delta ≥ actual_attempted，验收时不得要求三者恒等，应分别核对逻辑调用与预算/HTTP 尝试；
+5. observe runtime 显示 policy cooldown，冷却到期后可恢复一次受控探测；
+6. 上游恢复后，成功调用清理对应 policy cooldown 和最后阻断状态，但不得清理其它 domain 的独立状态；
+7. 本地 StockDB 继续读回新鲜 `data_asof_date`，证明在线修复没有破坏本地链。
+
+#### 13.6.5 生产观察
+
+上线后至少观察 5 个交易日，但该观察不是上线前置门槛：
+
+- 每日 policy_denied/429/5xx/timeout 次数；
+- 每 domain 冷却次数和持续时间；
+- money flow actual_attempted、覆盖率和预算消耗；
+- tick remote_fetches、source_cooldown、timeout、MISSING_DATA、load guard 禁用时长；
+- 模拟盘 scheduler/worker 是否按期完成；
+- 本地 StockDB data_asof_date 和轻量查询耗时；
+- 上游恢复后覆盖是否增量恢复，而非重拉 completed scope。
+
+### 13.7 明确裁决与回滚
+
+本轮唯一批准方案是：**保留现有本地 StockDB + 在线 MCP 镜像分工，修复 policy/domain 控制面、循环停止语义、tick 数据源级冷却和可观测性。**
+
+禁止以下替代做法：
+
+- 通过提高预算、缩短冷却或增加重试绕过 policy_denied；
+- 遇到 MCP 失败后回落全市场逐票扫描；
+- 将 money flow 缺失填 0、沿用陈旧值或把 MISSING_DATA 改成 NOT_TRIGGERED；
+- 因本地 08-04 升级直接移除 bridge 全局锁；
+- 未验收本地 tick 契约就切换 ITickProvider；
+- 用 `rd.set()/mydb` 与 PostgreSQL 双写同一镜像；
+- 因在线入口关闭而阻止策略读取仍在新鲜度窗口内的本地镜像。
+
+回滚仍使用各维度独立开关；若本轮修复异常，优先关闭对应在线采集/tick 子开关，保留本地镜像消费和本地 StockDB 主链。不得用关闭 `stockdb_mcp_enabled` 作为长期掩盖单 domain 缺陷的默认方案。
+
+### 13.8 本轮完成定义
+
+同时满足以下条件才允许宣称 08-04 修正完成：
+
+1. 新进程可复现上游错误，且第二次同 domain 调用被本地冷却短路；
+2. policy_denied 首次出现后 mirror 当前步骤实际调用数停止在 1，不再逐票放大；
+3. tick source cooldown 不消耗 coordinator/provider 远程预算，不阻断正缓存和退出链；
+4. `attempted`、checkpoint attempt_count、provider budget 增量三者一致；
+5. observe 能明确显示 upstream blocked、domain、原因、冷却和预算，不再以 HTTP 200 掩盖故障；
+6. money_flow/tick 故障不影响其它 domain、本地 StockDB、FastAPI health 和模拟盘主链；
+7. 完整 pytest 与 HEAD 基线对比新打红为 0；
+8. qh 部署后完成持久状态读回，非仅 mock 调用序列；
+9. 相关事实文档和 daily-ops 规则同步，原始 PRD 无改动；
+10. 本地 08-04 升级的热更新、私有库、多数据源能力未被未经验证地扩展进正式消费链。

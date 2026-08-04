@@ -711,7 +711,7 @@ def test_mirror_money_flow_stops_on_circuit_open(
     provider = _FakeProvider(
         money_flow=lambda *_: ProviderResult(
             status=ProviderStatus.UNAVAILABLE,
-            query_info={"circuit_open": True},
+            query_info={"circuit_open": True, "failure_domain": "money_flow"},
             degrade_reason="MCP 熔断冷却中",
         )
     )
@@ -722,6 +722,487 @@ def test_mirror_money_flow_stops_on_circuit_open(
     assert summary["retryable"] is True
     # 熔断后立刻停止，不继续逐票打点
     assert len(provider.calls) == 1
+    assert summary["pending_count"] == 3
+    assert summary["actual_attempted"] == 1
+    assert summary["attempted"] == 1
+    assert summary["stop_reason"] == "circuit_open"
+
+
+def test_mirror_money_flow_stops_on_first_policy_denied(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """§13.3.2：N 个 pending 中首个 policy_denied 时调用数=1，未调用不写 checkpoint。"""
+    symbols = [f"{i:06d}" for i in range(1, 6)]
+    _patch_pool(monkeypatch, symbols)
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    provider = _FakeProvider(
+        money_flow=lambda *_: ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info={
+                "policy_denied": True,
+                "domain_blocked": True,
+                "failure_domain": "money_flow",
+                "cooldown_reason": "policy_denied",
+            },
+            error_message="Request denied by policy",
+            degrade_reason="MCP 策略拒绝",
+        )
+    )
+
+    summary = StockDBMcpMirrorService(provider=provider).mirror_money_flow(_TRADE_DATE)
+
+    assert len(provider.calls) == 1
+    assert summary["pending_count"] == 5
+    assert summary["actual_attempted"] == summary["attempted"] == 1
+    assert summary["stop_reason"] == "policy_denied"
+    assert summary["stop_failure_domain"] == "money_flow"
+    assert summary["failed"] == 1
+    ckpts = store.load_task_checkpoints(
+        dimension="money_flow", data_date=_TRADE_DATE, db=mirror_db
+    )
+    # 仅已调用 1 票写 retryable_failed；attempt_count 与 actual_attempted 一致
+    assert len(ckpts) == 1
+    assert ckpts[0]["status"] == "retryable_failed"
+    assert ckpts[0]["last_error_type"] == "policy_denied"
+    assert ckpts[0]["attempt_count"] == 1
+
+
+def test_checkpoint_attempt_and_payload_meta_roundtrip(mirror_db: Session):
+    """P0：attempt_count 首次为 1；payload_meta 写入读回为 dict（ORM DDL / SQLite）。"""
+    meta = {"missing_after": 3, "securities": 12}
+    store.upsert_task_checkpoint(
+        "listed_date",
+        "all",
+        _TRADE_DATE,
+        status="retryable_failed",
+        last_error_type="policy_denied",
+        last_error_message="denied",
+        payload_meta=meta,
+        db=mirror_db,
+    )
+    row = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert row is not None
+    assert row["attempt_count"] == 1
+    assert row["payload_meta"] == meta
+    assert isinstance(row["payload_meta"], dict)
+
+    store.upsert_task_checkpoint(
+        "listed_date",
+        "all",
+        _TRADE_DATE,
+        status="retryable_failed",
+        last_error_type="policy_denied",
+        last_error_message="denied again",
+        payload_meta={"missing_after": 2},
+        db=mirror_db,
+    )
+    row2 = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert row2 is not None
+    assert row2["attempt_count"] == 2
+    assert row2["payload_meta"]["missing_after"] == 2
+
+
+def test_checkpoint_attempt_zero_does_not_refresh_last_attempt_at(mirror_db: Session):
+    store.upsert_task_checkpoint(
+        "listed_date",
+        "all",
+        _TRADE_DATE,
+        status="retryable_failed",
+        attempt_count=1,
+        last_error_type="tmp",
+        db=mirror_db,
+    )
+    first = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert first is not None
+    assert first["attempt_count"] == 1
+    assert first["last_attempt_at"] is not None
+    stamped = first["last_attempt_at"]
+
+    store.upsert_task_checkpoint(
+        "listed_date",
+        "all",
+        _TRADE_DATE,
+        status="completed",
+        attempt_count=0,
+        rows_written=0,
+        db=mirror_db,
+    )
+    second = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert second is not None
+    assert second["attempt_count"] == 1  # +0
+    assert second["last_attempt_at"] == stamped  # 未刷新
+
+
+def test_mirror_listed_dates_fallback_policy_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """P0：fallback 首票 policy 不得写 completed；attempt_count==actual_attempted。"""
+    mirror_db.execute(
+        text(
+            "INSERT INTO security_instruments (symbol, listed_date) "
+            "VALUES ('600633', NULL), ('600000', NULL)"
+        )
+    )
+    mirror_db.commit()
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_listed_date_enabled", True)
+
+    def _all_securities():
+        return _ok(
+            [
+                {"code": "600633.XSHG", "start_date": "1993-03-04"},
+                # 600000 不在全量结果中 → 触发 fallback
+            ]
+        )
+
+    def _security_info(symbol):
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info={
+                "policy_denied": True,
+                "domain_blocked": True,
+                "failure_domain": "metadata",
+            },
+            error_message="Request denied by policy",
+            degrade_reason="MCP 策略拒绝",
+        )
+
+    provider = _FakeProvider(
+        all_securities=lambda *_: _all_securities(),
+        security_info=_security_info,
+    )
+    summary = StockDBMcpMirrorService(provider=provider).mirror_listed_dates(
+        _TRADE_DATE
+    )
+    assert summary["stop_reason"] == "policy_denied"
+    assert summary["retryable"] is True
+    assert summary["actual_attempted"] == 2  # all_securities + fallback
+    ckpt = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert ckpt is not None
+    assert ckpt["status"] == "retryable_failed"
+    assert ckpt["status"] != "completed"
+    assert ckpt["attempt_count"] == summary["actual_attempted"] == 2
+    # 再跑应仍尝试，不因 completed 永久跳过
+    summary2 = StockDBMcpMirrorService(provider=provider).mirror_listed_dates(
+        _TRADE_DATE
+    )
+    assert summary2.get("status") != "skipped" or summary2.get("checkpoint") != "completed"
+    assert summary2.get("stop_reason") == "policy_denied" or summary2.get(
+        "retryable"
+    )
+    ckpt2 = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert ckpt2 is not None
+    # 第二轮再 +2 → 累计 4
+    assert ckpt2["attempt_count"] == 4
+
+
+def test_mirror_listed_dates_ordinary_error_is_retryable(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """fallback 普通 ERROR(503) 不得 completed。"""
+    mirror_db.execute(
+        text(
+            "INSERT INTO security_instruments (symbol, listed_date) "
+            "VALUES ('600633', NULL), ('600000', NULL)"
+        )
+    )
+    mirror_db.commit()
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_listed_date_enabled", True)
+
+    def _security_info(_symbol):
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info={"failure_domain": "metadata"},
+            error_message="MCP 服务端错误 HTTP 503",
+            degrade_reason="503",
+        )
+
+    provider = _FakeProvider(
+        all_securities=lambda *_: _ok(
+            [{"code": "600633.XSHG", "start_date": "1993-03-04"}]
+        ),
+        security_info=_security_info,
+    )
+    summary = StockDBMcpMirrorService(provider=provider).mirror_listed_dates(
+        _TRADE_DATE
+    )
+    assert summary["status"] == "degraded"
+    assert summary["retryable"] is True
+    assert summary["fallback_errors"] >= 1
+    assert summary["missing_after"] >= 1
+    ckpt = store.get_task_checkpoint("listed_date", "all", _TRADE_DATE, db=mirror_db)
+    assert ckpt is not None
+    assert ckpt["status"] == "retryable_failed"
+    # 第二轮仍会重试，不会 skipped
+    summary2 = StockDBMcpMirrorService(provider=provider).mirror_listed_dates(
+        _TRADE_DATE
+    )
+    assert summary2.get("checkpoint") != "completed"
+    assert summary2.get("status") != "skipped" or "已完成" not in str(
+        summary2.get("reason")
+    )
+
+
+def test_mirror_index_weights_error_not_completed(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """weights 普通 ERROR 后即便成分成功也不得 completed；第二轮仍会调用。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_codes", "000300")
+    calls = {"w": 0, "s": 0}
+
+    def _weights(*_a):
+        calls["w"] += 1
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info={"failure_domain": "index"},
+            error_message="HTTP 503",
+        )
+
+    def _stocks(*_a):
+        calls["s"] += 1
+        if calls["s"] % 2 == 1:
+            return _ok(["600519", "000001"])
+        return _ok(["600519"])
+
+    provider = _FakeProvider(index_weights=_weights, index_stocks=_stocks)
+    summary = StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+    assert summary["retryable"] is True
+    month_end = StockDBMcpMirrorService._previous_month_end(_TRADE_DATE)
+    ck = store.get_task_checkpoint("index", "000300", month_end, db=mirror_db)
+    assert ck is not None
+    assert ck["status"] == "retryable_failed"
+    # 第二轮必须再次远程（不得因 completed 跳过）
+    w1 = calls["w"]
+    StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+    assert calls["w"] > w1
+
+
+def test_mirror_index_policy_writes_attempted_scope_only(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """index 首票 policy：已调用 scope 写 attempt；未调用不建记录。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_codes", "000300,000905")
+
+    call_n = {"n": 0}
+
+    def _weights(code, d):
+        call_n["n"] += 1
+        return ProviderResult(
+            status=ProviderStatus.ERROR,
+            query_info={
+                "policy_denied": True,
+                "domain_blocked": True,
+                "failure_domain": "index",
+            },
+            error_message="Request denied by policy",
+            degrade_reason="MCP 策略拒绝",
+        )
+
+    provider = _FakeProvider(index_weights=_weights)
+    summary = StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+    assert summary["stop_reason"] == "policy_denied"
+    assert summary["actual_attempted"] == 1
+    assert summary["pending_count"] == 2
+    # 月末日期
+    month_end = StockDBMcpMirrorService._previous_month_end(_TRADE_DATE)
+    ck_called = store.get_task_checkpoint("index", "000300", month_end, db=mirror_db)
+    ck_uncalled = store.get_task_checkpoint("index", "000905", month_end, db=mirror_db)
+    assert ck_called is not None
+    assert ck_called["status"] == "retryable_failed"
+    assert ck_called["attempt_count"] == 1
+    assert ck_uncalled is None
+
+
+def test_mirror_index_completed_attempt_count_is_three(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """成功路径 weights+current+previous=3 次 → attempt_count=3。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_index_codes", "000300")
+    stocks_calls = {"n": 0}
+
+    def _stocks(_code, _d):
+        stocks_calls["n"] += 1
+        if stocks_calls["n"] == 1:
+            return _ok(["600519", "000001"])  # current
+        return _ok(["600519"])  # previous
+
+    provider = _FakeProvider(
+        index_weights=lambda *_: _ok([{"symbol": "600519", "weight": 1.0}]),
+        index_stocks=_stocks,
+    )
+    summary = StockDBMcpMirrorService(provider=provider).mirror_index(_TRADE_DATE)
+    assert summary["actual_attempted"] == 3
+    month_end = StockDBMcpMirrorService._previous_month_end(_TRADE_DATE)
+    ck = store.get_task_checkpoint("index", "000300", month_end, db=mirror_db)
+    assert ck is not None
+    assert ck["status"] == "completed"
+    assert ck["attempt_count"] == summary["actual_attempted"] == 3
+
+
+def test_mirror_valuation_attempt_count_matches_chunks(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """valuation 多 chunk 调用后 aggregate attempt_count==actual_attempted。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_valuation_enabled", True)
+    monkeypatch.setattr(settings, "stockdb_mcp_valuation_max_lag_days", 30)
+    # lag 短路：直接认为目标日新鲜
+    monkeypatch.setattr(store, "trade_day_lag", lambda *a, **k: 0)
+    symbols = [f"{i:06d}" for i in range(1, 101)]  # 2 chunks of 50
+    for s in symbols:
+        mirror_db.execute(
+            text(
+                """
+                INSERT INTO daily_basic_snapshots
+                    (symbol, trade_date, pe_ttm, pb, ps_ttm, source, fetched_at)
+                VALUES (:s, :d, 10.0, NULL, NULL, 'test', CURRENT_TIMESTAMP)
+                """
+            ),
+            {"s": s, "d": _TRADE_DATE},
+        )
+    mirror_db.commit()
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "_candidate_pool_symbols",
+        staticmethod(lambda: (symbols, "test")),
+    )
+
+    def _val(chunk, d):
+        return _ok([{"symbol": chunk[0], "ps_ratio": 1.0}])
+
+    provider = _FakeProvider(valuation=_val)
+    summary = StockDBMcpMirrorService(provider=provider).mirror_valuation(_TRADE_DATE)
+    assert summary.get("status") != "skipped", summary
+    assert summary["actual_attempted"] == 2
+    ck = store.get_task_checkpoint("valuation", "all", _TRADE_DATE, db=mirror_db)
+    assert ck is not None
+    assert ck["attempt_count"] == summary["actual_attempted"] == 2
+
+
+def test_run_daily_mirror_order_index_first(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """§13.3.2 T6：调度顺序 index → listed_date → billboard → valuation → money_flow。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    for flag in (
+        "stockdb_mcp_index_enabled",
+        "stockdb_mcp_listed_date_enabled",
+        "stockdb_mcp_billboard_enabled",
+        "stockdb_mcp_valuation_enabled",
+        "stockdb_mcp_money_flow_enabled",
+    ):
+        monkeypatch.setattr(settings, flag, True)
+
+    order: list[str] = []
+
+    def _track(name):
+        def _runner(*_a, **_k):
+            order.append(name)
+            return {"status": "ok", "retryable": False}
+
+        return _runner
+
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_index", lambda self, d: _track("index")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "mirror_listed_dates",
+        lambda self, d: _track("listed_date")(),
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_billboard", lambda self, d: _track("billboard")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_valuation", lambda self, d: _track("valuation")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "mirror_money_flow",
+        lambda self, d: _track("money_flow")(),
+    )
+
+    summary = StockDBMcpMirrorService(provider=_FakeProvider()).run_daily_mirror(
+        _TRADE_DATE
+    )
+    assert order == [
+        "index",
+        "listed_date",
+        "billboard",
+        "valuation",
+        "money_flow",
+    ]
+    assert list(summary["steps"].keys()) == order
+
+
+def test_run_daily_mirror_policy_on_one_step_does_not_skip_others(
+    monkeypatch: pytest.MonkeyPatch, mirror_db: Session
+):
+    """一个 domain policy_denied 不阻止后续独立步骤。"""
+    monkeypatch.setattr(store, "SessionLocal", lambda: mirror_db)
+    monkeypatch.setattr(mirror_db, "close", lambda: None)
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    for flag in (
+        "stockdb_mcp_index_enabled",
+        "stockdb_mcp_listed_date_enabled",
+        "stockdb_mcp_billboard_enabled",
+        "stockdb_mcp_valuation_enabled",
+        "stockdb_mcp_money_flow_enabled",
+    ):
+        monkeypatch.setattr(settings, flag, True)
+
+    monkeypatch.setattr(
+        StockDBMcpMirrorService,
+        "mirror_index",
+        lambda self, d: {
+            "status": "degraded",
+            "stop_reason": "policy_denied",
+            "retryable": True,
+        },
+    )
+    ran = []
+
+    def _ok(name):
+        def _runner(*_a, **_k):
+            ran.append(name)
+            return {"status": "ok", "retryable": False}
+
+        return _runner
+
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_listed_dates", lambda s, d: _ok("listed_date")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_billboard", lambda s, d: _ok("billboard")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_valuation", lambda s, d: _ok("valuation")()
+    )
+    monkeypatch.setattr(
+        StockDBMcpMirrorService, "mirror_money_flow", lambda s, d: _ok("money_flow")()
+    )
+
+    summary = StockDBMcpMirrorService(provider=_FakeProvider()).run_daily_mirror(
+        _TRADE_DATE
+    )
+    assert ran == ["listed_date", "billboard", "valuation", "money_flow"]
+    assert summary["steps"]["index"]["stop_reason"] == "policy_denied"
 
 
 def test_mirror_listed_dates_fills_only_gaps(

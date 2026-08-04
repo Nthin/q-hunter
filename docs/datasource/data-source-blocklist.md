@@ -1,7 +1,6 @@
 # 数据源黑名单 / 不接入决策登记
 
-更新时间：2026-05-08（原 `data-source-registry.md` §3.12 P3 整改落地：将"已下线 / 不接入 / 受限 / 不稳定"
-的数据源从登记表拆出，集中收敛到本文件）
+更新时间：2026-08-04（原 2026-05-08 从 `data-source-registry.md` 拆分；本次仅同步 StockDB 替代链的当前状态，历史下线裁决不变）
 
 > 本文档只记录**已在 qh 目标验证环境实测失败、不稳定、或明确不接入生产主链**的数据路径，含：下线公告、qh 验真失败日志、不接入决策、替代源说明。
 >
@@ -27,7 +26,7 @@
 | Fallback | 无                                                                                                                                                                           |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_stock_money_flow_daily` / `get_stock_money_flow`（facade `provider.market_flow.<method>`）仅保留兼容签名，直接返回 `MISSING_DATA` |
 | 消费方      | `money_flow_main` 因子将按缺失处理；不得用 0 或旧缓存伪造贡献                                                                                                                                   |
-| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约。**2026-07-30 更新**：候选替代源 StockDB 在线 MCP `get_money_flow` 实测可用（T-1 日频、主力/超大/大/中/小单净额与净占比 11 字段、单票 ~280ms；限单代码/次），接入须按 `docs/harness/stockdb-mcp-integration-plan-20260730.md` P0 方案重写字段契约并通过 5 日影子验收。**已实施（代码落地，待 5 日验收）**：新源 `stockdb_mcp_provider.py:StockDBMcpProvider.get_money_flow` → 盘后镜像表 `money_flow_daily`；因子只读镜像（`stockdb_mcp_mirror_store.load_money_flow_latest`，lag>2 交易日 → MISSING_DATA），登记见 `data-source-registry.md` §17；`STOCKDB_MCP_ENABLED` 默认 false |
+| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约。**替代链当前状态（2026-08-04）**：StockDB 在线 MCP `get_money_flow` 已通过 `StockDBMcpProvider` 进入盘后镜像，写入 `money_flow_daily`；`main_money_flow` 已 ENABLED 且只读本地镜像，lag>2 交易日返回 MISSING_DATA，不回退 Eastmoney。08-04 上游出现 policy_denied 后已落地独立 domain 冷却、镜像首拒即停和分层可观测；代码默认总开关仍为 false，qh 实际启用状态以部署配置和 `data-source-registry.md` §17 为准。当前权威方案见 `docs/harness/stockdb-balanced-production-adjustment-plan-20260803.md` §13 |
 
 ### 1.2 概念资金流向（已下线）
 

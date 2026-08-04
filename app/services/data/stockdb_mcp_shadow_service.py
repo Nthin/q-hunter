@@ -979,6 +979,8 @@ class StockDBMcpShadowService:
             "config": self.enabled_snapshot(),
             "mirror_coverage": self.mirror_coverage(),
             "mirror_scheduler": self._scheduler_state(),
+            # 只读 runtime：不发起在线 MCP 探测（plan §13.3.4）
+            "runtime": self._runtime_snapshot(),
         }
         if include_probe:
             payload["probe"] = self.probe_candidate_tools(trade_date)
@@ -996,6 +998,7 @@ class StockDBMcpShadowService:
                 include_st_check=include_st_check,
                 include_industry_diag=include_industry_diag,
             )
+        payload["upstream_status"] = self._derive_upstream_status(payload)
         payload["verdict"] = self._build_verdict(payload)
         return payload
 
@@ -1036,6 +1039,235 @@ class StockDBMcpShadowService:
         }
 
     @staticmethod
+    def _runtime_snapshot() -> dict[str, Any]:
+        """provider 预算/domain 冷却 + tick coordinator 源冷却（只读，无在线探测）。"""
+        from app.services.data.stockdb_mcp_provider import get_runtime_snapshot
+
+        snap: dict[str, Any] = dict(get_runtime_snapshot() or {})
+        try:
+            from app.services.data.tick_data_coordinator import (
+                get_tick_data_coordinator,
+            )
+
+            coord = get_tick_data_coordinator()
+            if coord is not None and hasattr(coord, "runtime_snapshot"):
+                snap["tick_coordinator"] = coord.runtime_snapshot()
+        except Exception:
+            logger.debug("tick coordinator runtime 读取失败", exc_info=True)
+        try:
+            # load guard 按 session 实例化；汇总全部活跃 session 的最近 decision
+            from app.services import paper_trading_intraday as pti
+
+            guards = getattr(pti, "_load_guard_by_session", None) or {}
+            disabled_all: set[str] = set()
+            states: list[str] = []
+            for guard in guards.values():
+                decision = getattr(guard, "_last_decision", None)
+                if decision is None:
+                    continue
+                state = getattr(decision, "state", None)
+                if state is not None:
+                    states.append(getattr(state, "value", str(state)))
+                lanes = getattr(decision, "disabled_data_lanes", None) or ()
+                disabled_all.update(str(x) for x in lanes)
+            snap["load_guard"] = {
+                "active_sessions": len(guards),
+                "states": states,
+                "state": states[0] if states else None,
+                "disabled_lanes": sorted(disabled_all),
+                "tick_data_disabled": "tick_data" in disabled_all,
+            }
+        except Exception:
+            logger.debug("load guard runtime 读取失败", exc_info=True)
+        return snap
+
+    # 正向证据时效：禁止陈旧历史 probe/summary 把当前上游判为 ok
+    _UPSTREAM_PROBE_MAX_AGE_SECONDS = 24 * 3600
+    # 业务夜最长约 19:30→08:30（13h），再留 1h 余量
+    _UPSTREAM_SUMMARY_MAX_AGE_SECONDS = 14 * 3600
+
+    @staticmethod
+    def _parse_cst_ts(raw: Any) -> datetime | None:
+        if raw is None:
+            return None
+        try:
+            if isinstance(raw, datetime):
+                dt = raw
+            else:
+                dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=_CST)
+            return dt.astimezone(_CST)
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _is_fresh_ts(
+        cls, raw: Any, *, max_age_seconds: float, now: datetime | None = None
+    ) -> bool:
+        dt = cls._parse_cst_ts(raw)
+        if dt is None:
+            return False
+        current = now or datetime.now(_CST)
+        age = (current - dt).total_seconds()
+        return 0 <= age <= float(max_age_seconds)
+
+    @classmethod
+    def _fresh_success_summary(
+        cls, last: dict[str, Any], *, now: datetime | None = None
+    ) -> bool:
+        """仅接受当前业务夜、足够新鲜、且真实发起过调用的成功镜像摘要。
+
+        ``status=ok`` 且 ``actual_attempted=0``（跳过/无远程）不得算正向健康证据。
+        """
+        if not isinstance(last, dict) or not last:
+            return False
+        steps = last.get("steps") or {}
+        has_success = any(
+            isinstance(step, dict)
+            and step.get("status") in ("ok", "completed")
+            and not step.get("stop_reason")
+            and int(step.get("actual_attempted") or 0) > 0
+            for step in steps.values()
+        )
+        if not has_success:
+            return False
+        # finished_at / started_at 新鲜度
+        stamp = last.get("finished_at") or last.get("started_at")
+        if not cls._is_fresh_ts(
+            stamp, max_age_seconds=cls._UPSTREAM_SUMMARY_MAX_AGE_SECONDS, now=now
+        ):
+            return False
+        # 与当前业务夜 session 对齐（有 key 时）；key 缺失则仅依赖时间窗
+        try:
+            from app.services.stockdb_mcp_mirror_service import mirror_session_key
+
+            current_key = mirror_session_key(now or datetime.now(_CST))
+        except Exception:
+            current_key = None
+        summary_key = last.get("mirror_session_key")
+        if current_key and summary_key and str(summary_key) != str(current_key):
+            return False
+        return True
+
+    @classmethod
+    def _fresh_probe_success(
+        cls,
+        probe: dict[str, Any] | None,
+        history: list[Any] | None,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """仅接受 probed_at 在时效内的成功探针；拒绝跨日陈旧 history。"""
+        if isinstance(probe, dict):
+            ok = int(probe.get("ok_count") or 0) > 0 or probe.get("ok") is True
+            if ok and cls._is_fresh_ts(
+                probe.get("probed_at"),
+                max_age_seconds=cls._UPSTREAM_PROBE_MAX_AGE_SECONDS,
+                now=now,
+            ):
+                return True
+        for entry in history or []:
+            if not isinstance(entry, dict):
+                continue
+            if float(entry.get("daily_success_rate") or 0) <= 0:
+                continue
+            if cls._is_fresh_ts(
+                entry.get("probed_at"),
+                max_age_seconds=cls._UPSTREAM_PROBE_MAX_AGE_SECONDS,
+                now=now,
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _derive_upstream_status(payload: dict[str, Any]) -> str:
+        """独立 upstream_status：observe HTTP 200 不等于 MCP healthy（§13.3.4）。
+
+        新进程无**时效内**上游证据必须返回 ``unknown``，不得用陈旧 history 误判 ``ok``。
+        """
+        if not settings.stockdb_mcp_enabled:
+            return "unknown"
+        runtime = payload.get("runtime") or {}
+        domains = runtime.get("domains") or {}
+        for st in domains.values():
+            if not isinstance(st, dict):
+                continue
+            reason = st.get("cooldown_reason")
+            remaining = float(st.get("cooldown_remaining_seconds") or 0)
+            if reason == "policy_denied" and remaining > 0:
+                return "blocked"
+            if reason in ("circuit_open", "rate_limited") and remaining > 0:
+                return "blocked"
+        tick = runtime.get("tick_coordinator") or {}
+        if (
+            tick.get("source_cooldown_reason")
+            and float(tick.get("source_cooldown_remaining_seconds") or 0) > 0
+        ):
+            return "blocked"
+        scheduler = payload.get("mirror_scheduler") or {}
+        last = (scheduler.get("state") or {}).get("last_summary") or {}
+        steps = last.get("steps") or {}
+        for step in steps.values():
+            if not isinstance(step, dict):
+                continue
+            stop = step.get("stop_reason")
+            if stop == "policy_denied":
+                return "blocked"
+            if stop in (
+                "budget_exhausted",
+                "mirror_session_budget_exhausted",
+                "circuit_open",
+                "rate_limited",
+            ):
+                return "degraded"
+        budgets = runtime.get("budgets") or {}
+        non_tick = budgets.get("non_tick") or {}
+        total = int(non_tick.get("total") or 0)
+        remaining = non_tick.get("remaining")
+        if total > 0 and remaining is not None and int(remaining) <= 0:
+            return "degraded"
+        session = budgets.get("session") or {}
+        s_total = int(session.get("total") or 0)
+        s_rem = session.get("remaining")
+        if s_total > 0 and s_rem is not None and int(s_rem) <= 0:
+            return "degraded"
+        # 有 domain 记录过错误但当前无冷却 → degraded 而非 ok
+        for st in domains.values():
+            if isinstance(st, dict) and st.get("last_error_type"):
+                return "degraded"
+
+        # 正向证据（均需时效）：
+        # 1) 本业务夜真实调用过且成功的 summary
+        # 2) 新鲜 probe
+        # 3) domain 显式 last_success_at（_record_success 写入；禁止从预算反推）
+        if StockDBMcpShadowService._fresh_success_summary(last):
+            return "ok"
+        if StockDBMcpShadowService._fresh_probe_success(
+            payload.get("probe") if isinstance(payload.get("probe"), dict) else None,
+            payload.get("probe_history")
+            if isinstance(payload.get("probe_history"), list)
+            else None,
+        ):
+            return "ok"
+        for st in domains.values():
+            if not isinstance(st, dict):
+                continue
+            age = st.get("last_success_age_seconds")
+            if age is None:
+                continue
+            try:
+                if (
+                    0
+                    <= float(age)
+                    <= float(StockDBMcpShadowService._UPSTREAM_PROBE_MAX_AGE_SECONDS)
+                ):
+                    return "ok"
+            except (TypeError, ValueError):
+                continue
+        return "unknown"
+
+    @staticmethod
     def _build_verdict(payload: dict[str, Any]) -> dict[str, Any]:
         passes: list[str] = []
         risks: list[str] = []
@@ -1046,24 +1278,96 @@ class StockDBMcpShadowService:
                 "stockdb_mcp_enabled=false：镜像批任务不会运行（当前为观察态）"
             )
 
+        # upstream_status 独立于 HTTP 200（plan §13.3.4）
+        upstream = payload.get("upstream_status") or "unknown"
+        if upstream == "blocked":
+            blockers.append(
+                f"upstream_status=blocked：在线 MCP 明确拒绝或 domain 冷却中；"
+                "observe 200 不代表 MCP healthy"
+            )
+        elif upstream == "degraded":
+            risks.append(
+                "upstream_status=degraded：预算耗尽/近期错误/部分 domain 不可用"
+            )
+        elif upstream == "unknown":
+            risks.append(
+                "upstream_status=unknown：无时效内正向证据"
+                "（新进程冷启动或历史成功已过期），不得推断 MCP healthy"
+            )
+
+        runtime = payload.get("runtime") or {}
+        for domain, st in (runtime.get("domains") or {}).items():
+            if not isinstance(st, dict):
+                continue
+            reason = st.get("cooldown_reason")
+            remaining = float(st.get("cooldown_remaining_seconds") or 0)
+            if remaining <= 0:
+                continue
+            if reason == "policy_denied":
+                blockers.append(
+                    f"domain={domain} policy_denied 冷却中 remaining={remaining:.0f}s"
+                    f"：{st.get('last_error_message') or ''}"
+                )
+            elif reason in ("circuit_open", "rate_limited"):
+                risks.append(
+                    f"domain={domain} {reason} 冷却中 remaining={remaining:.0f}s"
+                )
+
+        tick_rt = runtime.get("tick_coordinator") or {}
+        tick_cd = tick_rt.get("source_cooldown_reason")
+        tick_rem = float(tick_rt.get("source_cooldown_remaining_seconds") or 0)
+        load_guard = runtime.get("load_guard") or {}
+        tick_disabled = bool(load_guard.get("tick_data_disabled"))
+        if tick_cd and tick_rem > 0 and tick_disabled:
+            blockers.append(
+                f"tick 上游冷却({tick_cd}) 与 load guard 同时关闭 tick_data；"
+                "禁止合并成笼统 MISSING_DATA"
+            )
+        elif tick_cd and tick_rem > 0:
+            risks.append(f"tick source_cooldown={tick_cd} remaining={tick_rem:.0f}s")
+        elif tick_disabled:
+            risks.append(
+                f"load guard 禁用 tick_data（state={load_guard.get('state')}）；"
+                "与 MCP 上游冷却无关"
+            )
+
+        scheduler = payload.get("mirror_scheduler") or {}
+        last_summary = (scheduler.get("state") or {}).get("last_summary") or {}
+        for step_name, step in (last_summary.get("steps") or {}).items():
+            if not isinstance(step, dict):
+                continue
+            stop = step.get("stop_reason")
+            if stop == "policy_denied":
+                blockers.append(
+                    f"镜像步骤 {step_name} 因 policy_denied 停止"
+                    f"（actual_attempted={step.get('actual_attempted')}）；"
+                    "不得继续宽窗逐票放大"
+                )
+            elif stop in ("budget_exhausted", "mirror_session_budget_exhausted"):
+                blockers.append(f"镜像步骤 {step_name} 预算耗尽 stop_reason={stop}")
+            elif stop in ("circuit_open", "rate_limited"):
+                risks.append(f"镜像步骤 {step_name} 停止 stop_reason={stop}")
+
         history = payload.get("probe_history") or []
         rates = [
             float(entry.get("daily_success_rate") or 0.0)
             for entry in history
             if isinstance(entry, dict)
         ]
+        # Phase 0 五日证据仅作趋势观察，不再作为生产开关阻断项（plan §13.3.4）
         if len(rates) < _ACCEPTANCE_REQUIRED_DAYS:
-            blockers.append(
-                f"Phase 0 需连续 {_ACCEPTANCE_REQUIRED_DAYS} 个交易日探测证据，"
-                f"当前仅 {len(rates)} 日"
+            risks.append(
+                f"Phase 0 趋势观察：仅 {len(rates)}/{_ACCEPTANCE_REQUIRED_DAYS} 日探测证据"
+                "（不阻断已裁决启用维度）"
             )
         else:
             avg = sum(rates) / len(rates)
             if avg >= _ACCEPTANCE_DAILY_SUCCESS_RATE:
                 passes.append(f"5 日按日最终成功率均值 {avg:.2f} ≥ 0.80")
             else:
-                blockers.append(
-                    f"5 日按日最终成功率均值 {avg:.2f} < 0.80（不含 P2 研究类工具）"
+                risks.append(
+                    f"Phase 0 趋势：5 日成功率均值 {avg:.2f} < 0.80"
+                    "（不阻断已裁决启用维度）"
                 )
 
         # 现有源可用率为 0 的维度按"净改善"评估：任何 >0 的按日成功率都是净改善，

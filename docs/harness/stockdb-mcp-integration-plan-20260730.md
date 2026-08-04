@@ -1,8 +1,8 @@
 # StockDB 在线 MCP 数据源落地方案（2026-07-30）
 
-> 状态：**2026-07-31 镜像链路落地；2026-08-02 增量落地 index_rebalance 与受控盘中 tick；2026-08-03 均衡生产调整（`stockdb-balanced-production-adjustment-plan-20260803.md`）落地**。
-> 当前边界：非 tick 维度维持盘后镜像消费；tick 是唯一盘中稀疏直连例外，经 `TickDataCoordinator` 受预算、缓存、新鲜度、轮转和独立失败域保护。`index_rebalance` 已消费 `index_constituent_events` 并启用；4 个 tick 策略已启用；`main_money_flow` 已 ENABLED 并消费本地镜像；镜像调度 checkpoint 化、候选池公平排序。
-> 本文 §1-8 保留原始立项与评审过程，若与 2026-08-03 当前状态冲突，以 §8.5 和权威架构文档为准；2026-08-03 方案为本文的均衡生产演进，落地面见 `stockdb-balanced-production-adjustment-plan-20260803.md`。
+> 状态：**历史方案**。2026-07-31 镜像链路落地；2026-08-02 index_rebalance 与受控盘中 tick；2026-08-03 均衡生产调整；**2026-08-04 现网 policy_denied 故障修正（§13）**。
+> 后续方案与当前权威口径见 `docs/harness/stockdb-balanced-production-adjustment-plan-20260803.md`（含 §13 故障修正）；若与本文冲突，以该文为准。
+> 当前边界：非 tick 维度维持盘后镜像消费；tick 是唯一盘中稀疏直连例外，经 `TickDataCoordinator`（含 source cooldown）受预算、缓存、新鲜度、轮转和独立失败域保护。
 
 ## 1. 背景
 
@@ -125,8 +125,8 @@ MCP 的不可靠性（无 SLA、实测 23 分钟 500 中断后自愈）必须放
 | `free-stockdb-datasource-api.md` | 新增 §1.5 晚间复测；2026-08-02 进一步修订为“非 tick 镜像消费 + tick 协调器受控直连”，仍禁止无护栏盘中依赖、批量扫描和替换既有 base_url |
 | `data-source-blocklist.md` | §1.1 个股资金流备注追加候选替代源实测结论；§三 `index_stock_cons_csindex` 行追加调仓事件候选 |
 | `free-stockdb-upgrade-plan-20260713.md` | §6 "明确不做：接入 MCP" 追加 2026-07-30 口径变更指针 |
-| `architecture.md` | 2026-08-02 已同步 16 ENABLED / 1 DISABLED、tick 模拟盘链路与 index_rebalance 事件链 |
-| `strategy-enablement-analysis.md` | 2026-08-02 已重写为当前 registry、盘中 lane、session 冻结和缺数边界 |
+| `architecture.md` | 2026-08-04 已同步 17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED、tick source cooldown、分域运行态与 index_rebalance 事件链 |
+| `strategy-enablement-analysis.md` | 2026-08-04 已同步当前 registry、盘中 lane、session 冻结、source cooldown、upstream_status 与缺数边界 |
 
 历史文档口径清理已完成；当前事实以 `architecture.md`、`strategy-enablement-analysis.md` 和 `data-source-registry.md` 为准。
 

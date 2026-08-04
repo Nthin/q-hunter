@@ -272,15 +272,225 @@ def test_probe_merge_keeps_best_of_night():
     assert merged["probe_attempts"] == 2
 
 
-def test_verdict_blocks_until_five_days_of_evidence(monkeypatch: pytest.MonkeyPatch):
+def test_verdict_phase0_is_trend_only_not_blocker(monkeypatch: pytest.MonkeyPatch):
+    """§13.3.4：Phase 0 五日证据不再作为生产开关阻断项。"""
     monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
 
     verdict = shadow.StockDBMcpShadowService._build_verdict(
-        {"probe_history": [_probe_entry(money_flow=True)] * 2, "mirror_coverage": {}}
+        {
+            "probe_history": [_probe_entry(money_flow=True)] * 2,
+            "mirror_coverage": {},
+            "upstream_status": "ok",
+        }
     )
 
-    assert verdict["status"] == "observe"
-    assert any("连续 5 个交易日" in b for b in verdict["blockers"])
+    assert not any("Phase 0" in str(b) for b in verdict["blockers"])
+    assert any("Phase 0" in str(r) for r in verdict["risks"])
+
+
+def test_verdict_policy_denied_and_upstream_blocked(monkeypatch: pytest.MonkeyPatch):
+    """API 200 且 upstream_status=blocked 可同时成立；policy 必须进 blockers。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    verdict = shadow.StockDBMcpShadowService._build_verdict(
+        {
+            "probe_history": [],
+            "mirror_coverage": {},
+            "upstream_status": "blocked",
+            "runtime": {
+                "domains": {
+                    "money_flow": {
+                        "cooldown_reason": "policy_denied",
+                        "cooldown_remaining_seconds": 1200,
+                        "last_error_message": "Request denied by policy",
+                    }
+                }
+            },
+            "mirror_scheduler": {
+                "state": {
+                    "last_summary": {
+                        "steps": {
+                            "money_flow": {
+                                "stop_reason": "policy_denied",
+                                "actual_attempted": 1,
+                                "pending_count": 100,
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    )
+    assert any("upstream_status=blocked" in b for b in verdict["blockers"])
+    assert any("policy_denied" in b for b in verdict["blockers"])
+
+
+def test_derive_upstream_status_blocked_on_policy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {
+                "domains": {
+                    "tick": {
+                        "cooldown_reason": "policy_denied",
+                        "cooldown_remaining_seconds": 100,
+                    }
+                },
+                "budgets": {},
+            },
+            "mirror_scheduler": {"state": {}},
+            "probe_history": [],
+        }
+    )
+    assert status == "blocked"
+
+
+def test_derive_upstream_status_unknown_without_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """新进程无 domains/summary/probe 证据时必须 unknown，不得误判 ok。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {"domains": {}, "budgets": {}},
+            "mirror_scheduler": {"state": {}},
+            "probe_history": [],
+        }
+    )
+    assert status == "unknown"
+
+
+def test_derive_upstream_status_ok_with_fresh_success_summary(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {"domains": {}, "budgets": {}},
+            "mirror_scheduler": {
+                "state": {
+                    "last_summary": {
+                        "finished_at": now.isoformat(timespec="seconds"),
+                        "mirror_session_key": None,
+                        "steps": {
+                            "index": {
+                                "status": "ok",
+                                "retryable": False,
+                                "actual_attempted": 3,
+                            }
+                        },
+                    }
+                }
+            },
+            "probe_history": [],
+        }
+    )
+    assert status == "ok"
+
+
+def test_derive_upstream_status_rejects_zero_attempt_summary(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """status=ok 但 actual_attempted=0 不得判 ok。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {"domains": {}, "budgets": {}},
+            "mirror_scheduler": {
+                "state": {
+                    "last_summary": {
+                        "finished_at": now.isoformat(timespec="seconds"),
+                        "steps": {
+                            "index": {
+                                "status": "ok",
+                                "actual_attempted": 0,
+                            }
+                        },
+                    }
+                }
+            },
+            "probe_history": [],
+        }
+    )
+    assert status == "unknown"
+
+
+def test_derive_upstream_status_rejects_budget_without_success(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """预算 used>0 + 干净 domain 不得反推 ok（无 last_success_at）。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {
+                "domains": {
+                    "money_flow": {
+                        "last_error_type": None,
+                        "cooldown_reason": None,
+                        "last_success_at": None,
+                        "last_success_age_seconds": None,
+                    }
+                },
+                "budgets": {
+                    "non_tick": {"used": 1, "total": 5000, "remaining": 4999},
+                    "tick": {"used": 0, "total": 2880, "remaining": 2880},
+                },
+            },
+            "mirror_scheduler": {"state": {}},
+            "probe_history": [],
+        }
+    )
+    assert status == "unknown"
+
+
+def test_derive_upstream_status_ok_with_fresh_last_success(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {
+                "domains": {
+                    "money_flow": {
+                        "last_success_at": "2026-08-04T12:00:00+08:00",
+                        "last_success_age_seconds": 60,
+                    }
+                },
+                "budgets": {},
+            },
+            "mirror_scheduler": {"state": {}},
+            "probe_history": [],
+        }
+    )
+    assert status == "ok"
+
+
+def test_derive_upstream_status_rejects_stale_history_success(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """陈旧 history 成功不得把当前上游判为 ok。"""
+    monkeypatch.setattr(settings, "stockdb_mcp_enabled", True)
+    status = shadow.StockDBMcpShadowService._derive_upstream_status(
+        {
+            "runtime": {"domains": {}, "budgets": {}},
+            "mirror_scheduler": {"state": {}},
+            "probe_history": [
+                {
+                    "trade_date": "2026-07-28",
+                    "probed_at": "2026-07-28T22:00:00+08:00",
+                    "daily_success_rate": 0.9,
+                }
+            ],
+        }
+    )
+    assert status == "unknown"
 
 
 def test_verdict_reports_net_improvement_for_zero_availability_dimensions(

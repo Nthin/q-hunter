@@ -93,6 +93,13 @@ class TickDataCoordinator:
         self._pass_id: int = 0
         # P2：长期复用 ITickProvider
         self._itick_provider: Any | None = itick_provider
+        # 数据源级冷却（plan §13.3.3）：明确上游拒绝后不再换 symbol 放大
+        self._source_cooldown_until: float = 0.0
+        self._source_cooldown_reason: str | None = None
+        self._last_upstream_error_type: str | None = None
+        self._last_upstream_error_message: str | None = None
+        self._last_upstream_failure_at: float | None = None  # wall clock epoch
+        self._cycle_outcome_counts: dict[str, int] = {}
 
     def begin_cycle(
         self,
@@ -106,6 +113,7 @@ class TickDataCoordinator:
             self._cycle_fetch_count = 0
             self._cycle_timeouts = 0
             self._cycle_rr_deferred = 0
+            self._cycle_outcome_counts = {}
             self._seen_this_cycle.clear()
             self._on_timeout = on_timeout
             self._roll_day_if_needed_unlocked()
@@ -116,6 +124,11 @@ class TickDataCoordinator:
             # 先按本周期实际候选裁剪注册集，再判定是否推进 pass
             self._prune_unseen_registered_unlocked()
             self._maybe_advance_pass_unlocked()
+            now = time.monotonic()
+            cooldown_remaining = max(0.0, self._source_cooldown_until - now)
+            if cooldown_remaining <= 0 and self._source_cooldown_until:
+                self._source_cooldown_until = 0.0
+                # 冷却到期后保留 last_upstream_* 供观察，仅清 active reason 标记
             stats = {
                 "cycle_id": self._cycle_id,
                 "remote_fetches": self._cycle_fetch_count,
@@ -137,6 +150,8 @@ class TickDataCoordinator:
                 "cache_ttl_seconds": self.cache_ttl_seconds,
                 "fetch_timeout_seconds": self.fetch_timeout_seconds,
                 "fetch_hard_timeout_seconds": self.fetch_timeout_seconds,
+                "outcome_counts": dict(self._cycle_outcome_counts),
+                **self._source_cooldown_snapshot_unlocked(cooldown_remaining),
             }
             self._on_timeout = None
             return stats
@@ -164,7 +179,7 @@ class TickDataCoordinator:
                     if cached.is_negative:
                         # 负缓存：本 pass 视为已尝试，避免坏标的卡住推进
                         self._mark_attempted_unlocked(str(symbol))
-                        return TickFetchOutcome(
+                        outcome = TickFetchOutcome(
                             data=None,
                             source="negative_cache",
                             reason="负缓存命中（近期失败/超时/不可用）",
@@ -173,6 +188,8 @@ class TickDataCoordinator:
                                 "cache_age_s": now - cached.fetched_at,
                             },
                         )
+                        self._count_outcome_unlocked(outcome.source)
+                        return outcome
                     lag_reason = self._intraday_lag_reject_reason(
                         cached.query_info, trade_date
                     )
@@ -181,7 +198,7 @@ class TickDataCoordinator:
                     else:
                         # 正缓存命中：本 pass 不需要远程，记为已尝试（满足推进条件）
                         self._mark_attempted_unlocked(str(symbol))
-                        return TickFetchOutcome(
+                        outcome = TickFetchOutcome(
                             data=cached.data,
                             source="cache",
                             query_info={
@@ -189,16 +206,44 @@ class TickDataCoordinator:
                                 "cache_age_s": now - cached.fetched_at,
                             },
                         )
+                        self._count_outcome_unlocked(outcome.source)
+                        return outcome
 
             if not allow_fetch:
-                return TickFetchOutcome(
+                outcome = TickFetchOutcome(
                     data=None,
                     source="disabled",
                     reason="allow_fetch=False",
                 )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
+
+            # 数据源级冷却：不调 ITickProvider、不耗 cycle/day 预算、不写 symbol 负缓存
+            cooldown_remaining = max(0.0, self._source_cooldown_until - now)
+            if cooldown_remaining > 0:
+                self._mark_attempted_unlocked(str(symbol))
+                outcome = TickFetchOutcome(
+                    data=None,
+                    source="source_cooldown",
+                    reason=(
+                        f"tick 数据源冷却中 reason={self._source_cooldown_reason}"
+                        f" remaining={cooldown_remaining:.1f}s"
+                    ),
+                    query_info={
+                        "source_cooldown": True,
+                        "source_cooldown_reason": self._source_cooldown_reason,
+                        "source_cooldown_remaining_seconds": round(
+                            cooldown_remaining, 1
+                        ),
+                        "last_upstream_error_type": self._last_upstream_error_type,
+                        "last_upstream_error_message": self._last_upstream_error_message,
+                    },
+                )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
 
             if self._cycle_fetch_count >= self.max_fetches_per_cycle:
-                return TickFetchOutcome(
+                outcome = TickFetchOutcome(
                     data=None,
                     source="budget_exhausted",
                     reason=(
@@ -207,8 +252,10 @@ class TickDataCoordinator:
                     ),
                     query_info={"cycle_id": self._cycle_id},
                 )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
             if self._day_fetch_count >= self.max_fetches_per_day:
-                return TickFetchOutcome(
+                outcome = TickFetchOutcome(
                     data=None,
                     source="day_budget_exhausted",
                     reason=(
@@ -217,11 +264,13 @@ class TickDataCoordinator:
                     ),
                     query_info={"day_key": self._day_key},
                 )
+                self._count_outcome_unlocked("budget_exhausted")
+                return outcome
 
             # 本 pass 已尝试过 → 让路（成功或失败都算）
             if not self._rr_admit_unlocked(str(symbol)):
                 self._cycle_rr_deferred += 1
-                return TickFetchOutcome(
+                outcome = TickFetchOutcome(
                     data=None,
                     source="rr_deferred",
                     reason=(
@@ -234,6 +283,8 @@ class TickDataCoordinator:
                         "rr_attempt_gen": int(self._attempt_gen.get(str(symbol), -1)),
                     },
                 )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
 
             self._cycle_fetch_count += 1
             self._day_fetch_count += 1
@@ -254,13 +305,15 @@ class TickDataCoordinator:
             )
             info = {"exception": type(exc).__name__}
             self._store_negative(key, info, reason=str(exc)[:200])
-            return TickFetchOutcome(
+            outcome = TickFetchOutcome(
                 data=None,
-                source="error",
+                source="timeout" if timed_out else "error",
                 timed_out=timed_out,
                 reason=f"{type(exc).__name__}: {exc}"[:300],
                 query_info=info,
             )
+            self._count_outcome(outcome.source)
+            return outcome
 
         info = dict(result.query_info or {})
         reason = result.degrade_reason or result.error_message or ""
@@ -268,20 +321,45 @@ class TickDataCoordinator:
         if timed_out:
             self._mark_timeout()
 
-        if not result.available or result.data is None:
-            self._store_negative(key, info, reason=reason or "tick 不可用")
-            return TickFetchOutcome(
+        # 上游 domain 级拒绝：同步到 coordinator 源冷却（plan §13.3.3）
+        upstream_block = self._upstream_block_reason(info)
+        if upstream_block:
+            self._apply_source_cooldown(info, reason=upstream_block)
+            # 首次实际失败可写负缓存；后续 symbol 走 source_cooldown 不再放大
+            self._store_negative(key, info, reason=reason or upstream_block)
+            outcome = TickFetchOutcome(
                 data=None,
-                source="stale_rejected"
-                if info.get("freshness") in {"stale", "date_mismatch", "intraday_lag"}
+                source=upstream_block,
+                timed_out=False,
+                reason=reason or upstream_block,
+                query_info={
+                    **info,
+                    "source_cooldown_reason": upstream_block,
+                },
+            )
+            self._count_outcome(outcome.source)
+            return outcome
+
+        if not result.available or result.data is None:
+            source = "timeout" if timed_out else "error"
+            is_stale = (
+                info.get("freshness") in {"stale", "date_mismatch", "intraday_lag"}
                 or "过期" in reason
                 or "stale" in reason.lower()
                 or "滞后" in reason
-                else "error",
+            )
+            if is_stale:
+                source = "stale_rejected"
+            self._store_negative(key, info, reason=reason or "tick 不可用")
+            outcome = TickFetchOutcome(
+                data=None,
+                source=source,
                 timed_out=timed_out,
                 reason=reason or "tick 不可用",
                 query_info=info,
             )
+            self._count_outcome(outcome.source)
+            return outcome
 
         lag_reason = self._intraday_lag_reject_reason(info, trade_date)
         if lag_reason is None:
@@ -290,12 +368,14 @@ class TickDataCoordinator:
             self._store_negative(
                 key, {**info, "freshness": "intraday_lag"}, reason=lag_reason
             )
-            return TickFetchOutcome(
+            outcome = TickFetchOutcome(
                 data=None,
                 source="stale_rejected",
                 reason=lag_reason,
                 query_info={**info, "freshness": "intraday_lag"},
             )
+            self._count_outcome(outcome.source)
+            return outcome
 
         with self._lock:
             self._cache[key] = _CacheEntry(
@@ -307,12 +387,14 @@ class TickDataCoordinator:
             if len(self._cache) > 512:
                 self._evict_expired_unlocked(force_oldest=64)
 
-        return TickFetchOutcome(
+        outcome = TickFetchOutcome(
             data=result.data,
             source="fresh",
             timed_out=False,
             query_info=info,
         )
+        self._count_outcome(outcome.source)
+        return outcome
 
     def clear(self) -> None:
         with self._lock:
@@ -325,8 +407,45 @@ class TickDataCoordinator:
             self._attempt_gen.clear()
             self._pass_id = 0
             self._cycle_seq = 0
+            self._source_cooldown_until = 0.0
+            self._source_cooldown_reason = None
+            self._last_upstream_error_type = None
+            self._last_upstream_error_message = None
+            self._last_upstream_failure_at = None
+            self._cycle_outcome_counts = {}
+
+    def runtime_snapshot(self) -> dict[str, Any]:
+        """只读源冷却与 outcome 快照（observe 用）。"""
+        with self._lock:
+            remaining = max(0.0, self._source_cooldown_until - time.monotonic())
+            return {
+                **self._source_cooldown_snapshot_unlocked(remaining),
+                "day_key": self._day_key,
+                "day_remote_fetches": self._day_fetch_count,
+                "max_fetches_per_day": self.max_fetches_per_day,
+                "cycle_remote_fetches": self._cycle_fetch_count,
+                "max_fetches_per_cycle": self.max_fetches_per_cycle,
+                "outcome_counts": dict(self._cycle_outcome_counts),
+            }
 
     # ------------------------------------------------------------------
+
+    def _source_cooldown_snapshot_unlocked(self, remaining: float) -> dict[str, Any]:
+        return {
+            "source_cooldown_reason": (
+                self._source_cooldown_reason if remaining > 0 else None
+            ),
+            "source_cooldown_remaining_seconds": round(remaining, 1),
+            "last_upstream_error_type": self._last_upstream_error_type,
+            "last_upstream_error_message": self._last_upstream_error_message,
+            "last_upstream_failure_at": (
+                datetime.fromtimestamp(
+                    self._last_upstream_failure_at, tz=_CST
+                ).isoformat(timespec="seconds")
+                if self._last_upstream_failure_at
+                else None
+            ),
+        }
 
     def _touch_unlocked(self, symbol: str) -> None:
         self._registered.add(symbol)
@@ -334,6 +453,60 @@ class TickDataCoordinator:
 
     def _mark_attempted_unlocked(self, symbol: str) -> None:
         self._attempt_gen[symbol] = self._pass_id
+
+    def _count_outcome_unlocked(self, source: str) -> None:
+        key = str(source or "unknown")
+        self._cycle_outcome_counts[key] = (
+            int(self._cycle_outcome_counts.get(key) or 0) + 1
+        )
+
+    def _count_outcome(self, source: str) -> None:
+        with self._lock:
+            self._count_outcome_unlocked(source)
+
+    @staticmethod
+    def _upstream_block_reason(info: dict[str, Any]) -> str | None:
+        """识别 provider 级 domain 阻断，映射为 coordinator outcome source。"""
+        if not info:
+            return None
+        if info.get("policy_denied"):
+            return "policy_denied"
+        if info.get("rate_limited"):
+            return "rate_limited"
+        if info.get("circuit_open"):
+            return "circuit_open"
+        if info.get("domain_blocked"):
+            return str(info.get("cooldown_reason") or "domain_blocked")
+        return None
+
+    def _apply_source_cooldown(self, info: dict[str, Any], *, reason: str) -> None:
+        """将 provider 剩余冷却同步到 coordinator 源级冷却。"""
+        ra = info.get("retry_after_seconds")
+        try:
+            seconds = float(ra) if ra is not None else 0.0
+        except (TypeError, ValueError):
+            seconds = 0.0
+        if seconds <= 0:
+            try:
+                from app.core.config import settings
+
+                seconds = float(settings.stockdb_mcp_circuit_cooldown_seconds)
+            except Exception:  # noqa: BLE001
+                seconds = 1800.0
+        message = (
+            info.get("upstream_error")
+            or info.get("last_error_message")
+            or info.get("last_upstream_error")
+        )
+        with self._lock:
+            until = time.monotonic() + seconds
+            if until > self._source_cooldown_until:
+                self._source_cooldown_until = until
+            self._source_cooldown_reason = reason
+            self._last_upstream_error_type = reason
+            if message:
+                self._last_upstream_error_message = str(message)[:500]
+            self._last_upstream_failure_at = time.time()
 
     def _rr_admit_unlocked(self, symbol: str) -> bool:
         """本 pass 未尝试过 → 可占远程额度。"""

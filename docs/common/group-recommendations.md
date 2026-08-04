@@ -1,6 +1,6 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-08-03
+更新时间：2026-08-04
 
 > 当前 registry：**17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。`northbound_flow` 已退役为 DISABLED；
 > `index_rebalance` 已接入指数成分月末 diff 镜像并启用；4 个 tick 策略已接入盘中模拟盘并启用；
@@ -11,7 +11,7 @@
 > - `index_rebalance` 已恢复为可选启用成员，下面 JSON 已同步开启；
 > - `northbound_flow` 保留登记但 `enabled=false/weight=0`；
 > - 4 个 tick 策略虽然是 ENABLED，但 StockDB MCP tick 无实时 SLA，默认推荐组暂不自动加入。需要使用时应显式加入成员、
->   配置权重，并新建 session；缺 tick 时只产生 MISSING_DATA，不影响其它成员；
+>   配置权重，并新建 session；缺 tick、policy_denied 或 source cooldown 时只产生 MISSING_DATA，不影响其它成员；是否已接入与上游当前是否健康必须分开判断；
 > - `liquidity_toxicity_alert.missing_data_escalatable=False`，strict 模式下 tick 缺失不会升级为全组 BLOCK/EXIT。
 >
 > `tail_execution_continuation` 保持 `intraday_windows=(("14:50","14:55"),)` +
@@ -59,13 +59,12 @@
 
 ### 2. 默认推荐组对 tick 策略采用显式 opt-in
 
-4 个 tick 策略已经实现并启用，不再属于 experimental；但默认推荐 JSON 暂不自动加入，原因是 StockDB MCP tick 质量和覆盖
-仍需盘中持续观测。新建专门的 tick 组或向现有组加入时，应同时满足：
+4 个 tick 策略已经实现并启用，不再属于 experimental；但默认推荐 JSON 暂不自动加入，原因是 StockDB MCP tick 质量、覆盖和上游可用性仍需盘中持续观测。新建专门的 tick 组或向现有组加入时，应同时满足：
 
 - 成员显式启用并设置权重；
 - 新建 session，使冻结 `group_snapshot` 包含新增成员；
 - 接受 `TickDataCoordinator` 周期预算、generation 轮转造成的稀疏覆盖；
-- 以策略 MISSING_DATA 占比和 `tick_data_coordinator.remote_fetches/timeouts/rr_*` 作为运行健康指标。
+- 以策略 MISSING_DATA 占比、observe `upstream_status`、load guard 状态，以及 `tick_data_coordinator.outcome_counts/source_cooldown/remote_fetches/timeouts/rr_*` 作为分层运行健康指标；禁止仅因 observe API 返回 200 判定 MCP 健康。
 
 不应把 ENABLED 理解为“所有推荐组必须自动加入”。
 

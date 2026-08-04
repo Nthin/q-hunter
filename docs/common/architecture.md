@@ -2,13 +2,15 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-08-03。当前注册表为 **18 个内置策略：17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。
-> 本次同步两项已落地架构：① StockDB MCP tick 经 `ITickProvider → TickDataCoordinator → FactorContext.tick_data`
+> 最后更新：2026-08-04。当前注册表为 **18 个内置策略：17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。
+> 本次同步已落地架构：① StockDB MCP tick 经 `ITickProvider → TickDataCoordinator → FactorContext.tick_data`
 > 真实进入模拟盘盘中评估，4 个 tick 策略已启用且缺数 fail-closed；② `index_rebalance` 已消费
 > `index_constituent_events` 月末成分 diff 镜像并正式启用。`northbound_flow` 因上游源退役维持 DISABLED。
 > ③ `main_money_flow`（2026-08-03，plan `stockdb-balanced-production-adjustment-plan-20260803` §5.1）已 ENABLED：
 > 主力资金趋势跟随，只读本地 `money_flow_daily` 镜像（陈旧→MISSING_DATA），日级批量读取消除 N+1；
-> ④ 镜像批任务已 checkpoint 化（失败维度/批次只重试、成功跨夜不重复拉取），候选池按公平排序拉取。
+> ④ 镜像批任务已 checkpoint 化（失败维度/批次只重试、成功跨夜不重复拉取），候选池按公平排序拉取；
+> ⑤ 2026-08-04 §13：policy_denied 独立 domain 冷却、镜像首拒即停、tick source cooldown、
+> observe `upstream_status`/`runtime` 分层可观测（HTTP 200 ≠ MCP healthy）。上述 08-04 控制面为当前已通过本地测试的待部署代码基线，qh 运行态仍须按方案 §13.6.3–4 读回验收。
 >
 > 本文档为当前运行架构的**唯一权威视图**。历史 Phase B 实施细节仅在仍影响当前长期语义时保留。
 
@@ -41,8 +43,10 @@
 >   `intraday_execution_follow`、`liquidity_toxicity_alert` 均为 `ENABLED`，仅盘中执行，
 >   `execute_in_daily_flow=False`、`intraday_required_lanes=("tick_data",)`。
 > - tick 数据源：盘中按需直连 StockDB MCP，但必须经过 `TickDataCoordinator` 的周期/日预算、
->   正负缓存、15 分钟新鲜度门禁、generation 公平轮转与 tick 独立失败域；任何失败只让相关策略
->   `MISSING_DATA`，不得拖垮其他模拟盘策略或盘后 MCP 镜像任务。
+>   正负缓存、15 分钟新鲜度门禁、generation 公平轮转、tick 独立失败域与**数据源级 source cooldown**
+>   （policy_denied 等明确上游拒绝后不换 symbol 放大、不耗 remote 预算）；失败只让相关策略
+>   `MISSING_DATA`，不得拖垮其他模拟盘策略或盘后 MCP 镜像任务。load guard 禁用 `tick_data` 与
+>   MCP 上游冷却必须分层报告。
 > - 已冻结 session 不会自动获得新增策略成员；策略组成员调整后必须新建 session，新的 `group_snapshot`
 >   才会包含新增策略。
 > - 龙虎榜：AkShare 主源、MCP 镜像 shadow（`stockdb_mcp_billboard_prefer_mirror=false`）；镜像只作 fallback，
@@ -1513,7 +1517,8 @@ bridge 返回状态统一映射为：
        - 正缓存 TTL=900s，负缓存 TTL=180s
        - 当日 tick 最新时间滞后 >15 分钟即拒绝
        - generation 轮转：按本 pass 已尝试推进，离开运行池的标的在 end_cycle 裁剪
-       - tick failure domain 与 default 镜像 failure domain 隔离
+       - policy_denied 等明确阻断进入 source cooldown，不换 symbol 放大、不增协调器远程计数
+       - tick 与 metadata/index/billboard/valuation/money_flow 等镜像 failure domain 隔离
   → ITickProvider
   → tick 专属 StockDBMcpClient / StockDBMcpProvider(max_retries=0, timeout=4s)
   → StockDB MCP get_ticks
@@ -1526,7 +1531,7 @@ bridge 返回状态统一映射为：
 1. tick 不进入 `RealtimeMarketDataProvider` 行情主链，也不写生产行情表；
 2. `allow_tick_fetch` 默认 `False`，daily 和其它调用方不会无护栏逐票访问 MCP；
 3. `tick_data` 属 heavy lane，负载状态 open/half_open 或剩余时间不足时禁用，相关策略被剔除；
-4. 异常、超时、陈旧、预算耗尽、轮转未命中均 fail-closed 为 `MISSING_DATA`，不向主链抛异常；
+4. policy/source cooldown、异常、超时、陈旧、预算耗尽、轮转未命中均 fail-closed 为 `MISSING_DATA`，不向主链抛异常；
 5. `liquidity_toxicity_alert` 的缺数不参与 strict avoid 升级，不能因 tick 故障全组 BLOCK/EXIT；
 6. `group_snapshot` 在 session 创建时冻结。旧 session 不会因 registry 升级自动获得 4 个策略；需确保策略组成员已包含并启用后新建 session。
 
@@ -1565,14 +1570,21 @@ StockDB 在线 MCP 当前有两种受控消费模式：
    缓存、新鲜度、generation 轮转、短超时和独立失败域约束；禁止绕过协调器。tick 由
    `stockdb_mcp_tick_enabled` 独立子开关控制（关闭镜像时无需连带关闭 tick）。
 
-镜像调度已 checkpoint 化（plan 2026-08-03 §4）：`mirror_batch_checkpoint` 按 (trade_date, domain, batch_key) 记录
-完成状态，重试窗口内只重试失败维度/批次；成功批次跨夜不重复拉取。候选池按持仓优先 + 组轮转 + 稳定哈希公平排序
-后截取 `stockdb_mcp_money_flow_max_symbols`，候选超限 fail-closed 不回落全市场。
+镜像调度已 checkpoint 化（plan 2026-08-03 §4 / 2026-08-04 §13）：`stockdb_mcp_task_checkpoints` 持久化完成状态；
+调度顺序固定为 **index → listed_date → billboard → valuation → money_flow**。重试窗口内只重试失败维度/批次；
+成功批次跨夜不重复拉取。首个 `policy_denied`/`rate_limited`/`circuit_open`/预算耗尽立即停止**当前步骤**，
+`actual_attempted` 计实际远程调用（兼容字段 `attempted` 与之相等）；policy 只停本 domain，全局预算耗尽才跳过后续在线步骤。
+候选池按持仓优先 + 组轮转 + 稳定哈希公平排序后截取 `stockdb_mcp_money_flow_max_symbols`，候选超限 fail-closed 不回落全市场。
 
-两种模式共享 MCP 全局日预算和最小请求间隔，但熔断与自适应 pacing 按 `failure_domain` 隔离：tick 连续失败不得熔断或拖慢
-`default` 镜像域。MCP provider 独立于本地 `StockDBProvider`，不经 gmtrade_bridge，也不修改既有 base_url。
+预算分域（KD-5）：非 tick 日闸 `daily_budget`、tick 独立 `tick_daily_budget`、业务夜 `mirror_session_budget`。
+熔断与自适应 pacing 按 `failure_domain` 隔离；**policy_denied 使用独立 policy 冷却**（不累计 consecutive_failures、
+不伪装 5xx 熔断），冷却期内预算前短路不发 HTTP。MCP provider 独立于本地 `StockDBProvider`，不经 gmtrade_bridge。
 
-维度角色、字段契约与观测入口见 `docs/datasource/data-source-registry.md` §17；历史落地过程见
+观测：`GET /api/system/stockdb-mcp-observe` 返回只读 `runtime`（预算 used/remaining、各 domain 冷却/错误）与
+独立 `upstream_status=ok|degraded|blocked|unknown`；HTTP 200 不代表在线 MCP healthy。
+
+维度角色、字段契约见 `docs/datasource/data-source-registry.md` §17；生产纠偏见
+`docs/harness/stockdb-balanced-production-adjustment-plan-20260803.md` §13；历史过程见
 `docs/harness/stockdb-mcp-integration-plan-20260730.md`。
 ## 14. 核心故事线优化点清单（2026-04-10）
 
