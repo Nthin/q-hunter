@@ -1168,12 +1168,24 @@ def get_sweep_status(db: Session = Depends(get_db)) -> dict:
             else "backing_insufficient",
         },
         {
-            "key": "realization_disabled",
-            "status": "ok" if not settings.paper_trading_sweep_realization_enabled else "blocked",
-            "label": "Phase 2 变现仍关闭",
-            "reason_code": "realization_disabled_expected"
-            if not settings.paper_trading_sweep_realization_enabled
-            else "realization_enabled_before_stable",
+            "key": "realization_executor",
+            "status": (
+                "ok"
+                if not settings.paper_trading_sweep_realization_enabled
+                else realization["status"]
+            ),
+            "label": (
+                "Phase 2 变现仍关闭"
+                if not settings.paper_trading_sweep_realization_enabled
+                else "Phase 2 变现执行器已启用"
+            ),
+            "reason_code": (
+                "realization_disabled_expected"
+                if not settings.paper_trading_sweep_realization_enabled
+                else "realization_executor_ok"
+                if realization["status"] == "ok"
+                else "realization_executor_stalled"
+            ),
         },
         {
             "key": "not_enable_day",
