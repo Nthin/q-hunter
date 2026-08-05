@@ -8,9 +8,13 @@ set "LOG_DIR=%BRIDGE_DIR%\logs"
 set "STOCKDB_DIR=%ROOT%\stockdb"
 set "GOLDMINER=C:\Users\Xuefe\AppData\Roaming\Hongshu Goldminer3\goldminer3.exe"
 set "STOCKDB_EXE=%STOCKDB_DIR%\stockdb.exe"
-set "STOCKDB_UPDATER=%STOCKDB_DIR%\数据更新.exe"
-set "STOCKDB_UPDATE_TASK=QHunter StockDB Daily Update"
+set "STOCKDB_UPDATER="
+rem Task names must not contain: colon star question-mark quote lt gt pipe backslash
+set "STOCKDB_UPDATE_TASK_LEGACY=QHunter StockDB Daily Update"
+set "STOCKDB_UPDATE_TASK_0700=QHunter StockDB Update 0700"
+set "STOCKDB_UPDATE_TASK_1600=QHunter StockDB Update 1600"
 set "STOCKDB_SERVICE_TASK=QHunter StockDB Service"
+set "TASK_SCRIPT=%BRIDGE_DIR%\scripts\start_gm_api_bridge.bat"
 
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
@@ -21,12 +25,13 @@ if not exist "%LOG_DIR%" mkdir "%LOG_DIR%"
 
 if /i "%~1"=="--stockdb-update" goto stockdb_update
 if /i "%~1"=="--stockdb-service" goto stockdb_service
-if /i "%~1"=="--install-stockdb-tasks" goto install_stockdb_tasks
 
 cd /d "%ROOT%"
 
 call :log startup begin
-call :ensure_stockdb_update_task
+call :resolve_stockdb_updater
+call :cleanup_stockdb_update_tasks
+call :ensure_stockdb_update_tasks
 call :ensure_stockdb_service_task
 
 call :log start Goldminer3
@@ -56,16 +61,6 @@ start "gmtrade_bridge" /min cmd /c "uv --project .\gmtrade_bridge run python -m 
 call :log startup commands submitted
 exit /b 0
 
-:install_stockdb_tasks
-cd /d "%ROOT%"
-call :log StockDB task installation begin
-call :ensure_stockdb_update_task
-if errorlevel 1 exit /b 1
-call :ensure_stockdb_service_task
-if errorlevel 1 exit /b 1
-call :log StockDB task installation completed
-exit /b 0
-
 :stockdb_service
 cd /d "%STOCKDB_DIR%"
 call :log StockDB service task process begin
@@ -79,57 +74,127 @@ call :log StockDB service task process exit_code=!STOCKDB_EC!
 exit /b !STOCKDB_EC!
 
 :stockdb_update
-cd /d "%ROOT%"
-call :log StockDB daily update begin
-call :ensure_stockdb_service_task
-if errorlevel 1 (
-  call :log ERROR StockDB service task unavailable; abort daily update
-  exit /b 5
+rem Hot update only: run updater, do not kill or restart stockdb.exe
+cd /d "%STOCKDB_DIR%"
+call :log StockDB hot update begin
+call :resolve_stockdb_updater
+if not defined STOCKDB_UPDATER (
+  call :log ERROR StockDB updater exe not found under %STOCKDB_DIR%
+  exit /b 2
 )
-
-taskkill /f /im stockdb.exe > nul 2>&1
-timeout /t 2 /nobreak > nul
-
-set "UPDATE_EC=0"
-if not exist "%STOCKDB_UPDATER%" (
-  call :log ERROR StockDB updater not found: %STOCKDB_UPDATER%
-  set "UPDATE_EC=2"
-) else (
-  call :run_stockdb_updater
-  call :log StockDB updater exit_code=!UPDATE_EC!
+if not exist "!STOCKDB_UPDATER!" (
+  call :log ERROR StockDB updater not found: !STOCKDB_UPDATER!
+  exit /b 2
 )
+call :log launching StockDB updater: !STOCKDB_UPDATER!
+"!STOCKDB_UPDATER!"
+set "UPDATE_EC=!errorlevel!"
+call :log StockDB hot update exit_code=!UPDATE_EC!
+exit /b !UPDATE_EC!
 
-call :start_stockdb_service
-if errorlevel 1 (
-  call :log ERROR StockDB service not ready after daily update
-  exit /b 3
+:resolve_stockdb_updater
+rem Resolve updater without embedding non-ASCII filenames in this bat source.
+set "STOCKDB_UPDATER="
+if not exist "%STOCKDB_DIR%" (
+  call :log WARN StockDB dir not found: %STOCKDB_DIR%
+  exit /b 1
 )
-
-if not "%UPDATE_EC%"=="0" (
-  call :log ERROR StockDB daily update failed; service restarted
-  exit /b %UPDATE_EC%
+pushd "%STOCKDB_DIR%" > nul
+for %%F in (*.exe) do (
+  if /i not "%%~nxF"=="stockdb.exe" (
+    if /i not "%%~nxF"=="stock_sdk.exe" (
+      echo %%~nxF| findstr /i /b /c:"unins" > nul
+      if errorlevel 1 set "STOCKDB_UPDATER=%STOCKDB_DIR%\%%~nxF"
+    )
+  )
 )
+popd > nul
+if defined STOCKDB_UPDATER (
+  call :log resolved StockDB updater: !STOCKDB_UPDATER!
+  exit /b 0
+)
+call :log WARN could not resolve StockDB updater under %STOCKDB_DIR%
+exit /b 1
 
-call :log StockDB daily update completed
+:cleanup_stockdb_update_tasks
+rem Remove legacy single daily task and current rebuildable update tasks.
+rem Keep STOCKDB_SERVICE_TASK. Never put colon characters into /tn values.
+for %%T in ("%STOCKDB_UPDATE_TASK_LEGACY%" "%STOCKDB_UPDATE_TASK_0700%" "%STOCKDB_UPDATE_TASK_1600%") do (
+  schtasks /query /tn "%%~T" > nul 2>&1
+  if not errorlevel 1 (
+    schtasks /delete /tn "%%~T" /f > nul 2>&1
+    if errorlevel 1 (
+      call :log WARN unable to delete scheduled task %%~T
+    ) else (
+      call :log deleted scheduled task %%~T
+    )
+  )
+)
 exit /b 0
 
-:ensure_stockdb_update_task
-set "TASK_SCRIPT=%BRIDGE_DIR%\scripts\start_gm_api_bridge.bat"
+:ensure_stockdb_update_tasks
+set "UPDATE_TASKS_EC=0"
 if not exist "%TASK_SCRIPT%" (
   call :log WARN canonical startup script not found: %TASK_SCRIPT%
   exit /b 1
 )
-set "TASK_COMMAND=%ComSpec% /d /c %TASK_SCRIPT% --stockdb-update"
-schtasks /create /tn "%STOCKDB_UPDATE_TASK%" /tr "%TASK_COMMAND%" /sc daily /st 05:00 /rl highest /f > nul 2>&1
-if errorlevel 1 (
-  call :log WARN unable to register daily StockDB update task
+if not defined STOCKDB_UPDATER call :resolve_stockdb_updater
+if not defined STOCKDB_UPDATER (
+  call :log WARN skip update task registration: updater missing
   exit /b 1
 )
-call :log daily StockDB update task registered at 05:00
+call :register_daily_update_task "%STOCKDB_UPDATE_TASK_0700%" 07:00
+if errorlevel 1 set "UPDATE_TASKS_EC=1"
+call :register_daily_update_task "%STOCKDB_UPDATE_TASK_1600%" 16:00
+if errorlevel 1 set "UPDATE_TASKS_EC=1"
+exit /b !UPDATE_TASKS_EC!
+
+:register_daily_update_task
+rem Args: task name, HH:MM
+rem Write a temp .ps1 then execute it. Avoid bat/schtasks quoting traps.
+set "RT_NAME=%~1"
+set "RT_TIME=%~2"
+set "RT_STAMP=%RT_TIME::=%"
+set "RT_PS1=%LOG_DIR%\register_update_%RT_STAMP%.ps1"
+set "RT_ERR=%LOG_DIR%\schtasks_update_%RT_STAMP%.err"
+call :log registering daily update task name=!RT_NAME! time=!RT_TIME!
+
+> "!RT_PS1!" echo $ErrorActionPreference = 'Stop'
+>> "!RT_PS1!" echo $name = $args[0]
+>> "!RT_PS1!" echo $time = $args[1]
+>> "!RT_PS1!" echo $script = $args[2]
+>> "!RT_PS1!" echo $arg = ('/d /c "{0}" --stockdb-update' -f $script)
+>> "!RT_PS1!" echo $action = New-ScheduledTaskAction -Execute $env:ComSpec -Argument $arg
+>> "!RT_PS1!" echo $trigger = New-ScheduledTaskTrigger -Daily -At $time
+>> "!RT_PS1!" echo $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3)
+>> "!RT_PS1!" echo try {
+>> "!RT_PS1!" echo   Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings -RunLevel Highest -Force ^| Out-Null
+>> "!RT_PS1!" echo   Write-Output ('OK highest ' + $name)
+>> "!RT_PS1!" echo   exit 0
+>> "!RT_PS1!" echo } catch {
+>> "!RT_PS1!" echo   try {
+>> "!RT_PS1!" echo     Register-ScheduledTask -TaskName $name -Action $action -Trigger $trigger -Settings $settings -RunLevel Limited -Force ^| Out-Null
+>> "!RT_PS1!" echo     Write-Output ('OK limited ' + $name)
+>> "!RT_PS1!" echo     exit 0
+>> "!RT_PS1!" echo   } catch {
+>> "!RT_PS1!" echo     Write-Output $_.Exception.Message
+>> "!RT_PS1!" echo     exit 1
+>> "!RT_PS1!" echo   }
+>> "!RT_PS1!" echo }
+
+powershell -NoProfile -ExecutionPolicy Bypass -File "!RT_PS1!" "!RT_NAME!" "!RT_TIME!" "%TASK_SCRIPT%" > "!RT_ERR!" 2>&1
+set "RT_EC=!errorlevel!"
+if exist "!RT_ERR!" (
+  for /f "usebackq delims=" %%E in ("!RT_ERR!") do call :log register-detail: %%E
+)
+if not "!RT_EC!"=="0" (
+  call :log WARN unable to register update task !RT_NAME! exit_code=!RT_EC!
+  exit /b 1
+)
+call :log StockDB update task registered !RT_NAME! at !RT_TIME!
 exit /b 0
 
 :ensure_stockdb_service_task
-set "TASK_SCRIPT=%BRIDGE_DIR%\scripts\start_gm_api_bridge.bat"
 if not exist "%TASK_SCRIPT%" (
   call :log WARN canonical startup script not found: %TASK_SCRIPT%
   exit /b 1
@@ -140,9 +205,13 @@ if not errorlevel 1 (
   exit /b 0
 )
 set "TASK_COMMAND=%ComSpec% /d /c %TASK_SCRIPT% --stockdb-service"
-schtasks /create /tn "%STOCKDB_SERVICE_TASK%" /tr "%TASK_COMMAND%" /sc onlogon /rl highest /f > nul 2>&1
+call :log service task command: !TASK_COMMAND!
+schtasks /create /tn "%STOCKDB_SERVICE_TASK%" /tr "%TASK_COMMAND%" /sc onlogon /rl highest /f > "%LOG_DIR%\schtasks_service.err" 2>&1
 if errorlevel 1 (
-  call :log WARN unable to register StockDB service task
+  call :log WARN unable to register StockDB service task - see schtasks_service.err
+  if exist "%LOG_DIR%\schtasks_service.err" (
+    for /f "usebackq delims=" %%E in ("%LOG_DIR%\schtasks_service.err") do call :log WARN schtasks-detail: %%E
+  )
   exit /b 1
 )
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$settings=New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; Set-ScheduledTask -TaskName '%STOCKDB_SERVICE_TASK%' -Settings $settings | Out-Null"
@@ -152,18 +221,6 @@ if errorlevel 1 (
   exit /b 1
 )
 call :log StockDB service task registered at logon with unlimited lifetime
-exit /b 0
-
-:run_stockdb_updater
-set "UPDATE_EC=0"
-if not exist "%STOCKDB_UPDATER%" (
-  call :log ERROR StockDB updater not found: %STOCKDB_UPDATER%
-  set "UPDATE_EC=2"
-  exit /b 0
-)
-call :log launch StockDB updater in background, auto-stop after data dir idle
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$proc = Start-Process -FilePath '%STOCKDB_UPDATER%' -WorkingDirectory '%STOCKDB_DIR%' -PassThru; $dataDir = Join-Path '%STOCKDB_DIR%' 'data'; $f0 = Get-ChildItem -Path $dataDir -Recurse -ErrorAction SilentlyContinue; $baseline = $null; if ($f0) { $baseline = ($f0 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime }; $prev = $baseline; $idle = 0; $idleLimit = 8; $elapsed = 0; $maxWait = 7200; $stoppedForIdle = $false; while (-not $proc.HasExited -and $elapsed -lt $maxWait) { Start-Sleep -Seconds 15; $elapsed += 15; $files = Get-ChildItem -Path $dataDir -Recurse -ErrorAction SilentlyContinue; if (-not $files) { continue }; $cur = ($files | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime; $started = ($baseline -eq $null) -or ($cur -gt $baseline); if ($started) { if ($cur -eq $prev) { $idle++ } else { $idle = 0; $prev = $cur }; if ($idle -ge $idleLimit) { $stoppedForIdle = $true; Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; $proc.WaitForExit(); break } } }; if ($stoppedForIdle) { exit 0 }; if ($proc.HasExited) { exit $proc.ExitCode }; Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; $proc.WaitForExit(); exit 4"
-set "UPDATE_EC=!errorlevel!"
 exit /b 0
 
 :start_stockdb_service

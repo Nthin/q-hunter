@@ -3,12 +3,13 @@
 <head>
     <meta charset="UTF-8"/>
     <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <title>Q Hunter 控制台</title>
+    <meta content="light" name="color-scheme"/>
+    <title>Q·Hunter 猎手终端 — A 股量化策略评估与模拟交易系统</title>
     <link href="data:," rel="icon"/>
     <link href="https://fonts.googleapis.com" rel="preconnect"/>
     <link crossorigin href="https://fonts.gstatic.com" rel="preconnect"/>
     <link
-            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
             rel="stylesheet"
     />
     <link href="/static/styles.css" rel="stylesheet"/>
@@ -16,72 +17,112 @@
     <script src="https://cdn.jsdelivr.net/npm/lucide@0.462.0/dist/umd/lucide.min.js"></script>
 </head>
 <body>
-<div class="app-layout">
-    <!-- ═══ 顶部栏 ═══ -->
-    <header class="app-topbar">
-        <div class="app-topbar-brand">
-            <h1>Q·Hunter</h1>
-            <span class="topbar-separator">|</span>
-            <span class="topbar-subtitle">A 股量化策略评估与模拟交易系统</span>
-        </div>
-        <div class="app-topbar-status">
-            <span class="status-dot" id="health-dot"></span>
-            <span id="health-text">系统状态：检查中</span>
-        </div>
-    </header>
 
-    <!-- ═══ 侧边栏 ═══ -->
+<!-- ═══ 环境氛围层：蓝图网格 / 辉光 / 噪点 ═══ -->
+<div class="ambient" aria-hidden="true">
+    <div class="ambient-grid"></div>
+    <div class="ambient-glow ambient-glow--gold"></div>
+    <div class="ambient-glow ambient-glow--red"></div>
+    <div class="ambient-noise"></div>
+</div>
+
+<div class="app-layout">
+    <!-- ═══ 指挥轨（侧边导航） ═══ -->
     <aside class="app-sidebar" id="app-sidebar">
+        <div class="sidebar-brand">
+            <span class="sidebar-brand-mark"><i data-lucide="crosshair"></i></span>
+            <div class="sidebar-brand-text">
+                <strong>Q·HUNTER</strong>
+                <small>猎手终端</small>
+            </div>
+        </div>
         <nav aria-label="主导航" class="sidebar-nav">
             <button class="sidebar-item is-active" data-page-target="overview" title="总览" type="button">
-                <i class="sidebar-icon" data-lucide="layout-dashboard"></i>
+                <span class="sidebar-item-index">01</span>
+                <i class="sidebar-icon" data-lucide="gauge"></i>
                 <span>总览</span>
             </button>
             <button class="sidebar-item" data-page-target="strategies" title="策略库" type="button">
-                <i class="sidebar-icon" data-lucide="book-open"></i>
+                <span class="sidebar-item-index">02</span>
+                <i class="sidebar-icon" data-lucide="crosshair"></i>
                 <span>策略库</span>
             </button>
             <button class="sidebar-item" data-page-target="strategy-groups" title="策略组" type="button">
+                <span class="sidebar-item-index">03</span>
                 <i class="sidebar-icon" data-lucide="layers"></i>
                 <span>策略组</span>
             </button>
             <button class="sidebar-item" data-page-target="paper-trading" title="模拟交易" type="button">
+                <span class="sidebar-item-index">04</span>
                 <i class="sidebar-icon" data-lucide="arrow-right-left"></i>
                 <span>模拟交易</span>
             </button>
             <button class="sidebar-item" data-page-target="comparison" title="多组对比" type="button">
+                <span class="sidebar-item-index">05</span>
                 <i class="sidebar-icon" data-lucide="git-compare"></i>
                 <span>多组对比</span>
             </button>
+            <button class="sidebar-item" data-page-target="profit-sweep" title="浮盈落袋" type="button">
+                <span class="sidebar-item-index">06</span>
+                <i class="sidebar-icon" data-lucide="banknote"></i>
+                <span>浮盈落袋</span>
+            </button>
             <button class="sidebar-item" data-page-target="settings" title="系统接入" type="button">
+                <span class="sidebar-item-index">07</span>
                 <i class="sidebar-icon" data-lucide="server"></i>
                 <span>系统接入</span>
             </button>
         </nav>
         <div class="sidebar-footer">
-            <span class="sidebar-version">Q Hunter v3.0</span>
+            <span class="sidebar-footer-tag">A-SHARE · GMT+8</span>
+            <span class="sidebar-version" id="sidebar-version">Q Hunter v-</span>
         </div>
     </aside>
+
+    <!-- ═══ 顶部栏 ═══ -->
+    <header class="app-topbar">
+        <div class="app-topbar-context">
+            <span class="topbar-crumb">控制台</span>
+            <i class="topbar-crumb-sep" data-lucide="chevron-right"></i>
+            <span class="topbar-page-label" id="topbar-page-label">总览</span>
+        </div>
+        <div class="app-topbar-status">
+            <span class="health-pill" id="health-pill">
+                <span class="status-dot" id="health-dot"></span>
+                <span id="health-text">应用与主链：检查中</span>
+            </span>
+            <span class="health-observed" id="health-observed">观测时间 -</span>
+        </div>
+    </header>
 
     <!-- ═══ 主内容区 ═══ -->
     <main class="app-content">
 
         <!-- ──────────────────────────────────────────────
-             页面 1：总览 (Overview)
+             页面 01：总览 (Overview)
              ────────────────────────────────────────────── -->
         <section class="page-view page-view--active" data-page-name="overview" id="page-overview">
-            <div class="page-header">
-                <div>
-                    <p class="section-kicker">工作台</p>
-                    <h2>策略评估总览</h2>
+            <!-- Hero：生成式行情波谱 + 雷达扫描 -->
+            <div class="hero" id="ov-hero">
+                <canvas class="hero-canvas" id="hero-canvas" aria-hidden="true"></canvas>
+                <div class="hero-vignette" aria-hidden="true"></div>
+                <div class="hero-inner">
+                    <p class="hero-kicker"><i data-lucide="radar"></i><span>A-SHARE QUANT HUNTING CONSOLE</span></p>
+                    <h2 class="hero-title">在噪声中<em>锁定信号</em></h2>
+                    <p class="hero-sub">Hunt 寻机与 Avoid 规避双层架构 · 策略评估、模拟盘监控、利润锁定一屏直达。</p>
                 </div>
-                <p class="section-copy">快速查看策略组运行状态与模拟交易摘要。</p>
+                <div class="hero-frame" aria-hidden="true">
+                    <span class="hero-frame-corner hero-frame-corner--tl"></span>
+                    <span class="hero-frame-corner hero-frame-corner--tr"></span>
+                    <span class="hero-frame-corner hero-frame-corner--bl"></span>
+                    <span class="hero-frame-corner hero-frame-corner--br"></span>
+                </div>
             </div>
 
-            <!-- KPI 卡片行 -->
+            <!-- KPI 卡片行（可点击跳转对应页） -->
             <div class="kpi-strip">
-                <article class="kpi-card">
-                    <span class="kpi-label">策略组</span>
+                <article class="kpi-card kpi-card--link" data-page-target="strategy-groups" role="link" tabindex="0" title="进入策略组页">
+                    <span class="kpi-label"><i data-lucide="layers"></i>策略组</span>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-group-total">-</strong>
@@ -92,9 +133,10 @@
                             <small>模拟中</small>
                         </div>
                     </div>
+                    <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
-                <article class="kpi-card">
-                    <span class="kpi-label">模拟交易</span>
+                <article class="kpi-card kpi-card--link" data-page-target="paper-trading" role="link" tabindex="0" title="进入模拟交易页">
+                    <span class="kpi-label"><i data-lucide="arrow-right-left"></i>模拟交易</span>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-paper-active">-</strong>
@@ -102,12 +144,13 @@
                         </div>
                         <div>
                             <strong id="ov-paper-equity">-</strong>
-                            <small>账户权益</small>
+                            <small>会话最近 tick 估算权益</small>
                         </div>
                     </div>
+                    <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
-                <article class="kpi-card">
-                    <span class="kpi-label">系统</span>
+                <article class="kpi-card kpi-card--link" data-page-target="settings" role="link" tabindex="0" title="进入系统接入页">
+                    <span class="kpi-label"><i data-lucide="activity"></i>系统</span>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-health-status">-</strong>
@@ -118,8 +161,26 @@
                             <small>最近同步</small>
                         </div>
                     </div>
+                    <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
             </div>
+            <p class="risk-line">
+                <i data-lucide="shield-alert"></i><span id="ov-primary-risk">最重要风险：检查中</span>
+            </p>
+
+            <!-- 晨检行动区：聚合主链风险 / 暂停会话 / 陈旧快照 / 调度异常 -->
+            <section class="panel action-panel" id="ov-action-panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">晨检</p>
+                        <h4>需要注意</h4>
+                    </div>
+                    <span class="section-tag" id="ov-action-count">检查中</span>
+                </div>
+                <div class="action-list" id="ov-action-list">
+                    <div class="empty-state">正在汇总各链路待办…</div>
+                </div>
+            </section>
 
             <!-- 快速操作：创建策略组向导 -->
             <section class="panel overview-wizard-panel">
@@ -128,13 +189,19 @@
                         <p class="section-kicker">快速启动</p>
                         <h4>创建新策略组</h4>
                     </div>
-                    <span class="section-tag">Wizard</span>
+                    <span class="section-tag">WIZARD</span>
                 </div>
                 <p class="detail-copy compact">通过 4 步向导快速构建策略组：定义身份 → 挑选策略 → 配置参数 →
                     验证发布。</p>
+                <ol class="wizard-teaser">
+                    <li><i data-lucide="fingerprint"></i><span>定义身份</span></li>
+                    <li><i data-lucide="crosshair"></i><span>挑选策略</span></li>
+                    <li><i data-lucide="sliders-horizontal"></i><span>配置参数</span></li>
+                    <li><i data-lucide="rocket"></i><span>验证发布</span></li>
+                </ol>
                 <div class="button-row">
                     <button class="primary-button" id="btn-start-wizard" type="button">
-                        开始创建策略组
+                        <i data-lucide="wand-sparkles"></i>开始创建策略组
                     </button>
                 </div>
             </section>
@@ -148,13 +215,9 @@
                     </div>
                     <div class="button-row">
                         <button class="secondary-button" data-page-target="paper-trading" onclick="event.stopPropagation()"
-                                type="button">查看全部
+                                type="button">查看全部<i data-lucide="arrow-up-right"></i>
                         </button>
-                        <svg class="panel-collapse-icon" fill="none" stroke="currentColor" stroke-linecap="round"
-                             stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24">
-                            <title>展开或收起活跃会话</title>
-                            <polyline points="6 9 12 15 18 9"/>
-                        </svg>
+                        <i class="panel-collapse-icon" data-lucide="chevron-down"></i>
                     </div>
                 </div>
                 <div class="panel-body">
@@ -164,10 +227,10 @@
                             <tr>
                                 <th>策略组</th>
                                 <th>基准资产</th>
-                                <th>总资产</th>
+                                <th>会话 tick 估算权益</th>
                                 <th>收益率</th>
                                 <th>状态</th>
-                                <th>创建时间</th>
+                                <th>证据时间</th>
                             </tr>
                             </thead>
                             <tbody id="ov-active-sessions-body">
@@ -182,12 +245,12 @@
         </section>
 
         <!-- ──────────────────────────────────────────────
-             页面 2：策略库 (Strategies)
+             页面 02：策略库 (Strategies)
              ────────────────────────────────────────────── -->
         <section class="page-view hidden" data-page-name="strategies" id="page-strategies">
             <div class="page-header">
                 <div>
-                    <p class="section-kicker">策略库</p>
+                    <p class="section-kicker"><i data-lucide="crosshair"></i>策略库</p>
                     <h2>内置策略目录</h2>
                 </div>
                 <p class="section-copy">系统内置 17 个量化策略，分为 Hunt（获利）与
@@ -212,12 +275,12 @@
         </section>
 
         <!-- ──────────────────────────────────────────────
-             页面 3：策略组 (Strategy Groups)
+             页面 03：策略组 (Strategy Groups)
              ────────────────────────────────────────────── -->
         <section class="page-view hidden" data-page-name="strategy-groups" id="page-strategy-groups">
             <div class="page-header">
                 <div>
-                    <p class="section-kicker">策略组</p>
+                    <p class="section-kicker"><i data-lucide="layers"></i>策略组</p>
                     <h2>策略组管理</h2>
                 </div>
                 <p class="section-copy">管理已创建的策略组。每个策略组由 Hunt 和 Avoid
@@ -230,7 +293,7 @@
                     <button class="strategy-tab" data-group-filter="trading" type="button">模拟中</button>
                 </div>
                 <div class="strategy-actions">
-                    <button class="primary-button" id="btn-create-group" type="button">+ 创建策略组</button>
+                    <button class="primary-button" id="btn-create-group" type="button"><i data-lucide="plus"></i>创建策略组</button>
                 </div>
             </div>
 
@@ -240,16 +303,15 @@
         </section>
 
         <!-- ──────────────────────────────────────────────
-             页面 5：模拟交易 (Paper Trading)
+             页面 04：模拟交易 (Paper Trading)
              ────────────────────────────────────────────── -->
         <section class="page-view hidden" data-page-name="paper-trading" id="page-paper-trading">
             <div class="page-header">
                 <div>
-                    <p class="section-kicker">模拟交易</p>
+                    <p class="section-kicker"><i data-lucide="arrow-right-left"></i>模拟交易</p>
                     <h2>模拟实盘监控</h2>
                 </div>
-                <p class="section-copy">将策略组挂载到 gmtrade_bridge
-                    执行模拟盘，实时监控信号触发、撮合状态与持仓变动。</p>
+                <p class="section-copy">将策略组挂载到 gmtrade_bridge 执行模拟盘；盘中按 5 秒、非交易时段按 30 秒刷新，并显示各自来源时间。</p>
             </div>
 
             <section class="panel pt-system-panel" id="pt-system-status" style="display:none">
@@ -266,7 +328,7 @@
                                                                                         id="bridge-sync">—</span></div>
                 </div>
                 <div class="bridge-account-row">
-                    <div class="bridge-acct-card"><span class="label">账户总资产</span><strong class="mono"
+                    <div class="bridge-acct-card"><span class="label">Bridge 账户实时资产</span><strong class="mono"
                                                                                                id="bridge-total">—</strong>
                     </div>
                     <div class="bridge-acct-card"><span class="label">可用资金</span><strong class="mono"
@@ -293,26 +355,27 @@
                     <button class="strategy-tab" data-session-filter="closed" type="button">已关闭</button>
                 </div>
                 <div class="strategy-actions">
-                    <button class="primary-button" id="btn-new-session" type="button">+ 新建会话</button>
+                    <button class="primary-button" id="btn-new-session" type="button"><i data-lucide="plus"></i>新建会话</button>
                 </div>
             </div>
 
             <!-- 会话列表 -->
-            <div class="table-wrap">
+            <div class="table-wrap panel-table">
                 <table class="events-table">
                     <thead>
                     <tr>
                         <th>策略组</th>
                         <th>基准资产</th>
                         <th>总资产</th>
-                        <th>收益率</th>
+                        <th class="numeric is-sortable" data-session-sort="floating_pnl">浮动盈亏</th>
+                        <th class="numeric is-sortable" data-session-sort="return">收益率</th>
                         <th>状态</th>
                         <th>操作</th>
                     </tr>
                     </thead>
                     <tbody id="session-list-body">
                     <tr>
-                        <td class="empty-row" colspan="6">正在加载会话列表…</td>
+                        <td class="empty-row" colspan="7">正在加载会话列表…</td>
                     </tr>
                     </tbody>
                 </table>
@@ -320,15 +383,15 @@
         </section>
 
         <!-- ──────────────────────────────────────────────
-             页面 5b：多策略组对比 (Comparison)
+             页面 05：多策略组对比 (Comparison)
              ────────────────────────────────────────────── -->
         <section class="page-view hidden" data-page-name="comparison" id="page-comparison">
             <div class="page-header">
                 <div>
-                    <p class="section-kicker">分析</p>
+                    <p class="section-kicker"><i data-lucide="git-compare"></i>分析</p>
                     <h2>多策略组对比</h2>
                 </div>
-                <p class="section-copy">勾选 2 个或以上模拟会话，对比相对净值曲线与 KPI 排名。</p>
+                <p class="section-copy">日级数据，截至最近结算交易日；手动选择会话后刷新对比，不按实时行情轮询。</p>
             </div>
 
             <div class="comparison-toolbar">
@@ -343,6 +406,8 @@
                         <option value="absolute">绝对净值</option>
                     </select>
                 </label>
+                <button class="secondary-button comparison-bulk-btn" id="comparison-select-all" type="button"><i data-lucide="list-checks"></i>全选</button>
+                <button class="secondary-button comparison-bulk-btn" id="comparison-clear" type="button">清空</button>
                 <span class="comparison-status" id="comparison-status">未选择会话</span>
             </div>
 
@@ -438,12 +503,195 @@
         </section>
 
         <!-- ──────────────────────────────────────────────
-             页面 6：系统接入 (Settings)
+             页面 06：浮盈落袋 (Profit Sweep)
+             ────────────────────────────────────────────── -->
+        <section class="page-view hidden" data-page-name="profit-sweep" id="page-profit-sweep">
+            <div class="page-header">
+                <div>
+                    <p class="section-kicker"><i data-lucide="banknote"></i>账户资金</p>
+                    <h2>浮盈落袋</h2>
+                </div>
+                <p class="section-copy">账户级利润锁定、提现核销与事件流。指标不可跨会话加总；真实出金需在掘金仿真/终端「出入金」完成。</p>
+            </div>
+
+            <div class="button-row sweep-toolbar">
+                <button class="secondary-button" id="btn-sweep-refresh" type="button"><i data-lucide="refresh-cw"></i>刷新</button>
+                <span class="section-tag" id="sweep-refresh-at">尚未加载</span>
+            </div>
+
+            <!-- 提现 Hero：可提现额一屏直达 + 确认截止倒计时 -->
+            <section class="panel sweep-hero-panel">
+                <div class="sweep-hero-main">
+                    <span class="kpi-label"><i data-lucide="banknote"></i>可提现锁定利润</span>
+                    <strong class="sweep-hero-value" id="sweep-hero-withdrawable">-</strong>
+                    <small class="sweep-hero-sub" id="sweep-hero-sub">在账锁定 − 在途提现</small>
+                </div>
+                <div class="sweep-hero-side">
+                    <div class="sweep-hero-metric"><span>在账锁定额</span><strong class="mono" id="sweep-hero-locked">-</strong></div>
+                    <div class="sweep-hero-metric"><span>累计已提现</span><strong class="mono" id="sweep-hero-withdrawn">-</strong></div>
+                    <div class="sweep-hero-metric"><span>确认截止倒计时</span><strong class="mono" id="sweep-hero-deadline">-</strong></div>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">台账</p>
+                        <h4>账户利润锁定状态</h4>
+                    </div>
+                    <span class="badge" id="sweep-status-badge">-</span>
+                </div>
+                <div class="metric-grid metric-grid--four" id="sweep-ledger-grid">
+                    <div class="metric-box"><span>账户 ID</span><strong class="mono" id="sweep-account-id">-</strong><small>账户级，非加总</small></div>
+                    <div class="metric-box"><span>Bridge 账户资产</span><strong class="mono" id="sweep-account-assets">-</strong><small id="sweep-account-source">来源时间未知</small></div>
+                    <div class="metric-box"><span>Bridge 可用现金</span><strong class="mono" id="sweep-account-cash">-</strong><small>账户实时快照</small></div>
+                    <div class="metric-box"><span>本金</span><strong class="mono" id="sweep-principal">-</strong><small>启用时冻结</small></div>
+                    <div class="metric-box"><span>利润高水位</span><strong class="mono" id="sweep-high-water">-</strong><small>截至最近结算日</small></div>
+                    <div class="metric-box"><span>最近结算日</span><strong class="mono" id="sweep-last-settled">-</strong><small>last_settled_trade_date</small></div>
+                    <div class="metric-box"><span>今日 settle</span><strong class="mono" id="sweep-settle-status">-</strong><small id="sweep-settle-source">来源时间未知</small></div>
+                    <div class="metric-box"><span>在账锁定额</span><strong class="mono" id="sweep-locked">-</strong><small>swept − withdrawn</small></div>
+                    <div class="metric-box"><span>sizing 扣减</span><strong class="mono" id="sweep-capital-hold">-</strong><small>capital_hold</small></div>
+                    <div class="metric-box"><span>现金背书要求</span><strong class="mono" id="sweep-backing-required">-</strong><small>backing_required</small></div>
+                    <div class="metric-box"><span>自由现金</span><strong class="mono" id="sweep-free-cash">-</strong><small>available_cash − backing_required</small></div>
+                    <div class="metric-box"><span>在途提现</span><strong class="mono" id="sweep-pending-withdrawal">-</strong><small>pending_withdrawal</small></div>
+                    <div class="metric-box"><span>累计已提现</span><strong class="mono" id="sweep-withdrawn-total">-</strong><small>withdrawn_total</small></div>
+                    <div class="metric-box"><span>待变现缺口</span><strong class="mono" id="sweep-pending-realization">-</strong><small>Phase 2</small></div>
+                    <div class="metric-box"><span>变现在途占用</span><strong class="mono" id="sweep-realization-inflight">-</strong><small>realization_inflight</small></div>
+                    <div class="metric-box"><span>锁定比例 / 触发 / 步进</span><strong class="mono" id="sweep-config">-</strong><small>台账冻结参数</small></div>
+                    <div class="metric-box"><span>可提现锁定利润</span><strong class="mono" id="sweep-withdrawable">-</strong><small>locked − pending</small></div>
+                    <div class="metric-box"><span>提现确认截止</span><strong class="mono" id="sweep-confirm-deadline">-</strong><small>活跃申请的服务器时限</small></div>
+                    <div class="metric-box"><span>台账更新时间</span><strong class="mono" id="sweep-ledger-updated">-</strong><small>ledger.updated_at</small></div>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">提现护栏</p>
+                        <h4>申请前条件检查</h4>
+                    </div>
+                    <span class="section-tag" id="sweep-guard-summary">检查中…</span>
+                </div>
+                <ul class="sweep-guard-list" id="sweep-guard-list">
+                    <li class="empty-row">加载中…</li>
+                </ul>
+                <p class="section-copy sweep-guard-note">
+                    此处直接展示后台 request_gate 裁决；页面不使用浏览器时钟，也不复制业务护栏。
+                </p>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div><p class="section-kicker">Phase 2</p><h4>稳定性清单</h4></div>
+                    <span class="section-tag" id="sweep-phase2-summary">检查中…</span>
+                </div>
+                <ul class="sweep-guard-list" id="sweep-phase2-list">
+                    <li class="empty-row">加载中…</li>
+                </ul>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">提现操作</p>
+                        <h4>申请 / 确认 / 取消</h4>
+                    </div>
+                    <span class="section-tag">真实出金在掘金侧完成</span>
+                </div>
+                <div class="sweep-withdraw-form">
+                    <label class="sweep-field">
+                        <span>申请金额（元）</span>
+                        <input id="sweep-withdraw-amount" type="number" min="0" step="100" placeholder="例如 1000"/>
+                    </label>
+                    <label class="sweep-field sweep-field--wide">
+                        <span>备注（可选）</span>
+                        <input id="sweep-withdraw-note" type="text" maxlength="200" placeholder="例如：Phase1 状态机样本"/>
+                    </label>
+                    <div class="button-row">
+                        <button class="primary-button" id="btn-sweep-withdraw-request" type="button" disabled>提交提现申请</button>
+                    </div>
+                </div>
+                <div class="sweep-flow-hint" id="sweep-flow-hint">
+                    流程：1) 页面申请 → 2) 掘金仿真/终端「出入金」减同等现金 → 3) 次日 09:30 前确认（或取消；盘中窗口自动过期）。
+                </div>
+                <div class="table-container">
+                    <table class="events-table">
+                        <thead>
+                        <tr>
+                            <th>申请时间</th>
+                            <th class="numeric">金额</th>
+                            <th>状态</th>
+                            <th>备注</th>
+                            <th>操作</th>
+                        </tr>
+                        </thead>
+                        <tbody id="sweep-withdrawals-body">
+                        <tr><td class="empty-row" colspan="5">加载中…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">变现订单</p>
+                        <h4>Phase 2 只读观测</h4>
+                    </div>
+                    <span class="badge" id="sweep-realization-badge">-</span>
+                </div>
+                <div class="table-container">
+                    <table class="events-table">
+                        <thead>
+                        <tr>
+                            <th>交易日</th>
+                            <th>标的</th>
+                            <th>状态</th>
+                            <th class="numeric">数量</th>
+                            <th class="numeric">占用金额</th>
+                            <th>client_order_id</th>
+                        </tr>
+                        </thead>
+                        <tbody id="sweep-realization-body">
+                        <tr><td class="empty-row" colspan="6">加载中…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="panel">
+                <div class="detail-section-header">
+                    <div>
+                        <p class="section-kicker">事件流</p>
+                        <h4>账户级利润锁定事件</h4>
+                    </div>
+                    <span class="section-tag">最近 50 条</span>
+                </div>
+                <div class="table-container">
+                    <table class="events-table">
+                        <thead>
+                        <tr>
+                            <th>时间</th>
+                            <th>交易日</th>
+                            <th>事件</th>
+                            <th>摘要</th>
+                        </tr>
+                        </thead>
+                        <tbody id="sweep-events-body">
+                        <tr><td class="empty-row" colspan="4">加载中…</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </section>
+
+        <!-- ──────────────────────────────────────────────
+             页面 07：系统接入 (Settings)
              ────────────────────────────────────────────── -->
         <section class="page-view hidden" data-page-name="settings" id="page-settings">
             <div class="page-header">
                 <div>
-                    <p class="section-kicker">系统接入</p>
+                    <p class="section-kicker"><i data-lucide="server"></i>系统接入</p>
                     <h2>链路健康总览</h2>
                 </div>
                 <p class="section-copy">全局运行状态、数据链路与核心服务健康检查。</p>
@@ -452,48 +700,56 @@
             <!-- 总览条 -->
             <div class="health-overview-banner" id="health-overview-banner">
                 <div class="health-overview-content">
-                    <span class="health-overview-icon" id="health-overview-icon">●</span>
+                    <span class="health-overview-icon" id="health-overview-icon"></span>
                     <strong id="health-overview-text">系统状态：检查中...</strong>
                 </div>
                 <div class="health-overview-meta" id="health-overview-time">-</div>
             </div>
 
-            <!-- 4 张状态卡 -->
+            <!-- 分层状态卡：各链路独立取证，禁止互相推断 -->
             <div class="health-card-grid">
-                <!-- 交易链路 -->
                 <article class="health-card" id="health-card-trading">
                     <div class="health-card-header">
-                        <h4>交易链路</h4>
+                        <h4><i data-lucide="landmark"></i>交易账户</h4>
                         <span class="badge" id="hc-trading-badge">-</span>
                     </div>
                     <p class="health-card-desc" id="hc-trading-desc">-</p>
                 </article>
 
-                <!-- 行情链路 -->
                 <article class="health-card" id="health-card-market">
                     <div class="health-card-header">
-                        <h4>行情链路</h4>
+                        <h4><i data-lucide="candlestick-chart"></i>终端行情</h4>
                         <span class="badge" id="hc-market-badge">-</span>
                     </div>
                     <p class="health-card-desc" id="hc-market-desc">-</p>
                 </article>
 
-                <!-- 调度执行 -->
                 <article class="health-card" id="health-card-scheduling">
                     <div class="health-card-header">
-                        <h4>调度执行</h4>
+                        <h4><i data-lucide="timer"></i>调度执行</h4>
                         <span class="badge" id="hc-scheduling-badge">-</span>
                     </div>
                     <p class="health-card-desc" id="hc-scheduling-desc">-</p>
                 </article>
 
-                <!-- 系统基础 -->
                 <article class="health-card" id="health-card-system">
                     <div class="health-card-header">
-                        <h4>系统基础</h4>
+                        <h4><i data-lucide="database"></i>应用与数据库</h4>
                         <span class="badge" id="hc-system-badge">-</span>
                     </div>
                     <p class="health-card-desc" id="hc-system-desc">-</p>
+                </article>
+                <article class="health-card" id="health-card-stockdb-local">
+                    <div class="health-card-header"><h4><i data-lucide="hard-drive"></i>本地 StockDB</h4><span class="badge" id="hc-stockdb-local-badge">-</span></div>
+                    <p class="health-card-desc" id="hc-stockdb-local-desc">-</p>
+                </article>
+                <article class="health-card" id="health-card-stockdb-mcp">
+                    <div class="health-card-header"><h4><i data-lucide="satellite-dish"></i>在线 StockDB MCP</h4><span class="badge" id="hc-stockdb-mcp-badge">-</span></div>
+                    <p class="health-card-desc" id="hc-stockdb-mcp-desc">-</p>
+                </article>
+                <article class="health-card" id="health-card-tick">
+                    <div class="health-card-header"><h4><i data-lucide="activity"></i>Tick Coordinator</h4><span class="badge" id="hc-tick-badge">-</span></div>
+                    <p class="health-card-desc" id="hc-tick-desc">-</p>
                 </article>
             </div>
 
@@ -502,8 +758,8 @@
                 <div class="detail-section-header">
                     <div><p class="section-kicker">配置摘要</p><h4>核心运行参数</h4></div>
                     <div class="settings-action-row">
-                        <button class="secondary-button" id="btn-trigger-intraday" type="button">盘中调度评估</button>
-                        <button class="secondary-button" id="btn-check-health" type="button">刷新状态</button>
+                        <button class="secondary-button" id="btn-trigger-intraday" type="button"><i data-lucide="zap"></i>盘中调度评估</button>
+                        <button class="secondary-button" id="btn-check-health" type="button"><i data-lucide="refresh-cw"></i>刷新状态</button>
                     </div>
                 </div>
                 <div class="metric-grid metric-grid--four" id="health-config-grid">
@@ -516,11 +772,11 @@
 
             <!-- 技术详情折叠区 -->
             <details class="health-tech-details" id="health-tech-details">
-                <summary>技术详情与底层配置</summary>
+                <summary><i data-lucide="braces"></i>技术详情与底层配置</summary>
                 <div class="tech-details-content">
                     <div class="metric-grid metric-grid--three">
                         <div class="metric-box"><span>桥接地址</span><strong id="hc-tech-bridge-url">-</strong><small>交易桥接实际连接地址</small></div>
-                        <div class="metric-box"><span>行情来源</span><strong id="hc-tech-market-provider">-</strong><small>底层行情提供方</small></div>
+                        <div class="metric-box"><span>实时行情来源链</span><strong id="hc-tech-market-provider">-</strong><small>按优先级展示</small></div>
                         <div class="metric-box"><span>调度器状态</span><strong id="hc-tech-scheduler">-</strong><small>内部任务运行信息</small></div>
                         <div class="metric-box"><span>PyTDX 备援</span><strong id="hc-tech-pytdx">-</strong><small>备选行情链路</small></div>
                         <div class="metric-box"><span>终端原始状态</span><strong id="hc-tech-terminal">-</strong><small>终端行情返回信息</small></div>
@@ -543,12 +799,12 @@
             <p class="section-kicker">策略详情</p>
             <h4 id="strategy-detail-title">-</h4>
         </div>
-        <button class="drawer-close-btn" id="strategy-detail-close" type="button">&times;</button>
+        <button class="drawer-close-btn" id="strategy-detail-close" type="button" title="关闭"><i data-lucide="x"></i></button>
     </div>
     <div class="slideout-body">
         <!-- 基本信息 -->
         <div id="strategy-detail-badges" style="display:flex;gap:6px;flex-wrap:wrap"></div>
-        <div id="strategy-detail-desc" style="font-size:13px;color:var(--text-secondary);line-height:1.7"></div>
+        <div id="strategy-detail-desc" style="font-size:13px;color:var(--text-2);line-height:1.7"></div>
 
         <!-- 策略属性 -->
         <div class="detail-section-header">
@@ -592,10 +848,10 @@
             <p class="section-kicker">策略组详情</p>
             <h4 id="group-detail-title">-</h4>
         </div>
-        <button class="drawer-close-btn" id="group-detail-close" type="button">&times;</button>
+        <button class="drawer-close-btn" id="group-detail-close" type="button" title="关闭"><i data-lucide="x"></i></button>
     </div>
     <div class="slideout-body">
-        <div id="group-detail-desc" style="font-size:13px;color:var(--text-secondary)"></div>
+        <div id="group-detail-desc" style="font-size:13px;color:var(--text-2)"></div>
         <div class="detail-section-header">
             <div><p class="section-kicker">组合参数</p><h4>运行配置</h4></div>
         </div>
@@ -634,19 +890,19 @@
             <h4 id="pt-detail-title">-</h4>
         </div>
         <div class="button-row">
-            <button class="secondary-button" id="pt-pause-btn" type="button">暂停</button>
-            <button class="secondary-button" id="pt-resume-btn" type="button">恢复</button>
-            <button class="secondary-button" id="pt-close-btn" type="button">关闭</button>
-            <button class="drawer-close-btn" id="pt-detail-close" type="button">&times;</button>
+            <button class="secondary-button" id="pt-pause-btn" type="button"><i data-lucide="pause"></i>暂停</button>
+            <button class="secondary-button" id="pt-resume-btn" type="button"><i data-lucide="play"></i>恢复</button>
+            <button class="secondary-button" id="pt-close-btn" type="button"><i data-lucide="circle-stop"></i>关闭</button>
+            <button class="drawer-close-btn" id="pt-detail-close" type="button" title="关闭"><i data-lucide="x"></i></button>
         </div>
     </div>
     <div class="slideout-body session-detail-body">
         <div class="metric-grid metric-grid--four" id="pt-detail-kpis">
-            <div class="metric-box"><span>总资产</span><strong id="pt-kpi-equity">-</strong><small>-</small></div>
-            <div class="metric-box"><span>浮动盈亏</span><strong id="pt-kpi-floating-pnl">-</strong><small>-</small></div>
-            <div class="metric-box"><span>持仓市值</span><strong id="pt-kpi-market-value">-</strong><small>-</small>
+            <div class="metric-box"><span>会话最近 tick 估算权益</span><strong id="pt-kpi-equity">-</strong><small id="pt-equity-source">来源时间未知</small></div>
+            <div class="metric-box"><span>会话浮动盈亏</span><strong id="pt-kpi-floating-pnl">-</strong><small id="pt-pnl-source">来源时间未知</small></div>
+            <div class="metric-box"><span>会话持仓市值</span><strong id="pt-kpi-market-value">-</strong><small id="pt-market-value-source">来源时间未知</small>
             </div>
-            <div class="metric-box"><span>可用资金</span><strong id="pt-kpi-cash">-</strong><small>-</small>
+            <div class="metric-box"><span>会话可用资金</span><strong id="pt-kpi-cash">-</strong><small id="pt-cash-source">来源时间未知</small>
             </div>
         </div>
         <div class="runtime-summary-grid" id="pt-runtime-summary"></div>
@@ -787,7 +1043,7 @@
             <p class="section-kicker">决策快照</p>
             <h4 id="snapshot-drawer-title">-</h4>
         </div>
-        <button class="drawer-close-btn" id="snapshot-drawer-close" type="button">&times;</button>
+        <button class="drawer-close-btn" id="snapshot-drawer-close" type="button" title="关闭"><i data-lucide="x"></i></button>
     </div>
     <div class="drawer-body" id="snapshot-drawer-body">
         <!-- 结论层 -->
@@ -800,12 +1056,12 @@
         </div>
         <!-- Avoid 阻断区 -->
         <div class="snapshot-section" id="snapshot-avoid-section" style="display:none">
-            <h5 class="snapshot-section-title avoid-title">⛔ Avoid 阻断</h5>
+            <h5 class="snapshot-section-title avoid-title"><i data-lucide="octagon-x"></i>Avoid 阻断</h5>
             <div id="snapshot-avoid-list"></div>
         </div>
         <!-- Hunt 评分区 -->
         <div class="snapshot-section" id="snapshot-hunt-section">
-            <h5 class="snapshot-section-title hunt-title">🎯 Hunt 评分</h5>
+            <h5 class="snapshot-section-title hunt-title"><i data-lucide="crosshair"></i>Hunt 评分</h5>
             <div id="snapshot-hunt-list"></div>
         </div>
         <!-- 底层因子区 -->
@@ -822,8 +1078,8 @@
 <div class="dialog-backdrop" id="wizard-backdrop" style="display:none"></div>
 <div class="wizard-dialog" id="wizard-dialog" style="display:none">
     <div class="wizard-header">
-        <h3>创建策略组</h3>
-        <button class="drawer-close-btn" id="wizard-close" type="button">&times;</button>
+        <h3><i data-lucide="wand-sparkles"></i>创建策略组</h3>
+        <button class="drawer-close-btn" id="wizard-close" type="button" title="关闭"><i data-lucide="x"></i></button>
     </div>
     <!-- 进度条 -->
     <div class="wizard-progress">
@@ -867,9 +1123,9 @@
         </div>
     </div>
     <div class="wizard-footer">
-        <button class="secondary-button" disabled id="wizard-prev" type="button">上一步</button>
-        <button class="primary-button" id="wizard-next" type="button">下一步</button>
-        <button class="primary-button" id="wizard-submit" style="display:none" type="button">创建并发布</button>
+        <button class="secondary-button" disabled id="wizard-prev" type="button"><i data-lucide="arrow-left"></i>上一步</button>
+        <button class="primary-button" id="wizard-next" type="button">下一步<i data-lucide="arrow-right"></i></button>
+        <button class="primary-button" id="wizard-submit" style="display:none" type="button"><i data-lucide="rocket"></i>创建并发布</button>
     </div>
 </div>
 
@@ -880,8 +1136,8 @@
 <div class="dialog-shell" id="session-dialog" style="display:none">
     <div class="dialog-panel">
         <div class="dialog-header">
-            <h3>新建模拟交易会话</h3>
-            <button class="drawer-close-btn" id="session-dialog-close" type="button">&times;</button>
+            <h3><i data-lucide="arrow-right-left"></i>新建模拟交易会话</h3>
+            <button class="drawer-close-btn" id="session-dialog-close" type="button" title="关闭"><i data-lucide="x"></i></button>
         </div>
         <div class="dialog-body">
             <label class="field"><span>策略组 *</span><select id="pt-group-select"></select></label>
@@ -890,7 +1146,7 @@
         </div>
         <div class="dialog-footer">
             <button class="secondary-button" id="pt-dialog-cancel" type="button">取消</button>
-            <button class="primary-button" id="pt-dialog-submit" type="button">创建会话</button>
+            <button class="primary-button" id="pt-dialog-submit" type="button"><i data-lucide="check"></i>创建会话</button>
         </div>
     </div>
 </div>

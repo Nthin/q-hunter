@@ -56,11 +56,10 @@ logger = logging.getLogger("strategy_group_service")
 _SUPPORTED_WEIGHT_MODES = {"triggered_relative", "absolute_contribution"}
 _SUPPORTED_MISSING_DATA_POLICIES = SUPPORTED_MISSING_DATA_POLICIES
 _PHASE_A_CACHE_TTL_SECONDS = 300
-_MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS = "selection_filters_only"
+_MARKET_UNIVERSE_EXECUTION_PREFILTER_STATUS = "main_board_non_st_snapshot"
 _MARKET_UNIVERSE_NOTES = [
-    "当前阶段仅基于沪深主板、非 ST 与候选上限生成候选池。",
-    "策略组配置中的市值、换手率、上市天数等约束尚未进入稳定硬过滤。",
-    "运行池数量 = 执行候选与当前持仓的去重并集；若持仓已在候选池内，运行池数量不会额外增加。",
+    "本接口仅描述沪深主板与非 ST 基础市场范围，不代表任何策略组的执行候选池。",
+    "策略组执行候选、运行池、筛选字段契约与快照日期统一以 candidate-summary 为准。",
 ]
 _PHASE_A_RUNTIME_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -679,7 +678,10 @@ class StrategyGroupService:
         self, trade_date: str | None = None
     ) -> dict[str, Any]:
         stock_df = self._load_stock_df()
-        return _build_market_universe_base_snapshot(stock_df, trade_date=trade_date)
+        return _build_market_universe_base_snapshot(
+            stock_df,
+            trade_date=_normalize_trade_date(trade_date),
+        )
 
     def get_group_coverage_audit(
         self,

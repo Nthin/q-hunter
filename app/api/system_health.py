@@ -33,11 +33,18 @@ from app.services.data.northbound_chain_health import (
 )
 from app.services.data.stockdb_mcp_shadow_service import StockDBMcpShadowService
 from app.services.data.stockdb_shadow_service import StockDBShadowService
+from app.services.display_status import build_dashboard_status
 
 
 router = APIRouter(prefix="/system", tags=["system-health"])
 _STOCKDB_OBSERVE_LOCK = threading.Lock()
 _STOCKDB_MCP_OBSERVE_LOCK = threading.Lock()
+
+
+@router.get("/dashboard-status")
+def get_dashboard_status(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """控制台权威主链状态；应用存活不等于交易与数据链路正常。"""
+    return build_dashboard_status(db)
 
 
 # ---------------------------------------------------------------------------

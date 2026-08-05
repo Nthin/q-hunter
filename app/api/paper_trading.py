@@ -61,6 +61,15 @@ from app.services.paper_trading_scheduler import (
     set_paper_trading_intraday_enabled,
 )
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.display_status import (
+    age_seconds,
+    build_bridge_statuses,
+    build_scheduler_status,
+    combine_status,
+    now_cst,
+    parse_datetime,
+    status_item,
+)
 from app.services.paper_trading_service import (
     PaperTradingService,
     estimate_sellable_quantity_from_trade_log,
@@ -298,6 +307,92 @@ def list_sessions(
     )
     items = [_session_dto_with_group_name(r, db) for r in rows]
     return PaperTradingSessionListResponse(items=items, total=len(items))
+
+
+@router.get("/runtime-overview")
+def get_paper_trading_runtime_overview(
+    db: Session = Depends(get_db),
+) -> dict:
+    """模拟盘权威运行概览，区分账户快照、会话 tick 与调度证据时间。"""
+    observed = now_cst()
+    scheduler = build_scheduler_status(observed)
+    bridge_statuses = build_bridge_statuses(observed)
+    try:
+        rows = (
+            db.query(PaperTradingSession)
+            .order_by(PaperTradingSession.created_at.desc())
+            .all()
+        )
+        session_items = [
+            _session_dto_with_group_name(row, db).model_dump(mode="json")
+            for row in rows
+        ]
+        active_items = [item for item in session_items if item.get("status") == "active"]
+        latest_source = max(
+            (
+                item.get("last_intraday_tick_at")
+                or item.get("updated_at")
+                or item.get("created_at")
+                for item in session_items
+            ),
+            default=observed.isoformat(),
+        )
+        stale_active = []
+        if _is_market_session(observed):
+            stale_after = max(
+                180,
+                int(settings.paper_trading_intraday_interval_seconds) * 3,
+            )
+            stale_active = [
+                item
+                for item in active_items
+                if item.get("last_intraday_tick_at") is None
+                or (age_seconds(item.get("last_intraday_tick_at"), observed_at=observed) or 0)
+                > stale_after
+            ]
+        sessions_status = "degraded" if stale_active else "ok"
+        sessions_reason = (
+            "active_session_tick_stale" if stale_active else "session_snapshot_query_ok"
+        )
+        sessions = status_item(
+            sessions_status,
+            observed_at=observed,
+            source_at=latest_source,
+            reason_code=sessions_reason,
+            data={
+                "items": session_items,
+                "total": len(session_items),
+                "active_count": len(active_items),
+                "stale_active_session_ids": [item.get("id") for item in stale_active],
+                "equity_semantics": "latest_session_tick_estimate",
+            },
+        )
+    except Exception as exc:
+        sessions = status_item(
+            "unknown",
+            observed_at=observed,
+            reason_code="session_snapshot_query_failed",
+            error=str(exc),
+            data={"items": None, "total": None, "active_count": None},
+        )
+
+    components = {
+        "trading_account": bridge_statuses["trading_account"],
+        "terminal_quote": bridge_statuses["terminal_quote"],
+        "scheduler": scheduler,
+        "sessions": sessions,
+    }
+    overall, worst = combine_status(components.values())
+    return {
+        **status_item(
+            overall,
+            observed_at=observed,
+            source_at=observed,
+            reason_code=(worst or {}).get("reason_code"),
+            error=(worst or {}).get("error"),
+        ),
+        "components": components,
+    }
 
 
 @router.get("/sessions/{session_id}", response_model=PaperTradingSessionDetailDTO)
@@ -842,6 +937,295 @@ def get_sweep_ledger(db: Session = Depends(get_db)) -> dict:
         "exists": True,
         "metrics_aggregation": "account_level_not_summable",
         **svc.ledger_to_dict(ledger),
+    }
+
+
+@router.get("/sweep/status")
+def get_sweep_status(db: Session = Depends(get_db)) -> dict:
+    """浮盈落袋权威展示状态；提现按钮只消费 request_gate 裁决。"""
+    from app.services.paper_trading_realization import RealizationExecutor
+
+    observed = now_cst()
+    service = _sweep_service(db)
+    ledger_model = service.get_ledger()
+    ledger_data = (
+        {
+            "exists": True,
+            **service.ledger_to_dict(ledger_model),
+        }
+        if ledger_model is not None
+        else {
+            "exists": False,
+            "account_id": service.bridge.account_id,
+            "metrics_aggregation": "account_level_not_summable",
+        }
+    )
+    ledger_source = ledger_data.get("updated_at")
+    if ledger_model is None:
+        ledger_status = status_item(
+            "unknown",
+            observed_at=observed,
+            reason_code="sweep_ledger_not_found",
+            data=ledger_data,
+        )
+    else:
+        ledger_state = str(ledger_model.status or "unknown")
+        ledger_status = status_item(
+            "ok" if ledger_state == "enabled" else "blocked",
+            observed_at=observed,
+            source_at=ledger_source,
+            reason_code=f"sweep_ledger_{ledger_state}",
+            data=ledger_data,
+        )
+
+    gate, _ = service.evaluate_withdrawal_request_gate(
+        ledger=ledger_model,
+        now_cst=observed,
+    )
+    account_check = next(
+        (
+            item
+            for item in gate.get("checks", [])
+            if item.get("key") == "bridge_account_snapshot"
+        ),
+        {},
+    )
+    account_status = status_item(
+        str(account_check.get("status") or "unknown"),
+        observed_at=observed,
+        source_at=account_check.get("source_at"),
+        reason_code=account_check.get("reason_code"),
+        error=account_check.get("error"),
+        data=gate.get("account") or {},
+    )
+
+    try:
+        withdrawal_items = service.list_withdrawals(limit=50)
+        withdrawals = status_item(
+            "ok",
+            observed_at=observed,
+            source_at=max(
+                (
+                    item.get("updated_at")
+                    for item in withdrawal_items
+                    if item.get("updated_at")
+                ),
+                default=observed.isoformat(),
+            ),
+            reason_code="withdrawal_query_ok",
+            data={"items": withdrawal_items, "total": service.count_withdrawals()},
+        )
+    except Exception as exc:
+        withdrawal_items = []
+        withdrawals = status_item(
+            "unknown",
+            observed_at=observed,
+            reason_code="withdrawal_query_failed",
+            error=str(exc),
+            data={"items": None, "total": None},
+        )
+
+    try:
+        event_items = service.list_events(limit=200)
+        events = status_item(
+            "ok",
+            observed_at=observed,
+            source_at=max(
+                (
+                    item.get("created_at")
+                    for item in event_items
+                    if item.get("created_at")
+                ),
+                default=observed.isoformat(),
+            ),
+            reason_code="sweep_event_query_ok",
+            data={"items": event_items[:50], "total": service.count_events()},
+        )
+    except Exception as exc:
+        event_items = []
+        events = status_item(
+            "unknown",
+            observed_at=observed,
+            reason_code="sweep_event_query_failed",
+            error=str(exc),
+            data={"items": None, "total": None},
+        )
+
+    try:
+        realization_items = RealizationExecutor(db).list_orders(limit=50)
+        realization = status_item(
+            "ok",
+            observed_at=observed,
+            source_at=max(
+                (
+                    item.get("submitted_at")
+                    for item in realization_items
+                    if item.get("submitted_at")
+                ),
+                default=ledger_source or observed.isoformat(),
+            ),
+            reason_code="realization_query_ok",
+            data={
+                "items": realization_items,
+                "total": len(realization_items),
+                "enabled": bool(settings.paper_trading_sweep_realization_enabled),
+            },
+        )
+    except Exception as exc:
+        realization = status_item(
+            "unknown",
+            observed_at=observed,
+            reason_code="realization_query_failed",
+            error=str(exc),
+            data={"items": None, "total": None, "enabled": None},
+        )
+
+    settled_today = bool(
+        ledger_model and ledger_model.last_settled_trade_date == observed.date()
+    )
+    observed_minutes = observed.hour * 60 + observed.minute
+    if settled_today:
+        settlement_state = "ok"
+        settlement_reason = "settlement_completed_today"
+    elif observed_minutes >= 15 * 60 + 45:
+        settlement_state = "blocked"
+        settlement_reason = "settlement_missing_after_1545"
+    else:
+        settlement_state = "unknown"
+        settlement_reason = "settlement_pending_today"
+    settlement = status_item(
+        settlement_state,
+        observed_at=observed,
+        source_at=ledger_source,
+        reason_code=settlement_reason,
+        data={
+            "today": observed.date().isoformat(),
+            "last_settled_trade_date": ledger_data.get("last_settled_trade_date"),
+            "scheduler": next(
+                (
+                    item
+                    for item in gate.get("checks", [])
+                    if item.get("key") == "daily_worker"
+                ),
+                None,
+            ),
+        },
+    )
+
+    locked_amount = float(ledger_data.get("locked_in_account") or 0)
+    backing_required = float(ledger_data.get("backing_required") or 0)
+    available_cash = (gate.get("account") or {}).get("available_cash")
+    terminal_withdrawal = any(
+        item.get("status") in {"confirmed", "cancelled", "expired"}
+        for item in withdrawal_items
+    )
+    settlement_evidence = any(
+        item.get("event_type") == "settlement" for item in event_items
+    )
+    enable_event = next(
+        (
+            item
+            for item in event_items
+            if item.get("event_type") == "config_change"
+            and (item.get("payload") or {}).get("action") == "enable"
+        ),
+        None,
+    )
+    enable_at = parse_datetime((enable_event or {}).get("created_at"))
+    not_enable_day = bool(enable_at and enable_at.date() != observed.date())
+    backing_ok = available_cash is not None and float(available_cash) >= backing_required
+    phase2_checks = [
+        {
+            "key": "ledger_enabled",
+            "status": "ok" if ledger_model and ledger_model.status == "enabled" else "blocked",
+            "label": "台账 status=enabled",
+            "reason_code": "ledger_enabled" if ledger_model and ledger_model.status == "enabled" else "ledger_not_enabled",
+        },
+        {
+            "key": "settlement_evidence",
+            "status": "ok" if settlement_evidence else "blocked",
+            "label": "至少一次日终 settle 证据",
+            "reason_code": "settlement_evidence_found" if settlement_evidence else "settlement_evidence_missing",
+        },
+        {
+            "key": "withdrawal_state_machine",
+            "status": "ok" if terminal_withdrawal or locked_amount <= 0 else "blocked",
+            "label": "提现状态机已闭环或尚无锁定额",
+            "reason_code": "withdrawal_terminal_evidence"
+            if terminal_withdrawal
+            else "withdrawal_deferred_no_locked_profit"
+            if locked_amount <= 0
+            else "withdrawal_terminal_evidence_missing",
+        },
+        {
+            "key": "backing_path",
+            "status": "ok" if backing_ok else "unknown" if available_cash is None else "blocked",
+            "label": "现金背书路径可证",
+            "reason_code": "backing_sufficient"
+            if backing_ok
+            else "backing_unknown"
+            if available_cash is None
+            else "backing_insufficient",
+        },
+        {
+            "key": "realization_disabled",
+            "status": "ok" if not settings.paper_trading_sweep_realization_enabled else "blocked",
+            "label": "Phase 2 变现仍关闭",
+            "reason_code": "realization_disabled_expected"
+            if not settings.paper_trading_sweep_realization_enabled
+            else "realization_enabled_before_stable",
+        },
+        {
+            "key": "not_enable_day",
+            "status": "ok" if not_enable_day else "unknown" if enable_at is None else "blocked",
+            "label": "与 Phase 1 启用非同日",
+            "reason_code": "phase1_enabled_prior_day"
+            if not_enable_day
+            else "phase1_enable_evidence_missing"
+            if enable_at is None
+            else "phase1_enabled_today",
+        },
+    ]
+    if any(item["status"] == "blocked" for item in phase2_checks):
+        phase2_state = "blocked"
+    elif any(item["status"] == "unknown" for item in phase2_checks):
+        phase2_state = "unknown"
+    else:
+        phase2_state = "ok"
+    phase2_stability = status_item(
+        phase2_state,
+        observed_at=observed,
+        source_at=ledger_source,
+        reason_code="phase2_ready_for_review"
+        if phase2_state == "ok"
+        else "phase2_stability_incomplete",
+        data={
+            "ready_for_review": phase2_state == "ok",
+            "checks": phase2_checks,
+        },
+    )
+
+    components = {
+        "ledger": ledger_status,
+        "account": account_status,
+        "withdrawals": withdrawals,
+        "events": events,
+        "realization": realization,
+    }
+    overall, worst = combine_status(components.values())
+    return {
+        **status_item(
+            overall,
+            observed_at=observed,
+            source_at=observed,
+            reason_code=(worst or {}).get("reason_code"),
+            error=(worst or {}).get("error"),
+        ),
+        "components": components,
+        "request_gate": gate,
+        "settlement": settlement,
+        "phase2_stability": phase2_stability,
+        "metrics_aggregation": "account_level_not_summable",
     }
 
 

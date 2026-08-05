@@ -427,7 +427,7 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 
 ## 4. 注意事项
 
-1. StockDB 部署在 Windows 侧，`start_gm_api_bridge.bat` 注册每日 05:00 计划任务，依次停止 `stockdb.exe`、执行 `数据更新.exe`、重新启动并验活 7899。
+1. StockDB 部署在 Windows 侧，`start_gm_api_bridge.bat`（必须 CRLF；源文件保持 ASCII，updater 运行时按目录枚举解析）启动时清理旧日更任务并注册每日计划任务 `QHunter StockDB Update 0700`（/st 07:00）与 `QHunter StockDB Update 1600`（/st 16:00）；动作是 `cmd /c ...\start_gm_api_bridge.bat --stockdb-update`，内部热更新直接启动 updater、不停止 `stockdb.exe`。计划任务名禁止冒号等非法字符。`stockdb.exe` 由 logon 保活任务 `QHunter StockDB Service` 维护，启动链仍验活 7899。
 2. `stockdb.exe` 应只监听 Windows 本机 `127.0.0.1:7899`，由 `gmtrade_bridge` 统一鉴权和代理。
 3. StockDB 不可用时，q-hunter 必须保持现有 AkShare/Sina、GM、雪球等链路的原降级行为。
 4. q-hunter 当前通过 `STOCKDB_ENABLED` 总开关控制 StockDB 消费；子开关包括 `STOCKDB_DAILY_FALLBACK_ENABLED`、`STOCKDB_SHARE_INFO_ENABLED`、`STOCKDB_MINUTE_FALLBACK_ENABLED` 等。

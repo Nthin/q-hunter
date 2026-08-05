@@ -37,6 +37,7 @@ dist/
 .codex/
 .kiro/
 .qoder/
+.workbuddy/
 
 ### Data cache ###
 .pytest_cache/

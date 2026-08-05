@@ -207,9 +207,8 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
         description=(
-            "主力资金净流入 + 趋势/动量/横截面四重门禁后触发（StockDB MCP 镜像主源）。"
-            "只读本地 money_flow_daily 镜像，绝不直连 MCP；镜像陈旧/无分位样本时 "
-            "MISSING_DATA，不退回未经校准的固定阈值评分。"
+            "主力资金净流入叠加趋势、动量与横截面分位四重门禁后触发，"
+            "用于跟踪主力资金持续流入且趋势未明显走坏的标的。"
         ),
         factor_dependencies=["money_flow_main", "ret_20", "ma_20"],
         data_dependencies=["daily_bars", "money_flow"],

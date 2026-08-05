@@ -133,6 +133,8 @@ def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
             if ledger.last_settled_trade_date
             else None
         ),
+        "created_at": ledger.created_at.isoformat() if ledger.created_at else None,
+        "updated_at": ledger.updated_at.isoformat() if ledger.updated_at else None,
     }
 
 
@@ -195,6 +197,352 @@ class ProfitSweepService:
         if ledger is None:
             return 0.0
         return _money_to_float(capital_hold_of(ledger))
+
+    def evaluate_withdrawal_request_gate(
+        self,
+        *,
+        account_id: str | None = None,
+        ledger: AccountSweepLedger | None = None,
+        now_cst: datetime | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """返回与提现申请共用的后台权威护栏裁决。"""
+        aid = resolve_account_id(account_id)
+        observed = now_cst or datetime.now(_CST)
+        today = observed.date()
+        current_ledger = ledger if ledger is not None else self.get_ledger(aid)
+
+        def check(
+            key: str,
+            status: str,
+            label: str,
+            detail: str,
+            *,
+            reason_code: str,
+            http_status: int = 409,
+            error: str | None = None,
+            source_at: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "key": key,
+                "status": status,
+                "ok": status == "ok",
+                "label": label,
+                "detail": detail,
+                "reason_code": reason_code,
+                "error": error,
+                "http_status": http_status,
+                "source_at": source_at,
+            }
+
+        checks: list[dict[str, Any]] = []
+        after_1530 = observed.hour * 60 + observed.minute >= 15 * 60 + 30
+        checks.append(
+            check(
+                "time_window",
+                "ok" if after_1530 else "blocked",
+                "服务器时间窗 ≥15:30（GMT+8）",
+                observed.isoformat(timespec="seconds")
+                if after_1530
+                else f"服务器当前时间 {observed.isoformat(timespec='seconds')}，尚未进入申请窗口",
+                reason_code="withdraw_window_open"
+                if after_1530
+                else "withdraw_window_not_open",
+                source_at=observed.isoformat(timespec="seconds"),
+            )
+        )
+
+        scheduler_source = None
+        try:
+            from app.services.paper_trading_scheduler import (
+                get_paper_trading_scheduler,
+            )
+
+            scheduler = get_paper_trading_scheduler()
+            if scheduler is None:
+                checks.append(
+                    check(
+                        "daily_worker",
+                        "unknown",
+                        "daily worker 已结束",
+                        "调度器不可用，无法取得本进程正向证据",
+                        reason_code="scheduler_unavailable",
+                        http_status=503,
+                        error="调度器不可用，无法确认 daily worker 已结束",
+                    )
+                )
+            else:
+                runtime = scheduler.get_runtime_status()
+                running = bool(runtime.get("daily_worker_running"))
+                stuck = bool(runtime.get("daily_worker_stuck"))
+                started_at = runtime.get("last_daily_worker_started_at")
+                completed_at = runtime.get("last_daily_worker_completed_at")
+                scheduler_source = completed_at or started_at or runtime.get("now")
+
+                def same_cst_day(value: Any) -> bool:
+                    if not value:
+                        return False
+                    try:
+                        parsed = datetime.fromisoformat(
+                            str(value).replace("Z", "+00:00")
+                        )
+                        if parsed.tzinfo is None:
+                            parsed = parsed.replace(tzinfo=timezone.utc)
+                        return parsed.astimezone(_CST).date() == today
+                    except (TypeError, ValueError):
+                        return False
+
+                completed_today = same_cst_day(completed_at)
+                if running or stuck:
+                    checks.append(
+                        check(
+                            "daily_worker",
+                            "blocked",
+                            "daily worker 已结束",
+                            f"running={running} stuck={stuck}",
+                            reason_code="daily_worker_not_finished",
+                            source_at=scheduler_source,
+                        )
+                    )
+                elif completed_today:
+                    checks.append(
+                        check(
+                            "daily_worker",
+                            "ok",
+                            "daily worker 已结束",
+                            f"completed_at={completed_at}",
+                            reason_code="daily_worker_completed_today",
+                            source_at=scheduler_source,
+                        )
+                    )
+                else:
+                    checks.append(
+                        check(
+                            "daily_worker",
+                            "unknown",
+                            "daily worker 已结束",
+                            "当前进程没有今日 daily worker 完成证据",
+                            reason_code="daily_worker_completion_unknown",
+                            http_status=503,
+                            error=runtime.get("last_daily_worker_error"),
+                            source_at=scheduler_source,
+                        )
+                    )
+        except Exception as exc:
+            checks.append(
+                check(
+                    "daily_worker",
+                    "unknown",
+                    "daily worker 已结束",
+                    "读取 daily worker 状态失败",
+                    reason_code="daily_worker_status_failed",
+                    http_status=503,
+                    error=str(exc),
+                    source_at=scheduler_source,
+                )
+            )
+
+        ledger_exists = current_ledger is not None
+        ledger_enabled = bool(
+            current_ledger and current_ledger.status == LEDGER_STATUS_ENABLED
+        )
+        ledger_source = (
+            current_ledger.updated_at.isoformat()
+            if current_ledger is not None and current_ledger.updated_at
+            else None
+        )
+        checks.append(
+            check(
+                "ledger_enabled",
+                "ok" if ledger_enabled else "blocked",
+                "台账已启用",
+                f"status={current_ledger.status}"
+                if current_ledger is not None
+                else "台账不存在",
+                reason_code="ledger_enabled"
+                if ledger_enabled
+                else "ledger_not_enabled"
+                if ledger_exists
+                else "ledger_not_found",
+                http_status=409 if ledger_exists else 404,
+                source_at=ledger_source,
+            )
+        )
+
+        settled_today = bool(
+            current_ledger and current_ledger.last_settled_trade_date == today
+        )
+        checks.append(
+            check(
+                "settled_today",
+                "ok" if settled_today else "blocked",
+                "今日已 settle",
+                f"last_settled_trade_date={current_ledger.last_settled_trade_date}"
+                if current_ledger is not None
+                else "台账不存在，无法确认结算",
+                reason_code="settled_today"
+                if settled_today
+                else "settlement_not_completed_today",
+                source_at=ledger_source,
+            )
+        )
+
+        silence = self.check_order_silence(aid)
+        silence_unknown = silence.reason in {
+            "bridge_query_failed",
+            "realization_query_failed",
+        }
+        silence_status = "ok" if silence.silent else "unknown" if silence_unknown else "blocked"
+        checks.append(
+            check(
+                "order_silence",
+                silence_status,
+                "账户订单静默",
+                "本地、bridge 与变现订单均无未终态记录"
+                if silence.silent
+                else (
+                    f"reason={silence.reason} local={silence.local_open_count} "
+                    f"bridge={silence.bridge_open_count}"
+                ),
+                reason_code=silence.reason or "order_silence_confirmed",
+                http_status=503 if silence_unknown else 409,
+                error=silence.query_error,
+                source_at=observed.isoformat(timespec="seconds"),
+            )
+        )
+
+        active_request = (
+            self.db.query(AccountWithdrawalRequest)
+            .filter(
+                AccountWithdrawalRequest.account_id == aid,
+                AccountWithdrawalRequest.status == WITHDRAWAL_STATUS_REQUESTED,
+            )
+            .order_by(AccountWithdrawalRequest.created_at.desc())
+            .first()
+        )
+        checks.append(
+            check(
+                "no_active_withdrawal",
+                "ok" if active_request is None else "blocked",
+                "无活跃提现申请",
+                "pending_withdrawal_request=0"
+                if active_request is None
+                else f"request_id={active_request.request_id}",
+                reason_code="no_active_withdrawal"
+                if active_request is None
+                else "active_withdrawal_exists",
+                source_at=(
+                    active_request.updated_at.isoformat()
+                    if active_request is not None and active_request.updated_at
+                    else ledger_source
+                ),
+            )
+        )
+
+        pending_realization = _d(
+            current_ledger.pending_realization if current_ledger else 0
+        )
+        realization_inflight = _d(
+            current_ledger.realization_inflight if current_ledger else 0
+        )
+        no_realization = pending_realization <= 0 and realization_inflight <= 0
+        checks.append(
+            check(
+                "no_realization_inflight",
+                "ok" if no_realization else "blocked",
+                "无变现缺口与在途占用",
+                f"pending={pending_realization} inflight={realization_inflight}",
+                reason_code="no_realization_inflight"
+                if no_realization
+                else "realization_inflight_exists",
+                source_at=ledger_source,
+            )
+        )
+
+        locked = locked_in_account(current_ledger) if current_ledger else _ZERO
+        pending_withdrawal = _d(
+            current_ledger.pending_withdrawal if current_ledger else 0
+        )
+        withdrawable = max(_ZERO, locked - pending_withdrawal)
+        checks.append(
+            check(
+                "withdrawable_amount",
+                "ok" if withdrawable > 0 else "blocked",
+                "可提现锁定利润 > 0",
+                f"withdrawable={withdrawable}",
+                reason_code="withdrawable_amount_available"
+                if withdrawable > 0
+                else "withdrawable_amount_empty",
+                source_at=ledger_source,
+            )
+        )
+
+        normalized_snapshot = None
+        snapshot_error = None
+        try:
+            raw_snapshot = self.bridge.get_account_snapshot()
+            if raw_snapshot is not None:
+                normalized_snapshot = normalize_bridge_account_snapshot(raw_snapshot)
+        except Exception as exc:
+            snapshot_error = str(exc)
+        snapshot_ok = normalized_snapshot is not None
+        checks.append(
+            check(
+                "bridge_account_snapshot",
+                "ok" if snapshot_ok else "unknown",
+                "交易账户快照可读",
+                "bridge 账户资产与持仓快照可用"
+                if snapshot_ok
+                else "bridge 未返回账户快照",
+                reason_code="bridge_account_snapshot_ok"
+                if snapshot_ok
+                else "bridge_account_snapshot_unavailable",
+                http_status=503,
+                error=snapshot_error,
+                source_at=observed.isoformat(timespec="seconds") if snapshot_ok else None,
+            )
+        )
+
+        public_snapshot = None
+        if normalized_snapshot is not None:
+            public_snapshot = {
+                "total_assets": normalized_snapshot.get("total_assets"),
+                "available_cash": normalized_snapshot.get("available_cash"),
+                "market_value": normalized_snapshot.get("holding_market_value"),
+                "floating_pnl": normalized_snapshot.get("floating_pnl"),
+                "frozen_cash": normalized_snapshot.get("frozen_cash"),
+                "position_count": normalized_snapshot.get("position_count"),
+            }
+        return (
+            {
+                "status": "ok" if all(item["status"] == "ok" for item in checks) else "blocked",
+                "observed_at": observed.isoformat(timespec="seconds"),
+                "source_at": observed.isoformat(timespec="seconds"),
+                "age_seconds": 0.0,
+                "reason_code": next(
+                    (
+                        item["reason_code"]
+                        for item in checks
+                        if item["status"] != "ok"
+                    ),
+                    "withdraw_request_allowed",
+                ),
+                "error": next(
+                    (item["error"] for item in checks if item.get("error")), None
+                ),
+                "can_request": all(item["status"] == "ok" for item in checks),
+                "withdrawable_amount": str(withdrawable),
+                "checks": checks,
+                "account": public_snapshot,
+                "order_silence": {
+                    "silent": silence.silent,
+                    "reason": silence.reason,
+                    "local_open_count": silence.local_open_count,
+                    "bridge_open_count": silence.bridge_open_count,
+                    "query_error": silence.query_error,
+                },
+            },
+            normalized_snapshot,
+        )
 
     def ledger_to_dict(self, ledger: AccountSweepLedger) -> dict[str, Any]:
         locked = locked_in_account(ledger)
@@ -1105,57 +1453,23 @@ class ProfitSweepService:
         if amount_d <= 0:
             raise SweepError("提现金额必须 > 0", status_code=400)
 
-        now_cst = datetime.now(_CST)
-        today = now_cst.date()
-        if now_cst.hour * 60 + now_cst.minute < 15 * 60 + 30:
-            raise SweepError("提现申请仅允许在 ≥15:30 提交", status_code=409)
-
-        # daily worker 已结束（硬护栏：状态不可读或仍在运行均拒绝）
-        try:
-            from app.services.paper_trading_scheduler import get_paper_trading_scheduler
-
-            scheduler = get_paper_trading_scheduler()
-            if scheduler is None:
-                raise SweepError(
-                    "调度器不可用，无法确认 daily worker 已结束", status_code=503
-                )
-            status = scheduler.get_runtime_status()
-            daily = status.get("daily_worker") or {}
-            running = bool(daily.get("running") or status.get("daily_worker_running"))
-            stuck = bool(daily.get("stuck") or status.get("daily_worker_stuck"))
-            if running or stuck:
-                raise SweepError("daily worker 未结束，拒绝提现申请", status_code=409)
-        except SweepError:
-            raise
-        except Exception as exc:
-            raise SweepError(
-                f"无法确认 daily worker 状态，拒绝提现申请: {exc}",
-                status_code=503,
-            ) from exc
-
         ledger = self._lock_ledger(aid)
+        gate, snap = self.evaluate_withdrawal_request_gate(
+            account_id=aid,
+            ledger=ledger,
+        )
+        first_block = next(
+            (item for item in gate["checks"] if item["status"] != "ok"),
+            None,
+        )
+        if first_block is not None:
+            detail = first_block.get("error") or first_block.get("detail")
+            raise SweepError(
+                f"{first_block.get('label')}: {detail}",
+                status_code=int(first_block.get("http_status") or 409),
+            )
         if ledger is None:
             raise SweepError("台账不存在", status_code=404)
-        if ledger.last_settled_trade_date != today:
-            raise SweepError(
-                "提现申请要求 last_settled_trade_date == 今日", status_code=409
-            )
-
-        self._require_order_silence(aid)
-
-        if _d(ledger.realization_inflight) > 0 or _d(ledger.pending_realization) > 0:
-            raise SweepError("存在变现在途，拒绝提现申请", status_code=409)
-
-        active = (
-            self.db.query(AccountWithdrawalRequest)
-            .filter(
-                AccountWithdrawalRequest.account_id == aid,
-                AccountWithdrawalRequest.status == WITHDRAWAL_STATUS_REQUESTED,
-            )
-            .first()
-        )
-        if active is not None:
-            raise SweepError("已存在活跃提现申请", status_code=409)
 
         locked = locked_in_account(ledger)
         withdrawable = locked - _d(ledger.pending_withdrawal)
@@ -1165,7 +1479,8 @@ class ProfitSweepService:
                 status_code=400,
             )
 
-        snap = self._require_bridge_snapshot()
+        if snap is None:
+            raise SweepError("bridge 账户快照不可用", status_code=503)
         fingerprint = self._position_fingerprint(snap.get("positions") or [])
 
         req = AccountWithdrawalRequest(
@@ -1442,8 +1757,22 @@ class ProfitSweepService:
             .limit(min(max(1, limit), 200))
             .all()
         )
-        return [
-            {
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            requested_at = r.requested_at
+            if requested_at.tzinfo is None:
+                requested_at = requested_at.replace(tzinfo=timezone.utc)
+            requested_day = requested_at.astimezone(_CST).date()
+            confirmation_deadline = datetime(
+                requested_day.year,
+                requested_day.month,
+                requested_day.day,
+                9,
+                30,
+                tzinfo=_CST,
+            ) + timedelta(days=1)
+            items.append(
+                {
                 "request_id": r.request_id,
                 "account_id": r.account_id,
                 "amount": str(r.amount),
@@ -1454,9 +1783,11 @@ class ProfitSweepService:
                 "note": r.note,
                 "requested_at": r.requested_at.isoformat() if r.requested_at else None,
                 "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+                "confirmation_deadline": confirmation_deadline.isoformat(),
+                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
             }
-            for r in rows
-        ]
+            )
+        return items
 
     def count_events(self, account_id: str | None = None) -> int:
         aid = resolve_account_id(account_id)
