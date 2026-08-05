@@ -198,6 +198,21 @@ class ProfitSweepService:
             return 0.0
         return _money_to_float(capital_hold_of(ledger))
 
+    def _latest_daily_snapshot_ts(self, trade_date: str) -> str | None:
+        """返回指定交易日最新 PaperDailySnapshot 的 created_at（ISO）。
+
+        进程重启后 daily_worker 完成时间不在本进程内存中，gate 依赖此持久化
+        证据判断当日盘后 worker 是否已完成；无当日 snapshot 返回 None。
+        """
+        ts = (
+            self.db.query(PaperDailySnapshot.created_at)
+            .filter(PaperDailySnapshot.trade_date == trade_date)
+            .order_by(PaperDailySnapshot.created_at.desc())
+            .limit(1)
+            .scalar()
+        )
+        return ts.isoformat() if ts is not None else None
+
     def evaluate_withdrawal_request_gate(
         self,
         *,
@@ -292,6 +307,7 @@ class ProfitSweepService:
                         return False
 
                 completed_today = same_cst_day(completed_at)
+                db_snapshot_ts = self._latest_daily_snapshot_ts(today.isoformat())
                 if running or stuck:
                     checks.append(
                         check(
@@ -303,14 +319,21 @@ class ProfitSweepService:
                             source_at=scheduler_source,
                         )
                     )
-                elif completed_today:
+                elif completed_today or db_snapshot_ts is not None:
+                    evidence = (
+                        f"completed_at={completed_at}"
+                        if completed_today
+                        else f"snapshot_trade_date={today.isoformat()}"
+                    )
                     checks.append(
                         check(
                             "daily_worker",
                             "ok",
                             "daily worker 已结束",
-                            f"completed_at={completed_at}",
-                            reason_code="daily_worker_completed_today",
+                            evidence,
+                            reason_code="daily_worker_completed_today"
+                            if completed_today
+                            else "daily_snapshot_exists_today",
                             source_at=scheduler_source,
                         )
                     )
@@ -320,7 +343,7 @@ class ProfitSweepService:
                             "daily_worker",
                             "unknown",
                             "daily worker 已结束",
-                            "当前进程没有今日 daily worker 完成证据",
+                            "当前进程没有今日 daily worker 完成证据，且无当日 snapshot",
                             reason_code="daily_worker_completion_unknown",
                             http_status=503,
                             error=runtime.get("last_daily_worker_error"),
@@ -391,7 +414,9 @@ class ProfitSweepService:
             "bridge_query_failed",
             "realization_query_failed",
         }
-        silence_status = "ok" if silence.silent else "unknown" if silence_unknown else "blocked"
+        silence_status = (
+            "ok" if silence.silent else "unknown" if silence_unknown else "blocked"
+        )
         checks.append(
             check(
                 "order_silence",
@@ -498,7 +523,9 @@ class ProfitSweepService:
                 else "bridge_account_snapshot_unavailable",
                 http_status=503,
                 error=snapshot_error,
-                source_at=observed.isoformat(timespec="seconds") if snapshot_ok else None,
+                source_at=observed.isoformat(timespec="seconds")
+                if snapshot_ok
+                else None,
             )
         )
 
@@ -514,16 +541,14 @@ class ProfitSweepService:
             }
         return (
             {
-                "status": "ok" if all(item["status"] == "ok" for item in checks) else "blocked",
+                "status": "ok"
+                if all(item["status"] == "ok" for item in checks)
+                else "blocked",
                 "observed_at": observed.isoformat(timespec="seconds"),
                 "source_at": observed.isoformat(timespec="seconds"),
                 "age_seconds": 0.0,
                 "reason_code": next(
-                    (
-                        item["reason_code"]
-                        for item in checks
-                        if item["status"] != "ok"
-                    ),
+                    (item["reason_code"] for item in checks if item["status"] != "ok"),
                     "withdraw_request_allowed",
                 ),
                 "error": next(
@@ -1773,19 +1798,21 @@ class ProfitSweepService:
             ) + timedelta(days=1)
             items.append(
                 {
-                "request_id": r.request_id,
-                "account_id": r.account_id,
-                "amount": str(r.amount),
-                "status": r.status,
-                "requested_cash": str(r.requested_cash),
-                "requested_total_assets": str(r.requested_total_assets),
-                "position_fingerprint": r.position_fingerprint,
-                "note": r.note,
-                "requested_at": r.requested_at.isoformat() if r.requested_at else None,
-                "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
-                "confirmation_deadline": confirmation_deadline.isoformat(),
-                "updated_at": r.updated_at.isoformat() if r.updated_at else None,
-            }
+                    "request_id": r.request_id,
+                    "account_id": r.account_id,
+                    "amount": str(r.amount),
+                    "status": r.status,
+                    "requested_cash": str(r.requested_cash),
+                    "requested_total_assets": str(r.requested_total_assets),
+                    "position_fingerprint": r.position_fingerprint,
+                    "note": r.note,
+                    "requested_at": r.requested_at.isoformat()
+                    if r.requested_at
+                    else None,
+                    "resolved_at": r.resolved_at.isoformat() if r.resolved_at else None,
+                    "confirmation_deadline": confirmation_deadline.isoformat(),
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+                }
             )
         return items
 
