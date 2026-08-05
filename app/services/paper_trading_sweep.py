@@ -1477,6 +1477,7 @@ class ProfitSweepService:
         amount_d = _d(amount)
         if amount_d <= 0:
             raise SweepError("提现金额必须 > 0", status_code=400)
+        today = datetime.now(_CST).date()
 
         ledger = self._lock_ledger(aid)
         gate, snap = self.evaluate_withdrawal_request_gate(
