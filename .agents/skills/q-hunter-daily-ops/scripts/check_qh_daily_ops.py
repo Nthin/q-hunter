@@ -1067,13 +1067,13 @@ if isinstance(rh_data, dict):
     if ev_total > 0 and budget_count / max(ev_total, 1) > 0.30:
         suggestions.append(
             f"event 链路 llm_budget_exceeded_keyword 占比 {budget_count}/{ev_total}，"
-            "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 200 上调到 400"
+            "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 500 上调"
         )
     # 新增：LLM 恢复到高健康度 → 如果曾因噪声上调过 budget,可评估是否回调
     if ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
         suggestions.append(
             f"event 链路 LLM 占比 {ev_llm_ratio:.2%}（样本 {ev_total}），budget_exceeded=0 且 legacy_fallback<5%；"
-            "若曾把 llm_call_budget_per_run 从 200 上调到 400，可考虑回调观察：若仍健康则长期保留 400，否则回 200 节省成本"
+            "若曾把 llm_call_budget_per_run 从 200 上调到 500，可考虑回调观察：若仍健康则长期保留 500，否则回 200 节省成本"
         )
 elif not runtime_health.get("ok"):
     risks.append("runtime-health API 不可用：" + (runtime_health.get("error") or ""))

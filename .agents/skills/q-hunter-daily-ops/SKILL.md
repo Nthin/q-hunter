@@ -113,7 +113,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 
 - `env=prod` 且 `llm_enabled=False`：风险；理论上启动应被阻断。
 - `total_events >= 100`、`llm_ratio < 30%` 且 `legacy_fallback_ratio > 40%`：检查 LLM 配置、调用预算和失败原因。
-- `llm_budget_exceeded_keyword` 占比超过 30%：评估将 `llm_call_budget_per_run` 从 200 提高至 400。
+- `llm_budget_exceeded_keyword` 占比超过 30%：评估将 `llm_call_budget_per_run` 从 500 上调。
 - `llm_call_failed_keyword` 突增：先检查 LLM 服务/API 配置，不要直接调预算。
 - `keyword_neutral` 占比较高不必然是异常；结合 `event_type_counts` 判断公告本身是否以中性事件为主。
 

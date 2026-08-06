@@ -79,7 +79,7 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 2048
     llm_batch_size: int = 20
     llm_timeout: int = 30
-    llm_call_budget_per_run: int = 200
+    llm_call_budget_per_run: int = 500
 
     # ---------- 事件 / 公告 ----------
     event_market_max_pages: int = 20

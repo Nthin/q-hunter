@@ -358,7 +358,7 @@ def _aggregate_event_score_method(
             "差距报告 §2.1 c 验收：llm_ratio > 0.60（预期从 ~0.12 回升）。"
             "若 legacy_fallback_ratio 中 'llm_disabled_keyword' 占主导，请先确认 "
             ".env 的 LLM_PROVIDER_TYPE / LLM_API_KEY；若 'llm_budget_exceeded_keyword' "
-            "占主导，考虑把 llm_call_budget_per_run 从 200 上调到 400。"
+            "占主导，考虑把 llm_call_budget_per_run 从 500 上调。"
         ),
     }
 
@@ -447,7 +447,8 @@ def get_stockdb_mcp_observe(
         default=None, description="目标交易日（YYYY-MM-DD）；默认最近已收盘交易日"
     ),
     include_st_check: bool = Query(
-        False, description="是否抽查 ST 状态（单票串行在线调用，与名称过滤结论并列返回）"
+        False,
+        description="是否抽查 ST 状态（单票串行在线调用，与名称过滤结论并列返回）",
     ),
     include_industry_diag: bool = Query(
         False, description="是否做行业三套分类单票诊断（在线调用）"
