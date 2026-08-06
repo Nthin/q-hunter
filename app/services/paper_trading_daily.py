@@ -32,6 +32,7 @@ from app.db.models import (
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.domain.trading_constants import _LOT_SIZE
+from app.services import daily_perf_probe as perf
 from app.services.decision_snapshot_helper import trade_datetime_cst
 from app.services.paper_trading_base import (
     SERVICE_LAYER_L2_WORKFLOW,
@@ -48,6 +49,7 @@ from app.services.paper_trading_helpers import (
     compute_buy_quantity,
     estimate_sellable_quantity_from_trade_log,
 )
+from app.services.paper_trading_order_gate import get_order_execution_gate
 from app.services.strategy_runtime import (
     compute_reserved_cash,
     evaluate_symbol_strategies,
@@ -130,34 +132,82 @@ class DailyRunService(BasePaperSubService):
         self, session_id: int, trade_date: str
     ) -> None:
         """为指定会话预下载当日候选池分钟线。"""
-        session = self._service.lifecycle.get_session(session_id)
-        group = self._service.candidates.materialize_frozen_group(
-            session.group_id,
-            session.group_snapshot,
-            session.action_policy_snapshot,
-        )
-        _, execution_candidates, _, _, _, _, _, _, _ = (
-            self._service.candidates.get_execution_candidates(
-                session.group_id,
-                group.selection_filters,
-                trade_date=trade_date,
-                prefer_snapshot=True,
-                snapshot_fallback_trade_days=0,
-                universe_scope=group.universe_scope,
+        with perf.activate(
+            "daily_predownload", session_id=session_id, trade_date=trade_date
+        ) as probe:
+            with perf.step("predownload_resolve_candidates"):
+                session = self._service.lifecycle.get_session(session_id)
+                group = self._service.candidates.materialize_frozen_group(
+                    session.group_id,
+                    session.group_snapshot,
+                    session.action_policy_snapshot,
+                )
+                _, execution_candidates, _, _, _, _, _, _, _ = (
+                    self._service.candidates.get_execution_candidates(
+                        session.group_id,
+                        group.selection_filters,
+                        trade_date=trade_date,
+                        prefer_snapshot=True,
+                        snapshot_fallback_trade_days=0,
+                        universe_scope=group.universe_scope,
+                    )
+                )
+            if not execution_candidates:
+                return
+            perf.incr("predownload_symbols", len(execution_candidates))
+            with perf.step("predownload_minute_bars"):
+                self._service._get_baostock_provider().predownload_minute_bars(
+                    execution_candidates,
+                    trade_date,
+                    freq="5",
+                )
+            # StockDB 分钟 shadow 不在会话预下载链路自动采样；仅手动 skill/API 触发。
+            if probe is not None:
+                self._record_daily_perf(session_id, "daily_perf_predownload", probe)
+
+    def _record_daily_perf(
+        self, session_id: int, manifest_key: str, probe: Any
+    ) -> None:
+        """把耗时埋点写入 ``session.input_manifest``，并输出一行汇总日志。
+
+        观测设施：任何异常都只降级为 debug 日志，不影响日级执行结果。
+        """
+        try:
+            payload = probe.to_dict()
+            logger.info("%s", probe.summary_line())
+            session = (
+                self.db.query(PaperTradingSession)
+                .filter(PaperTradingSession.id == session_id)
+                .first()
             )
-        )
-        if not execution_candidates:
-            return
-        self._service._get_baostock_provider().predownload_minute_bars(
-            execution_candidates,
-            trade_date,
-            freq="5",
-        )
-        # StockDB 分钟 shadow 不在会话预下载链路自动采样；仅手动 skill/API 触发。
+            if session is None:
+                return
+            manifest = dict(session.input_manifest or {})
+            manifest[manifest_key] = payload
+            session.input_manifest = manifest
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            logger.debug(
+                "daily_perf 埋点写入失败 | session_id=%s key=%s",
+                session_id,
+                manifest_key,
+                exc_info=True,
+            )
 
     # ---- 主执行循环 ---------------------------------------------------------
 
     def _execute_daily_impl(self, session_id: int, trade_date: str) -> dict[str, Any]:
+        """执行单日模拟交易（外层只负责激活耗时埋点）。"""
+        with perf.activate(
+            "daily", session_id=session_id, trade_date=trade_date
+        ) as probe:
+            result = self._execute_daily_steps(session_id, trade_date)
+            if probe is not None and probe.has_data():
+                self._record_daily_perf(session_id, "daily_perf", probe)
+            return result
+
+    def _execute_daily_steps(self, session_id: int, trade_date: str) -> dict[str, Any]:
         """执行单日模拟交易。
 
         流程：
@@ -183,101 +233,122 @@ class DailyRunService(BasePaperSubService):
         if max_loss_result is not None:
             return max_loss_result
 
-        group = self._service.candidates.materialize_frozen_group(
-            session.group_id,
-            session.group_snapshot,
-            session.action_policy_snapshot,
-        )
-        members = self._service.candidates.materialize_frozen_members(
-            session.group_id,
-            (session.group_snapshot or {}).get("members", []),
-        )
+        with perf.step("materialize_group_and_strategies"):
+            group = self._service.candidates.materialize_frozen_group(
+                session.group_id,
+                session.group_snapshot,
+                session.action_policy_snapshot,
+            )
+            members = self._service.candidates.materialize_frozen_members(
+                session.group_id,
+                (session.group_snapshot or {}).get("members", []),
+            )
 
-        strategies, weights, params_overrides = self._step_load_strategies(
-            members, group_id=session.group_id
-        )
+            strategies, weights, params_overrides = self._step_load_strategies(
+                members, group_id=session.group_id
+            )
 
         # 先同步 bridge 真相源，再加载本地投影用于后续计算
-        self._service.reconciler.sync_positions(session_id)
+        with perf.step("sync_positions_pre"):
+            self._service.reconciler.sync_positions(session_id)
 
         # 1. 候选池（粗筛 + Phase A 执行预筛）
-        runtime_ctx = self._step_load_runtime_candidates(
-            session=session,
-            group=group,
-            trade_date=trade_date,
-        )
-        local_positions = runtime_ctx["local_positions"]
-        execution_candidates = runtime_ctx["execution_candidates"]
+        with perf.step("load_runtime_candidates"):
+            runtime_ctx = self._step_load_runtime_candidates(
+                session=session,
+                group=group,
+                trade_date=trade_date,
+            )
+            local_positions = runtime_ctx["local_positions"]
+            execution_candidates = runtime_ctx["execution_candidates"]
 
-        # 提前 commit 候选清单的变更，避免 _step_preload_market_data 耗时较长
-        # （1688 个标的）期间持有 paper_trading_sessions 行锁阻塞并发访问
-        self.db.commit()
+            # 提前 commit 候选清单的变更，避免 _step_preload_market_data 耗时较长
+            # （1688 个标的）期间持有 paper_trading_sessions 行锁阻塞并发访问
+            self.db.commit()
+        perf.incr("execution_candidates", len(execution_candidates))
+        perf.incr("local_positions", len(local_positions))
 
         # 2-3. 预加载市场级 + 个股级数据，并评估全部 symbol
-        market_ctx = self._step_preload_market_data(
-            session=session,
-            group=group,
-            strategies=strategies,
-            trade_date=trade_date,
-            execution_candidates=execution_candidates,
-            local_positions=local_positions,
-        )
+        with perf.step("preload_market_data"):
+            market_ctx = self._step_preload_market_data(
+                session=session,
+                group=group,
+                strategies=strategies,
+                trade_date=trade_date,
+                execution_candidates=execution_candidates,
+                local_positions=local_positions,
+            )
 
-        signals = self._step_evaluate_symbols(
-            session=session,
-            group=group,
-            trade_date=trade_date,
-            strategies=strategies,
-            params_overrides=params_overrides,
-            weights=weights,
-            local_positions=local_positions,
-            market_ctx=market_ctx,
-        )
+        with perf.step("evaluate_symbols"):
+            signals = self._step_evaluate_symbols(
+                session=session,
+                group=group,
+                trade_date=trade_date,
+                strategies=strategies,
+                params_overrides=params_overrides,
+                weights=weights,
+                local_positions=local_positions,
+                market_ctx=market_ctx,
+            )
 
-        self.db.commit()
+            self.db.commit()
 
         # 卖出前再次读取 broker 当前可用量；日级评估耗时较长，不能复用开始时的快照。
-        synced_positions = self._service.reconciler.sync_positions(session_id)
-        bridge_positions_by_symbol = {
-            str(item.get("symbol") or ""): item
-            for item in synced_positions
-            if item.get("symbol")
-        }
-        local_positions = self._service.reconciler.load_local_positions(session_id)
+        with perf.step("sync_positions_post_evaluate"):
+            synced_positions = self._service.reconciler.sync_positions(session_id)
+            bridge_positions_by_symbol = {
+                str(item.get("symbol") or ""): item
+                for item in synced_positions
+                if item.get("symbol")
+            }
+            local_positions = self._service.reconciler.load_local_positions(session_id)
 
         # 3.5 time_stop_days 超时止损
-        time_stop_holding_days = self._step_apply_time_stop(
-            session=session,
-            group=group,
-            trade_date=trade_date,
-            local_positions=local_positions,
-            exit_signals=signals["exit_signals"],
-        )
+        with perf.step("apply_time_stop"):
+            time_stop_holding_days = self._step_apply_time_stop(
+                session=session,
+                group=group,
+                trade_date=trade_date,
+                local_positions=local_positions,
+                exit_signals=signals["exit_signals"],
+            )
 
-        # 4. 执行卖出（exit + reduce）
-        exit_count = self._step_execute_exits_and_reduces(
-            session=session,
-            group=group,
-            trade_date=trade_date,
-            local_positions=local_positions,
-            bridge_positions_by_symbol=bridge_positions_by_symbol,
-            exit_signals=signals["exit_signals"],
-            reduce_signals=signals["reduce_signals"],
-            time_stop_holding_days=time_stop_holding_days,
-        )
+        # 4-5. 下单段：与账户级 profit sweep 结算互斥（见 paper_trading_order_gate）。
+        # 卖出与买入必须同处一个临界区：买入循环开始时只读一次 capital_hold，且不能
+        # 让结算卡在"卖单已成交、买单未下"的瞬间把待花现金当成自由现金锁走。
+        from app.services.paper_trading_sweep import resolve_account_id
 
-        # 5. 执行买入/加仓
-        open_count = self._step_execute_opens_and_adds(
-            session=session,
-            group=group,
-            trade_date=trade_date,
-            local_positions=local_positions,
-            open_signals=signals["open_signals"],
-            add_signals=signals["add_signals"],
-        )
+        gate = get_order_execution_gate(resolve_account_id())
+        with gate.hold_for_orders(f"daily:session={session.id}") as gate_waited:
+            perf.incr("order_gate_wait_ms", int(gate_waited * 1000))
+
+            # 4. 执行卖出（exit + reduce）
+            with perf.step("execute_exits_and_reduces"):
+                exit_count = self._step_execute_exits_and_reduces(
+                    session=session,
+                    group=group,
+                    trade_date=trade_date,
+                    local_positions=local_positions,
+                    bridge_positions_by_symbol=bridge_positions_by_symbol,
+                    exit_signals=signals["exit_signals"],
+                    reduce_signals=signals["reduce_signals"],
+                    time_stop_holding_days=time_stop_holding_days,
+                )
+
+            # 5. 执行买入/加仓
+            with perf.step("execute_opens_and_adds"):
+                open_count = self._step_execute_opens_and_adds(
+                    session=session,
+                    group=group,
+                    trade_date=trade_date,
+                    local_positions=local_positions,
+                    open_signals=signals["open_signals"],
+                    add_signals=signals["add_signals"],
+                )
 
         # 6-7. 收尾：同步 bridge / 对账 / 写日快照 / 更新 last_daily_executed_at
-        snapshot_data = self._step_finalize(session, session_id, trade_date)
+        with perf.step("finalize"):
+            snapshot_data = self._step_finalize(session, session_id, trade_date)
 
         return {
             "trades_count": exit_count + open_count,
@@ -485,31 +556,35 @@ class DailyRunService(BasePaperSubService):
         ep = self._service._get_event_provider()
         target_symbols = set(execution_candidates) | set(local_positions.keys())
         try:
-            market_events_result = ep.fetch_market_events(
-                trade_date,
-                page_size=30,
-                target_symbols=target_symbols,
-            )
+            with perf.step("preload.fetch_market_events"):
+                market_events_result = ep.fetch_market_events(
+                    trade_date,
+                    page_size=30,
+                    target_symbols=target_symbols,
+                )
             if market_events_result.available and market_events_result.data:
                 day_events = market_events_result.data
-                day_event_scores = ep.score_events(
-                    day_events,
-                    context_type="paper_trading",
-                    context_id=session.id,
-                    use_business_context=False,
-                )
+                perf.incr("market_events", len(day_events))
+                with perf.step("preload.score_events"):
+                    day_event_scores = ep.score_events(
+                        day_events,
+                        context_type="paper_trading",
+                        context_id=session.id,
+                        use_business_context=False,
+                    )
         except Exception:
             logger.debug(
                 "模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
             )
         # index_constituent_events → event_type=index_rebalance（确定性评分，不走 LLM）
         try:
-            day_events, day_event_scores = ep.merge_index_rebalance_events(
-                day_events,
-                day_event_scores,
-                trade_date,
-                symbols=target_symbols or None,
-            )
+            with perf.step("preload.merge_index_rebalance"):
+                day_events, day_event_scores = ep.merge_index_rebalance_events(
+                    day_events,
+                    day_event_scores,
+                    trade_date,
+                    symbols=target_symbols or None,
+                )
         except Exception:
             logger.debug(
                 "模拟盘指数调仓事件注入失败 | trade_date=%s",
@@ -542,11 +617,9 @@ class DailyRunService(BasePaperSubService):
 
             dt_trade_date = _resolve_prev_trade_date(self._service, trade_date)
             if dt_trade_date:
-                dt_result = (
-                    self._service.provider.market_flow.get_dragon_tiger_standardized(
-                        dt_trade_date
-                    )
-                )
+                market_flow = self._service.provider.market_flow
+                with perf.step("preload.dragon_tiger"):
+                    dt_result = market_flow.get_dragon_tiger_standardized(dt_trade_date)
                 if dt_result.available and dt_result.data:
                     day_dragon_tiger = dt_result.data
         except Exception:
@@ -565,15 +638,17 @@ class DailyRunService(BasePaperSubService):
         day_ths_sector_stats: dict[str, dict[str, Any]] | None = None
         if need_sector:
             try:
-                board_result = (
-                    self._service.provider.market_flow.get_industry_board_map()
-                )
+                with perf.step("preload.industry_board_map"):
+                    board_result = (
+                        self._service.provider.market_flow.get_industry_board_map()
+                    )
                 if board_result.available and board_result.data:
                     industry_map = board_result.data
             except Exception:
                 logger.debug("模拟盘行业板块映射加载失败", exc_info=True)
             try:
-                ths_result = self._service.provider.sector.get_ths_sector_map()
+                with perf.step("preload.ths_sector_map"):
+                    ths_result = self._service.provider.sector.get_ths_sector_map()
                 if ths_result.available and ths_result.data:
                     ths_sector_map = ths_result.data
             except Exception:
@@ -585,42 +660,51 @@ class DailyRunService(BasePaperSubService):
         # 板块统计预计算（需要候选股当日涨跌幅）
         # 两张板块图覆盖的标的基本重合，涨跌幅只拉一次并复用。
         sector_sym_ret: dict[str, float] = {}
-        if need_sector and industry_map is not None:
-            day_sector_stats = self._service.candidates.compute_sector_stats_simple(
-                industry_map=industry_map,
-                day_northbound=day_northbound,
-                day_dragon_tiger=day_dragon_tiger,
-                sym_ret_out=sector_sym_ret,
-            )
-        if need_sector and ths_sector_map is not None:
-            day_ths_sector_stats = self._service.candidates.compute_sector_stats_simple(
-                industry_map={
-                    "industry_to_symbols": ths_sector_map.get("sector_to_symbols", {}),
-                },
-                day_northbound=day_northbound,
-                day_dragon_tiger=day_dragon_tiger,
-                realtime_returns=sector_sym_ret or None,
-            )
+        with perf.step("preload.sector_stats"):
+            if need_sector and industry_map is not None:
+                day_sector_stats = self._service.candidates.compute_sector_stats_simple(
+                    industry_map=industry_map,
+                    day_northbound=day_northbound,
+                    day_dragon_tiger=day_dragon_tiger,
+                    sym_ret_out=sector_sym_ret,
+                )
+            if need_sector and ths_sector_map is not None:
+                day_ths_sector_stats = (
+                    self._service.candidates.compute_sector_stats_simple(
+                        industry_map={
+                            "industry_to_symbols": ths_sector_map.get(
+                                "sector_to_symbols", {}
+                            ),
+                        },
+                        day_northbound=day_northbound,
+                        day_dragon_tiger=day_dragon_tiger,
+                        realtime_returns=sector_sym_ret or None,
+                    )
+                )
 
         need_minute = requirements.need_minute_bars
         daily_bars_cache: dict[str, Any] = {}
         day_xueqiu_hot_stock: dict[str, Any] | None = None
-        xueqiu_hot_result = self._service.candidates.load_xueqiu_hot_stock()
+        with perf.step("preload.xueqiu_hot_stock"):
+            xueqiu_hot_result = self._service.candidates.load_xueqiu_hot_stock()
         if xueqiu_hot_result.available and isinstance(xueqiu_hot_result.data, dict):
             day_xueqiu_hot_stock = xueqiu_hot_result.data
         runtime_candidates = list(
             dict.fromkeys([*local_positions.keys(), *execution_candidates])
         )
-        for symbol in runtime_candidates:
-            daily_result = self._service.provider.bars.get_daily_bars(
-                symbol, lookback_start, trade_date
-            )
-            if not daily_result.available or daily_result.data is None:
-                continue
-            daily_bars = daily_result.data
-            if daily_bars.empty:
-                continue
-            daily_bars_cache[symbol] = daily_bars
+        perf.incr("runtime_candidates", len(runtime_candidates))
+        with perf.step("preload.daily_bars_loop"):
+            for symbol in runtime_candidates:
+                daily_result = self._service.provider.bars.get_daily_bars(
+                    symbol, lookback_start, trade_date
+                )
+                if not daily_result.available or daily_result.data is None:
+                    continue
+                daily_bars = daily_result.data
+                if daily_bars.empty:
+                    continue
+                daily_bars_cache[symbol] = daily_bars
+        perf.incr("daily_bars_cached", len(daily_bars_cache))
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
         # plan §5.5：money_flow_main 由本地镜像一次批量读取，不逐 symbol 查询
@@ -631,23 +715,27 @@ class DailyRunService(BasePaperSubService):
                 to_date,
             )
 
-            day_money_flow_batch = load_money_flow_batch(
-                trade_date_upper=to_date(trade_date) or date_type.today(),
-                symbols=runtime_candidates,
-            )
+            with perf.step("preload.money_flow_batch"):
+                day_money_flow_batch = load_money_flow_batch(
+                    trade_date_upper=to_date(trade_date) or date_type.today(),
+                    symbols=runtime_candidates,
+                )
         except Exception:
             logger.debug("money_flow 镜像批量读取失败，回退单票 loader", exc_info=True)
             day_money_flow_batch = None
-        cross_section_factors = self._service.candidates.build_cross_section_factors(
-            symbols=runtime_candidates,
-            day_northbound=day_northbound,
-            day_dragon_tiger=day_dragon_tiger,
-            day_sector_stats=day_sector_stats,
-            industry_map=industry_map,
-            daily_bars_cache=daily_bars_cache,
-            day_xueqiu_hot_stock=day_xueqiu_hot_stock,
-            day_money_flow_batch=day_money_flow_batch,
-        )
+        with perf.step("preload.cross_section_factors"):
+            cross_section_factors = (
+                self._service.candidates.build_cross_section_factors(
+                    symbols=runtime_candidates,
+                    day_northbound=day_northbound,
+                    day_dragon_tiger=day_dragon_tiger,
+                    day_sector_stats=day_sector_stats,
+                    industry_map=industry_map,
+                    daily_bars_cache=daily_bars_cache,
+                    day_xueqiu_hot_stock=day_xueqiu_hot_stock,
+                    day_money_flow_batch=day_money_flow_batch,
+                )
+            )
 
         return {
             "ep": ep,
@@ -717,14 +805,15 @@ class DailyRunService(BasePaperSubService):
             # 按标的过滤事件和评分
             symbol_events = events_by_symbol.get(symbol, [])
             symbol_event_scores = scores_by_symbol.get(symbol, {})
-            symbol_events, symbol_event_scores = ep.build_symbol_event_view(
-                symbol=symbol,
-                trade_date=trade_date,
-                base_events=symbol_events,
-                base_scores=symbol_event_scores,
-                context_type="paper_trading",
-                context_id=session.id,
-            )
+            with perf.timed_call("evaluate.event_view"):
+                symbol_events, symbol_event_scores = ep.build_symbol_event_view(
+                    symbol=symbol,
+                    trade_date=trade_date,
+                    base_events=symbol_events,
+                    base_scores=symbol_event_scores,
+                    context_type="paper_trading",
+                    context_id=session.id,
+                )
             northbound_data = day_northbound.get(symbol)
 
             # 分钟线按需加载
@@ -748,36 +837,39 @@ class DailyRunService(BasePaperSubService):
             )
 
             try:
-                evaluation = evaluate_symbol_strategies(
-                    symbol=symbol,
-                    trade_date=trade_date,
-                    daily_bars=daily_bars,
-                    minute_bars=minute_bars,
-                    northbound=northbound_data,
-                    dragon_tiger=day_dragon_tiger,
-                    events=symbol_events,
-                    event_scores=symbol_event_scores,
-                    sector_data=sector_data,
-                    extra_context=self._service.candidates.build_strategy_extra_context(
-                        symbol,
-                        xueqiu_hot_stock=day_xueqiu_hot_stock,
-                        cross_section_factors=cross_section_factors,
-                        money_flow_payload=money_flow_by_symbol.get(symbol),
-                    ),
-                    strategies=strategies,
-                    registry=self._service.registry,
-                    params_overrides=params_overrides,
-                    weights=weights,
-                    signal_threshold=group.signal_threshold,
-                    avoid_policy=group.avoid_policy,
-                    weight_mode=group.weight_mode,
-                    action_policy=group.action_policy or {},
-                    has_position=(
-                        symbol in local_positions
-                        and local_positions[symbol].quantity > 0
-                    ),
-                    logger=logger,
-                )
+                with perf.timed_call("evaluate.strategies"):
+                    evaluation = evaluate_symbol_strategies(
+                        symbol=symbol,
+                        trade_date=trade_date,
+                        daily_bars=daily_bars,
+                        minute_bars=minute_bars,
+                        northbound=northbound_data,
+                        dragon_tiger=day_dragon_tiger,
+                        events=symbol_events,
+                        event_scores=symbol_event_scores,
+                        sector_data=sector_data,
+                        extra_context=(
+                            self._service.candidates.build_strategy_extra_context(
+                                symbol,
+                                xueqiu_hot_stock=day_xueqiu_hot_stock,
+                                cross_section_factors=cross_section_factors,
+                                money_flow_payload=money_flow_by_symbol.get(symbol),
+                            )
+                        ),
+                        strategies=strategies,
+                        registry=self._service.registry,
+                        params_overrides=params_overrides,
+                        weights=weights,
+                        signal_threshold=group.signal_threshold,
+                        avoid_policy=group.avoid_policy,
+                        weight_mode=group.weight_mode,
+                        action_policy=group.action_policy or {},
+                        has_position=(
+                            symbol in local_positions
+                            and local_positions[symbol].quantity > 0
+                        ),
+                        logger=logger,
+                    )
             except Exception:
                 logger.error(
                     "evaluate_symbol_strategies failed: symbol=%s trade_date=%s",
@@ -792,16 +884,17 @@ class DailyRunService(BasePaperSubService):
 
             # DecisionSnapshot
             decision_time = trade_datetime_cst(trade_date, 15, 0, 0)
-            snap = (
-                self.db.query(DecisionSnapshot)
-                .filter(
-                    DecisionSnapshot.context_type == "paper_trading",
-                    DecisionSnapshot.context_id == session.id,
-                    DecisionSnapshot.symbol == symbol,
-                    DecisionSnapshot.decision_time == decision_time,
+            with perf.timed_call("evaluate.snapshot_lookup"):
+                snap = (
+                    self.db.query(DecisionSnapshot)
+                    .filter(
+                        DecisionSnapshot.context_type == "paper_trading",
+                        DecisionSnapshot.context_id == session.id,
+                        DecisionSnapshot.symbol == symbol,
+                        DecisionSnapshot.decision_time == decision_time,
+                    )
+                    .first()
                 )
-                .first()
-            )
             if snap is None:
                 snap = DecisionSnapshot(
                     context_type="paper_trading",
@@ -870,9 +963,12 @@ class DailyRunService(BasePaperSubService):
             # 每 20 标的提交一次，避免单次事务过大阻塞决策快照表
             eval_count += 1
             if eval_count % 20 == 0:
-                self.db.commit()
+                with perf.timed_call("evaluate.commit"):
+                    self.db.commit()
 
-        self.db.commit()
+        perf.incr("evaluated_symbols", eval_count)
+        with perf.timed_call("evaluate.commit"):
+            self.db.commit()
 
         return {
             "open_signals": open_signals,

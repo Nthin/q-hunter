@@ -120,6 +120,19 @@ def get_system_config() -> dict:
         "paper_trading_last_daily_worker_error": runtime_status[
             "last_daily_worker_error"
         ],
+        # 日级 worker 耗时观测：execute_daily 为决策链路墙钟；收盘后分钟线预热已移出
+        # worker 线程单独成段；sweep_settle_blocked_seconds 为结算因下单段互斥被推迟
+        # 的秒数（不再包含纯缓存预热）。order_gate 的 orders_forced>0 属异常信号。
+        "paper_trading_last_daily_worker_profile": runtime_status.get(
+            "last_daily_worker_profile"
+        ),
+        "paper_trading_predownload": runtime_status.get("predownload"),
+        "paper_trading_order_gate": runtime_status.get("order_gate"),
+        "paper_trading_sweep_settle_blocked_seconds": (
+            (runtime_status.get("sweep_settle") or {}).get(
+                "blocked_by_order_gate_seconds"
+            )
+        ),
         "paper_trading_intraday_interval_seconds": settings.paper_trading_intraday_interval_seconds,
         "paper_trading_intraday_entry_window": (
             f"{settings.paper_trading_intraday_entry_start}-{settings.paper_trading_intraday_entry_end}"

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 from sqlalchemy import text
 
+from app.services import daily_perf_probe as perf
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.baostock")
@@ -30,6 +32,17 @@ def _get_gm_provider():
 
 
 _CST = ZoneInfo("Asia/Shanghai")
+
+
+def _result_source(result: ProviderResult | None) -> str:
+    """把 ProviderResult 归一成日级埋点的 outcome 标签。"""
+    if result is None:
+        return "exception"
+    source = str((result.query_info or {}).get("source") or "").strip()
+    status = str(getattr(result.status, "value", result.status))
+    if result.available:
+        return source or status
+    return f"{status}:{source}" if source else status
 
 
 class BaostockProvider:
@@ -280,6 +293,25 @@ class BaostockProvider:
         trade_date: str,
         freq: str = "5",
     ) -> ProviderResult:
+        """获取历史分钟线数据（外层只负责日级 worker 耗时埋点）。"""
+        started = time.perf_counter()
+        result: ProviderResult | None = None
+        try:
+            result = self._get_minute_bars_impl(symbol, trade_date, freq=freq)
+            return result
+        finally:
+            perf.observe_call(
+                "minute_bars",
+                time.perf_counter() - started,
+                _result_source(result),
+            )
+
+    def _get_minute_bars_impl(
+        self,
+        symbol: str,
+        trade_date: str,
+        freq: str = "5",
+    ) -> ProviderResult:
         """获取历史分钟线数据（默认 5 分钟线）。"""
         code6 = str(symbol).strip().zfill(6)
         query_info = {
@@ -289,7 +321,8 @@ class BaostockProvider:
             "freq": freq,
         }
 
-        cached_df = self._read_cache(code6, trade_date, freq)
+        with perf.timed_call("minute_bars_read_cache"):
+            cached_df = self._read_cache(code6, trade_date, freq)
         if cached_df is not None and not cached_df.empty:
             return ProviderResult(
                 status=ProviderStatus.OK,
@@ -300,7 +333,8 @@ class BaostockProvider:
         # GM 前置：优先通过掘金 bridge 获取分钟线
         try:
             gm = _get_gm_provider()
-            gm_result = gm.get_minute_bars(code6, trade_date, freq=freq)
+            with perf.timed_call("minute_bars_gm"):
+                gm_result = gm.get_minute_bars(code6, trade_date, freq=freq)
             if (
                 gm_result.available
                 and gm_result.data is not None
@@ -328,24 +362,27 @@ class BaostockProvider:
             import baostock as bs
 
             bs_code = self._to_bs_code(code6)
-            rs = bs.query_history_k_data_plus(
-                bs_code,
-                "date,time,code,open,high,low,close,volume,amount",
-                start_date=trade_date,
-                end_date=trade_date,
-                frequency=freq,
-                adjustflag="2",
-            )
-            if rs.error_code != "0":
-                return ProviderResult(
-                    status=ProviderStatus.ERROR,
-                    query_info=query_info,
-                    error_message=f"BaoStock 查询失败: {rs.error_code} {rs.error_msg}",
+            with perf.timed_call("minute_bars_baostock"):
+                rs = bs.query_history_k_data_plus(
+                    bs_code,
+                    "date,time,code,open,high,low,close,volume,amount",
+                    start_date=trade_date,
+                    end_date=trade_date,
+                    frequency=freq,
+                    adjustflag="2",
                 )
+                if rs.error_code != "0":
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info=query_info,
+                        error_message=(
+                            f"BaoStock 查询失败: {rs.error_code} {rs.error_msg}"
+                        ),
+                    )
 
-            rows = []
-            while rs.next():
-                rows.append(rs.get_row_data())
+                rows = []
+                while rs.next():
+                    rows.append(rs.get_row_data())
             if not rows:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,

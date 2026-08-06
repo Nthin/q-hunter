@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 import logging
+import time as time_module
 from datetime import date, datetime, timedelta
 from datetime import time as time_type
 from threading import Event, Lock, Thread
@@ -18,6 +19,7 @@ from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.db.models import PaperDailySnapshot, PaperTradingSession
 from app.services.data.akshare_provider import AkshareProvider
+from app.services.paper_trading_order_gate import get_order_execution_gate
 from app.services.paper_trading_service import PaperTradingService
 
 logger = logging.getLogger("paper_trading.scheduler")
@@ -61,10 +63,25 @@ class PaperTradingScheduler:
         self._daily_worker_started_at: datetime | None = None
         self._daily_worker_completed_at: datetime | None = None
         self._daily_worker_last_error: str | None = None
+        # 耗时观测：只计「决策执行」一段（execute_daily），收盘后分钟线预热
+        # 已移到独立线程，见 _predownload_last_profile。
+        self._daily_worker_last_profile: dict[str, Any] | None = None
+
+        # 收盘后分钟线预热：独立 daemon 线程 + Future，不占用 daily worker 生命周期。
+        # 它只写 minute_bars 缓存，与账户/订单/台账/快照零耦合，不应推迟当日结算。
+        self._predownload_lock = Lock()
+        self._predownload_future: Future[None] | None = None
+        self._predownload_started_at: datetime | None = None
+        self._predownload_completed_at: datetime | None = None
+        self._predownload_last_error: str | None = None
+        self._predownload_last_profile: dict[str, Any] | None = None
 
         # 账户级 profit sweep 结算 / 提现过期 / Phase2 变现
         self._last_sweep_settle_attempt_date: str = ""
         self._last_sweep_settle_result: dict[str, Any] | None = None
+        # 结算被下单段阻塞的观测：首次拿不到下单门的时点与累计时长
+        self._sweep_settle_blocked_since: datetime | None = None
+        self._last_sweep_settle_blocked_seconds: float | None = None
         self._withdrawal_expired_dates: set[str] = set()
         self._realization_lock = Lock()
         self._last_realization_result: dict[str, Any] | None = None
@@ -208,7 +225,7 @@ class PaperTradingScheduler:
                 self._execute_active_sessions_intraday(now_cst)
 
             # 账户级 profit sweep 结算：独立步骤，不依赖 active 会话
-            # 交易日、≥15:30、daily worker 空闲、同日持续重试
+            # 交易日、≥15:30、下单段未占用下单门、同日持续重试
             self._maybe_run_sweep_settlement(trade_date, now_cst)
 
             # Phase 2 变现执行器：仅配置启用时在卖出窗口运行（默认关闭）
@@ -365,53 +382,78 @@ class PaperTradingScheduler:
             db.close()
 
     def _maybe_run_sweep_settlement(self, trade_date: str, now_cst: datetime) -> None:
-        """独立结算步骤：≥15:30 且 daily worker 空闲时尝试账户级结算。
+        """独立结算步骤：≥15:30 即尝试账户级结算，只与下单段互斥。
 
         不依赖 active 会话；订单静默 / 幂等由 ProfitSweepService.settle 内部处理。
         同日未成功则持续重试（不把 attempt 记为已结算）。
+
+        不再以"daily worker 空闲"为前置：该粒度等于整个日级线程生命周期，会把只读
+        评估段与收盘后分钟线预热也算成不可结算，worker 挂起时当日结算被永久跳过，
+        且 `_recover_missed` 的补执行下单本就落在该门禁之外。真正需要互斥的下单段
+        由账户级下单门保证（见 ``paper_trading_order_gate``）。
         """
         current_minutes = now_cst.hour * 60 + now_cst.minute
         if current_minutes < 15 * 60 + 30:
             return
 
+        # 仍需刷新：清理已完成的 daily future 并记录线程异常（不再作为结算前置）
         self._refresh_daily_worker_state(now_cst)
-        with self._daily_lock:
-            daily_busy = (
-                self._daily_future is not None and not self._daily_future.done()
-            )
-        if daily_busy:
-            return
 
         # 避免同一分钟内疯狂重试：仅记录最近结果，仍允许后续 tick 重试
         db = SessionLocal()
         try:
             from app.services.paper_trading_realization import RealizationExecutor
-            from app.services.paper_trading_sweep import ProfitSweepService
+            from app.services.paper_trading_sweep import (
+                ProfitSweepService,
+                resolve_account_id,
+            )
 
-            # 对账不受 Phase 2 开关/卖出窗口影响；必须先收敛收盘终态订单再判静默。
-            reconciliation = RealizationExecutor(db).reconcile_open_orders()
-            result = ProfitSweepService(db).settle(trade_date=trade_date)
-            result["realization_reconcile"] = reconciliation
-            self._last_sweep_settle_attempt_date = trade_date
-            self._last_sweep_settle_result = result
-            if result.get("settled"):
-                logger.info(
-                    "profit sweep 结算完成: trade_date=%s lockable=%s",
-                    trade_date,
-                    result.get("lockable_total"),
-                )
-            elif result.get("alarm"):
-                logger.warning(
-                    "profit sweep 背书告警: trade_date=%s gap=%s",
-                    trade_date,
-                    result.get("gap"),
-                )
-            elif not result.get("skipped"):
-                logger.info(
-                    "profit sweep 结算返回: trade_date=%s result=%s",
-                    trade_date,
-                    {k: result.get(k) for k in ("reason", "alarm", "settled")},
-                )
+            # 对账会改写台账 realization_inflight（进而影响 capital_hold），与 settle
+            # 一并纳入下单门临界区；settle 内层为同线程可重入获取。
+            gate = get_order_execution_gate(resolve_account_id())
+            with gate.try_hold_for_settlement("scheduler_sweep_settle") as acquired:
+                if not acquired:
+                    if self._sweep_settle_blocked_since is None:
+                        self._sweep_settle_blocked_since = now_cst
+                    self._last_sweep_settle_blocked_seconds = (
+                        now_cst - self._sweep_settle_blocked_since
+                    ).total_seconds()
+                    return
+                if self._sweep_settle_blocked_since is not None:
+                    self._last_sweep_settle_blocked_seconds = (
+                        now_cst - self._sweep_settle_blocked_since
+                    ).total_seconds()
+                    logger.info(
+                        "profit sweep 结算等待下单段共 %.0fs（trade_date=%s）",
+                        self._last_sweep_settle_blocked_seconds,
+                        trade_date,
+                    )
+                    self._sweep_settle_blocked_since = None
+
+                # 对账不受 Phase 2 开关/卖出窗口影响；必须先收敛收盘终态订单再判静默。
+                reconciliation = RealizationExecutor(db).reconcile_open_orders()
+                result = ProfitSweepService(db).settle(trade_date=trade_date)
+                result["realization_reconcile"] = reconciliation
+                self._last_sweep_settle_attempt_date = trade_date
+                self._last_sweep_settle_result = result
+                if result.get("settled"):
+                    logger.info(
+                        "profit sweep 结算完成: trade_date=%s lockable=%s",
+                        trade_date,
+                        result.get("lockable_total"),
+                    )
+                elif result.get("alarm"):
+                    logger.warning(
+                        "profit sweep 背书告警: trade_date=%s gap=%s",
+                        trade_date,
+                        result.get("gap"),
+                    )
+                elif not result.get("skipped"):
+                    logger.info(
+                        "profit sweep 结算返回: trade_date=%s result=%s",
+                        trade_date,
+                        {k: result.get(k) for k in ("reason", "alarm", "settled")},
+                    )
         except Exception as exc:
             self._last_sweep_settle_attempt_date = trade_date
             self._last_sweep_settle_result = {"error": str(exc)}
@@ -606,9 +648,14 @@ class PaperTradingScheduler:
             worker.start()
 
     def _run_active_sessions_daily(self, trade_date: str, future: Future[None]) -> None:
-        """日级执行的实际执行体，在独立线程中运行。"""
+        """日级执行的实际执行体，在独立线程中运行。
+
+        只跑决策链路 ``execute_daily``：收盘后分钟线预热在本线程收尾（future
+        resolve）之后另起线程执行，避免十几分钟的纯缓存预热占着 worker 生命周期。
+        """
         db = SessionLocal()
         outer_exc: BaseException | None = None
+        predownload_session_ids: list[int] = []
         try:
             active_sessions = (
                 db.query(PaperTradingSession)
@@ -642,23 +689,24 @@ class PaperTradingScheduler:
                     continue
 
                 try:
+                    execute_started = time_module.monotonic()
                     result = svc.daily.execute_daily(session.id, trade_date)
+                    execute_seconds = time_module.monotonic() - execute_started
                     with self._executed_lock:
                         self._today_executed.add(key)
-                    # predownload 放到 executed 标记之后，不阻塞 daily worker 生命周期
-                    try:
-                        svc.daily.predownload_minute_bars_for_session(
-                            session.id, trade_date
-                        )
-                    except Exception:
-                        logger.exception(
-                            "会话 %d 预下载 %s 分钟线失败", session.id, trade_date
-                        )
+                    predownload_session_ids.append(session.id)
+                    self._daily_worker_last_profile = {
+                        "session_id": session.id,
+                        "trade_date": trade_date,
+                        "execute_daily_seconds": round(execute_seconds, 1),
+                        "finished_at": datetime.now(_CST).isoformat(),
+                    }
                     logger.info(
-                        "会话 %d 执行 %s 完成: trades=%s",
+                        "会话 %d 执行 %s 完成: trades=%s execute_daily=%.1fs",
                         session.id,
                         trade_date,
                         result.get("trades_count", 0),
+                        execute_seconds,
                     )
                 except Exception as exc:
                     db.rollback()
@@ -679,6 +727,92 @@ class PaperTradingScheduler:
                     future.set_exception(outer_exc)
                 else:
                     future.set_result(None)
+            # future 先 resolve 再起预热线程：结算 / 提现护栏立刻不再等纯缓存预热
+            try:
+                self._start_predownload_async(trade_date, predownload_session_ids)
+            except Exception:
+                logger.exception("分钟线预热线程启动失败 | trade_date=%s", trade_date)
+
+    def _start_predownload_async(self, trade_date: str, session_ids: list[int]) -> None:
+        """收盘后分钟线预热：独立 daemon 线程，不占用 daily worker 生命周期。"""
+        if not session_ids:
+            return
+        worker: Thread | None = None
+        with self._predownload_lock:
+            existing = self._predownload_future
+            if existing is not None and not existing.done():
+                logger.warning(
+                    "分钟线预热上一轮未结束，跳过本轮 | trade_date=%s sessions=%s",
+                    trade_date,
+                    session_ids,
+                )
+                return
+
+            predownload_future: Future[None] = Future()
+            self._predownload_future = predownload_future
+            self._predownload_started_at = datetime.now(_CST)
+            self._predownload_completed_at = None
+            self._predownload_last_error = None
+
+            worker = Thread(
+                target=self._run_predownload,
+                args=(trade_date, list(session_ids), predownload_future),
+                name="paper-trading-daily-predownload",
+                daemon=True,
+            )
+
+        if worker is not None:
+            worker.start()
+
+    def _run_predownload(
+        self, trade_date: str, session_ids: list[int], future: Future[None]
+    ) -> None:
+        """分钟线预热执行体：只写 minute_bars 缓存，异常不外溢。"""
+        db = SessionLocal()
+        started = time_module.monotonic()
+        errors: list[str] = []
+        try:
+            svc = PaperTradingService(db)
+            for session_id in session_ids:
+                try:
+                    svc.daily.predownload_minute_bars_for_session(
+                        session_id, trade_date
+                    )
+                except Exception as exc:
+                    db.rollback()
+                    errors.append(f"session={session_id}: {exc}")
+                    logger.exception(
+                        "会话 %d 预下载 %s 分钟线失败", session_id, trade_date
+                    )
+        except BaseException as exc:
+            errors.append(str(exc))
+            logger.exception("分钟线预热线程顶层异常 | trade_date=%s", trade_date)
+        finally:
+            db.close()
+            elapsed_seconds = time_module.monotonic() - started
+            completed_at = datetime.now(_CST)
+            with self._predownload_lock:
+                self._predownload_completed_at = completed_at
+                if errors:
+                    self._predownload_last_error = "; ".join(errors[:3])
+                self._predownload_last_profile = {
+                    "trade_date": trade_date,
+                    "session_ids": list(session_ids),
+                    "predownload_seconds": round(elapsed_seconds, 1),
+                    "error_count": len(errors),
+                    "finished_at": completed_at.isoformat(),
+                }
+                if self._predownload_future is future:
+                    self._predownload_future = None
+            if not future.done():
+                future.set_result(None)
+            logger.info(
+                "收盘后分钟线预热结束 | trade_date=%s sessions=%s elapsed=%.1fs errors=%d",
+                trade_date,
+                session_ids,
+                elapsed_seconds,
+                len(errors),
+            )
 
     def _refresh_daily_worker_state(self, now_cst: datetime) -> None:
         """清理已完成的 daily worker，记录异常。"""
@@ -992,6 +1126,21 @@ class PaperTradingScheduler:
                     elapsed_seconds > self._daily_worker_timeout_seconds()
                 )
 
+        # 收盘后分钟线预热：独立线程，不参与结算 / 提现护栏判定
+        predownload_future = self._predownload_future
+        predownload_running = (
+            predownload_future is not None and not predownload_future.done()
+        )
+
+        # 下单门：结算让位次数 / 下单被迫放行次数是核心观测项
+        order_gate_status: dict[str, Any] | None = None
+        try:
+            from app.services.paper_trading_sweep import resolve_account_id
+
+            order_gate_status = get_order_execution_gate(resolve_account_id()).status()
+        except Exception:
+            logger.debug("读取下单门状态失败", exc_info=True)
+
         return {
             "timezone": "GMT+8",
             "current_phase": phase,
@@ -1025,6 +1174,7 @@ class PaperTradingScheduler:
                 if self._daily_worker_completed_at
                 else None
             ),
+            "last_daily_worker_profile": self._daily_worker_last_profile,
             "daily_worker_running": daily_worker_running,
             "daily_worker_stuck": daily_worker_stuck,
             "last_daily_worker_error": self._daily_worker_last_error,
@@ -1033,9 +1183,30 @@ class PaperTradingScheduler:
                 "stuck": daily_worker_stuck,
                 "last_error": self._daily_worker_last_error,
             },
+            "predownload": {
+                "running": predownload_running,
+                "last_started_at": (
+                    self._predownload_started_at.isoformat()
+                    if self._predownload_started_at
+                    else None
+                ),
+                "last_completed_at": (
+                    self._predownload_completed_at.isoformat()
+                    if self._predownload_completed_at
+                    else None
+                ),
+                "last_error": self._predownload_last_error,
+                "last_profile": self._predownload_last_profile,
+            },
+            "order_gate": order_gate_status,
             "sweep_settle": {
                 "last_attempt_date": self._last_sweep_settle_attempt_date or None,
                 "last_result": self._last_sweep_settle_result,
+                "blocked_by_order_gate_seconds": (
+                    round(self._last_sweep_settle_blocked_seconds, 1)
+                    if self._last_sweep_settle_blocked_seconds is not None
+                    else None
+                ),
             },
             "sweep_realization": {
                 "enabled": bool(settings.paper_trading_sweep_realization_enabled),

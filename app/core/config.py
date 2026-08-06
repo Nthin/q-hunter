@@ -203,6 +203,10 @@ class Settings(BaseSettings):
     paper_trading_execute_hour: int = 15
     paper_trading_execute_minute: int = 5
     paper_trading_max_backfill_days: int = 5
+    # 日级 worker 耗时埋点（观测设施）：分步耗时 + provider 回源计数写入
+    # session.input_manifest.daily_perf，用于定位"15:05 触发拖到 20:00"的真实瓶颈。
+    # 纯只读计时，未激活线程全部 no-op；观测期结束后按实测结论决定去留。
+    paper_trading_daily_perf_probe_enabled: bool = True
 
     # ---------- 账户浮盈落袋（Profit Sweep）默认配置；启用时冻结写入台账行 ----------
     # ratio=0.5 / trigger_pct=0.02 / step=1000（见 profit-sweep-design §9.1）

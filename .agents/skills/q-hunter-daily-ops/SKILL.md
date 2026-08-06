@@ -32,7 +32,8 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 4. **本轮接入质量**：`new_data_quality` 中的 session 成员、tick 协调器、三类 tick hunt 最新缺数率、指数事件与策略状态。
 5. **龙虎榜与事件治理**：按下文口径解释 `runtime_health`，不要将累计分钟快照直接当作策略触发率。
 6. **账户浮盈落袋**：检查结算、锁定额、sizing 与占用不变量。
-7. **资源**：根分区、Docker 镜像和 build cache。
+7. **资源**：以根分区占用为主；Docker 仅作辅助（非应用镜像/卷、异常残留），不把 q-hunter 旧镜像与 build cache 当主风险。
+8. **日级 worker 耗时（观测期）**：`paper_trading.daily_worker_perf`，定位 15:05 触发却拖到晚间才结束的真实大头，并量化结算被推迟多久。
 
 ## 风险规则
 
@@ -47,7 +48,9 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - `submission_unknown` 占比超过 5%、存在异常拒单或 `pending_cancel`：订单链路风险。
 - `selection_filters_contract_degraded`、`itick=unavailable`：记录已知降级；结合 execution prefilter 和实际候选快照判断，不直接判阻断。
 - StockDB `freshness_status=stale`、`trade_day_lag > 2`、日线 `actual_adjust` 非 `none/raw` 或 share-info/batch 失败：数据质量风险。
-- 根分区使用率至少 80%，或 Docker build cache 至少 5GB：资源风险。
+- 根分区使用率至少 80%：资源风险（DB 卷、日志、其他容器均可能推高，与部署清理无关）。
+- Docker build cache ≥5GB、q-hunter 历史 tag 多于 current+previous：仅写 **观察/建议**，不作阻断。`deploy_remote.sh` 发布成功后会 `cleanup_images`（只留当前+上一版）并 `docker builder prune -af`；长期未部署或 prune 失败时才需人工处理。
+- 磁盘归因优先看根分区与 **非 q-hunter** 镜像/卷（redis/timescale/homeassistant 等），不要把成功部署路径上的 q-hunter 镜像堆积当成默认故障。
 
 ### 龙虎榜治理
 
@@ -117,6 +120,77 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - `llm_call_failed_keyword` 突增：先检查 LLM 服务/API 配置，不要直接调预算。
 - `keyword_neutral` 占比较高不必然是异常；结合 `event_type_counts` 判断公告本身是否以中性事件为主。
 
+### 日级 worker 耗时治理（观测期，2026-08-06 起）
+
+**背景**：日级 worker 15:05 触发，实际常拖到 20:00 前后才结束。两个诉求按优先级排序：**① 决策实时性（最高）**；② 账户级 profit sweep 结算不被推迟。此前所有耗时归因都是纸面推演，因此加了 `daily_perf_probe` 埋点先实测一天，**观测结果出来后必须回到本节按下方「观测后如何更新方案」修订，并同步更新本节内容**。
+
+**结构性改动已随埋点一并发布（2026-08-06）**：
+
+- **A：收盘后分钟线预热移出 daily worker 线程**（`paper-trading-daily-predownload` 独立 daemon 线程），`_daily_future` 在决策链路结束即 resolve；
+- **C：结算门禁从「daily worker 空闲」换成账户级下单门**（`app/services/paper_trading_order_gate.py`）。结算/收盘对账与日级下单段互斥，粒度只有真正下单的那几十秒；worker 挂起不再永久挡住当日结算，`_recover_missed` 的补执行下单也首次被纳入互斥。Phase 2 变现执行器 `run_once`（含 `recover_resubmit` 重发与 `_db_first_place` 新单）随后一并纳入，拿不到门时返回 `skipped/reason=order_execution_in_progress` 并等下一轮。最后把另两个会改写 `realization_inflight`（进而改写 `capital_hold`）的入口 `reconcile_open_orders` / `force_close` 也纳入：它们短等 5s 仍拿不到门就返回 **HTTP 409**（而不是静默返回会被误读成“无单可对”的空结果），需重试；scheduler 收盘对账与变现轮次内部那两次调用属同线程重入，行为不变。
+
+因此**「worker 没跑完 → 当日结算被跳过」这条旧因果已失效**，巡检不要再按它解释未结算。
+
+#### 数据来源
+
+| 字段 | 来源 | 含义 |
+|---|---|---|
+| `daily_worker_perf.scheduler_profile` | 调度器内存 | `execute_daily_seconds`：决策链路墙钟（**不含**预热） |
+| `daily_worker_perf.predownload_thread` | 调度器内存 | 预热线程的 `running` / `last_profile.predownload_seconds` / `last_error` |
+| `daily_worker_perf.order_gate` | 调度器内存 | 下单门：`held_by` / `settlement_deferred`（结算让位次数）/ `orders_deferred`（变现轮次 / 人工对账 / 人工强制关单让位次数，**正常**，卖出窗口内持续增长才需查）/ `orders_forced`（日级下单未拿到门仍放行，**异常**）/ `stale_reclaimed`（持有 >600s 被强制回收，**异常**） |
+| `daily_worker_perf.sweep_settle_blocked_seconds` | 调度器内存 | profit sweep 结算因**下单段**互斥被推迟的累计秒数（应为秒级；不再包含纯缓存预热） |
+| `daily_worker_perf.execute_daily` | `input_manifest.daily_perf` | 决策链路分步耗时 + provider 调用桶 |
+| `daily_worker_perf.predownload` | `input_manifest.daily_perf_predownload` | 预下载分步耗时 + 分钟线调用桶 |
+| `worker_running` / `worker_stuck` / `last_started_at` | `/api/system/config` | worker 生命周期 |
+
+`execute_daily.steps_desc` 已按耗时降序；`calls` 是可累计调用桶，每个桶有 `count` / `seconds` / `avg_ms` / `max_seconds` / `outcomes`（**来源分布**）。关键桶：
+
+- `daily_bars`：逐票日线总入口。`outcomes` 里 `disk_cache` = 缓存全覆盖；`disk_cache+akshare_incremental` = **走了增量回源**；`sina` / `gm` = 全区间回源。
+- `daily_bars_sina_http`：新浪 HTTP 实际耗时（增量回源的真实代价）。
+- `daily_bars_persist`：`daily_bars` 落库耗时（每票独立事务，注意是否重写全区间）。
+- `minute_bars`：分钟线总入口。`outcomes` 里 `minute_bars` = 命中本地缓存；`gm_provider` / `baostock_api` = 回源；`missing_data:*` = **无数据且无负缓存，两轮遍历会各穿透一次**。
+- `evaluate.strategies` / `evaluate.snapshot_lookup` / `evaluate.commit` / `evaluate.event_view`：评估循环内部四类累计耗时。
+- 计数器 `counters`：`runtime_candidates` / `daily_bars_cached` / `evaluated_symbols` / `daily_bars_mem_cache_hit` / `predownload_symbols` / `market_events`。
+
+#### 判定线（脚本已自动写入 risks/suggestions）
+
+- `worker_stuck=true`：worker 卡住 → risks。注意它**不再阻塞结算**，但仍会挡住提现申请闸门（`evaluate_withdrawal_request_gate` 仍要求 worker 已结束）。
+- `execute_daily_seconds > 1800`：**决策实时性受损**（第一优先级）→ risks，按 `steps_desc` 定位大头。
+- `predownload_seconds > 900`：收盘后预热过长 → risks；只影响次日盘中缓存新鲜度，**不再推迟结算**。
+- `sweep_settle_blocked_seconds > 300`：结算被下单段挡住超过 5 分钟 → risks（正常应为秒级，说明下单段异常长或门未释放）。
+- `order_gate.orders_forced > 0` 或 `stale_reclaimed > 0`：下单与结算互斥失效过 → risks，必须核对当日 `capital_hold` / 背书告警。
+- 15:45 后 active 会话仍无 `daily_perf`：埋点未生效（版本未发布或 `paper_trading_daily_perf_probe_enabled=false`）→ suggestions，当日不得给分步结论。
+
+#### 已实测的数据源基线（qh，2026-08-06 盘后，只读探测）
+
+用于对照埋点结果，**不要重复探测**：
+
+| 项 | 实测值 |
+|---|---|
+| 新浪 `stock_zh_a_daily` 串行 | 0.906s/票（p50 0.887 / p90 1.060 / max 1.355），成功率 100% → **1500 只 ≈ 23 分钟** |
+| 并发 4 / 8 | 3.40 / 4.12 只每秒，均 100% 成功、无 429/重置 → **1500 只 @8 ≈ 6 分钟**；8 路单次耗时已从 1.15s 升到 1.93s（软拥塞，非硬限流）；16 路未测 |
+| 新浪批量快照 `hq.sinajs.cn` | 200/400/800 只每批均满填不截断，800 批 0.21s → **1500 只 2 次请求、< 1 秒** |
+| 快照 close vs 不复权日线 close | 偏差 **恒为 0**（30/30） |
+| T-1 复权因子外推 hfq | 相对误差 p50 0.0005% / p90 0.0029% / max 0.043%；>0.1% 为 0 只 → **精度可接受** |
+| 日线缓存实体 | 是 **Redis**（`get_disk_cache` 已是 Redis 别名），`daily_keys≈3336`、约 46MB、带 TTL；**没有本地磁盘日线目录** |
+
+注意：复权因子外推**未覆盖当日除权除息（XR）标的**，XR 日必须回源拉 hfq 日线或用官方因子，不能用 T-1 因子。
+
+#### 观测后如何更新方案（必须执行）
+
+拿到首个完整交易日的 `daily_worker_perf` 后，按下列分支决策，并把结论写回本节：
+
+1. **看 `execute_daily.steps_desc` 第一名**：
+   - 若是 `preload.daily_bars_loop`，再看 `daily_bars.outcomes`：
+     - `disk_cache+akshare_incremental` 或 `sina` 占多数 → 确认「当日 K 线逐票回源」是主因，执行 **P0-A：批量快照补当日 K 线**（1500 只 <1s，用 T-1 因子换算 hfq，XR 日特判）；次选 8 路并发（约 6 分钟）。
+     - 绝大多数是 `disk_cache` 却仍很慢 → 瓶颈在 Redis 读或 DataFrame 处理，改查 `daily_bars.avg_ms` 与 `daily_bars_persist`，**不要**去动数据源。
+   - 若是 `preload.score_events` → 事件 LLM 评分才是大头，重新评估批量/并发（此前判断其已是批量+预算受控，优先级低）。
+   - 若是 `evaluate_symbols` → 看 `evaluate.*` 四个桶：`evaluate.commit` 大则提高 commit 批量；`evaluate.snapshot_lookup` 大则补索引；`minute_bars` 大则做负缓存 + 前置批量预取。
+2. **看 `daily_bars_persist.seconds`**：若显著（比如超过 `daily_bars` 总耗时的 20%），落实「只写增量当日，不每票重写全区间」。
+3. **看 `minute_bars.outcomes` 里 `missing_data:*` 的占比**：占比高则落实**分钟线负缓存**，消除 evaluate 与 predownload 两轮各穿透一次。
+4. **验证 A+C 是否生效**（P0-B 已实施，本条改为验收）：当日 `settlement` 事件时间应落在 `execute_daily` 结束后的分钟级内，而**不是**预热线程结束之后；`sweep_settle_blocked_seconds` 应为秒级，`orders_forced` / `stale_reclaimed` 应为 0。任一不符 → risks 并回查下单门日志（`下单门…` / `结算让位于下单段`）。**不要删除预下载**——删了次日盘中会丢缓存。
+5. 方案更新后再观测一天验证；确认收敛后再决定 `daily_perf_probe` 是保留常态化还是关掉开关。
+
 ### 账户浮盈落袋治理
 
 `profit_sweep` 是账户级机制（**不可跨会话加总**）：把超出本金高水位的盈利从 sizing 视野里扣除，使其不再复利。设计文档 `docs/harness/profit-sweep-design.md`（§11 / §11.1）。
@@ -125,7 +199,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 
 - **D0 影子期已通过**（2026-08-03 交易时段 disabled / 无台账）。
 - **Phase 1 已 enable**（同日收盘后）：`account_id=e32b5c33-8e8b-11f1-b33d-00163e022aa6`，`principal=100000.00`（会话初始本金），`sweep_ratio=0.5`，`sweep_trigger=2000`，`sweep_step=1000`，`profit_high_water≈102561`。
-- **Phase 2 仍关**（`paper_trading_sweep_realization_enabled` 默认 false）；满足条件前**每次巡检都要提醒尚未开启**，满足后**必须在结论中显式提醒可评估开启**。
+- **Phase 2 已 enable**（2026-08-05 首次结算确认后手动开启）：`paper_trading_sweep_realization_enabled=true`，首次 lockable_total=1000（已全部 sweep→withdraw）；后续巡检**以执行监控代替前置条件核查**，免重复勾选稳定清单。
 
 #### 每日必做提醒（防漏）
 
@@ -139,16 +213,17 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
      - 否则：**必须**写入 risks 或 suggestions「当日 settle 未完成」，并按下方启用后判定顺序查 `order_silence` / bridge / 变现在途。
    - **首次出现 `lockable_total>0` 的当晚**：额外 go/no-go——日志 `capital_hold` 应从 0 变为锁定额，买入 qty 应按 `effective_portfolio = total_assets − capital_hold` 缩小。
 
-2. **Phase 1 稳定 / Phase 2 开启条件提醒**
-   - 每轮根据 ledger + 事件流勾选（全满足才提示「可评估开启 Phase 2」；缺任一项写「Phase 2 仍不可开 + 缺项」）：
-     - [ ] 台账 `status=enabled`（非 `alarm_readonly` / `disabled`）
-     - [ ] 至少 1 次正常日终 settle（含 `lockable_total=0` 的正确不锁定）
-     - [ ] 提现状态机在有锁定额后可证：request → confirm/cancel/expire 之一，或明确尚未有锁定额故暂缓
-     - [ ] 背书路径可证：出现过 `alarm_readonly` 后恢复重试，或现网无异常占用且护栏路径无故障
-     - [ ] `realization.enabled=false` 仍为期望（未误开）
-     - [ ] 与 Phase 1 enable **非同日**；首次 Phase 2 建议小额缺口 / 低日变现上限
-   - **禁止**在未勾全时把 Phase 2 写成下一步必做；**禁止**自动改 `.env` / 打开 `paper_trading_sweep_realization_enabled`——仅提醒，等人确认。
-   - 若 `realization.enabled=true` 且上述条件未满足：**立即**标风险「Phase 2 可能误开」。
+2. **Phase 2 执行监控**（已 enable，免重复前置条件核查）
+    - 逐项检查下列执行不变量（全部通过写「Phase 2 执行监控通过」；任一项异常进 risks 并写具体缺项）：
+      - [ ] `state` 非 `alarm_readonly` / `disabled`（否则结算停摆或配置回退）
+      - [ ] `settlement_verification.target_swept_match=true`（锁定目标口径正确）
+      - [ ] `sweep_amount_match=true` 且 `lockable_total>0` 有对应 `sweep` 事件（账实相符）
+      - [ ] `realization.inflight_matches_occupied=true`（占用不变量未破坏）
+      - [ ] `realization.pending_price_orders` 为空（无卡在 `reconcile_pending_price` 的订单）
+      - [ ] `order_silence.silent=true` 或 `reason` 可解释（变现未成交时允许 `realization_open_orders`）
+      - [ ] 盘中日志 `intraday_log_capital_hold_latest` 与台账 `capital_hold` 偏差 ≤ 1 元（仅盘中可验证）
+    - 交易日 ≥15:30 还需确认当日 `settlement` / `sweep` 事件已产生（见第 1 条 settle 提醒）。
+    - **首次 `lockable_total>0` 当晚**（已过）：盘中日志 `capital_hold` 由 0 → 锁定额、买入 qty 按 `effective_portfolio = total_assets − capital_hold` 缩小。
 
 #### 阶段对照（历史）
 
@@ -157,8 +232,8 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 | D0 影子 | 2026-08-03 交易时段 | 已完成 | 仅作历史；勿再要求 disabled |
 | Phase 1 enable | 2026-08-03 收盘后已做 | `status=enabled`，principal=100000 | 若变回 `not_enabled`/`disabled`：推进回退风险 |
 | enable 后结算 | 每个交易日 ≥15:30 | 见上「settle 提醒」 | 每日强制检查 |
-| 提现 / 背书 | 有锁定额后尽快 | 状态机与 alarm 可证 | 未完成前不宣称 Phase 1 稳定、不开 Phase 2 |
-| Phase 2 变现 | Phase 1 稳定后单独决策 | 默认 false | 条件满足才提醒评估开启 |
+| 提现 / 背书 | 2026-08-05 已完成 | request→confirm 闭环 | — |
+| Phase 2 变现 | 2026-08-05 手动开启 | `realization.enabled=true` | 以执行监控代替前置条件核查 |
 
 启用后按此顺序判定：
 
@@ -169,10 +244,10 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
    - `realization_open_orders`：见第 5 条。
 3. **`settlement_verification.target_swept_match=false`**：锁定目标口径不符。脚本已用台账冻结的 `sweep_ratio/step/trigger` 重算 `floor(eligible_profit × ratio / step) × step`（未达 `trigger` 时为 0）并与事件实际值比对。不匹配属**资金口径缺陷**，须立即排查，不可放过。
 4. **`sweep_amount_match=false`** 或有 `lockable_total > 0` 却缺 `sweep` 事件：锁定额账实不符 / 事件流不完整，同样是资金口径缺陷。
-5. **`realization.pending_price_orders` 非空**：变现订单卡在 `reconcile_pending_price`，会持续破坏订单静默并**永久阻塞结算**。先 `POST /api/paper-trading/sweep/realization/reconcile`（不受开关与卖出窗口限制），仍不恢复再用 `/sweep/realization/force-close`（必填 note，且要求 bridge strict 查询已终态或确认订单不存在）。
+5. **`realization.pending_price_orders` 非空**：变现订单卡在 `reconcile_pending_price`，会持续破坏订单静默并**永久阻塞结算**。先 `POST /api/paper-trading/sweep/realization/reconcile`（不受开关与卖出窗口限制），仍不恢复再用 `/sweep/realization/force-close`（必填 note，且要求 bridge strict 查询已终态或确认订单不存在）。两个接口都已纳入下单门，撞上日级下单段时返回 **409「下单执行中」属预期行为，隔几十秒重试即可**，不要当成接口故障。
 6. **`realization.inflight_matches_occupied=false`**：`realization_inflight` 必须恒等于未终态订单 `occupied_amount` 之和，破坏即资金占用错账。
 7. **sizing 口径不一致**：`intraday_log_capital_hold_latest` 与台账 `capital_hold` 偏离超过 1 元 → 买入 sizing 可能没扣减锁定额，即锁定失效。非交易时段日志里没有该字段属正常。
-8. **`realization.enabled=true`**：Phase 2 变现执行器已启用。仅当 Phase 1 稳定清单勾全后才可预期为 true；否则立即确认是否误开。
+8. **`realization.enabled=true`**：Phase 2 变现执行器已启用（预期状态）。出现异常时按第 1-7 条逐项排查；若 `state=disabled` 或 `alarm_readonly` 按第 1 条处理。
 
 **首次锁定那晚的 go/no-go**（`lockable_total` 首次大于 0）除上述自动校验外，还要人工确认：盘中日志 `capital_hold` 由 0 变为锁定额、且买入 qty 相应缩小（`effective_portfolio = total_assets − capital_hold`）。
 
@@ -196,10 +271,11 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
    - 台账 `status` / `principal` / `capital_hold` / `locked_in_account` / `last_settled_trade_date`；
    - **settle 提醒**：15:30 前写“待调度”；15:45 后写“已 settle / 未 settle + 原因”；
    - 若有 `lockable_total>0` 首日：go/no-go；
-   - **Phase 2**：列出稳定清单勾选结果；未满足写缺项，满足写「可评估开启 Phase 2（需人工确认，勿自动开）」。
+    - **Phase 2**：列出执行监控逐项勾选结果；全部通过写「Phase 2 执行监控通过」；任一项异常写具体缺项并进 risks。
 7. **StockDB 数据源**：分别报告本地 StockDB 和在线 MCP 镜像健康；MCP 部分同时给出 `verdict.status`、非空 `blockers`、镜像五步 checkpoint 落库状态（completed/retryable_failed 分布与 attempt_count）。
 8. **本轮接入质量**：tick session 成员、协调器预算/超时/轮转、三类 hunt 缺数率、toxicity 可观测性限制、指数事件分布与策略状态。
-9. **资源与动作**：磁盘、Docker、必须处理项和观察项；**浮盈落袋相关提醒必须落入本条**（settle 窗口 / Phase 2 可开或不可开）。
+9. **资源与动作**：先报根分区使用率（≥80% 进 risks）；Docker build cache / q-hunter 旧 tag 仅作观察；再列必须处理项与观察项；**浮盈落袋相关提醒必须落入本条**（settle 窗口 / Phase 2 执行监控）。
+10. **日级 worker 耗时（观测期临时章节）**：先给 `execute_daily_seconds` / `predownload_seconds` / `sweep_settle_blocked_seconds` 三个数与 `order_gate` 的 `settlement_deferred` / `orders_forced` / `stale_reclaimed`，再列 `steps_desc` 前三名与关键桶的 `outcomes` 分布；最后按上文「观测后如何更新方案」给出本日应走的分支结论（含 A+C 验收）。观测收敛后本节随治理章节一并移除。
 
 ## 常见误判
 
@@ -217,4 +293,11 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - 不要把 `lockable_total=0.00` 判为浮盈落袋失效；未达 `sweep_trigger` 或自由现金不足时不锁定才是正确行为——但仍须报告 settle 是否已跑。
 - 不要把现网再写成「等待 D1 enable」：Phase 1 已于 2026-08-03 收盘后 enable（principal=100000）；若 ledger 非 enabled，按**回退/异常**处理。
 - 不要因 Phase 1 已 enable 就默认可开 Phase 2；必须勾完稳定清单并在报告中提醒，**禁止自动打开** `paper_trading_sweep_realization_enabled`。
+- 不要把已 enable 的 Phase 2 误判为「可能误开」去核查前置稳定清单；Phase 2 已于 2026-08-05 手动开启，巡检只做执行监控（state / target_swept_match / sweep_amount_match / inflight_matches_occupied / pending_price_orders / capital_hold 一致性）。
 - 不要漏掉 ≥15:30 settle 提醒：交易日巡检无论盘中/收盘后都必须写 settle 状态。
+- 不要把 Docker build cache 或 q-hunter 历史镜像单独判为阻断性资源风险：成功部署已自洁；资源阻断以根分区 ≥80% 为准，并区分非应用镜像/卷占用。
+- 不要把 `predownload_seconds` 长直接判为「决策晚了」：交易决策和下单在 `execute_daily` 返回时已全部完成；预热已移出 worker 线程，**只影响次日盘中缓存**，不再影响结算时点。
+- 不要再用「daily worker 仍在运行/卡死」解释当日未结算：结算门禁已换成下单门，未结算要按 `order_silence` / bridge 快照 / 台账状态 / 幂等日期逐项查。
+- 不要凭 `daily_bars` 调用次数推断慢在哪：必须看 `outcomes` 来源分布——全是 `disk_cache` 说明没回源，此时优化数据源无效。
+- 不要因为「新浪很慢」就默认限流：qh 实测串行 100% 成功、8 路并发也无 429，慢是**串行次数多**而非被限；结论以 `daily_bars_sina_http` 的 `count × avg_ms` 为准。
+- 不要在日线链路里找本地磁盘缓存目录：`get_disk_cache` 已是 Redis 别名，日线缓存在 Redis 且带 TTL。

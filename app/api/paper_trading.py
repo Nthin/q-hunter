@@ -1435,10 +1435,14 @@ def list_realization_orders(
 
 @router.post("/sweep/realization/reconcile")
 def reconcile_realization_orders(db: Session = Depends(get_db)) -> dict:
-    """只做 strict 对账，不受变现开关或卖出窗口限制。"""
+    """只做 strict 对账，不受变现开关或卖出窗口限制；与下单段互斥，忙则 409。"""
     from app.services.paper_trading_realization import RealizationExecutor
 
-    return RealizationExecutor(db).reconcile_open_orders()
+    try:
+        return RealizationExecutor(db).reconcile_open_orders()
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
 
 
 @router.post("/sweep/realization/force-close")

@@ -44,6 +44,7 @@ from app.services.paper_trading_helpers import (
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     _OPEN_BUY_ORDER_STATUSES,
 )
+from app.services.paper_trading_order_gate import get_order_execution_gate
 
 logger = logging.getLogger(__name__)
 
@@ -1029,6 +1030,36 @@ class ProfitSweepService:
     # ------------------------------------------------------------------
 
     def settle(
+        self,
+        *,
+        trade_date: str | None = None,
+        account_id: str | None = None,
+        force: bool = False,
+        allow_non_today: bool = False,
+    ) -> dict[str, Any]:
+        """日终结算入口：先与下单段互斥，再进入 :meth:`_settle_impl`。
+
+        互斥门只在真正下单的那几十秒被占用（见 ``paper_trading_order_gate``），
+        不再等待整个 daily worker 线程；拿不到门时返回 skipped，由 scheduler
+        后续 tick 重试。
+        """
+        aid = resolve_account_id(account_id)
+        gate = get_order_execution_gate(aid)
+        with gate.try_hold_for_settlement("sweep_settle") as acquired:
+            if not acquired:
+                return {
+                    "skipped": True,
+                    "reason": "order_execution_in_progress",
+                    "account_id": aid,
+                }
+            return self._settle_impl(
+                trade_date=trade_date,
+                account_id=aid,
+                force=force,
+                allow_non_today=allow_non_today,
+            )
+
+    def _settle_impl(
         self,
         *,
         trade_date: str | None = None,

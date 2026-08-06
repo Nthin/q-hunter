@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -14,6 +15,7 @@ from sqlalchemy import text
 
 from app.core.config import settings
 from app.db.engine import SessionLocal
+from app.services import daily_perf_probe as perf
 from app.services.data.akshare_provider_base import (
     BaseAkshareProvider,
     _CST,
@@ -23,6 +25,17 @@ from app.services.data.akshare_provider_base import (
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 _stockdb_provider_instance = None
+
+
+def _result_source(result: ProviderResult | None) -> str:
+    """把 ProviderResult 归一成日级埋点的 outcome 标签。"""
+    if result is None:
+        return "exception"
+    source = str((result.query_info or {}).get("source") or "").strip()
+    status = str(getattr(result.status, "value", result.status))
+    if result.available:
+        return source or status
+    return f"{status}:{source}" if source else status
 
 
 def _get_stockdb_provider():
@@ -42,7 +55,11 @@ class BarsProvider(BaseAkshareProvider):
     # 日线落库 / DataFrame 预处理 / 交易日缺失计算
     # ------------------------------------------------------------------
 
-    def _persist_daily_bars_to_db(
+    def _persist_daily_bars_to_db(self, symbol: str, df: pd.DataFrame | None) -> None:
+        with perf.timed_call("daily_bars_persist"):
+            self._persist_daily_bars_to_db_impl(symbol, df)
+
+    def _persist_daily_bars_to_db_impl(
         self, symbol: str, df: pd.DataFrame | None
     ) -> None:
         prepared = self._prepare_daily_bars_df(df)
@@ -267,6 +284,27 @@ class BarsProvider(BaseAkshareProvider):
         adjust: str,
         query: dict,
     ) -> ProviderResult:
+        """通过新浪源获取日线数据（外层只负责日级 worker 耗时埋点）。"""
+        started = time.perf_counter()
+        result: ProviderResult | None = None
+        try:
+            result = self._fetch_daily_bars_sina_impl(symbol_6, _sd, _ed, adjust, query)
+            return result
+        finally:
+            perf.observe_call(
+                "daily_bars_sina_http",
+                time.perf_counter() - started,
+                _result_source(result),
+            )
+
+    def _fetch_daily_bars_sina_impl(
+        self,
+        symbol_6: str,
+        _sd: str,
+        _ed: str,
+        adjust: str,
+        query: dict,
+    ) -> ProviderResult:
         """通过新浪源获取日线数据。"""
         try:
             sina_symbol = self._to_sina_symbol(symbol_6)
@@ -474,6 +512,29 @@ class BarsProvider(BaseAkshareProvider):
         adjust: str = "hfq",
         persist_to_db: bool = True,
     ) -> ProviderResult:
+        """获取历史日线 OHLCV + 换手率（外层只负责日级 worker 耗时埋点）。"""
+        started = time.perf_counter()
+        result: ProviderResult | None = None
+        try:
+            result = self._get_daily_bars_impl(
+                symbol, start_date, end_date, adjust, persist_to_db
+            )
+            return result
+        finally:
+            perf.observe_call(
+                "daily_bars",
+                time.perf_counter() - started,
+                _result_source(result),
+            )
+
+    def _get_daily_bars_impl(
+        self,
+        symbol: str,
+        start_date: str,
+        end_date: str,
+        adjust: str = "hfq",
+        persist_to_db: bool = True,
+    ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
 
         查询顺序：内存缓存 → 磁盘缓存 → 新浪源 → GM fallback；StockDB 仅做非价格字段补全。
@@ -491,6 +552,7 @@ class BarsProvider(BaseAkshareProvider):
         cache_key = ("daily_bars", symbol_6, start_date, end_date, adjust)
         cached = self._get_cache(cache_key)
         if cached is not None:
+            perf.incr("daily_bars_mem_cache_hit")
             if (
                 persist_to_db
                 and cached.available

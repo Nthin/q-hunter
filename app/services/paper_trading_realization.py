@@ -32,6 +32,7 @@ from app.db.models import (
 from app.domain.trading_constants import _LOT_SIZE
 from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_order_gate import get_order_execution_gate
 from app.services.paper_trading_sweep import (
     LEDGER_STATUS_ENABLED,
     ProfitSweepService,
@@ -58,6 +59,10 @@ _NON_TERMINAL_REALIZATION_STATUSES = frozenset(
         "reconcile_pending_price",
     }
 )
+
+# 人工入口（对账 / 强制关单）等待下单段让出的上限；超时即 409 让运维重试，
+# 既不静默跳过（空结果会被误读成"无未终态订单"/"已释放"）也不强行放行
+_MANUAL_GATE_WAIT_SECONDS = 5.0
 
 
 def estimate_sell_fees(gross_amount: Decimal | float | str) -> Decimal:
@@ -116,11 +121,15 @@ class RealizationExecutor:
         account_id: str | None = None,
         trade_date_confirmed: bool = False,
     ) -> dict[str, Any]:
-        """执行单轮变现：NOWAIT 抢占、恢复、对账、DB-first 下单。
+        """变现轮次入口：先取账户级下单门，再进入 :meth:`_run_once_impl`。
 
-        入口和每笔下单意图均使用台账 ``FOR UPDATE NOWAIT``；入口抢锁失败
-        直接跳过，意图事务内再次复核剩余额度，避免 API 与 scheduler 并发时
-        重复占用或超出 ``pending_realization``。
+        变现同样是下单路径（``_db_first_place`` 下新单、``recover_resubmit``
+        同幂等键重发），且会改写 ``realization_inflight`` 进而改写 sizing 扣减
+        口径 ``capital_hold``，必须与日级下单段、账户级结算互斥。
+
+        与日级下单段不同：变现由 scheduler tick 内联周期触发（卡住会拖累整个
+        tick），且卖出窗口内每轮都会重试，因此拿不到门直接跳过本轮，
+        既不阻塞也不强行放行。
         """
         if not settings.paper_trading_sweep_realization_enabled:
             return {"skipped": True, "reason": "realization_disabled"}
@@ -133,6 +142,28 @@ class RealizationExecutor:
         td = trade_date or now_cst.date().isoformat()
         if not trade_date_confirmed and not self._is_trade_date(td):
             return {"skipped": True, "reason": "non_trading_day"}
+
+        gate = get_order_execution_gate(aid)
+        with gate.try_hold_for_orders("realization_run_once") as acquired:
+            if not acquired:
+                return {
+                    "skipped": True,
+                    "reason": "order_execution_in_progress",
+                    "account_id": aid,
+                }
+            return self._run_once_impl(trade_date=td, account_id=aid)
+
+    def _run_once_impl(self, *, trade_date: str, account_id: str) -> dict[str, Any]:
+        """单轮变现主体：NOWAIT 抢占、恢复、对账、DB-first 下单。
+
+        入口和每笔下单意图均使用台账 ``FOR UPDATE NOWAIT``；入口抢锁失败
+        直接跳过，意图事务内再次复核剩余额度，避免 API 与 scheduler 并发时
+        重复占用或超出 ``pending_realization``。
+
+        调用方必须已持有账户级下单门。
+        """
+        aid = account_id
+        td = trade_date
         try:
             ledger = (
                 self.db.query(AccountSweepLedger)
@@ -242,7 +273,29 @@ class RealizationExecutor:
     # ------------------------------------------------------------------
 
     def reconcile_open_orders(self, account_id: str | None = None) -> dict[str, Any]:
+        """对账入口：先取账户级下单门，再进入 :meth:`_reconcile_open_orders_impl`。
+
+        对账本身不下单，但会按累计成交口径改写 ``realization_inflight``（进而改写
+        sizing 扣减口径 ``capital_hold``）并释放占用，必须与日级下单段、账户级结算
+        互斥。
+
+        scheduler 收盘对账与 :meth:`_run_once_impl` 都已在门内调用，此处为同线程可
+        重入获取；真正会竞争的是独立 API ``POST /sweep/realization/reconcile``。人工
+        入口拿不到门时抛 409 让运维重试，不返回空对账结果——那会被误读成"没有未终态
+        订单"。
+        """
         aid = resolve_account_id(account_id)
+        gate = get_order_execution_gate(aid)
+        with gate.try_hold_for_orders(
+            "realization_reconcile", wait_seconds=_MANUAL_GATE_WAIT_SECONDS
+        ) as acquired:
+            if not acquired:
+                raise SweepError("下单执行中，请稍后重试变现对账", status_code=409)
+            return self._reconcile_open_orders_impl(account_id=aid)
+
+    def _reconcile_open_orders_impl(self, *, account_id: str) -> dict[str, Any]:
+        """对账主体；调用方必须已持有账户级下单门。"""
+        aid = account_id
         orders = (
             self.db.query(AccountRealizationOrder)
             .filter(
@@ -885,10 +938,39 @@ class RealizationExecutor:
         note: str,
         account_id: str | None = None,
     ) -> dict[str, Any]:
-        """人工终止不可恢复变现订单；必须留存备注与事件。"""
+        """人工强制关单入口：先取账户级下单门，再进入 :meth:`_force_close_impl`。
+
+        强制关单本身不下单，但会把订单占用整笔释放回台账（``realization_inflight``
+        减少即 ``capital_hold`` 减少），与结算读 ``available_cash``、日级买入循环只读
+        一次 ``capital_hold`` 均存在竞态，必须互斥。拿不到门时抛 409 让运维重试。
+        """
         if not note or not note.strip():
             raise SweepError("强制关闭必须填写 note", status_code=400)
         aid = resolve_account_id(account_id)
+        gate = get_order_execution_gate(aid)
+        with gate.try_hold_for_orders(
+            "realization_force_close", wait_seconds=_MANUAL_GATE_WAIT_SECONDS
+        ) as acquired:
+            if not acquired:
+                raise SweepError("下单执行中，请稍后重试强制关闭", status_code=409)
+            return self._force_close_impl(
+                client_order_id=client_order_id,
+                note=note,
+                account_id=aid,
+            )
+
+    def _force_close_impl(
+        self,
+        *,
+        client_order_id: str,
+        note: str,
+        account_id: str,
+    ) -> dict[str, Any]:
+        """人工终止不可恢复变现订单主体；必须留存备注与事件。
+
+        调用方必须已持有账户级下单门。
+        """
+        aid = account_id
         # strict success/not found 已证明不存在活单，可作为人工释放的安全出口；
         # strict found 时仍必须为终态，禁止释放真实在途卖单。
         strict = self.bridge.get_order_by_client_order_id_strict(client_order_id)

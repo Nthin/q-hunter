@@ -447,6 +447,43 @@ missing_tick_session_members = sorted(set(TICK_STRATEGY_CODES) - enabled_member_
 index_rebalance_enabled_member = INDEX_REBALANCE_STRATEGY_CODE in enabled_member_codes
 tick_coordinator_stats = session_input_manifest.get("tick_data_coordinator") or {}
 disabled_data_lanes = list(session_input_manifest.get("disabled_data_lanes") or [])
+
+# 日级 worker 耗时观测（daily_perf_probe）：分步耗时 + provider 回源来源分布
+daily_perf = session_input_manifest.get("daily_perf") or {}
+daily_perf_predownload = session_input_manifest.get("daily_perf_predownload") or {}
+
+
+def _perf_digest(payload):
+    if not isinstance(payload, dict) or not payload:
+        return None
+    steps = [s for s in (payload.get("steps") or []) if isinstance(s, dict)]
+    steps_sorted = sorted(steps, key=lambda s: s.get("seconds") or 0, reverse=True)
+    return {
+        "trade_date": payload.get("trade_date"),
+        "session_id": payload.get("session_id"),
+        "started_at": payload.get("started_at"),
+        "finished_at": payload.get("finished_at"),
+        "total_seconds": payload.get("total_seconds"),
+        "steps_desc": steps_sorted,
+        "calls": payload.get("calls") or {},
+        "counters": payload.get("counters") or {},
+    }
+
+
+daily_worker_perf = {
+    "probe_note": "耗时来自 session.input_manifest.daily_perf（daily_perf_probe 观测设施）",
+    "worker_running": config_data.get("paper_trading_daily_worker_running"),
+    "worker_stuck": config_data.get("paper_trading_daily_worker_stuck"),
+    "last_started_at": config_data.get("paper_trading_last_daily_worker_started_at"),
+    "last_completed_at": config_data.get("paper_trading_last_daily_worker_completed_at"),
+    "last_error": config_data.get("paper_trading_last_daily_worker_error"),
+    "scheduler_profile": config_data.get("paper_trading_last_daily_worker_profile"),
+    "predownload_thread": config_data.get("paper_trading_predownload"),
+    "order_gate": config_data.get("paper_trading_order_gate"),
+    "sweep_settle_blocked_seconds": config_data.get("paper_trading_sweep_settle_blocked_seconds"),
+    "execute_daily": _perf_digest(daily_perf),
+    "predownload": _perf_digest(daily_perf_predownload),
+}
 new_data_db_probe = query_new_data_quality((selected_session or {}).get("id"))
 strategy_status_rows = (
     new_data_db_probe.get("strategy_status")
@@ -977,10 +1014,29 @@ if provider_manifest:
     if severe:
         risks.append("主链路相关 provider 不可用：" + ", ".join(severe))
 
+# 资源：根分区为唯一阻断级信号；build cache / q-hunter 旧 tag 由 deploy_remote 成功路径自洁，仅观察。
 if root_usage and root_usage.get("use_percent", 0) >= 80:
-    risks.append(f"根分区使用率达到 {root_usage['use_percent']}%")
+    risks.append(
+        f"根分区使用率达到 {root_usage['use_percent']}%"
+        "（优先核对 DB 卷/日志/非 q-hunter 镜像与卷，勿默认归因旧应用镜像）"
+    )
 if build_cache_gb is not None and build_cache_gb >= 5:
-    suggestions.append(f"Docker build cache 约 {build_cache_gb}GB，建议清理")
+    suggestions.append(
+        f"Docker build cache 约 {build_cache_gb}GB（deploy_remote 成功会 builder prune；"
+        f"长期未部署或 prune 失败时再手工清理，不作阻断）"
+    )
+qh_image_tags = []
+if docker_images.get("ok") and docker_images.get("output"):
+    for line in docker_images["output"].splitlines():
+        ref = (line.split("\t", 1)[0] or "").strip()
+        if ref.startswith("q-hunter:"):
+            qh_image_tags.append(ref)
+if len(qh_image_tags) > 2:
+    suggestions.append(
+        f"q-hunter 镜像 tag 数={len(qh_image_tags)}（成功部署应仅保留 current+previous）："
+        + ", ".join(qh_image_tags)
+        + "；可核对 deploy_remote cleanup_images"
+    )
 
 # §2.1 运维自动化护栏判定（2026-05-09）
 
@@ -1358,6 +1414,58 @@ else:
             "需在次日 09:30 前 confirm（校验现金差）或 cancel，否则盘中窗口会自动过期"
         )
 
+# —— 日级 worker 耗时与结算阻塞判定 ——
+_dw_scheduler_profile = daily_worker_perf.get("scheduler_profile") or {}
+_dw_execute_seconds = _dw_scheduler_profile.get("execute_daily_seconds")
+_dw_predownload_thread = daily_worker_perf.get("predownload_thread") or {}
+_dw_predownload_seconds = (_dw_predownload_thread.get("last_profile") or {}).get("predownload_seconds")
+_dw_order_gate = daily_worker_perf.get("order_gate") or {}
+_dw_blocked_seconds = daily_worker_perf.get("sweep_settle_blocked_seconds")
+_after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
+
+if daily_worker_perf.get("worker_stuck") is True:
+    risks.append(
+        "日级 worker 已被判定 stuck（last_started_at="
+        + str(daily_worker_perf.get("last_started_at"))
+        + "）；结算已不再被它阻塞，但提现申请闸门仍会被挡"
+    )
+if isinstance(_dw_execute_seconds, (int, float)) and _dw_execute_seconds > 1800:
+    risks.append(
+        "决策链路 execute_daily 耗时 "
+        + str(round(_dw_execute_seconds / 60, 1))
+        + " 分钟（>30 分），直接损害决策实时性；看 daily_worker_perf.execute_daily.steps_desc 定位大头"
+    )
+if isinstance(_dw_predownload_seconds, (int, float)) and _dw_predownload_seconds > 900:
+    risks.append(
+        "收盘后分钟线预热耗时 "
+        + str(round(_dw_predownload_seconds / 60, 1))
+        + " 分钟（>15 分）；已移出 worker 线程，仅影响次日盘中缓存新鲜度"
+    )
+if isinstance(_dw_blocked_seconds, (int, float)) and _dw_blocked_seconds > 300:
+    risks.append(
+        "profit sweep 结算因下单段互斥被推迟 "
+        + str(round(_dw_blocked_seconds / 60, 1))
+        + " 分钟（>5 分，正常应为秒级）；查下单段是否异常长或下单门未释放"
+    )
+if isinstance(_dw_order_gate.get("orders_forced"), int) and _dw_order_gate["orders_forced"] > 0:
+    risks.append(
+        "下单门曾在未获取的情况下放行下单 orders_forced="
+        + str(_dw_order_gate["orders_forced"])
+        + "：下单与结算可能并发过，必须核对当日 capital_hold 与背书告警"
+    )
+if isinstance(_dw_order_gate.get("stale_reclaimed"), int) and _dw_order_gate["stale_reclaimed"] > 0:
+    risks.append(
+        "下单门持有超时被强制回收 stale_reclaimed="
+        + str(_dw_order_gate["stale_reclaimed"])
+        + "：下单段挂死过（>600s），查 bridge 下单是否卡死"
+    )
+if _after_daily_window and selected_session_is_active and not daily_worker_perf.get("execute_daily"):
+    suggestions.append(
+        "未采到日级耗时埋点（input_manifest.daily_perf 缺失）：确认已发布包含 "
+        "daily_perf_probe 的版本且 paper_trading_daily_perf_probe_enabled=true；"
+        "本日无法给出分步结论"
+    )
+
 result = {
     "collected_at": now_cst.isoformat(),
     "bridge": {
@@ -1406,6 +1514,7 @@ result = {
         },
         "trade_summary": trade_summary,
         "positions": position_summary,
+        "daily_worker_perf": daily_worker_perf,
     },
     "strategy_group": {
         "group_summary": group_summary_item,
@@ -1430,6 +1539,14 @@ result = {
         "docker_ps_size": docker_ps_size,
         "docker_images": docker_images,
         "build_cache_gb": build_cache_gb,
+        "qh_image_tags": qh_image_tags,
+        "qh_image_tag_count": len(qh_image_tags),
+        "resource_policy": {
+            "root_usage_risk_threshold_percent": 80,
+            "build_cache_observe_gb": 5,
+            "qh_tag_observe_above": 2,
+            "note": "根分区≥80%进 risks；build cache / q-hunter 旧 tag 仅 suggestions；deploy_remote 成功路径自洁",
+        },
     },
     "risks": risks,
     "suggestions": suggestions,
