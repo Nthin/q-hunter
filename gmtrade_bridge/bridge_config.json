@@ -17,11 +17,11 @@
   "terminal_enabled": true,
   "serv_addr": "127.0.0.1:7001",
   "terminal_mode": "local",
-  "trade_backend": "gmtrade",
-  "bridge_auth_token": "",
-  "gm_api_token": "",
-  "gm_quote_token": "",
-  "gm_api_account_id": "",
+  "trade_backend": "gm_api_agent",
+  "bridge_auth_token": "67909a9e5e57b0f0055690ea6779f8acc59a233b",
+  "gm_api_token": "67909a9e5e57b0f0055690ea6779f8acc59a233b",
+  "gm_quote_token": "67909a9e5e57b0f0055690ea6779f8acc59a233b",
+  "gm_api_account_id": "83c287fd-2669-11f1-8180-00163e022aa6",
   "gm_api_agent": {
     "_字段说明": {
       "db_path": "agent 与 bridge 共享的 SQLite 队列文件路径；相对路径按 bridge_config.json 所在目录解析。",
@@ -41,7 +41,7 @@
       "probe_log_level": "gm_api_agent_probe.py 探针日志级别；为空时使用 log_level。"
     },
     "db_path": "runtime/gm_api_agent.sqlite3",
-    "strategy_id": "",
+    "strategy_id": "d46a17d8-79de-11f1-bc7b-fc5ceed42150",
     "command_timeout_seconds": 8.0,
     "command_poll_interval_ms": 50,
     "snapshot_ttl_seconds": 3.0,
