@@ -644,19 +644,64 @@ class EventDataProvider:
                 )
             )
 
-    def _append_symbol_akshare_events(
-        self, events: list[RawEventItem], symbol: str, trade_date: str
-    ) -> None:
+    def _collect_symbol_akshare_events(
+        self,
+        symbol: str,
+        trade_date: str,
+        stats: dict[str, int] | None = None,
+    ) -> list[RawEventItem]:
+        """收集 symbol 专属 AkShare 事件（管理层/股东/盈利预测），返回新列表。
+
+        与 ``_append_symbol_akshare_events`` 分离，供批量预加载
+        ``preload_symbol_supplement_events`` 并发复用，避免逐标的串行 HTTP。
+
+        ``stats``（可选）接收 ``dict`` 累计每个数据源的调用结果：
+        ``attempted``/``ok``/``missing``/``error``。ok 表示 provider 可用且
+        返回非空数据；missing 表示返回空（MISSING_DATA）；error 表示调用异常
+        或 UNAVAILABLE。供插桩审计链路健康度（P1-4）。
+        """
+        collected: list[RawEventItem] = []
+
+        def _record(source: str, ok: bool, missing: bool = False) -> None:
+            if stats is None:
+                return
+            stats["attempted"] = stats.get("attempted", 0) + 1
+            stats[f"{source}_attempted"] = stats.get(f"{source}_attempted", 0) + 1
+            if ok:
+                stats["ok"] = stats.get("ok", 0) + 1
+                stats[f"{source}_ok"] = stats.get(f"{source}_ok", 0) + 1
+            elif missing:
+                stats["missing"] = stats.get("missing", 0) + 1
+                stats[f"{source}_missing"] = stats.get(f"{source}_missing", 0) + 1
+            else:
+                stats["error"] = stats.get("error", 0) + 1
+                stats[f"{source}_error"] = stats.get(f"{source}_error", 0) + 1
+
         try:
             akshare = self._get_akshare()
         except Exception:
-            return
+            if stats is not None:
+                for src in (
+                    "management_change",
+                    "shareholder_change",
+                    "profit_forecast",
+                ):
+                    stats["attempted"] = stats.get("attempted", 0) + 1
+                    stats[f"{src}_attempted"] = stats.get(f"{src}_attempted", 0) + 1
+                    stats["error"] = stats.get("error", 0) + 1
+                    stats[f"{src}_error"] = stats.get(f"{src}_error", 0) + 1
+            return collected
 
         try:
             management = akshare.security_master.get_management_change(symbol)
-            if management.available:
+            if (
+                management.available
+                and management.data is not None
+                and not (getattr(management.data, "empty", False))
+            ):
+                _record("management_change", ok=True)
                 self._append_df_events(
-                    events,
+                    collected,
                     management.data,
                     trade_date,
                     source="akshare_management_change",
@@ -677,14 +722,26 @@ class EventDataProvider:
                     ),
                     default_symbol=symbol,
                 )
+            else:
+                _record(
+                    "management_change",
+                    ok=False,
+                    missing=management.status in (ProviderStatus.MISSING_DATA,),
+                )
         except Exception:
             logger.debug("高管持股变动接入失败 | symbol=%s", symbol, exc_info=True)
+            _record("management_change", ok=False)
 
         try:
             shareholder = akshare.security_master.get_shareholder_change(symbol)
-            if shareholder.available:
+            if (
+                shareholder.available
+                and shareholder.data is not None
+                and not (getattr(shareholder.data, "empty", False))
+            ):
+                _record("shareholder_change", ok=True)
                 self._append_df_events(
-                    events,
+                    collected,
                     shareholder.data,
                     trade_date,
                     source="akshare_shareholder_change",
@@ -704,16 +761,28 @@ class EventDataProvider:
                     ),
                     default_symbol=symbol,
                 )
+            else:
+                _record(
+                    "shareholder_change",
+                    ok=False,
+                    missing=shareholder.status in (ProviderStatus.MISSING_DATA,),
+                )
         except Exception:
             logger.debug("股东持股变动接入失败 | symbol=%s", symbol, exc_info=True)
+            _record("shareholder_change", ok=False)
 
         try:
             profit = akshare.security_master.get_profit_forecast(
                 symbol, indicator="盈利预测详表"
             )
-            if profit.available:
+            if (
+                profit.available
+                and profit.data is not None
+                and not (getattr(profit.data, "empty", False))
+            ):
+                _record("profit_forecast", ok=True)
                 self._append_df_events(
-                    events,
+                    collected,
                     profit.data,
                     trade_date,
                     source="akshare_profit_forecast",
@@ -727,8 +796,22 @@ class EventDataProvider:
                     ),
                     default_symbol=symbol,
                 )
+            else:
+                _record(
+                    "profit_forecast",
+                    ok=False,
+                    missing=profit.status in (ProviderStatus.MISSING_DATA,),
+                )
         except Exception:
             logger.debug("盈利预测接入失败 | symbol=%s", symbol, exc_info=True)
+            _record("profit_forecast", ok=False)
+
+        return collected
+
+    def _append_symbol_akshare_events(
+        self, events: list[RawEventItem], symbol: str, trade_date: str
+    ) -> None:
+        events.extend(self._collect_symbol_akshare_events(symbol, trade_date))
 
     # ------------------------------------------------------------------
     # 评分冻结：读
@@ -1481,6 +1564,95 @@ class EventDataProvider:
                 )
 
         return merged_events, merged_scores
+
+    # symbol 专属事件批量预加载并发度：保守取 6（skill 实测新浪 8 路无 429，
+    # 东财 stock_ggcg_em 等接口保守取 6 规避限流；若实测触发 429 下调到 4）
+    _SYMBOL_SUPPLEMENT_MAX_WORKERS = 6
+
+    def preload_symbol_supplement_events(
+        self,
+        symbols: set[str] | list[str],
+        trade_date: str,
+        existing_fps: set[str] | None = None,
+        max_workers: int | None = None,
+    ) -> tuple[dict[str, list[RawEventItem]], dict[str, int]]:
+        """批量预加载 symbol 专属事件（管理层/股东/盈利预测），不评分。
+
+        消除日级 evaluate 循环逐标的 ``build_symbol_event_view(allow_cold_fetch=True)``
+        的串行 HTTP（原 ``evaluate.event_view`` 占日级耗时 39%）。
+
+        - 本阶段仅并发收集 symbol 专属事件，**不评分、不预热业务上下文**；
+          评分在 evaluate 循环内按运行池顺序逐标的进行，保持每标的 LLM 预算
+          与单事务语义（见 ``score_events`` 注释）。
+        - 业务上下文由调用方在确认该标的存在增量事件后，经
+          ``_get_symbol_business_context`` 延迟预热（provider 24h 进程内缓存），
+          避免对无事件标的浪费限流配额。
+        - 公告**不重复拉取**：市场级 ``fetch_market_events`` 已按 target_symbols
+          过滤覆盖全市场公告。
+        - 并发按 symbol 分 key 读写 provider 缓存，CPython GIL 下安全；单标的
+          拉取失败不影响其他标的（各 except 吞异常，与原逐标的路径一致）。
+
+        返回 ``(by_symbol, stats)``：
+        - ``by_symbol``: ``{symbol: [RawEventItem, ...]}``，仅含未评分的新增量事件
+          （按 ``existing_fps`` 去重）。
+        - ``stats``: 数据源插桩统计（P1-4）——
+          ``attempted``/``ok``/``missing``/``error`` 总计数，及每源
+          ``{source}_attempted``/``{source}_ok``/``{source}_missing``/``{source}_error``。
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        symbols_list = [str(s).strip() for s in symbols if s]
+        if not symbols_list:
+            return {}, {}
+
+        seen_fps: set[str] = set(existing_fps or [])
+        by_symbol: dict[str, list[RawEventItem]] = {s: [] for s in symbols_list}
+        workers = max_workers or self._SYMBOL_SUPPLEMENT_MAX_WORKERS
+        stats_agg: dict[str, int] = {}
+
+        def _fetch_one(
+            sym: str,
+        ) -> tuple[str, list[RawEventItem], dict[str, int]]:
+            # 仅收集 symbol 专属事件；业务上下文延迟到有增量事件时再预热
+            sym_stats: dict[str, int] = {}
+            try:
+                events = self._collect_symbol_akshare_events(
+                    sym, trade_date, stats=sym_stats
+                )
+                return sym, events, sym_stats
+            except Exception:
+                logger.debug(
+                    "批量预加载 symbol 专属事件失败 | symbol=%s",
+                    sym,
+                    exc_info=True,
+                )
+                return sym, [], sym_stats
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_fetch_one, sym): sym for sym in symbols_list}
+            for fut in as_completed(futures):
+                try:
+                    sym, events, sym_stats = fut.result()
+                except Exception:
+                    continue
+                for ev in events or []:
+                    if ev.event_fingerprint in seen_fps:
+                        continue
+                    seen_fps.add(ev.event_fingerprint)
+                    by_symbol[sym].append(ev)
+                if sym_stats:
+                    for key, value in sym_stats.items():
+                        stats_agg[key] = stats_agg.get(key, 0) + value
+
+        total = sum(len(v) for v in by_symbol.values())
+        logger.info(
+            "批量预加载 symbol 专属事件完成 | symbols=%d incremental_events=%d workers=%d stats=%s",
+            len(symbols_list),
+            total,
+            workers,
+            stats_agg,
+        )
+        return by_symbol, stats_agg
 
     # ------------------------------------------------------------------
     # 评分（含冻结 + LLM 精判）

@@ -555,6 +555,14 @@ class DailyRunService(BasePaperSubService):
         # 事件数据 + LLM 评分 + 指数调仓镜像事件注入
         ep = self._service._get_event_provider()
         target_symbols = set(execution_candidates) | set(local_positions.keys())
+        # 市场级公告是否可用：必须在合并指数调仓镜像事件**之前**判定，且
+        # 必须等公告评分成功后才置 True——index_rebalance 注入会让 day_events
+        # 非空伪造“公告可用”；公告抓取成功但评分异常时若提前置 True，会让
+        # evaluate 关闭 cold fetch，导致公告/监管事件因 day_event_scores 缺失而
+        # 静默 MISSING_DATA（评审 P0-2 / P0-1；盘中实现同口径见
+        # paper_trading_intraday.py:942 market_ok 仅基于 available，但日级评分
+        # 异常需回落降级，故此处以“评分成功且有结果”为准）。
+        market_events_ok = False
         try:
             with perf.step("preload.fetch_market_events"):
                 market_events_result = ep.fetch_market_events(
@@ -572,10 +580,19 @@ class DailyRunService(BasePaperSubService):
                         context_id=session.id,
                         use_business_context=False,
                     )
+                # 评分成功（产生评分结果）才判健康；评分异常或结果为空则保持
+                # False，让 evaluate 降级到逐标的 cold fetch（评审 P0-1）
+                market_events_ok = bool(day_event_scores)
+            else:
+                # 抓取可用但无数据：市场公告缺数，保持 False（不关闭降级）
+                perf.incr("market_events_empty", 1)
         except Exception:
             logger.debug(
-                "模拟盘事件数据加载失败 | trade_date=%s", trade_date, exc_info=True
+                "模拟盘事件数据加载/评分失败 | trade_date=%s",
+                trade_date,
+                exc_info=True,
             )
+            perf.incr("market_events_score_failed", 1)
         # index_constituent_events → event_type=index_rebalance（确定性评分，不走 LLM）
         try:
             with perf.step("preload.merge_index_rebalance"):
@@ -602,6 +619,29 @@ class DailyRunService(BasePaperSubService):
             sym = getattr(score, "symbol", "")
             scores_by_symbol.setdefault(sym, {})[fp] = score
 
+        # symbol 专属事件（管理层/股东/盈利预测）批量预加载（仅收集不评分）
+        # 评分在 evaluate 循环内按运行池顺序逐标的进行，保持每标的 LLM 预算
+        # 与单事务语义；业务上下文仅在确有增量事件的标的上延迟预热。
+        # plan: docs/harness/event-view-cold-fetch-elimination-plan-20260811.md
+        with perf.step("preload.symbol_supplement_events"):
+            existing_fps = {e.event_fingerprint for e in day_events}
+            (
+                symbol_supplement_by_symbol,
+                symbol_supplement_stats,
+            ) = ep.preload_symbol_supplement_events(
+                symbols=target_symbols,
+                trade_date=trade_date,
+                existing_fps=existing_fps,
+            )
+        # 数据源插桩：attempted/ok/missing/error 分布（P1-4）
+        for key, value in (symbol_supplement_stats or {}).items():
+            perf.incr(f"symbol_supplement.{key}", value)
+        # 将已收集的 symbol 专属事件并入事件索引（评分延迟到 evaluate 循环）
+        for sym, sym_events in symbol_supplement_by_symbol.items():
+            if not sym_events:
+                continue
+            events_by_symbol.setdefault(sym, []).extend(sym_events)
+
         # 北向资金标的级：2026-08-03 裁决（northbound 方案 B，6.2b）——双源已退役，
         # 每次日级调用恒失败，移除无条件调用。当前 ENABLED 策略已无任何 northbound
         # 因子/lane 声明（sector_leader_diffusion/intraday_execution_follow 的 +0.1、
@@ -609,7 +649,7 @@ class DailyRunService(BasePaperSubService):
         # 空 dict 仅兼容 _simple 形参与跨截面 map 构建的调用面（不传任何北向数据）。
         day_northbound = {}
 
-        # 龙虎榜（T-1）：龙虎榜当日盘后约 17:30 才发布，15:05 日级执行拉当日
+        # 龙虎榜（T-1）：龙虎榜当日盘后约 17:30 才发布，日级窗口（现 15:35）拉当日
         # 榜单必然为空（历史上导致横向分位 100% 冷启动回退）。与盘中 dragon_tiger
         # lane 口径对齐，固定使用前一交易日榜单；策略语义即"上榜后次日跟踪"。
         try:
@@ -693,17 +733,32 @@ class DailyRunService(BasePaperSubService):
             dict.fromkeys([*local_positions.keys(), *execution_candidates])
         )
         perf.incr("runtime_candidates", len(runtime_candidates))
+        # StockDB 全市场当日 OHLCV 截面主源 + 新浪并发兜底。
+        # plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
         with perf.step("preload.daily_bars_loop"):
-            for symbol in runtime_candidates:
-                daily_result = self._service.provider.bars.get_daily_bars(
-                    symbol, lookback_start, trade_date
-                )
-                if not daily_result.available or daily_result.data is None:
-                    continue
-                daily_bars = daily_result.data
-                if daily_bars.empty:
-                    continue
-                daily_bars_cache[symbol] = daily_bars
+            (
+                daily_bars_cache,
+                daily_bars_preload_stats,
+            ) = self._service.provider.bars.preload_runtime_daily_bars(
+                runtime_candidates,
+                lookback_start,
+                trade_date,
+            )
+        for key, value in (daily_bars_preload_stats or {}).items():
+            if key == "requested":
+                perf.incr("daily_bars_preload_requested", value)
+            elif key == "stockdb_today_rows":
+                perf.incr("daily_bars_stockdb_today_rows", value)
+            elif key == "stockdb_append_hit":
+                perf.incr("daily_bars_stockdb_append_hit", value)
+            elif key == "disk_hit":
+                perf.incr("daily_bars_disk_hit", value)
+            elif key == "sina_fallback":
+                perf.incr("daily_bars_sina_fallback", value)
+            elif key == "missing":
+                perf.incr("daily_bars_preload_missing", value)
+            elif key == "error":
+                perf.incr("daily_bars_preload_error", value)
         perf.incr("daily_bars_cached", len(daily_bars_cache))
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
@@ -760,6 +815,8 @@ class DailyRunService(BasePaperSubService):
             else {},
             "runtime_candidates": runtime_candidates,
             "need_minute": need_minute,
+            "symbol_supplement_by_symbol": symbol_supplement_by_symbol,
+            "market_events_ok": market_events_ok,
         }
 
     def _step_evaluate_symbols(
@@ -789,6 +846,10 @@ class DailyRunService(BasePaperSubService):
         money_flow_by_symbol = market_ctx.get("money_flow_by_symbol") or {}
         runtime_candidates = market_ctx["runtime_candidates"]
         need_minute = market_ctx["need_minute"]
+        symbol_supplement_by_symbol = (
+            market_ctx.get("symbol_supplement_by_symbol") or {}
+        )
+        market_events_ok = market_ctx.get("market_events_ok", False)
 
         open_signals: list[tuple[str, float, str]] = []
         add_signals: list[tuple[str, float, str]] = []
@@ -805,6 +866,55 @@ class DailyRunService(BasePaperSubService):
             # 按标的过滤事件和评分
             symbol_events = events_by_symbol.get(symbol, [])
             symbol_event_scores = scores_by_symbol.get(symbol, {})
+            # symbol 专属事件在 preload 阶段已收集（不评分），此处按运行池顺序
+            # 逐标的评分：保持每标的 LLM 预算（llm_call_budget_per_run=500）与
+            # 单事务语义（评审修复 P0-2）；业务上下文仅在确有增量事件时延迟预热
+            # （P0-3），避免对无事件标的浪费限流配额。
+            # 市场级公告失败（market_events_ok=False）时降级到逐标的 cold fetch
+            # （P0-1），避免把残缺公告数据当完整数据评估。
+            # plan: docs/harness/event-view-cold-fetch-elimination-plan-20260811.md
+            symbol_supplement = symbol_supplement_by_symbol.get(symbol, [])
+            if symbol_supplement:
+                # 读回指标（P1-4 修订 + 评审 P0-2/P1）：
+                # - symbol_supplement_attempted_symbols：尝试评分的标的数（try 前
+                #   计数，含失败，见评审 P1-1）。
+                # - symbol_supplement_requested_events：提交评分的事件总数；验收
+                #   不变量 requested == returned == frozen，三者任一不等即说明
+                #   静默漏评分或持久化失败（_persist_scores_batch 失败仅 debug，
+                #   无告警）。
+                # - symbol_supplement_returned_events：实际返回评分数。
+                # - symbol_supplement_frozen：已持久化冻结数。
+                perf.incr("symbol_supplement_attempted_symbols", 1)
+                perf.incr("symbol_supplement_requested_events", len(symbol_supplement))
+                # 无论评分成败，symbol 专属事件都并入事件列表（与
+                # build_symbol_event_view 冷拉路径一致：事件保留、评分缺失不阻断）
+                symbol_events = [*symbol_events, *symbol_supplement]
+                try:
+                    with perf.step("preload.score_symbol_supplement"):
+                        supplement_scores = ep.score_events(
+                            symbol_supplement,
+                            context_type="paper_trading",
+                            context_id=session.id,
+                            use_business_context=True,
+                        )
+                except Exception:
+                    # 评分异常隔离：不让单标的评分异常中断整次日级执行
+                    # （评审 P0-2；build_symbol_event_view 内部亦有同语义兜底）
+                    logger.debug(
+                        "symbol 专属事件评分失败，回退市场级评分 | symbol=%s trade_date=%s",
+                        symbol,
+                        trade_date,
+                        exc_info=True,
+                    )
+                    perf.incr("symbol_supplement_score_failed_symbols", 1)
+                else:
+                    symbol_event_scores = {**symbol_event_scores, **supplement_scores}
+                    perf.incr(
+                        "symbol_supplement_returned_events", len(supplement_scores)
+                    )
+                    for _fp, _score in supplement_scores.items():
+                        if getattr(_score, "frozen", False):
+                            perf.incr("symbol_supplement_frozen", 1)
             with perf.timed_call("evaluate.event_view"):
                 symbol_events, symbol_event_scores = ep.build_symbol_event_view(
                     symbol=symbol,
@@ -813,6 +923,8 @@ class DailyRunService(BasePaperSubService):
                     base_scores=symbol_event_scores,
                     context_type="paper_trading",
                     context_id=session.id,
+                    allow_cold_fetch=not market_events_ok,
+                    allow_llm_score=not market_events_ok,
                 )
             northbound_data = day_northbound.get(symbol)
 

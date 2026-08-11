@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -503,6 +504,264 @@ class BarsProvider(BaseAkshareProvider):
     # ------------------------------------------------------------------
     # 日线公共入口
     # ------------------------------------------------------------------
+
+    # 日级 preload 并发度：与 cache_warmup 同级；底层仍受 @rate_limited 约束。
+    _DAILY_BARS_PRELOAD_MAX_WORKERS = 8
+
+    @staticmethod
+    def _extend_hfq_with_stockdb_today(
+        history_df: pd.DataFrame,
+        trade_date: str,
+        today_bar: dict[str, Any],
+    ) -> pd.DataFrame | None:
+        """用 StockDB 当日 raw 相对涨跌，把 hfq 历史序列延伸一根当日 bar。
+
+        不写磁盘/DB（避免 raw/hfq 混拼污染）；仅供本轮内存 cache。
+        plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
+        """
+        hist = BarsProvider._prepare_daily_bars_df(history_df)
+        if hist.empty or "close" not in hist.columns:
+            return None
+        td = str(trade_date)[:10]
+        if "__bt_date_key" in hist.columns:
+            last_date = str(hist.iloc[-1]["__bt_date_key"])[:10]
+        else:
+            last_date = str(hist.iloc[-1].get("date") or "")[:10]
+        if not last_date or last_date >= td:
+            return None
+
+        prev_close_hfq = pd.to_numeric(hist.iloc[-1]["close"], errors="coerce")
+        if pd.isna(prev_close_hfq) or float(prev_close_hfq) == 0.0:
+            return None
+        prev_close_hfq = float(prev_close_hfq)
+
+        pct = today_bar.get("pct_change")
+        if pct is None:
+            raw_close = today_bar.get("close")
+            raw_pre = today_bar.get("pre_close")
+            try:
+                if (
+                    raw_close is not None
+                    and raw_pre is not None
+                    and float(raw_pre) != 0
+                ):
+                    pct = (float(raw_close) / float(raw_pre) - 1.0) * 100.0
+            except (TypeError, ValueError):
+                pct = None
+        try:
+            pct_f = float(pct) if pct is not None else None
+        except (TypeError, ValueError):
+            pct_f = None
+        if pct_f is None:
+            return None
+
+        new_close = prev_close_hfq * (1.0 + pct_f / 100.0)
+        raw_close_f: float | None
+        try:
+            raw_close_f = (
+                float(today_bar["close"])
+                if today_bar.get("close") is not None
+                else None
+            )
+        except (TypeError, ValueError):
+            raw_close_f = None
+        if raw_close_f is not None and raw_close_f != 0.0:
+            scale = new_close / raw_close_f
+        else:
+            try:
+                raw_pre_f = float(today_bar["pre_close"])
+            except (TypeError, ValueError, KeyError):
+                return None
+            if raw_pre_f == 0.0:
+                return None
+            scale = prev_close_hfq / raw_pre_f
+
+        def _scale(value: Any) -> float | None:
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                return None
+            try:
+                return float(value) * scale
+            except (TypeError, ValueError):
+                return None
+
+        def _as_float(value: Any) -> float | None:
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                return None
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return None
+
+        row = {
+            "date": td,
+            "__bt_date_key": td,
+            "open": _scale(today_bar.get("open")),
+            "high": _scale(today_bar.get("high")),
+            "low": _scale(today_bar.get("low")),
+            "close": new_close,
+            "volume": _as_float(today_bar.get("volume")),
+            "amount": _as_float(today_bar.get("amount")),
+            "turnover_rate": _as_float(today_bar.get("turnover_rate")),
+            "amplitude": _as_float(today_bar.get("amplitude")),
+            "pct_change": pct_f,
+            "change": new_close - prev_close_hfq,
+        }
+        if "symbol" in hist.columns:
+            row["symbol"] = hist.iloc[-1].get("symbol")
+        extended = pd.concat([hist, pd.DataFrame([row])], ignore_index=True)
+        return BarsProvider._prepare_daily_bars_df(extended)
+
+    def preload_runtime_daily_bars(
+        self,
+        symbols: list[str],
+        start_date: str,
+        end_date: str,
+        *,
+        adjust: str = "hfq",
+        max_workers: int | None = None,
+    ) -> tuple[dict[str, pd.DataFrame], dict[str, int]]:
+        """日级 runtime 日线批量预加载。
+
+        主源：StockDB 全市场当日 OHLCV 截面 + 历史磁盘缓存仅缺当日时等比拼接。
+        兜底：ThreadPool 并发 get_daily_bars（新浪/GM 既有链路）。
+        拼接结果只进返回 dict / 进程内存，不写 Redis/DB。
+        """
+        stats = {
+            "requested": len(symbols),
+            "stockdb_today_rows": 0,
+            "stockdb_append_hit": 0,
+            "disk_hit": 0,
+            "sina_fallback": 0,
+            "ok": 0,
+            "missing": 0,
+            "error": 0,
+        }
+        if not symbols:
+            return {}, stats
+
+        trade_date = str(end_date)[:10]
+        today_map: dict[str, dict[str, Any]] = {}
+        with perf.step("preload.daily_bars_stockdb_today"):
+            try:
+                stockdb_result = _get_stockdb_provider().get_daily_ohlcv_cross_section(
+                    trade_date,
+                    allow_trading_hours=True,
+                )
+                if (
+                    stockdb_result.available
+                    and isinstance(stockdb_result.data, dict)
+                    and stockdb_result.data
+                ):
+                    today_map = stockdb_result.data
+                    stats["stockdb_today_rows"] = len(today_map)
+            except Exception:
+                logger.debug(
+                    "StockDB OHLCV 截面预加载失败，回退新浪并发 | trade_date=%s",
+                    trade_date,
+                    exc_info=True,
+                )
+
+        expected_trade_dates = self._get_expected_trade_dates(start_date, end_date)
+        expected_set = set(expected_trade_dates) if expected_trade_dates else None
+        disk_cache = self._get_disk_cache()
+        workers = max(1, int(max_workers or self._DAILY_BARS_PRELOAD_MAX_WORKERS))
+        out: dict[str, pd.DataFrame] = {}
+
+        def _load_one(symbol: str) -> tuple[str, pd.DataFrame | None, str]:
+            symbol_6 = self._to_symbol_6(symbol)
+            today_bar = today_map.get(symbol_6)
+            partial = pd.DataFrame()
+            if expected_set is not None:
+                try:
+                    partial = self._prepare_daily_bars_df(
+                        disk_cache.get_daily_bars_partial(
+                            symbol_6, start_date, end_date, adjust
+                        )
+                    )
+                except Exception:
+                    partial = pd.DataFrame()
+                if not partial.empty and "__bt_date_key" in partial.columns:
+                    actual = {
+                        str(v)[:10]
+                        for v in partial["__bt_date_key"].astype(str).tolist()
+                    }
+                    missing = expected_set - actual
+                    if not missing:
+                        return symbol, partial, "disk_hit"
+                    if missing == {trade_date} and today_bar is not None:
+                        extended = self._extend_hfq_with_stockdb_today(
+                            partial, trade_date, today_bar
+                        )
+                        if extended is not None and not extended.empty:
+                            # 仅进程内缓存，禁止 put_daily_bars / persist
+                            cache_key = (
+                                "daily_bars",
+                                symbol_6,
+                                start_date,
+                                end_date,
+                                adjust,
+                            )
+                            mem_result = ProviderResult(
+                                status=ProviderStatus.OK,
+                                data=extended,
+                                query_info={
+                                    "provider": self.provider_name,
+                                    "symbol": symbol,
+                                    "symbol_6": symbol_6,
+                                    "start_date": start_date,
+                                    "end_date": end_date,
+                                    "adjust": adjust,
+                                    "source": "disk_cache+stockdb_today_append",
+                                },
+                            )
+                            self._set_cache(
+                                cache_key, ttl_seconds=4 * 60 * 60, result=mem_result
+                            )
+                            return symbol, extended, "stockdb_append"
+
+            result = self.get_daily_bars(
+                symbol, start_date, end_date, adjust=adjust, persist_to_db=True
+            )
+            if (
+                result.available
+                and isinstance(result.data, pd.DataFrame)
+                and not result.data.empty
+            ):
+                return symbol, result.data, "sina_fallback"
+            if result.status == ProviderStatus.ERROR:
+                return symbol, None, "error"
+            return symbol, None, "missing"
+
+        with perf.step("preload.daily_bars_fetch"):
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(_load_one, symbol): symbol for symbol in symbols
+                }
+                for future in as_completed(futures):
+                    symbol = futures[future]
+                    try:
+                        sym, df, path = future.result()
+                    except Exception:
+                        logger.debug(
+                            "日线预加载异常 | symbol=%s", symbol, exc_info=True
+                        )
+                        stats["error"] += 1
+                        continue
+                    if path == "stockdb_append":
+                        stats["stockdb_append_hit"] += 1
+                    elif path == "disk_hit":
+                        stats["disk_hit"] += 1
+                    elif path == "sina_fallback":
+                        stats["sina_fallback"] += 1
+                    elif path == "error":
+                        stats["error"] += 1
+                    else:
+                        stats["missing"] += 1
+                    if df is not None and not df.empty:
+                        out[sym] = df
+                        stats["ok"] += 1
+
+        return out, stats
 
     def get_daily_bars(
         self,

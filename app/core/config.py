@@ -200,11 +200,13 @@ class Settings(BaseSettings):
     stockdb_mcp_money_flow_max_symbols: int = 1800
 
     # ---------- 模拟交易调度器 ----------
+    # 15:35：对齐 StockDB 日 k 盘后约 15:30 更新，便于 daily_bars 走全市场截面主源；
+    # 详见 docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
     paper_trading_execute_hour: int = 15
-    paper_trading_execute_minute: int = 5
+    paper_trading_execute_minute: int = 35
     paper_trading_max_backfill_days: int = 5
     # 日级 worker 耗时埋点（观测设施）：分步耗时 + provider 回源计数写入
-    # session.input_manifest.daily_perf，用于定位"15:05 触发拖到 20:00"的真实瓶颈。
+    # session.input_manifest.daily_perf，用于定位"日级执行拖到 20:00"的真实瓶颈。
     # 纯只读计时，未激活线程全部 no-op；观测期结束后按实测结论决定去留。
     paper_trading_daily_perf_probe_enabled: bool = True
 

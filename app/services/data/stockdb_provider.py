@@ -1,4 +1,5 @@
 """StockDB provider：通过 gmtrade_bridge 只读代理补强本地历史行情与基础字段。"""
+
 from __future__ import annotations
 
 import logging
@@ -31,6 +32,12 @@ _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
 # 全市场截面单次约 14s；同一交易日的多个补源消费方共用进程级缓存。
 _CROSS_SECTION_LOCK = threading.Lock()
 _CROSS_SECTION_CACHE: dict[str, tuple[float, ProviderResult]] = {}
+# OHLCV 截面与 share_info 截面字段不同，独立缓存，避免互相污染。
+_OHLCV_CROSS_SECTION_LOCK = threading.Lock()
+_OHLCV_CROSS_SECTION_CACHE: dict[str, tuple[float, ProviderResult]] = {}
+_OHLCV_CROSS_SECTION_FIELDS = (
+    "code,date,open,high,low,close,pre_close,volume,amount,turnover,pct_chg,amplitude"
+)
 
 # THS “概念”里混有市场准入 / 指数成分类名单（非题材），会拉高每只票的
 # 板块归属数并压低 ths_sector_purity；按名称剔除，不用成分数阈值
@@ -96,9 +103,7 @@ def _finish_stockdb_request(
     with _STOCKDB_CIRCUIT_LOCK:
         if status_code == 503:
             was_open = _STOCKDB_CIRCUIT_OPEN_UNTIL > now
-            _STOCKDB_CIRCUIT_OPEN_UNTIL = (
-                now + _stockdb_circuit_cooldown_seconds()
-            )
+            _STOCKDB_CIRCUIT_OPEN_UNTIL = now + _stockdb_circuit_cooldown_seconds()
             _STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT = False
             if not was_open:
                 logger.warning(
@@ -437,7 +442,9 @@ class StockDBProvider:
     def batch_get_share_info(
         self, symbols: list[str], trade_date: str
     ) -> dict[str, dict[str, Any]]:
-        symbol_list = list(dict.fromkeys(_normalize_symbol(symbol) for symbol in symbols))
+        symbol_list = list(
+            dict.fromkeys(_normalize_symbol(symbol) for symbol in symbols)
+        )
         self.last_batch_metrics = {
             "requested": len(symbol_list),
             "hit": 0,
@@ -537,9 +544,7 @@ class StockDBProvider:
                     missing += 1
                 else:
                     error += 1
-            requested_count = _metric_int(
-                payload.get("requested"), len(symbol_list)
-            )
+            requested_count = _metric_int(payload.get("requested"), len(symbol_list))
             hit_count = _metric_int(payload.get("hit"), hit)
             missing_count = _metric_int(payload.get("missing"), missing)
             error_count = _metric_int(payload.get("error"), error)
@@ -586,7 +591,9 @@ class StockDBProvider:
             return {}
 
         # 仅旧 bridge 明确没有批量路由时回退逐票并发。
-        return self._batch_get_share_info_legacy(symbol_list, compact_trade_date, started)
+        return self._batch_get_share_info_legacy(
+            symbol_list, compact_trade_date, started
+        )
 
     def _share_info_from_cross_section(
         self, symbol_list: list[str], trade_date: str
@@ -845,9 +852,7 @@ class StockDBProvider:
                 timeout=settings.stockdb_bridge_timeout,
             )
             status = bridge.last_error_status_code
-            _finish_stockdb_request(
-                half_open_probe=half_open_probe, status_code=status
-            )
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=status)
             if payload is None:
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE
@@ -1021,9 +1026,7 @@ class StockDBProvider:
                 timeout=settings.stockdb_cross_section_timeout,
             )
             status = bridge.last_error_status_code
-            _finish_stockdb_request(
-                half_open_probe=half_open_probe, status_code=status
-            )
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=status)
             if payload is None:
                 degrade = (
                     "stockdb 截面：交易时段被 bridge 拒绝"
@@ -1085,6 +1088,121 @@ class StockDBProvider:
                 error_message=f"stockdb get_daily_cross_section 异常: {exc}",
             )
 
+    def get_daily_ohlcv_cross_section(
+        self, trade_date: str, *, allow_trading_hours: bool = False
+    ) -> ProviderResult:
+        """全市场单日 OHLCV 截面；返回 {symbol: daily bar dict}。
+
+        与 get_daily_cross_section（股本/估值）分离：本接口显式请求 open/high/low
+        等行情字段，供日级 daily_bars_loop 批量补当日。actual_adjust=none（raw）。
+        plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
+        """
+        query = {
+            "provider": self.provider_name,
+            "operation": "get_daily_ohlcv_cross_section",
+            "trade_date": trade_date,
+            "actual_adjust": "none",
+        }
+        if not _is_enabled() or not settings.stockdb_cross_section_enabled:
+            return self._unavailable("get_daily_ohlcv_cross_section")
+
+        compact = _compact_date(trade_date)
+        cache_key = compact
+        ttl = max(1, int(settings.stockdb_cross_section_cache_ttl or 1800))
+        now = time.monotonic()
+        with _OHLCV_CROSS_SECTION_LOCK:
+            cached = _OHLCV_CROSS_SECTION_CACHE.get(cache_key)
+            if cached is not None and now - cached[0] <= ttl:
+                return cached[1]
+
+        allowed, half_open_probe, retry_after = _begin_stockdb_request()
+        if not allowed:
+            return _circuit_unavailable_result(query, retry_after)
+
+        started = time.monotonic()
+        try:
+            bridge = self._get_bridge()
+            payload = bridge.get_stockdb_daily_cross_section(
+                trade_date=compact,
+                fields=_OHLCV_CROSS_SECTION_FIELDS,
+                allow_trading_hours=allow_trading_hours,
+                timeout=settings.stockdb_cross_section_timeout,
+            )
+            status = bridge.last_error_status_code
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=status)
+            if payload is None:
+                degrade = (
+                    "stockdb OHLCV 截面：交易时段被 bridge 拒绝"
+                    if status == 409
+                    else "stockdb OHLCV 截面：bridge 返回 None"
+                )
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE
+                    if status in (503, 409, 429)
+                    else ProviderStatus.ERROR,
+                    query_info={**query, "http_status": status},
+                    degrade_reason=degrade,
+                )
+            meta = _payload_meta(payload)
+            if isinstance(payload, dict):
+                meta = {
+                    **meta,
+                    "bridge_seconds": payload.get("seconds"),
+                    "raw_rows": payload.get("raw_rows"),
+                    "mismatched_date_rows": payload.get("mismatched_date_rows"),
+                    "bridge_fields": payload.get("fields"),
+                }
+            rows = _extract_rows(payload)
+            if not rows:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, **meta},
+                    degrade_reason="stockdb OHLCV 截面：无数据",
+                )
+                with _OHLCV_CROSS_SECTION_LOCK:
+                    _OHLCV_CROSS_SECTION_CACHE[cache_key] = (time.monotonic(), result)
+                return result
+
+            items: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                symbol_6 = _normalize_symbol(row.get("code") or row.get("symbol"))
+                if len(symbol_6) != 6 or not symbol_6.isdigit():
+                    continue
+                bar_df = self._rows_to_daily_df([row], symbol_6)
+                if bar_df.empty:
+                    continue
+                items[symbol_6] = bar_df.iloc[0].to_dict()
+
+            if not items:
+                result = ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, **meta},
+                    degrade_reason="stockdb OHLCV 截面：未提取到有效标的",
+                )
+            else:
+                result = ProviderResult(
+                    status=ProviderStatus.OK,
+                    data=items,
+                    query_info={
+                        **query,
+                        **meta,
+                        "source": self.provider_name,
+                        "symbols": len(items),
+                        "client_seconds": round(time.monotonic() - started, 3),
+                    },
+                )
+            with _OHLCV_CROSS_SECTION_LOCK:
+                _OHLCV_CROSS_SECTION_CACHE[cache_key] = (time.monotonic(), result)
+            return result
+        except Exception as exc:
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=None)
+            logger.debug("stockdb get_daily_ohlcv_cross_section 失败: %s", exc)
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info=query,
+                error_message=f"stockdb get_daily_ohlcv_cross_section 异常: {exc}",
+            )
+
     # ------------------------------------------------------------------
     # P3-C 板块镜像
     # ------------------------------------------------------------------
@@ -1101,9 +1219,7 @@ class StockDBProvider:
         `sources` / `types` 给定时只保留对应上游口径的板块（如 THS 概念）。
         `exclude_names` 默认剔除市场准入 / 指数成分类非题材名单。
         """
-        blocked = (
-            _NON_THEMATIC_BOARD_NAMES if exclude_names is None else exclude_names
-        )
+        blocked = _NON_THEMATIC_BOARD_NAMES if exclude_names is None else exclude_names
         query = {
             "provider": self.provider_name,
             "operation": "get_boards",
@@ -1125,9 +1241,7 @@ class StockDBProvider:
                 timeout=settings.stockdb_bridge_timeout,
             )
             status = bridge.last_error_status_code
-            _finish_stockdb_request(
-                half_open_probe=half_open_probe, status_code=status
-            )
+            _finish_stockdb_request(half_open_probe=half_open_probe, status_code=status)
             if payload is None:
                 return ProviderResult(
                     status=ProviderStatus.UNAVAILABLE
@@ -1144,9 +1258,7 @@ class StockDBProvider:
             allowed_sources = (
                 {item.strip().lower() for item in sources} if sources else None
             )
-            allowed_types = (
-                {item.strip().lower() for item in types} if types else None
-            )
+            allowed_types = {item.strip().lower() for item in types} if types else None
             excluded_hit: list[str] = []
             for row in rows:
                 name = str(row.get("name") or "").strip()

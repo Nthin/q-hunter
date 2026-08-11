@@ -77,10 +77,9 @@ _STOCKDB_HEAVY_TIMEOUT_SECONDS = float(
     os.getenv("STOCKDB_HEAVY_TIMEOUT_SECONDS", "150") or "150"
 )
 # 重查询会长时间占住 _STOCKDB_REQUEST_LOCK，默认禁止在交易时段执行。
-_STOCKDB_HEAVY_TRADING_GUARD = (
-    str(os.getenv("STOCKDB_HEAVY_TRADING_GUARD", "true")).strip().lower()
-    not in {"0", "false", "no", "off"}
-)
+_STOCKDB_HEAVY_TRADING_GUARD = str(
+    os.getenv("STOCKDB_HEAVY_TRADING_GUARD", "true")
+).strip().lower() not in {"0", "false", "no", "off"}
 # 截面查询代码区间：实测 k1=fwd:000001,999999 可返回全市场 7516 行。
 _STOCKDB_CROSS_SECTION_CODE_START = os.getenv(
     "STOCKDB_CROSS_SECTION_CODE_START", "000001"
@@ -91,6 +90,9 @@ _STOCKDB_CROSS_SECTION_DEFAULT_FIELDS = (
     "code",
     "date",
     "name",
+    "open",
+    "high",
+    "low",
     "close",
     "pre_close",
     "volume",
@@ -140,7 +142,9 @@ class BridgeRuntimeConfig(BaseModel):
     gm_api_token: str = ""
     gm_quote_token: str = ""
     gm_api_account_id: str = ""
-    gm_api_agent: GmApiAgentRuntimeConfig = Field(default_factory=GmApiAgentRuntimeConfig)
+    gm_api_agent: GmApiAgentRuntimeConfig = Field(
+        default_factory=GmApiAgentRuntimeConfig
+    )
     quote_cache_ttl_seconds: float = 3.0
     quote_timeout_seconds: float = 5.0
     allow_submit_without_quote_validation: bool = True
@@ -2082,13 +2086,19 @@ def _stockdb_get_json(
             with urllib.request.urlopen(url, timeout=timeout) as response:
                 raw = response.read().decode("utf-8-sig")
     except urllib.error.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"stockdb http error: {exc.code}") from exc
+        raise HTTPException(
+            status_code=502, detail=f"stockdb http error: {exc.code}"
+        ) from exc
     except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"stockdb unavailable: {exc}") from exc
+        raise HTTPException(
+            status_code=503, detail=f"stockdb unavailable: {exc}"
+        ) from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=502, detail="stockdb returned non-json payload") from exc
+        raise HTTPException(
+            status_code=502, detail="stockdb returned non-json payload"
+        ) from exc
 
 
 def _extract_stockdb_rows(payload: Any) -> list[dict[str, Any]]:
@@ -2485,7 +2495,8 @@ def stockdb_minute_bars(
     end_digits = "".join(ch for ch in end_raw if ch.isdigit())
     if len(start_digits) < 8 or len(end_digits) < 8:
         raise HTTPException(
-            status_code=400, detail="start_date/end_date must be YYYYMMDD or YYYYMMDDHHmmss"
+            status_code=400,
+            detail="start_date/end_date must be YYYYMMDD or YYYYMMDDHHmmss",
         )
     start_day = start_digits[:8]
     end_day = end_digits[:8]
@@ -2973,8 +2984,12 @@ def session_status(
         return {
             "account_id": account_id,
             "state": "healthy" if health_payload.get("healthy") else "stale",
-            "last_error": health_payload.get("state", {}).get("last_error", {}).get("value"),
-            "last_synced_at": health_payload.get("state", {}).get("heartbeat_at", {}).get("value"),
+            "last_error": health_payload.get("state", {})
+            .get("last_error", {})
+            .get("value"),
+            "last_synced_at": health_payload.get("state", {})
+            .get("heartbeat_at", {})
+            .get("value"),
             "has_snapshot": False,
             "backend": "gm_api_agent",
             "agent": health_payload,
@@ -2989,7 +3004,9 @@ def agent_health(authorization: str | None = Header(None)):
     if config_error:
         raise HTTPException(status_code=503, detail=config_error)
     _validate_bridge_auth_token(token, config)
-    return _ensure_json_serializable(_get_agent_client(config).health(), context="/agent/health")
+    return _ensure_json_serializable(
+        _get_agent_client(config).health(), context="/agent/health"
+    )
 
 
 @app.get("/agent/commands")
