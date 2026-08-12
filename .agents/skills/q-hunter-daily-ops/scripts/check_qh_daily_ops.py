@@ -365,7 +365,6 @@ bridge_health = fetch(f"{BASE}/bridge/health")
 bridge_base_url = read_env_value("GMTRADE_BRIDGE_BASE_URL")
 bridge_account_id = read_env_value("GMTRADE_BRIDGE_ACCOUNT_ID")
 bridge_token = read_env_value("GMTRADE_BRIDGE_BEARER_TOKEN")
-bridge_direct_health = fetch(bridge_base_url.rstrip("/") + "/health", timeout=TIMEOUT) if bridge_base_url else {"ok": False, "error": "GMTRADE_BRIDGE_BASE_URL missing"}
 bridge_terminal_health = bridge_fetch(bridge_base_url, "/terminal/health", bridge_token, timeout=max(15, TIMEOUT))
 bridge_session_status = bridge_fetch(bridge_base_url, "/session", bridge_token, {"account_id": bridge_account_id}, timeout=max(15, TIMEOUT))
 bridge_agent_health = bridge_fetch(bridge_base_url, "/agent/health", bridge_token, timeout=max(15, TIMEOUT))
@@ -575,7 +574,6 @@ if command_queue_summary.get("running", {}).get("count", 0) > 5:
 if command_queue_summary.get("failed", {}).get("count", 0) > 0:
     suggestions.append(f"gm-api agent failed 命令 {command_queue_summary['failed']['count']} 条，需查看 /agent/commands?status=failed")
 
-stockdb_health_from_bridge = bridge_health_data.get("stockdb") if isinstance(bridge_health_data, dict) else None
 stockdb_daily_data = stockdb_daily_bars.get("data") if stockdb_daily_bars.get("ok") else None
 stockdb_daily_rows = []
 stockdb_daily_meta = {}
@@ -597,7 +595,6 @@ stockdb_share_data = stockdb_share_info.get("data") if stockdb_share_info.get("o
 stockdb_health_data = stockdb_direct_health.get("data") if stockdb_direct_health.get("ok") and isinstance(stockdb_direct_health.get("data"), dict) else {}
 stockdb_batch_data = stockdb_share_batch.get("data") if stockdb_share_batch.get("ok") and isinstance(stockdb_share_batch.get("data"), dict) else {}
 stockdb_probe_summary = {
-    "health_from_bridge_health": stockdb_health_from_bridge,
     "direct_health": stockdb_direct_health,
     "freshness": {
         "available": stockdb_health_data.get("available"),
@@ -644,8 +641,6 @@ stockdb_probe_summary = {
         "error": stockdb_share_batch.get("error"),
     },
 }
-if isinstance(stockdb_health_from_bridge, dict) and stockdb_health_from_bridge.get("available") is not True:
-    risks.append("/api/bridge/health 显示 StockDB 不可用")
 if not stockdb_direct_health.get("ok") or ((stockdb_direct_health.get("data") or {}).get("available") is not True):
     risks.append("Windows bridge /stockdb/health 不可用")
 else:
@@ -855,14 +850,26 @@ else:
     listed_missing = stockdb_mcp_coverage.get("listed_date_missing")
     if isinstance(listed_missing, int) and listed_missing > 0:
         suggestions.append(f"StockDB MCP listed_date 仍有 {listed_missing} 个空洞")
-    for dimension in ("billboard", "index_weights"):
-        mirror = stockdb_mcp_coverage.get(dimension) or {}
-        if not mirror.get("rows"):
-            suggestions.append(f"StockDB MCP {dimension} 镜像尚无数据")
-        elif mirror.get("fresh") is not True:
+    # billboard 镜像：仅当 prefer_mirror=true（镜像为正式主源候选）时才提示 0 行；
+    # 默认 AkShare 主源 + 镜像 shadow 时不参与主链，0 行无动作价值，避免长期噪音。
+    if stockdb_mcp_switches.get("billboard_prefer_mirror") is True:
+        bb_mirror = stockdb_mcp_coverage.get("billboard") or {}
+        if not bb_mirror.get("rows"):
+            suggestions.append("StockDB MCP billboard 镜像尚无数据（prefer_mirror=true 时会影响主链）")
+        elif bb_mirror.get("fresh") is not True:
             suggestions.append(
-                f"StockDB MCP {dimension} 镜像陈旧：latest={mirror.get('latest_date')} lag={mirror.get('lag_days')}"
+                "StockDB MCP billboard 镜像陈旧："
+                f"latest={bb_mirror.get('latest_date')} lag={bb_mirror.get('lag_days')}"
             )
+    # index_weights：index_rebalance 已启用，权重镜像是其可选增强，保留提示
+    iw_mirror = stockdb_mcp_coverage.get("index_weights") or {}
+    if not iw_mirror.get("rows"):
+        suggestions.append("StockDB MCP index_weights 镜像尚无数据（index_rebalance 权重分位 bonus 无输入）")
+    elif iw_mirror.get("fresh") is not True:
+        suggestions.append(
+            "StockDB MCP index_weights 镜像陈旧："
+            f"latest={iw_mirror.get('latest_date')} lag={iw_mirror.get('lag_days')}"
+        )
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
@@ -1125,6 +1132,14 @@ if isinstance(rh_data, dict):
             f"event 链路 llm_budget_exceeded_keyword 占比 {budget_count}/{ev_total}，"
             "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 500 上调"
         )
+    # llm_call_failed_keyword 突增：先查 LLM 服务/API 配置，不直接调预算
+    failed_count = int(method_counts.get("llm_call_failed_keyword") or 0)
+    if ev_total >= 100 and failed_count / max(ev_total, 1) > 0.10:
+        risks.append(
+            f"event 链路 llm_call_failed_keyword 占比 {failed_count}/{ev_total}（>10%）："
+            "LLM 服务/API 配置或网络异常，先查 .env 的 LLM_PROVIDER_TYPE / LLM_API_KEY 与调用失败原因，"
+            "不要直接调预算"
+        )
     # 新增：LLM 恢复到高健康度 → 如果曾因噪声上调过 budget,可评估是否回调
     if ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
         suggestions.append(
@@ -1133,6 +1148,37 @@ if isinstance(rh_data, dict):
         )
 elif not runtime_health.get("ok"):
     risks.append("runtime-health API 不可用：" + (runtime_health.get("error") or ""))
+
+# ---------------------------------------------------------------------------
+# 当日龙虎榜 T-1 拉取失败告警（2026-08-12 新增，08-10 事故后）
+# 日级决策拉取 T-1 榜单失败/不可用会在 paper_trading_daily.py 打 warning；
+# 巡检直接从当日容器日志识别，避免只看 runtime_health 事后聚合。
+# ---------------------------------------------------------------------------
+dt_log = run(
+    [
+        "bash",
+        "-lc",
+        "docker logs --since 24h q_hunter_app 2>&1 "
+        "| grep -E '龙虎榜 T-1 拉取失败|龙虎榜 T-1 榜单为空|模拟盘龙虎榜加载异常' "
+        "| tail -5",
+    ]
+)
+dt_log_lines = [line for line in (dt_log.get("output") or "").splitlines() if line.strip()]
+if dt_log.get("ok") and dt_log_lines:
+    failed_lines = [l for l in dt_log_lines if ("拉取失败" in l or "加载异常" in l)]
+    empty_lines = [l for l in dt_log_lines if "榜单为空" in l]
+    if failed_lines:
+        risks.append(
+            "当日龙虎榜 T-1 拉取失败/不可用（近 24h 日志）:\n"
+            + "\n".join(failed_lines[:3])
+            + "\n后果：截面分位 100% 回退 legacy_source_sample_insufficient，"
+            "先查上游 AkShare/Eastmoney 与缓存 TTL"
+        )
+    if empty_lines:
+        suggestions.append(
+            "当日龙虎榜 T-1 榜单为空（近 24h 日志）：" + empty_lines[0][:160]
+        )
+# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # 账户级浮盈落袋（Profit Sweep）
@@ -1216,9 +1262,16 @@ else:
             "结算已停摆，需核对是否有未登记的外部出入金"
         )
 
-    # —— 每日结算及时性：交易日 15:45 后应已完成当日结算 ——
+    # —— 每日结算及时性：15:30 起进入结算窗口；15:45 后应已完成当日结算 ——
     today_str = now_cst.date().isoformat()
-    after_settle_deadline = now_cst.hour * 60 + now_cst.minute >= 15 * 60 + 45
+    current_minutes = now_cst.hour * 60 + now_cst.minute
+    in_settle_window = 15 * 60 + 30 <= current_minutes < 15 * 60 + 45
+    after_settle_deadline = current_minutes >= 15 * 60 + 45
+    if status == "enabled" and in_settle_window and last_settled != today_str:
+        suggestions.append(
+            f"profit sweep 今日 ≥15:30 待调度 settle（当前 {now_cst.strftime('%H:%M')}，"
+            f"last_settled_trade_date={last_settled}）；勿手工抢跑除非排障，15:45 后再复核"
+        )
     if status == "enabled" and after_settle_deadline and last_settled != today_str:
         risks.append(
             f"profit sweep 当日（{today_str}）结算未完成，last_settled_trade_date={last_settled}；"
@@ -1473,8 +1526,6 @@ result = {
         "app_health": app_health,
         "system_config": system_config,
         "bridge_health": bridge_health,
-        "direct_health": bridge_direct_health,
-        "direct_terminal_health": bridge_terminal_health,
         "runtime_phase": runtime_phase,
         "startup_config": startup_config_data if startup_config.get("ok") else None,
         "bridge_url": bridge_base_url,

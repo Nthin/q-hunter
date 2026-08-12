@@ -573,9 +573,15 @@ class MarketFlowProvider(BaseAkshareProvider):
             df = pd.DataFrame(mapped_rows)
 
             # 写入磁盘缓存（与 AkShare 成功路径一致，保证盘后预热后盘中命中）
+            # 龙虎榜为历史不变静态数据，写侧 TTL 与读侧（get_static 7 天）对齐，
+            # 覆盖跨周末场景（周五榜单周一使用，24h 默认 TTL 会过期——2026-08-10 事故）。
             disk_cache = self._get_disk_cache()
             try:
-                disk_cache.put_static(disk_key, df.to_dict(orient="records"))
+                disk_cache.put_static(
+                    disk_key,
+                    df.to_dict(orient="records"),
+                    ttl_seconds=7 * 24 * 60 * 60,
+                )
             except Exception:
                 logger.debug(
                     "龙虎榜 Eastmoney 兜底磁盘缓存写入失败 | trade_date=%s",
@@ -696,9 +702,13 @@ class MarketFlowProvider(BaseAkshareProvider):
                 )
                 self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                 return result
-            # 写入磁盘缓存
+            # 写入磁盘缓存（龙虎榜历史不变，写侧 TTL 与读侧 7 天对齐，覆盖跨周末）
             try:
-                disk_cache.put_static(disk_key, df.to_dict(orient="records"))
+                disk_cache.put_static(
+                    disk_key,
+                    df.to_dict(orient="records"),
+                    ttl_seconds=7 * 24 * 60 * 60,
+                )
             except Exception:
                 logger.debug(
                     "龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True

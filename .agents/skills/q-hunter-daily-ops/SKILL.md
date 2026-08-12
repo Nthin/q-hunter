@@ -68,6 +68,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 3. `top_signal_recall < 90%`：运行预算丢失高分信号；优先修复保留率。
 4. 仅当最近连续 3 个完成交易日源样本正常、两项 recall 正常、且 `unique_triggered` 都小于 5 时，才建议将 `min_cross_section_pct` 从 0.85 小幅调至 0.80。
 5. 最近 3 个完成交易日任一日 `unique_triggered > 15`：复核阈值是否过松。
+6. **当日 T-1 拉取失败告警（2026-08-12 新增）**：巡检脚本会从近 24h 容器日志 grep `龙虎榜 T-1 拉取失败/不可用` / `模拟盘龙虎榜加载异常`（`paper_trading_daily.py` 修复后打 warning）。命中即 risks——后果是截面分位 100% 回退 `legacy_source_sample_insufficient`，先查上游 AkShare/Eastmoney 与缓存 TTL（写侧 24h 默认 TTL 跨周末必过期，已修复为 7 天）。`榜单为空` 是正常路径（节假日无榜单），仅记 info 观察。
 
 `current_runtime=null` 在收盘后重启、尚未完成新版本首个盘中 tick 时可以正常出现；下一个交易日 lane 完成后再核查。
 
@@ -92,7 +93,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
    - `retryable_steps` 在无 policy/budget 阻断时可观察宽窗补齐。
 5. `money_flow.rows>0` 且 `fresh=true` 为健康；陈旧或为空时消费侧按 `MISSING_DATA` 降级。覆盖不足且本业务夜已 `stop_reason` 停止时，不得只写“继续观察宽窗补齐”。
 6. `listed_date_missing` 应逐步归零；未归零表示仍有证券元数据空洞。补源只更新 NULL，不能覆盖 GM 已有值。
-7. `billboard`、`index_weights` 看镜像行数、最新日期与 lag；`valuation_diff.mcp_fill_stats` 看估值补空贡献。MCP 龙虎榜已启用镜像，但策略运行效果仍结合 `dragon_tiger.current_runtime` 的 recall 判断。
+7. `billboard`、`index_weights` 看镜像行数、最新日期与 lag；`valuation_diff.mcp_fill_stats` 看估值补空贡献。MCP 龙虎榜已启用镜像，但策略运行效果仍结合 `dragon_tiger.current_runtime` 的 recall 判断。**billboard 镜像 0 行只在 `billboard_prefer_mirror=true`（镜像为正式主源候选）时提示**；默认 AkShare 主源 + 镜像 shadow 时不参与主链，0 行无动作价值，巡检不再重复刷屏。`index_weights` 0 行保留提示（index_rebalance 权重分位 bonus 无输入）。
 8. `money_flow_main` 的消费方是 `main_money_flow`（2026-08-03 ENABLED 并已迁入三个默认策略组）：镜像 fresh 时策略才有信号（正常为 `NOT_TRIGGERED`），镜像缺失/陈旧时策略 `MISSING_DATA` 是预期 fail-closed。
 9. `verdict.status` 为 `pass` 才允许宣称镜像验收达标；`blockers` 非空时逐条排查。Phase 0 五日证据仅作趋势观察，**不作为**生产开关阻断项。
 10. 每夜镜像五步 checkpoint 顺序：`index → listed_date → billboard → valuation → money_flow`；`completed` 落库后进程重启不重拉；预算分域 `daily_budget=5000`（非 tick）与 `tick_daily_budget=2880` 互不蚕食。
@@ -117,7 +118,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - `env=prod` 且 `llm_enabled=False`：风险；理论上启动应被阻断。
 - `total_events >= 100`、`llm_ratio < 30%` 且 `legacy_fallback_ratio > 40%`：检查 LLM 配置、调用预算和失败原因。
 - `llm_budget_exceeded_keyword` 占比超过 30%：评估将 `llm_call_budget_per_run` 从 500 上调。
-- `llm_call_failed_keyword` 突增：先检查 LLM 服务/API 配置，不要直接调预算。
+- `llm_call_failed_keyword` 突增：先检查 LLM 服务/API 配置，不要直接调预算。脚本判定线：`total_events>=100` 且 `llm_call_failed_keyword` 占比 >10% → risks（提示查 .env 的 LLM_PROVIDER_TYPE / LLM_API_KEY 与失败原因）。
 - `keyword_neutral` 占比较高不必然是异常；结合 `event_type_counts` 判断公告本身是否以中性事件为主。
 
 ### 日级 worker 耗时治理（观测期，2026-08-06 起）

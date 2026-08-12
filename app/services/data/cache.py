@@ -84,9 +84,9 @@ class MarketDataCache:
         """读取静态数据缓存，超过 TTL 返回 None。"""
         return self._redis.get_static(key, ttl_seconds)
 
-    def put_static(self, key: str, data: Any) -> None:
-        """写入静态数据缓存。"""
-        self._redis.put_static(key, data)
+    def put_static(self, key: str, data: Any, ttl_seconds: int | None = None) -> None:
+        """写入静态数据缓存；ttl_seconds 为空时使用全局默认 TTL。"""
+        self._redis.put_static(key, data, ttl_seconds)
 
     # ------------------------------------------------------------------
     # 缓存管理

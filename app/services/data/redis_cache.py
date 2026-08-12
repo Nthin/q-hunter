@@ -256,7 +256,8 @@ class MarketDataRedisCache:
             logger.debug("Redis 静态缓存读取失败 | key=%s", key, exc_info=True)
             return None
 
-    def put_static(self, key: str, data: Any) -> None:
+    def put_static(self, key: str, data: Any, ttl_seconds: int | None = None) -> None:
+        """写入静态数据缓存；ttl_seconds 为空时使用全局默认 TTL。"""
         if self._client is None:
             return
 
@@ -267,7 +268,8 @@ class MarketDataRedisCache:
                 ensure_ascii=False,
                 default=str,
             )
-            self._client.set(name=redis_key, value=payload, ex=self._ttl_static)
+            ttl = self._ttl_static if ttl_seconds is None else ttl_seconds
+            self._client.set(name=redis_key, value=payload, ex=ttl)
         except (RedisError, Exception):
             logger.debug("Redis 静态缓存写入失败 | key=%s", key, exc_info=True)
 

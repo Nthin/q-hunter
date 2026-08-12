@@ -2,8 +2,8 @@
 
 > 创建时间：2026-07-07  
 > 适用对象：后续负责实现、复核、部署 Windows bridge 交易后端的 agent  
-> 状态：设计方案，未实现  
-> 结论：不直接把 `gmtrade_bridge` 的 FastAPI 请求线程迁到 `gm.api`；若要使用 `gm.api` 交易函数，应新增独立 `gm_api_agent.py` 策略进程，由 bridge 通过本地持久队列发命令并保持现有 HTTP 契约不变。
+> 状态：**已实现并部署**（2026-08 现网 `backend=gm_api_agent` 生效）；本文保留为设计/迁移历史。
+> 结论：不直接把 `gmtrade_bridge` 的 FastAPI 请求线程迁到 `gm.api`；使用独立 `gm_api_agent.py` 策略进程，由 bridge 通过本地持久队列发命令并保持现有 HTTP 契约不变。
 
 ## 1. 背景与目标
 

@@ -662,9 +662,30 @@ class DailyRunService(BasePaperSubService):
                     dt_result = market_flow.get_dragon_tiger_standardized(dt_trade_date)
                 if dt_result.available and dt_result.data:
                     day_dragon_tiger = dt_result.data
+                elif dt_result.available and not dt_result.data:
+                    # 上游明确返回空榜单（如节假日无榜单）：正常路径，仅记一次 info
+                    logger.info(
+                        "龙虎榜 T-1 榜单为空 | trade_date=%s dt_trade_date=%s source=%s",
+                        trade_date,
+                        dt_trade_date,
+                        (dt_result.query_info or {}).get("source"),
+                    )
+                else:
+                    # 拉取失败/不可用：静默空结果会让截面分位 100% 回退到
+                    # legacy_source_sample_insufficient（2026-08-10 事故），必须告警
+                    logger.warning(
+                        "龙虎榜 T-1 拉取失败/不可用 | trade_date=%s dt_trade_date=%s "
+                        "status=%s source=%s degrade=%s error=%s",
+                        trade_date,
+                        dt_trade_date,
+                        getattr(dt_result.status, "value", dt_result.status),
+                        (dt_result.query_info or {}).get("source"),
+                        dt_result.degrade_reason,
+                        (dt_result.error_message or "")[:200],
+                    )
         except Exception:
-            logger.debug(
-                "模拟盘龙虎榜加载失败 | trade_date=%s", trade_date, exc_info=True
+            logger.warning(
+                "模拟盘龙虎榜加载异常 | trade_date=%s", trade_date, exc_info=True
             )
 
         # 行业板块映射 + 板块统计

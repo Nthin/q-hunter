@@ -103,7 +103,7 @@
 | 缓存层级     | 进程内缓存 → Redis 静态缓存（7 天 TTL）/ 盘中按 trade_date 缓存（T-1 静态数据）/ 30 分钟短熔断                                                                                                                                 |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_dragon_tiger_standardized`（facade `provider.market_flow.get_dragon_tiger_standardized`），熔断器`akshare_provider_base.py:dragon_tiger_breaker` |
 | 消费方      | dragon_tiger 策略、板块统计龙头评分                                                                                                                                                                           |
-| 备注       | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计。**2026-07-30 起并行比对**：StockDB 在线 MCP `get_billboard_list` 单次返回全市场（289KB）且含营业部明细，已落镜像表 `billboard_daily`（见 §17）；连续 5 个交易日比对达标后允许反转为主源、AkShare 降兜底 |
+| 备注       | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计。**2026-07-30 起并行比对**：StockDB 在线 MCP `get_billboard_list` 单次返回全市场（289KB）且含营业部明细，镜像表 `billboard_daily` 已建立但截至 2026-08-12 仍为 0 行（checkpoint `empty_completed`，尚未实际写入）；连续 5 个交易日比对达标后允许反转为主源、AkShare 降兜底（见 §17） |
 
 ### 7. 公告事件
 
