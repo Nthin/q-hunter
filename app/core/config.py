@@ -209,6 +209,14 @@ class Settings(BaseSettings):
     # session.input_manifest.daily_perf，用于定位"日级执行拖到 20:00"的真实瓶颈。
     # 纯只读计时，未激活线程全部 no-op；观测期结束后按实测结论决定去留。
     paper_trading_daily_perf_probe_enabled: bool = True
+    # 日级 worker stuck 检测阈值（秒）：仅用于运维告警，不中止挂起线程。
+    # 真实耗时受 evaluate 逐标冷拉取影响常达数小时（实测 08-11 约 4.8h），固定 600s
+    # 会误报 stuck；基线给到 6h，并叠加上次真实耗时 + 安全裕度作为自适应下限。
+    paper_trading_daily_worker_timeout_seconds: int = 21600
+    # 自适应下限相对上次真实耗时的安全裕度倍数（仅当存在上次 profile 时生效）
+    paper_trading_daily_worker_timeout_safety_factor: float = 1.5
+    # 自适应下限的绝对上限（秒），避免上次异常超时把阈值撑得过大
+    paper_trading_daily_worker_timeout_max_seconds: int = 43200
 
     # ---------- 账户浮盈落袋（Profit Sweep）默认配置；启用时冻结写入台账行 ----------
     # ratio=0.5 / trigger_pct=0.02 / step=1000（见 profit-sweep-design §9.1）

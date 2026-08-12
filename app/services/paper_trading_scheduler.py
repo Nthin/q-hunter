@@ -836,12 +836,27 @@ class PaperTradingScheduler:
     def _daily_worker_timeout_seconds(self) -> int:
         """日级执行 stuck 检测阈值（秒）。
 
-        注意：这不是硬超时，不会中止挂起的线程。超过此阈值后
-        daily_worker_stuck 会变为 True，用于运维告警。
+        仅用于运维告警，不中止挂起线程。阈值取"配置基线"与"上次真实耗时
+        × 安全系数"二者较大值，并以绝对上限封顶，避免固定 600s 与真实耗时
+        （实测 08-11 约 4.8h，受 evaluate 逐标冷拉取影响）严重失配而误报 stuck。
 
-        默认 600 秒（10 分钟），覆盖 ~2000 只候选评估 + 外部 API + 下单。
+        - 基线 ``paper_trading_daily_worker_timeout_seconds``（默认 6h）覆盖
+          ~2000 只候选评估 + 外部 API + 下单；
+        - 进程存在上次 ``_daily_worker_last_profile.execute_daily_seconds`` 时，
+          用其 × ``paper_trading_daily_worker_timeout_safety_factor`` 作为自适应
+          下限；内存态重启即丢，故不依赖它作为唯一基准；
+        - 自适应结果以 ``paper_trading_daily_worker_timeout_max_seconds``（默认
+          12h）封顶，防止上次异常超时把阈值撑得过大。
         """
-        return 600
+        baseline = int(settings.paper_trading_daily_worker_timeout_seconds)
+        safety = float(settings.paper_trading_daily_worker_timeout_safety_factor)
+        cap = int(settings.paper_trading_daily_worker_timeout_max_seconds)
+        last = self._daily_worker_last_profile or {}
+        last_seconds = last.get("execute_daily_seconds")
+        adaptive = baseline
+        if isinstance(last_seconds, (int, float)) and last_seconds > 0:
+            adaptive = max(baseline, int(last_seconds * safety))
+        return min(adaptive, cap)
 
     def _warmup_group_candidate_snapshots(self, trade_date: str) -> bool:
         db = SessionLocal()
