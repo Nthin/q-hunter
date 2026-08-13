@@ -94,8 +94,8 @@ GET https://push2test.eastmoney.com/api/qt/stock/details/get
 | `82.push2.../clist/get` 概念资金流 / 市场宽度 | host 在禁用清单；维持 `MISSING_DATA` 兼容入口，不接生产链 |
 | `push2.../stock/fflow/kline/get` 旧资金流 | 禁用 host，不接入 |
 | 板块资金流 `dataapi/bkzj/getbkzj` | 仅历史候选；分类体系与现有行业映射不同，无明确生产消费方 |
-| `RPT_MUTUAL_STOCK_NORTHSTA` | 最新样本历史上停在 2024-08-16，不能用于近期盘中决策 |
-| 北向持股、业绩预告、财报预约 | 低频研究/辅助候选；未因本轮 fallback 集成自动启用 |
+| `RPT_MUTUAL_STOCK_NORTHSTA` | 2026-08-13 qh 复测 result.data 为空（count=None），无任何样本返回 |
+| 北向持股、业绩预告、财报预约 | 北向持股`RPT_MUTUAL_HOLDSTOCKNORTH_STA` 只保留最新单期快照（2026-06-30，无历史），不可作序列；业绩预告/财报预约仍为辅助候选，未自动启用；可用北向日频替代：`RPT_MUTUAL_HOLD_DET`（个股持股，2022-04-14 起）/ `RPT_MUTUAL_DEAL_HISTORY`（总量，2014-11-17 起） |
 | 基金估值/搜索/详情 | 与当前 A 股交易主流程无关；基金详情曾业务失败，不接入 |
 
 ## 5. 通用护栏
@@ -116,7 +116,7 @@ GET https://push2test.eastmoney.com/api/qt/stock/details/get
 
 ### A.1 北向日频统计 `RPT_MUTUAL_STOCK_NORTHSTA`
 
-qh 复测：HTTP 200，可请求，但最新样本停在 **2024-08-16**。
+qh 2026-08-13 复测：HTTP 200，可请求，但 `result.data` 为空（`count=None`），不再返回任何样本（此前记录的 2024-08-16 历史样本也已消失）。
 
 - 不能作为近期盘中决策源；
 - 不能替代北向资金主链路；
@@ -124,11 +124,11 @@ qh 复测：HTTP 200，可请求，但最新样本停在 **2024-08-16**。
 
 ### A.2 北向持股 `RPT_MUTUAL_HOLDSTOCKNORTH_STA`
 
-qh 复测：HTTP 200，样本日期 2026-03-31。
+qh 2026-08-13 复测：HTTP 200，最新样本日期 2026-06-30，**只保留最新单期快照**——全部历史 `TRADE_DATE` filter 返回空，升序/降序首页均只有 2026-06-30；`HOLD_MARKETCAP_CHG1/5/10` 三个环比字段 **100% null**。
 
-- 只是低频持股辅源候选，不是日频净流入主源；
-- 不适合进入近期盘中热路径；
-- 同样没有个股级真实净买入。
+- 不是日频净流入主源，也不是季频序列（此前登记"季频"不准确）；
+- 只有单期快照，无法计算环比/历史；
+- 若未来接入北向个股持股因子，改用日频 `RPT_MUTUAL_HOLD_DET`（2022-04-14 起，可查任意历史交易日，含 `HOLD_NUM`/`HOLD_SHARES_RATIO`/`HOLD_MARKET_CAPFIVE/ONE/TEN` 等环比字段）。
 
 ### A.3 其余历史接口评估
 

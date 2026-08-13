@@ -92,7 +92,7 @@
 | Fallback | 无                                                                                                                           |
 | 缓存层级     | 进程内缓存                                                                                                                       |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_northbound_flow`（facade `provider.market_flow.get_northbound_flow`） |
-| 消费方      | 当前未接入 `northbound_flow` 因子；仅保留 provider 能力，可作为后续市场级背景数据                                                                     |
+| 消费方      | 当前未接入 `northbound_flow` 因子；仅保留 provider 能力。2026-08-13 qh 复测：接口 status=OK 但当日成交净买额/买入成交额/卖出成交额/历史累计净买额/当日资金流入/当日余额/持股市值字段全 NaN，仅领涨股与沪深300有值，不可作为市场级资金背景数据                                                                     |
 
 ### 6. 龙虎榜
 
@@ -243,7 +243,7 @@
 | 缓存层级 | 内存 4 小时 TTL                                                                                                                                                                             |
 | 代码入口 | `akshare_sector_provider.py:SectorProvider.get_performance_forecast`（facade `provider.sector.get_performance_forecast`）                                                                 |
 | 消费方  | 当前无生产策略 / 因子直接消费；仅在字段契约中登记为辅助信号候选                                                                                                                                                       |
-| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `PREDICT_FINANCE` / `PREDICT_AMT_*` / `NOTICE_DATE`，provider 返回中还保留证券简称、报告期、预告类型、变动原因等辅助字段；与 THS 低频事件增强中的 `get_profit_forecast(stock_profit_forecast_em)` 不是同一路径 |
+| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `PREDICT_FINANCE` / `PREDICT_AMT_*` / `NOTICE_DATE`，provider 返回中还保留证券简称、报告期、预告类型、变动原因等辅助字段；与 THS 低频事件增强中的 `get_profit_forecast(stock_profit_forecast_em)` 不是同一路径。**能力边界（2026-08-13 两批实测）**：①粒度=一行一个预测财务指标，同公告日均 1.35 指标行（688836 一日 3 行 3 种 type），必须按 `(SECURITY_CODE, REPORT_DATE)` 聚合，不能逐行评分；②原始 API 27 字段、provider 只暴露 10 个，丢弃 `PREDICT_RATIO_LOWER/UPPER`（同比比例百分点）、`ADD_AMP_LOWER/UPPER`（增幅）、`PREYEAR_SAME_PERIOD`、`IS_LATEST`、`FORECAST_STATE`、`PREDICT_CONTENT` 等 17 个；③历史 2003 起完整但 `IS_LATEST='F'` 不可查（不保留修正历史）；④分页上限 500（超过静默截断）；⑤业绩预告**前一日晚间已上接口**（实测 2026-08-14 公告 08-13 晚可见），盘前必然可用 |
 
 ### 16. 财报预约（辅助信号）
 
@@ -253,7 +253,7 @@
 | 缓存层级 | 内存 4 小时 TTL                                                                                                                          |
 | 代码入口 | `akshare_sector_provider.py:SectorProvider.get_report_appointment`（facade `provider.sector.get_report_appointment`）                  |
 | 消费方  | 当前无生产策略 / 因子直接消费；仅在字段契约中登记为辅助信号候选                                                                                                    |
-| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `FIRST_APPOINT_DATE`、`ACTUAL_PUBLISH_DATE`、`IS_PUBLISH`；provider 返回中还保留证券简称、报告期与多次变更日期；**禁止使用 `UPDATE_DATE`** |
+| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `FIRST_APPOINT_DATE`、`ACTUAL_PUBLISH_DATE`、`IS_PUBLISH`；provider 返回中还保留证券简称、报告期与多次变更日期；**禁止使用 `UPDATE_DATE`**。**能力边界（2026-08-13 两批实测）**：①原始 API 含 `APPOINT_PUBLISH_DATE`（**当前有效预约日**，变更后覆盖首次日），provider 未暴露、只给 `FIRST_APPOINT_DATE`，属 provider 层信息损失，接入前需补 expose；②`IS_PUBLISH` 与 `ACTUAL_PUBLISH_DATE` 完全一致（15000 行样本 0 矛盾）；③预约日 21.5% 落周末，距披露日天数必须用交易日历；④已披露样本按期率 97.44%（中位偏差 0 天）；⑤分页上限 500；⑥变更比例 8.1%（`FIRST_CHANGE_DATE`），三档变更字段 + `APPOINT_CHANGE_DAYS` 齐全但 provider 全丢 |
 
 > 已下线 / 已评估不接入的数据源子条目（原 §15 个股资金流向、§15.1 概念资金流向、§15.2 市场宽度、§15.5 新浪 WebSocket
 > 实时行情推送）集中迁移到 `data-source-blocklist.md` 第一节，便于与验真失败清单同处一栏阅读。
@@ -277,7 +277,7 @@
 | 指数权重/历史成分 | `get_index_weights` / `get_index_stocks` | 唯一源；月末 diff 驱动已启用 `index_rebalance` | `index_weight_snapshots` / `index_constituent_events` |
 | ST/行业 | `get_extras(is_st)` / `get_industry` | 低频诊断，不替换主链 | 不落表 |
 | 盘中 tick | `get_ticks`；MCP 失败时 Eastmoney `stock/details/get`（仅当日） | `ITickProvider.get_tick_data` MCP 优先、东财兜底；12 qps 共享桶，15 分钟滞后门禁；协调器 300 次/周期、72000 次/日、TTL 90s、tick 远程取数累计墙钟预算 25s | `TickDataCoordinator` 进程内正负缓存，不落生产表 |
-| 竞价/两融 | `get_call_auction` / `get_mtss` | 当前无生产消费方 | 研究入口 |
+| 竞价/两融 | `get_call_auction` / `get_mtss` | 当前无生产消费方 | 研究入口；2026-08-13 qh 复测两个工具均 ERROR「测试期超2000次，正式版将移除次数」，MCP 侧已限流，推翻 `stockdb-mcp-integration-plan-20260730.md` 的可用结论，限流解除前不可接入 |
 
 #### 17.2 指数调仓事件契约
 
@@ -449,7 +449,7 @@
 │   └── LLM 评分 ← OpenAI 兼容 → [fallback] 关键词粗分
 │
 ├── northbound_flow
-│   ├── 北向总量 ← AkShare stock_hsgt_hist_em（provider 保留；当前 northbound_flow 因子不消费）
+│   ├── 北向总量 ← AkShare stock_hsgt_hist_em（provider 保留；2026-08-13 复测资金字段全 NaN，不可用）
 │   ├── 标的级今日净买入 ← AkShare stock_hsgt_hold_stock_em(market="北向", indicator="今日排行")（snapshot_date 长期滞后，provider 7 天 lag 阈值降级 MISSING_DATA，因子事实不可用）
 │   └── 个股资金流向 Eastmoney fflow 已下线；不再作为辅助确认源（详见 `data-source-blocklist.md` §1.1）
 │
