@@ -1,5 +1,33 @@
 # event_view 逐标的 cold fetch 消除方案（2026-08-11，评审后修订）
 
+> **2026-08-13 更新（symbol 专属事件链路下线）**：§2.1/§2.2 的 `preload_symbol_supplement_events`
+> 并发预加载与逐标的二段评分机制已整体下线并删除。核查发现：
+> 1. **架构错配（根本原因）**：三个接口均为全市场/按日截面表（`stock_ggcg_em` 返回全市场 14.6 万行、
+>    `stock_profit_forecast_em` 返回全市场 2819 行、`stock_gdfx_holding_change_em` 按 date 查截面），
+>    却被塞进 1570 标的×3 的逐票循环——即使签名不漂移，这也是 1570 倍冗余扇出。
+>    正确形态是「每日 1 次全市场拉取 + 本地按 symbol join」，成本从 26 分钟降到秒级。
+> 2. **下游零专属消费方**：两个**专属**因子 `compute_holder_change_signal` /
+>    `compute_earnings_expectation_delta` 在整个 `app/` 下零外部引用。
+>    注：通用 `compute_event_score` / `compute_risk_flag` / `compute_business_relevance`
+>    消费 `ctx.event_scores` 全量（不按 source 过滤），链路若通这三类事件会经 `event_score`
+>    影响决策——因此本次性质是**能力下线裁决**，不是纯死代码清理。
+> 3. **akshare 1.18.53 签名漂移（把慢变成全错）**：`stock_ggcg_em(symbol=)` 语义从个股变市场类别
+>    （KeyError）、`stock_gdfx_holding_change_em` 参数从 symbol 改 date 且 akshare 自身列数 bug
+>    （ValueError）、`stock_profit_forecast_em` 删除 indicator 参数（TypeError）。
+>    实测 2/3 上游可用（ggcg/profit_forecast），仅 `stock_gdfx_holding_change_em` 因 akshare
+>    自身 bug 不可用；但均不适用于逐票调用。
+> 4. **无行为回归证据**：akshare 1.18.53 发布于 2026-04-07，该能力至少已死 4 个月，
+>    `total_events` 从未含这三类事件，删除后 `total_events` / `llm_ratio` 等口径不变。
+>
+> 下线范围：`preload_symbol_supplement_events` / `_collect_symbol_akshare_events` /
+> `_append_symbol_akshare_events` / `SecurityMasterProvider.get_management_change`·
+>`get_shareholder_change`·`get_profit_forecast` / 两个专属因子函数及其 REGISTRY 条目。
+> `build_symbol_event_view` 的市场级公告降级 cold fetch（§2.3 / P0-1）保留不变。
+> 放大器本体 `_call_with_retry` 同期修复：确定性异常（TypeError/KeyError/ValueError）不重试，
+> 且该接口当日首次确定性失败即短路剩余调用。
+>
+> 以下原文保留作为历史决策记录。
+
 ## 1. 背景与根因
 
 2026-08-10 日级 worker `execute_daily` 耗时 29373s（489.6 分钟），其中 `evaluate.event_view` 占 11157s（39%），单标的 avg 9005ms × 1239 标的。

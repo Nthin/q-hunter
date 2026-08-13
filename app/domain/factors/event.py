@@ -1,4 +1,4 @@
-"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth / business_relevance / ths_sector_purity / holder_change_signal / earnings_expectation_delta。"""
+"""事件因子：event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth / business_relevance / ths_sector_purity。"""
 
 from __future__ import annotations
 
@@ -461,103 +461,6 @@ def _text_sentiment_hint(text: str, neutral: float = 0.0) -> float:
     return 1.0 if pos > neg else -1.0
 
 
-def compute_holder_change_signal(ctx: FactorContext) -> FactorResult:
-    """
-    股东/高管持股变动信号（-1~1）。
-    基于 akshare_management_change / akshare_shareholder_change 相关事件与评分。
-    """
-    if not ctx.events:
-        return ok_result("holder_change_signal", 0.0, {"matched_events": 0})
-    try:
-        target_sources = {"akshare_management_change", "akshare_shareholder_change"}
-        matched = [e for e in ctx.events if _extract_event_source(e) in target_sources]
-        if not matched:
-            return ok_result("holder_change_signal", 0.0, {"matched_events": 0})
-
-        signals: list[float] = []
-        scored_events = 0
-        heuristic_events = 0
-        for e in matched:
-            fp = _extract_event_fingerprint(e)
-            s = _extract_score(ctx.event_scores.get(fp)) if fp else None
-            if s is not None:
-                signals.append(max(-1.0, min(1.0, float(s))))
-                scored_events += 1
-                continue
-            signals.append(_text_sentiment_hint(_extract_event_text(e), neutral=0.0))
-            heuristic_events += 1
-
-        value = sum(signals) / max(1, len(signals))
-        value = max(-1.0, min(1.0, float(value)))
-        return ok_result(
-            "holder_change_signal",
-            value,
-            {
-                "matched_events": len(matched),
-                "scored_events": scored_events,
-                "heuristic_events": heuristic_events,
-                "sources": sorted({_extract_event_source(e) for e in matched}),
-            },
-        )
-    except Exception as e:
-        from app.domain.factors.base import FactorStatus
-
-        return FactorResult(
-            name="holder_change_signal", status=FactorStatus.ERROR, reason=str(e)
-        )
-
-
-def compute_earnings_expectation_delta(ctx: FactorContext) -> FactorResult:
-    """
-    盈利预期变化信号（0~1，0.5 为中性）。
-    基于 akshare_profit_forecast 相关事件与评分。
-    """
-    if not ctx.events:
-        return ok_result("earnings_expectation_delta", 0.5, {"matched_events": 0})
-    try:
-        matched = [
-            e
-            for e in ctx.events
-            if _extract_event_source(e) == "akshare_profit_forecast"
-        ]
-        if not matched:
-            return ok_result("earnings_expectation_delta", 0.5, {"matched_events": 0})
-
-        deltas: list[float] = []
-        scored_events = 0
-        heuristic_events = 0
-        for e in matched:
-            fp = _extract_event_fingerprint(e)
-            s = _extract_score(ctx.event_scores.get(fp)) if fp else None
-            if s is not None:
-                # 将 -1~1 映射为 0~1
-                deltas.append(max(0.0, min(1.0, (float(s) + 1.0) / 2.0)))
-                scored_events += 1
-                continue
-            hint = _text_sentiment_hint(_extract_event_text(e), neutral=0.0)
-            deltas.append(max(0.0, min(1.0, (hint + 1.0) / 2.0)))
-            heuristic_events += 1
-
-        value = sum(deltas) / max(1, len(deltas))
-        value = max(0.0, min(1.0, float(value)))
-        return ok_result(
-            "earnings_expectation_delta",
-            value,
-            {
-                "matched_events": len(matched),
-                "scored_events": scored_events,
-                "heuristic_events": heuristic_events,
-                "source": "akshare_profit_forecast",
-            },
-        )
-    except Exception as e:
-        from app.domain.factors.base import FactorStatus
-
-        return FactorResult(
-            name="earnings_expectation_delta", status=FactorStatus.ERROR, reason=str(e)
-        )
-
-
 # 因子名称到计算函数的注册映射
 REGISTRY: dict[str, object] = {
     "event_score": compute_event_score,
@@ -568,6 +471,4 @@ REGISTRY: dict[str, object] = {
     "sector_breadth": compute_sector_breadth,
     "business_relevance": compute_business_relevance,
     "ths_sector_purity": compute_ths_sector_purity,
-    "holder_change_signal": compute_holder_change_signal,
-    "earnings_expectation_delta": compute_earnings_expectation_delta,
 }

@@ -200,6 +200,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - `sweep_settle_blocked_seconds > 300`：结算被下单段挡住超过 5 分钟 → risks（正常应为秒级，说明下单段异常长或门未释放）。
 - `order_gate.orders_forced > 0` 或 `stale_reclaimed > 0`：下单与结算互斥失效过 → risks，必须核对当日 `capital_hold` / 背书告警。
 - 15:45 后 active 会话仍无 `daily_perf`：埋点未生效（版本未发布或 `paper_trading_daily_perf_probe_enabled=false`）→ suggestions，当日不得给分步结论。
+- **provider 调用桶静默全失败（2026-08-13 新增）**：任一 `calls.*` 调用桶 `outcomes` 里 error 类（含 `error` / `missing_data` 被异常路径击中的）计数 `≥ 100` 且 `error_ratio = 100%`（ok/missing 全为 0）→ **risks**。这是接口签名/返回结构漂移的典型信号（如 akshare `_em` 接口签名变更后逐票 TypeError/KeyError/ValueError）；看 `counters.symbol_supplement.*` 或对应 provider 调用桶，不要等耗时放大才发现。配套确认 `_call_with_retry` 的确定性异常短路是否生效（首次确定性失败后同接口当日应不再重试）。
 
 #### 已实测的数据源基线（qh，2026-08-06 盘后，只读探测）
 
@@ -230,6 +231,21 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 3. **看 `minute_bars.outcomes` 里 `missing_data:*` 的占比**：占比高则落实**分钟线负缓存**，消除 evaluate 与 predownload 两轮各穿透一次。
 4. **验证 A+C 是否生效**（P0-B 已实施，本条改为验收）：当日 `settlement` 事件时间应落在 `execute_daily` 结束后的分钟级内，而**不是**预热线程结束之后；`sweep_settle_blocked_seconds` 应为秒级，`orders_forced` / `stale_reclaimed` 应为 0。任一不符 → risks 并回查下单门日志（`下单门…` / `结算让位于下单段`）。**不要删除预下载**——删了次日盘中会丢缓存。
 5. 方案更新后再观测一天验证；确认收敛后再决定 `daily_perf_probe` 是保留常态化还是关掉开关。
+
+#### 已执行方案的事后验收（按部署时间倒序，验收通过后标 ✅ 保留）
+
+重要耗时/链路方案落地后，**必须在下一个交易日的 daily worker 跑完后逐项验收**，避免「部署即遗忘」。验收清单登记在此，巡检时按日期对照执行：
+
+| 部署 | 验收交易日 | 验收点 | 状态 |
+|---|---|---|---|
+| **2026-08-13**：symbol_supplement 死链路下线 + `_call_with_retry` 确定性异常短路（镜像 `20260813-163852-1bf49c7`，根因见 `docs/harness/event-view-cold-fetch-elimination-plan-20260811.md` 2026-08-13 段） | **2026-08-14** | 见下 ①~④ | ⏳ 待验收 |
+
+- **① 本次删除生效**：`steps_desc` 无 `symbol_supplement*`、`counters` 无 `symbol_supplement.*`、`calls` 无 `preload.symbol_supplement_events` 桶。
+- **② 本次收益确认**：`execute_daily_seconds ≤ 900`（8-13 基线 2360.4，剔除 symbol_supplement 空耗 1550.8 后预期 ~810）。
+- **③ 新 #1 瓶颈识别**：`evaluate_symbols` / `minute_bars` 对照 8-13 基线（595.9 / 562.7s）。8-13 分钟线 `outcomes` 无 `missing_data:*`，故本节「观测后如何更新方案」第 3 条「负缓存」分支**本批不适用**；真正大头是分钟线本地处理（`minute_bars` 562.7 − `minute_bars_gm` 221.4 ≈ 341s）+ evaluate/predownload 重复遍历 1545 标的，登记为下一轮优化项，**不要**误套负缓存方案。
+- **④ 无行为回归**：`total_events` / `llm_ratio` 与 8-13 同量级（1452 / 28.99%）。三类事件源（management/shareholder/profit_forecast）自 akshare 1.18.53（2026-04-07 发布）起从未进入 `total_events`，删除后口径应不变；若 `total_events` 显著下降说明该链路曾实际喂入事件评分（通用 `compute_event_score` 读全量不按 source 过滤），需回查。
+
+> 关联不变量复核（不重复登记，确认未回归即可）：`order_gate` 四项全 0（本节「判定线」已常态覆盖）、`last_settled_trade_date=2026-08-13`（「账户浮盈落袋治理 → 每日必做提醒」已常态化）。
 
 ### 账户浮盈落袋治理
 

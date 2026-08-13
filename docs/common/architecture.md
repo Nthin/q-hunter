@@ -428,7 +428,7 @@ app/
 │       ├── momentum.py                  # 动量因子: ret_20, turnover_rate, crowding_score
 │       ├── rolling.py                   # 滚动因子辅助：60 日分位 / 横向分位 helper
 │       ├── technical.py                 # 技术因子: MA, VOLMA, Amp, HHV, LLV, Drawdown
-│       └── event.py                     # 事件因子: event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth / business_relevance / ths_sector_purity / holder_change_signal / earnings_expectation_delta
+│       └── event.py                     # 事件因子: event_score / risk_flag / dragon_tiger_strength / index_rebalance_score / leader_strength / sector_breadth / business_relevance / ths_sector_purity
 ├── services/
 │   ├── __init__.py
 │   ├── data/
@@ -807,8 +807,8 @@ Phase 1 允许用户调整的有：
 | `sector_breadth`             | 板块扩散度      | 板块内上涨股票占比                                 | AkShare 行业板块成分 + 日线                   | ✅                                                |
 | `business_relevance`         | 主营业务相关度    | 主营业务关键词与事件文本命中率（THS 低频增强）                 | AkShare `stock_zyjs_ths`              | ✅                                                |
 | `ths_sector_purity`          | THS 概念纯度   | THS 概念板块覆盖度与关联标的数                         | AkShare `stock_board_concept_cons_em` | ✅                                                |
-| `holder_change_signal`       | 股东/高管变动信号  | 股东与高管增减持方向与幅度                             | AkShare 股东高管变动接口                      | ✅                                                |
-| `earnings_expectation_delta` | 盈利预测变动     | 业绩预告 / 盈利预测环比变动                           | AkShare 业绩预测接口                        | ✅                                                |
+| `holder_change_signal`       | 股东/高管变动信号  | 股东与高管增减持方向与幅度                             | AkShare 股东高管变动接口                      | ❌ 2026-08-13 下线（见 event-view-cold-fetch plan） |
+| `earnings_expectation_delta` | 盈利预测变动     | 业绩预告 / 盈利预测环比变动                           | AkShare 业绩预测接口                        | ❌ 2026-08-13 下线（见 event-view-cold-fetch plan） |
 
 > 原 PRD 中的 `SentimentScore`（情感评分）与 `EventScore`（事件评分）在本系统中**不是两个独立字段**，已合并为单一的
 `event_score`；关键词粗分承担 neutral / LLM-worthy 分类，LLM 承担 regulatory / announcement_positive /

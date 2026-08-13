@@ -28,6 +28,19 @@ from app.services.data.rate_limiter import rate_limited
 
 logger = logging.getLogger("data.akshare")
 
+# 确定性异常短路表（2026-08-13 symbol_supplement 事故后）：
+# 接口签名/返回结构漂移（TypeError/KeyError/ValueError）对 N 标的逐票调用会放大成
+# N×3×2s 的空耗（4635 次注定失败 × 重试 ≈ 1550s，且抢占全进程共享的 5 QPS 令牌桶）。
+# 当日首次确定性失败即短路该接口剩余调用，fail-fast 不再消耗令牌桶额度。
+# 网络临时错误（ConnectionError/TimeoutError 等）仍走重试路径。
+_DETERMINISTIC_FAILURES_LOCK = threading.Lock()
+_DETERMINISTIC_FAILURES: dict[tuple[str, str], BaseException] = {}
+_DETERMINISTIC_EXCEPTION_TYPES: tuple[type[BaseException], ...] = (
+    TypeError,
+    KeyError,
+    ValueError,
+)
+
 _gm_provider_instance = None
 
 
@@ -177,16 +190,36 @@ class BaseAkshareProvider:
     def _call_with_retry(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
-        """调用 AkShare 接口，失败重试 2 次（总尝试 3 次），单次超时 30s。"""
+        """调用 AkShare 接口，失败重试 2 次（总尝试 3 次），单次超时 30s。
+
+        确定性异常（TypeError/KeyError/ValueError = 接口签名或返回结构漂移）
+        不重试，且该接口当日首次确定性失败即短路剩余调用，避免 N 标的逐票
+        扇出重复注定失败的空耗（2026-08-13 symbol_supplement 事故根因）。
+        """
         total_attempts = 3
         per_call_timeout = 30
-        last_error: Exception | None = None
         func_name = getattr(func, "__name__", repr(func))
+
+        # 当日已确定性失败？短路，不再消耗令牌桶额度
+        day_key = date.today().isoformat()
+        prior = _DETERMINISTIC_FAILURES.get((func_name, day_key))
+        if prior is not None:
+            raise RuntimeError(
+                f"AkShare 接口当日已确定性失败，短路 | func={func_name} | "
+                f"last_error={type(prior).__name__}: {prior}"
+            ) from prior
+
+        last_error: Exception | None = None
         for attempt in range(total_attempts):
             try:
                 return self._invoke_with_timeout(
                     func, per_call_timeout, *args, **kwargs
                 )
+            except _DETERMINISTIC_EXCEPTION_TYPES as exc:
+                # 确定性异常：记录短路并立即抛出，不重试（保留原异常类型）
+                with _DETERMINISTIC_FAILURES_LOCK:
+                    _DETERMINISTIC_FAILURES[(func_name, day_key)] = exc
+                raise
             except Exception as exc:  # noqa: PERF203
                 last_error = exc
                 if attempt < total_attempts - 1:
