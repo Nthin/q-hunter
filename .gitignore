@@ -45,3 +45,4 @@ dist/
 
 ### StockDB MCP 研究样本（只落本地，不入库不入仓）###
 data/research/
+docs/ref/

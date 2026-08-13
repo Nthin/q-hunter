@@ -20,6 +20,11 @@ from app.services.data.akshare_provider_base import (
     logger,
     northbound_holdings_today_breaker,
 )
+from app.services.data.eastmoney_quote_client import (
+    EastmoneyDataMissing,
+    EastmoneyUnavailable,
+    get_eastmoney_quote_client,
+)
 from app.services.data.northbound_chain_health import (
     _record_northbound_chain_observation,
 )
@@ -491,61 +496,28 @@ class MarketFlowProvider(BaseAkshareProvider):
         disk_key: str,
         query: dict[str, Any],
     ) -> ProviderResult | None:
-        """Eastmoney 龙虎榜同源直连兜底。
-
-        AkShare stock_lhb_detail_em 失败时调用 RPT_DAILYBILLBOARD_DETAILS。
-        返回 None 表示未触发兜底（熔断打开/请求失败），由调用方降级为原结果。
-        """
+        """Eastmoney 龙虎榜同源直连兜底，统一复用分页客户端。"""
         if dragon_tiger_eastmoney_breaker.is_open:
             logger.debug(
                 "龙虎榜 Eastmoney 兜底跳过一次（熔断中） | trade_date=%s", td_plain
             )
             return None
 
-        # YYYYMMDD → YYYY-MM-DD
         trade_date_dashed = f"{td_plain[:4]}-{td_plain[4:6]}-{td_plain[6:8]}"
         try:
-            payload = self._eastmoney_get_json(
-                "https://datacenter-web.eastmoney.com/api/data/v1/get",
-                params={
-                    "reportName": "RPT_DAILYBILLBOARD_DETAILS",
-                    "columns": "ALL",
-                    "source": "WEB",
-                    "client": "WEB",
-                    "sortColumns": "TRADE_DATE,SECURITY_CODE",
-                    "sortTypes": "-1,1",
-                    "pageSize": "500",
-                    "pageNumber": "1",
-                    "filter": f"""(TRADE_DATE='{trade_date_dashed}')""",
-                },
-                referer="https://data.eastmoney.com/",
-                timeout=15,
+            rows = get_eastmoney_quote_client().fetch_datacenter_report(
+                "RPT_DAILYBILLBOARD_DETAILS",
+                trade_date=trade_date_dashed,
+                domain="billboard_intraday",
             )
             dragon_tiger_eastmoney_breaker.record_success()
-
-            # 该端点信封返回 {success, code, message}，不返回 rc（qh 实测 code=0/
-            # success=true）；以 success/code 判定，避免误用缺失的 rc 字段。
-            if payload.get("success") is False or int(payload.get("code", 0) or 0) != 0:
-                logger.debug(
-                    "龙虎榜 Eastmoney 兜底失败信封 | trade_date=%s success=%s code=%s",
-                    td_plain,
-                    payload.get("success"),
-                    payload.get("code"),
-                )
-                return None
-
-            data_wrapper = payload.get("result") or {}
-            rows = data_wrapper.get("data") or []
-            if not isinstance(rows, list) or not rows:
-                # 空结果：返回 MISSING_DATA 由调用方写 4h 短缓存
-                logger.debug("龙虎榜 Eastmoney 兜底无数据 | trade_date=%s", td_plain)
+            if not rows:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info={**query, "source": "eastmoney_billboard_fallback"},
                     degrade_reason=f"{td_plain} Eastmoney 龙虎榜兜底无数据",
                 )
 
-            # 只映射指定列，避免污染 get_dragon_tiger_standardized 的中文列名匹配
             mapped_rows: list[dict[str, Any]] = []
             for row in rows:
                 if not isinstance(row, dict):
@@ -571,10 +543,6 @@ class MarketFlowProvider(BaseAkshareProvider):
                 )
 
             df = pd.DataFrame(mapped_rows)
-
-            # 写入磁盘缓存（与 AkShare 成功路径一致，保证盘后预热后盘中命中）
-            # 龙虎榜为历史不变静态数据，写侧 TTL 与读侧（get_static 7 天）对齐，
-            # 覆盖跨周末场景（周五榜单周一使用，24h 默认 TTL 会过期——2026-08-10 事故）。
             disk_cache = self._get_disk_cache()
             try:
                 disk_cache.put_static(
@@ -604,6 +572,21 @@ class MarketFlowProvider(BaseAkshareProvider):
                 len(df),
             )
             return result
+        except (EastmoneyDataMissing, EastmoneyUnavailable) as exc:
+            if isinstance(exc, EastmoneyDataMissing):
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info={**query, "source": "eastmoney_billboard_fallback"},
+                    degrade_reason=str(exc)[:500],
+                )
+            dragon_tiger_eastmoney_breaker.record_failure()
+            logger.debug(
+                "龙虎榜 Eastmoney 兜底请求失败 | trade_date=%s err=%s",
+                td_plain,
+                exc,
+                exc_info=True,
+            )
+            return None
         except Exception as exc:
             dragon_tiger_eastmoney_breaker.record_failure()
             logger.debug(
@@ -786,7 +769,10 @@ class MarketFlowProvider(BaseAkshareProvider):
                     )
 
         # AkShare/Eastmoney 全失败 → MCP 镜像兜底（shadow 阶段也允许，但标记单位未验证）
-        if settings.stockdb_mcp_billboard_enabled:
+        if (
+            settings.stockdb_mcp_billboard_enabled
+            or settings.eastmoney_billboard_seat_mirror_enabled
+        ):
             mirror = self._load_billboard_mirror(trade_date)
             if mirror is not None:
                 mirror.query_info["mirror_fallback"] = True
@@ -1180,7 +1166,11 @@ class MarketFlowProvider(BaseAkshareProvider):
         limit: int = 60,
         use_cache: bool = True,
     ) -> ProviderResult:
-        """个股日频资金流已从生产链路下线，保留签名兼容调用方。"""
+        """获取个股日频资金流；MCP 镜像缺口使用东财直连兜底。
+
+        ``use_cache`` 仅为门面签名兼容，本路径不读不写缓存。
+        """
+        _ = use_cache
         symbol_6 = self._to_symbol_6(symbol)
         secid = self._to_eastmoney_secid(symbol_6)
         query = {
@@ -1189,12 +1179,66 @@ class MarketFlowProvider(BaseAkshareProvider):
             "symbol": symbol_6,
             "secid": secid,
             "limit": limit,
+            "source": "eastmoney_fflow",
         }
-        return ProviderResult(
-            status=ProviderStatus.MISSING_DATA,
-            query_info=query,
-            degrade_reason="该 Eastmoney 数据源已因 qh 不稳定验证从生产链路下线",
-        )
+        if not (
+            settings.eastmoney_fallback_enabled
+            and settings.eastmoney_money_flow_fallback_enabled
+        ):
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={**query, "disabled": True},
+                degrade_reason="东财资金流兜底开关关闭",
+            )
+        try:
+            rows = get_eastmoney_quote_client().fetch_money_flow_daily(
+                symbol_6,
+                limit=max(1, int(limit)),
+            )
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=rows,
+                query_info={**query, "row_count": len(rows)},
+            )
+        except EastmoneyDataMissing as exc:
+            reason = getattr(exc, "reason", "data_none")
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    **query,
+                    "data_missing": reason == "data_none",
+                    "empty_rows": reason == "empty_rows",
+                    "data_missing_reason": reason,
+                },
+                degrade_reason=f"东财资金流标的无数据: {str(exc)[:300]}",
+            )
+        except EastmoneyUnavailable as exc:
+            message = str(exc)[:500]
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    **query,
+                    "failure_domain": "money_flow",
+                    "last_upstream_error": message,
+                    "circuit_open": message == "breaker_open",
+                },
+                degrade_reason=f"东财资金流兜底不可用: {message}",
+            )
+        except Exception as exc:  # noqa: BLE001 — provider 门面 fail-closed
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    **query,
+                    "failure_domain": "money_flow",
+                    "last_upstream_error": f"{type(exc).__name__}: {exc}"[:500],
+                },
+                degrade_reason=f"东财资金流兜底异常: {type(exc).__name__}",
+                error_message=str(exc)[:300],
+            )
 
     def get_concept_money_flow(
         self,

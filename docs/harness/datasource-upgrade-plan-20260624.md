@@ -2,7 +2,7 @@
 
 > 创建时间：2026-06-24
 > 状态：已实现（历史专项计划）
-> 2026-08-02 口径：本计划当时不处理策略恢复；后续独立需求已将 `index_rebalance` 通过 StockDB MCP 月末成分 diff 事件链启用。`northbound_flow` 仍为 DISABLED。
+> 2026-08-13 追记：本计划是历史专项，龙虎榜直连现已统一迁移到 `EastmoneyQuoteClient.fetch_datacenter_report()` 完整分页；下文固定 `pageNumber=1` 与 `_eastmoney_get_json` 是旧设计记录，不得作为当前实现指引。后续独立需求已启用 `index_rebalance`，并用白名单 host 恢复东财资金流/tick fallback；`northbound_flow` 仍为 DISABLED。
 
 ## 1. 背景上下文
 
@@ -11,7 +11,7 @@
 1. **龙虎榜单源脆弱**：当前主链为 AkShare `stock_lhb_detail_em`，文档已确认 qh 可用，但它仍是单源，且属于 T-1 / 低频静态源，不适合进入高频热路径。
 2. **公告事件分页不稳**：巨潮 CnInfo POST 主链可用，但全市场分页存在 pageSize 被忽略、后段分页 5xx / 非 JSON 等问题。
 
-同时，本轮明确确认：**北向资金和资金流不做恢复**。北向日频标的级净流入没有找到免费、稳定、可用的替代源；资金流相关 Eastmoney push2/push2his 路径仍属于已下线或不稳定路径。
+本轮当时确认北向资金和资金流不恢复；该结论对北向仍有效。资金流部分后来被 2026-08-12 qh host 级复测部分推翻：五个 push2/push2his host 保持禁用，但 `push2test/push2delay` 已用于 `money_flow_daily` gap-fill 与当日 tick fallback。
 
 ## 2. 必须遵守的边界
 
@@ -59,7 +59,7 @@
    - AkShare 抛异常（现有 `ERROR` 分支）；
    - `dragon_tiger_breaker.is_open` 提前 return 分支（这是 wrapper 层最该兜底的窗口，原计划遗漏）；
    - AkShare 返回空 `MISSING_DATA`（合法空也尝试 Eastmoney；兜底仍为空时按 §3.4.7 写 4h 短缓存，避免周末/节假日 4h 内反复请求）。
-4. Eastmoney 请求（经 `_eastmoney_get_json`，参数风格对齐现成 datacenter-web 范式：`source/client=WEB`、页码用字符串）：
+4. **历史设计（已被替代）**：当时拟经 `_eastmoney_get_json` 固定单页请求；当前生产实现统一调用 `EastmoneyQuoteClient.fetch_datacenter_report()` 并按 `result.pages/count` 翻页。以下请求块仅保留历史追溯：
 
 ```text
 GET https://datacenter-web.eastmoney.com/api/data/v1/get
@@ -70,7 +70,7 @@ client=WEB
 sortColumns=TRADE_DATE,SECURITY_CODE
 sortTypes=-1,1
 pageSize=500
-pageNumber=1
+pageNumber=1  # 历史单页设计；当前禁止固定为 1
 filter=(TRADE_DATE='YYYY-MM-DD')   # 单一交易日；方法内 td_plain 是 YYYYMMDD，需转回带横线格式
 ```
 

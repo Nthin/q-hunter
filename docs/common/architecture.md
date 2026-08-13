@@ -2,15 +2,15 @@
 
 > 本文档定义重构后系统的整体架构、核心概念和数据模型。
 >
-> 最后更新：2026-08-04。当前注册表为 **18 个内置策略：17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。
-> 本次同步已落地架构：① StockDB MCP tick 经 `ITickProvider → TickDataCoordinator → FactorContext.tick_data`
+> 最后更新：2026-08-13。当前注册表为 **18 个内置策略：17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。
+> 本次同步已落地架构：① StockDB MCP / Eastmoney 当日 tick 经 `TickDataCoordinator → ITickProvider → FactorContext.tick_data`
 > 真实进入模拟盘盘中评估，4 个 tick 策略已启用且缺数 fail-closed；② `index_rebalance` 已消费
 > `index_constituent_events` 月末成分 diff 镜像并正式启用。`northbound_flow` 因上游源退役维持 DISABLED。
 > ③ `main_money_flow`（2026-08-03，plan `stockdb-balanced-production-adjustment-plan-20260803` §5.1）已 ENABLED：
 > 主力资金趋势跟随，只读本地 `money_flow_daily` 镜像（陈旧→MISSING_DATA），日级批量读取消除 N+1；
 > ④ 镜像批任务已 checkpoint 化（失败维度/批次只重试、成功跨夜不重复拉取），候选池按公平排序拉取；
-> ⑤ 2026-08-04 §13：policy_denied 独立 domain 冷却、镜像首拒即停、tick source cooldown、
-> observe `upstream_status`/`runtime` 分层可观测（HTTP 200 ≠ MCP healthy）。上述 08-04 控制面为当前已通过本地测试的待部署代码基线，qh 运行态仍须按方案 §13.6.3–4 读回验收。
+> ⑤ policy_denied 独立 domain 冷却、镜像首拒即停、tick source cooldown、
+> observe `upstream_status`/`runtime` 分层可观测（HTTP 200 ≠ MCP healthy）已在 qh 读回；⑥ Eastmoney 资金流、当日 tick 与龙虎榜镜像 fallback 已进入生产链。MCP unknown/degraded 在组件详情中保持原状态并归上游观察；blocked 仅在兜底证据不足时升级全局主链风险。
 >
 > 本文档为当前运行架构的**唯一权威视图**。历史 Phase B 实施细节仅在仍影响当前长期语义时保留。
 
@@ -42,13 +42,12 @@
 > - 4 个 tick 策略：`impact_sweep_recovery`、`liquidity_crash_recovery`、
 >   `intraday_execution_follow`、`liquidity_toxicity_alert` 均为 `ENABLED`，仅盘中执行，
 >   `execute_in_daily_flow=False`、`intraday_required_lanes=("tick_data",)`。
-> - tick 数据源：盘中按需直连 StockDB MCP，但必须经过 `TickDataCoordinator` 的周期/日预算、
->   正负缓存、15 分钟新鲜度门禁、generation 公平轮转、tick 独立失败域与**数据源级 source cooldown**
+> - tick 数据源：`ITickProvider` 先取 StockDB MCP，失败时仅对当日请求使用 Eastmoney `stock/details/get` fallback；必须经过 `TickDataCoordinator` 的 300 次/周期、72000 次/日、TTL 90/120s、25 秒远程窗口预算、4 线程预取、
+>   15 分钟新鲜度门禁、generation 公平轮转、tick 独立失败域与**数据源级 source cooldown**
 >   （policy_denied 等明确上游拒绝后不换 symbol 放大、不耗 remote 预算）；失败只让相关策略
 >   `MISSING_DATA`，不得拖垮其他模拟盘策略或盘后 MCP 镜像任务。load guard 禁用 `tick_data` 与
 >   MCP 上游冷却必须分层报告。
-> - 已冻结 session 不会自动获得新增策略成员；策略组成员调整后必须新建 session，新的 `group_snapshot`
->   才会包含新增策略。
+> - 已冻结 session 通常不会自动获得新增策略成员，策略组成员调整后应新建 session。当前唯一迁移例外：启动时可对“当日日级流程尚未执行”的 active session 最小补入缺失 `main_money_flow` 成员/指纹与缺失安全门禁；不得覆盖其它冻结参数。
 > - 龙虎榜：AkShare 主源、MCP 镜像 shadow（`stockdb_mcp_billboard_prefer_mirror=false`）；镜像只作 fallback，
 >   金额单位未完成连续 5 日值级比对前禁止切 true。
 
@@ -465,7 +464,7 @@ app/
 │   ├── paper_trading_attribution.py     # AttributionService（任务 #6 - A）：score_weighted 归因写入 / PnL 分摊 / session × strategy KPI 聚合
 │   ├── paper_trading_intraday.py        # 模拟盘盘中执行（候选扫描+信号评估+下单）
 │   ├── intraday_cache.py                # IntradayLaneCache + IntradayLaneShortCircuit + intraday_lane_call 装饰链 + Registry（Phase B-10）
-│   ├── data/tick_data_coordinator.py    # StockDB MCP tick 周期/日预算、缓存、新鲜度、generation 轮转与失败域隔离
+│   ├── data/tick_data_coordinator.py    # MCP/Eastmoney tick 周期/日预算、缓存、新鲜度、预取、generation 与失败域隔离
 │   ├── intraday_load_guard.py           # 盘中负载守卫（Circuit Breaker + 动态候选预算，含 tick_data heavy lane）
 │   ├── paper_trading_scheduler.py       # 模拟盘调度守护线程（每日+盘中+恢复）
 │   ├── decision_snapshot_helper.py      # 决策快照辅助函数
@@ -760,7 +759,7 @@ Phase 1 允许用户调整的有：
 
 | 因子ID | 名称 | 公式/口径 | 所需数据 | 当前状态 |
 |---|---|---|---|---|
-| `abr` | 主动买入比 | 主动买成交量 / 总有效成交量；StockDB 累计 volume 固定差分 | StockDB MCP tick | 已实现并进入模拟盘；15 分钟门禁，缺数 fail-closed |
+| `abr` | 主动买入比 | 东财 `bs+trade_volume` 真实方向优先；StockDB 累计 volume 差分/靠档为兼容路径 | MCP / Eastmoney 当日 tick | 已实现并进入模拟盘；15 分钟门禁，缺数 fail-closed |
 | `northbound_flow` | 北向资金净买入量 | 标的级北向流入估算 | 北向标的级 | 因子保留但数据源退役；策略 DISABLED，跨截面 map 仍构建空 dict（无 ENABLED 消费方，兼容残留） |
 | `money_flow_main` | 个股主力净流入 | StockDB MCP T-1 镜像，单位万元 | `money_flow_daily` | 已实现；唯一硬消费策略 `main_money_flow` 已 ENABLED（2026-08-03） |
 | `OFI`（规划中） | 订单流失衡 | 买卖盘口加权量变化 | 逐笔委托/L2 | 未注册；当前 tick 只有成交快照，不足以实现完整 OFI |
@@ -1513,16 +1512,17 @@ bridge 返回状态统一映射为：
   → evaluate_symbol_strategies(allow_tick_fetch=True，仅 tick_data lane 可用时)
   → FactorContext.extra.tick_data_loader（懒加载）
   → TickDataCoordinator
-       - 12 次/周期，2880 次/日（tick 独立日预算）
-       - 正缓存 TTL=900s，负缓存 TTL=180s
+       - 协调器 300 次/周期、72000 次/日；MCP provider 另有独立 2880 次/日预算
+       - 正缓存 TTL=90s，负缓存 TTL=120s；远程窗口预算 25s，预取线程 4
        - 当日 tick 最新时间滞后 >15 分钟即拒绝
        - generation 轮转：按本 pass 已尝试推进，离开运行池的标的在 end_cycle 裁剪
        - policy_denied 等明确阻断进入 source cooldown，不换 symbol 放大、不增协调器远程计数
        - tick 与 metadata/index/billboard/valuation/money_flow 等镜像 failure domain 隔离
   → ITickProvider
-  → tick 专属 StockDBMcpClient / StockDBMcpProvider(max_retries=0, timeout=4s)
-  → StockDB MCP get_ticks
-  → compute_abr(volume=StockDB 日内累计量，固定 diff().clip(lower=0))
+  → StockDB MCP get_ticks（优先，max_retries=0, timeout=4s）
+     / Eastmoney stock/details（仅当日 fallback，共享 12 qps）
+  → compute_abr(东财 bs+trade_volume 真实方向优先并剔除 bs=4；
+                StockDB 累计 volume 固定 diff().clip(lower=0))
   → 4 个 tick 策略
 ```
 
@@ -1533,7 +1533,7 @@ bridge 返回状态统一映射为：
 3. `tick_data` 属 heavy lane，负载状态 open/half_open 或剩余时间不足时禁用，相关策略被剔除；
 4. policy/source cooldown、异常、超时、陈旧、预算耗尽、轮转未命中均 fail-closed 为 `MISSING_DATA`，不向主链抛异常；
 5. `liquidity_toxicity_alert` 的缺数不参与 strict avoid 升级，不能因 tick 故障全组 BLOCK/EXIT；
-6. `group_snapshot` 在 session 创建时冻结。旧 session 不会因 registry 升级自动获得 4 个策略；需确保策略组成员已包含并启用后新建 session。
+6. `group_snapshot` 在 session 创建时冻结。旧 session 不会因 registry 升级自动获得 4 个 tick 策略，需确保成员已包含并启用后新建 session；`main_money_flow` 仅有上述启动时最小补齐例外。
 
 ### 13.3 `index_rebalance` 事件链路
 

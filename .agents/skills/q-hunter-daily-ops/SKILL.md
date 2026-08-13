@@ -22,7 +22,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 tick/index 首次验收应在 active session 至少完成一个盘中周期后执行；公平覆盖与缓存质量需要结合多个周期，不用单周期下最终结论。
 
-优先处理 `risks` 和 `suggestions`，再核查 `bridge`、`gm_api_agent`、`paper_trading`、`strategy_group`、`new_data_quality`、`p0_governance`、`profit_sweep`、`stockdb`、`stockdb_mcp`、`disk`。
+优先处理 `risks` 和 `suggestions`，再核查 `bridge`、`gm_api_agent`、`paper_trading`、`strategy_group`、`new_data_quality`、`p0_governance`、`profit_sweep`、`stockdb`、`stockdb_mcp`、`eastmoney_fallback`、`disk`。
 
 ## 核查顺序
 
@@ -81,7 +81,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 按以下顺序判断：
 
 1. `config.stockdb_mcp_enabled=true`，且 `dimension_switches` 中 `money_flow/listed_date/billboard/valuation/index/st_check/industry_diag` 全部为 true；任一关闭属于配置风险。
-2. **`upstream_status`**（observe 顶层独立字段）：`ok/degraded/blocked/unknown`。observe HTTP 200 **不等于**在线 MCP healthy；`blocked`（policy_denied / domain 冷却）必须进 risks；`unknown` 表示无时效内正向证据（新进程冷启动或历史成功已过期），不得推断 healthy，应进 suggestions；不得写成“继续观察宽窗补齐”。
+2. **`upstream_status`**（observe 顶层独立字段）：`ok/degraded/blocked/unknown`。observe HTTP 200 **不等于**在线 MCP healthy。`unknown/degraded` 进入 suggestions/上游观察，组件事实必须保留；`blocked` 是否也只归入 suggestions，只读 observe 的 `main_chain_fallback.protected`，不得在 skill 或脚本重算另一套条件。`protected=true` 时不覆盖交易、数据库、调度等主链故障成为“最重要风险”；字段缺失或 false 时 fail-closed 进 risks。
 3. **`runtime`**（只读）：
    - provider 预算 `budgets.non_tick/tick/session` 的 used/total/remaining；
    - 各 `domains.*.cooldown_reason` / `cooldown_remaining_seconds` / `last_error_type`；
@@ -97,16 +97,55 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 8. `money_flow_main` 的消费方是 `main_money_flow`（2026-08-03 ENABLED 并已迁入三个默认策略组）：镜像 fresh 时策略才有信号（正常为 `NOT_TRIGGERED`），镜像缺失/陈旧时策略 `MISSING_DATA` 是预期 fail-closed。
 9. `verdict.status` 为 `pass` 才允许宣称镜像验收达标；`blockers` 非空时逐条排查。Phase 0 五日证据仅作趋势观察，**不作为**生产开关阻断项。
 10. 每夜镜像五步 checkpoint 顺序：`index → listed_date → billboard → valuation → money_flow`；`completed` 落库后进程重启不重拉；预算分域 `daily_budget=5000`（非 tick）与 `tick_daily_budget=2880` 互不蚕食。
-11. tick 只允许经 `TickDataCoordinator → ITickProvider`；source cooldown 内不耗 remote 预算；竞价和两融仍是研究入口。
+11. tick 只允许经 `TickDataCoordinator → ITickProvider → StockDB MCP / Eastmoney 当日 details`；source cooldown 内不耗 remote 预算；竞价和两融仍是研究入口。
 
 本地 StockDB（Windows `stockdb.exe` 经 bridge）与在线 MCP 是两条独立链路：任一路径异常不得互相推断，也不得据此判定 gm-api 交易账户不可用。本地 08-04 热更新后服务不重启属正常路径，以 `/stockdb/health.data_asof_date` 与轻量查询验收。
+
+### 东方财富直连兜底治理
+
+背景：plan `docs/harness/eastmoney-fallback-integration-plan-20260812.md` 已推翻 2026-04-29 东财资金流全量禁令，改为 **host 级禁令**——只允许 `push2test` / `push2delay`（测试域名，**无 SLA**），`push2his`/`push2` 系硬编码禁用、不得通过配置放开。三条链路（资金流 gap-fill / tick 当日 / 龙虎榜席位镜像）默认 `eastmoney_fallback_enabled=true` 直接开启并观察，已通过 2026-08-13 qh 生产验收。
+
+数据源（脚本已提取到 `eastmoney_fallback` 顶层段）：
+
+- `eastmoney_fallback.client_snapshot` ← active session `input_manifest.eastmoney_quote_client`（**仅完成一个盘中周期后存在**，非盘中为空）：`counters.*.{ok,http_error,empty_rows,data_missing,rate_limit_timeout,breaker_open}`、`breakers.*`、`host_hits`、`last_errors`。
+- `eastmoney_fallback.money_flow_gap_fill` ← MCP 镜像步骤 `money_flow` 摘要：`eastmoney_filled/failed/missing/elapsed_seconds`。
+
+判定线（脚本已自动写入 risks/suggestions）：
+
+1. **RST 杀闸（一级告警）**：`counters.*.http_error > 0` 或 `last_errors` 命中 `RemoteDisconnected`/`ConnectionReset`/`RST` → **risks，立刻关 `eastmoney_fallback_enabled` 总闸**。push2test 行为变化只会靠监控发现，`data_missing`/`empty_rows` 不计 RST。
+2. **tick 延迟杀闸**：tick 协调器 `outcome_counts.stale_rejected / (fresh + stale_rejected) > 50%` → **risks，立刻关 `eastmoney_tick_enabled`**（东财盘中延迟超 15 分钟门禁）。`fresh=0` 且有远程取数 → tick 链未通（suggestions）。
+3. **资金流 gap-fill 命中率**：`filled/(filled+failed+missing) < 80%` → suggestions，查客户端 snapshot 失败分类；`elapsed_seconds > 900` → suggestions，下调 `eastmoney_money_flow_history_days`。
+4. **empty_anomaly 守卫（2026-08-13 必看）**：`money_flow_gap_fill.empty_anomaly=true` 时必须 `retryable=true`，东财双 host 全空不得写成终结态 `empty_completed`。脚本在 `empty_anomaly=true 且 retryable 不为 true` 时进 **risks**（当晚会停止重试且报健康）。
+5. **billboard 席位镜像**：预期 57 ALL + ~570 席位/日，`rank` 须完整（KD-8）；持久化读回行数异常 → 查分页完整性。`billboard_prefer_mirror=true`（镜像为正式主源候选）时才提示 0 行；默认 AkShare 主源 + 镜像 shadow，0 行无动作。
+
+部署后下午盘（13:00–15:00）额外必读，漏看等于没验 round-3/4：
+
+- `tick.coordinator.budget_seconds` 必须稳定为 **25**；下滑说明 P1-N4 棘轮仍在或修复未部署 → risks。
+- `tick.coordinator.cycle_holders` 必须存在（round-4 共享周期）；缺字段 = 旧镜像。重叠 session 时 holders>1 属预期，300/25s 是进程全局额度。
+- `eastmoney_fallback.money_flow_gap_fill.empty_anomaly` / `retryable`：全空必须打回 `retryable_failed`，不得 `status=ok` 且当晚不再重跑。
+- **V2**：`new_data_quality.main_money_flow`。15:35 前只能写 PENDING，禁止用盘中快照冒充日级决策；15:35 后必须读回今日 `decision_snapshots` 里的 `main_money_flow`。冻结快照无该成员时走显式 `POST /api/strategy-groups/backfill-active-session-main-money-flow`，不要重启进程指望自动回填。
+
+开关回滚表（plan §9）：
+
+| 开关 | 关闭效果 |
+|---|---|
+| `eastmoney_fallback_enabled=false` | **总闸**，三条链路全退回改造前 |
+| `eastmoney_money_flow_fallback_enabled=false` | 资金流无 gap-fill |
+| `eastmoney_tick_enabled=false` | tick 只剩 MCP，退回 100% missing_data |
+| `eastmoney_billboard_seat_mirror_enabled=false` | 停止新增东财席位镜像，既有行不自动删除 |
+
+不得互相推断：
+
+- 东财 tick/资金流可用**不代表** StockDB MCP healthy；MCP `upstream_status=blocked` 且 `main_chain_fallback.protected=true` 时，东财兜底证据完整才作上游观察，否则进主链风险。
+- 东财 tick 仅当日（KD-5），`trade_date != 今日` 直接 MISSING_DATA，**不得**用当日数据冒充历史日。
+- tick 协调器 `budget_exhausted` 在预取阶段出现属正常让路（300 只/12 qps 理论下限约 25s 墙钟）；评估阶段持续耗尽才调低 `tick_max_fetches_per_cycle`。
 
 ### Tick 与指数调仓接入治理
 
 `new_data_quality` 是本轮接入的主观察区：
 
 1. 先看 `session_members`。active session 未包含 tick 策略或 `index_rebalance` 时，只能判“未进入该冻结会话”，不能评价数据源质量；调整成员后必须新建 session。
-2. `tick.coordinator` 读取最新 `input_manifest.tick_data_coordinator`：核对 `remote_fetches/timeouts/day_remote_fetches`、`rr_registered/rr_attempted_this_pass/rr_deferred/rr_pass_id`、`cache_size` 与 12 次/周期、2880 次/日契约（正缓存 900s 稳态约覆盖 180 只运行池标的）。
+2. `tick.coordinator` 读取最新 `input_manifest.tick_data_coordinator`：核对 `remote_fetches/timeouts/day_remote_fetches`、`rr_registered/rr_attempted_this_pass/rr_deferred/rr_pass_id`、`cache_size`、**`budget_seconds`（必须=25）**、**`cycle_holders`**，以及 settings 契约：300 次/周期、72000 次/日、正缓存 90s、负缓存 120s、远程窗口预算 25s、预取线程 4。300/25s 是**进程全局共享**，不是每个 session 一份；manifest 里的 fresh/rr_pass_id 是跨 session 累计值。`stockdb_mcp_tick_daily_budget=2880` 是 MCP provider 自身独立预算，不是协调器总预算；东财 fallback 不应被该 2880 口径误判耗尽。
 3. `remote_fetches=0` 不必然异常，可能是正负缓存命中或 generation 让路；结合 `cache_size`、`rr_*` 和三类 tick hunt 状态判断。预算耗尽、超时或 `tick_data` lane 被禁用时，相关策略 MISSING_DATA 是预期 fail-closed。
 4. `tick.latest_hunt_status` 按今日每标的最新决策统计 `impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`。样本至少 5 且 MISSING_DATA ≥80% 判数据质量/覆盖偏低，但不扩大为模拟盘主链故障。
 5. `liquidity_toxicity_alert` 的非触发 MISSING_DATA 不写入 `avoid_hits`，脚本不能给出完整缺数率；只按 lane、协调器和是否误升级 BLOCK/EXIT 判断，禁止伪造“4 策略完整缺数率”。
@@ -274,9 +313,10 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
    - 若有 `lockable_total>0` 首日：go/no-go；
     - **Phase 2**：列出执行监控逐项勾选结果；全部通过写「Phase 2 执行监控通过」；任一项异常写具体缺项并进 risks。
 7. **StockDB 数据源**：分别报告本地 StockDB 和在线 MCP 镜像健康；MCP 部分同时给出 `verdict.status`、非空 `blockers`、镜像五步 checkpoint 落库状态（completed/retryable_failed 分布与 attempt_count）。
-8. **本轮接入质量**：tick session 成员、协调器预算/超时/轮转、三类 hunt 缺数率、toxicity 可观测性限制、指数事件分布与策略状态。
-9. **资源与动作**：先报根分区使用率（≥80% 进 risks）；Docker build cache / q-hunter 旧 tag 仅作观察；再列必须处理项与观察项；**浮盈落袋相关提醒必须落入本条**（settle 窗口 / Phase 2 执行监控）。
-10. **日级 worker 耗时（观测期临时章节）**：先给 `execute_daily_seconds` / `predownload_seconds` / `sweep_settle_blocked_seconds` 三个数与 `order_gate` 的 `settlement_deferred` / `orders_forced` / `stale_reclaimed`，再列 `steps_desc` 前三名与关键桶的 `outcomes` 分布；最后按上文「观测后如何更新方案」给出本日应走的分支结论（含 A+C 验收）。观测收敛后本节随治理章节一并移除。
+8. **本轮接入质量**：tick session 成员、协调器 `budget_seconds`/`cycle_holders`/超时/轮转/`outcome_counts.fresh`·`stale_rejected`、三类 hunt 缺数率、toxicity 可观测性限制、指数事件分布、`main_money_flow` 冻结成员与 V2（15:35 前后口径不同）。
+9. **东方财富直连兜底**：`client_snapshot.counters.*.http_error`（RST 杀闸）、`money_flow_gap_fill` 命中率/耗时/`empty_anomaly`/`retryable`、tick `stale_rejected` 占比；命中杀闸时必须写明应关哪个开关。
+10. **资源与动作**：先报根分区使用率（≥80% 进 risks）；Docker build cache / q-hunter 旧 tag 仅作观察；再列必须处理项与观察项；**浮盈落袋相关提醒必须落入本条**（settle 窗口 / Phase 2 执行监控）。
+11. **日级 worker 耗时（观测期临时章节）**：先给 `execute_daily_seconds` / `predownload_seconds` / `sweep_settle_blocked_seconds` 三个数与 `order_gate` 的 `settlement_deferred` / `orders_forced` / `stale_reclaimed`，再列 `steps_desc` 前三名与关键桶的 `outcomes` 分布；最后按上文「观测后如何更新方案」给出本日应走的分支结论（含 A+C 验收）。观测收敛后本节随治理章节一并移除。
 
 ## 常见误判
 
@@ -288,6 +328,12 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - 不要把 `itick=unavailable`、高 tick MISSING_DATA 或 `selection_filters_contract_degraded` 单独判为主链路阻断。
 - 不要用单周期 `remote_fetches=0` 断言 tick 没有工作，也不要把 attempt 数当作成功数。
 - 不要把 `liquidity_toxicity_alert` 未出现在 `avoid_hits` 解释为数据健康；当前无法从决策快照统计其完整缺数率。
+- 不要把东财 `client_snapshot` 为空判为兜底故障：非盘中或 active session 尚未完成一个周期时不写入 manifest，`eastmoney_fallback.note` 已标注。
+- 不要把 tick 协调器 `budget_exhausted` 直接判为异常：预取阶段（300 只/12 qps）出现属正常让路，只有评估阶段持续耗尽才调参。`budget_seconds` 偏离 25 才是 P1-N4 级故障。
+- 不要用盘中决策快照冒充 V2：`main_money_flow` 正式日级证据必须等 15:35 之后的 `decision_snapshots`。
+- 不要把 `empty_anomaly=true` 且 `retryable=false` 当成“缺口已完成”：那是把上游全空固化成 `empty_completed`，当晚不会再重试。
+- 不要把 `counters.*.data_missing`/`empty_rows` 当作 RST 杀闸触发项：前者是标的退市/停牌的确定性结论，后者是该 host 无此能力，只有 `http_error`/`last_errors` 命中 `RemoteDisconnected` 才关总闸。
+- 不要用东财 tick 数据回答历史日请求：`stock/details/get` 无历史，`trade_date != 今日` 直接 MISSING_DATA 是设计门禁，不是缺陷。
 - 不要把 StockDB MCP 镜像为空、陈旧、重试或熔断直接判为交易链路故障；先确认消费侧是否已按 `MISSING_DATA` 降级。
 - 不要因缺少 Phase 0 连续 5 日探测证据阻止 MCP 现网启用；该证据仅作趋势观察。
 - 不要把 `selected_session` 的权益/持仓当作当前账户状态——`is_active=false` 时它是历史已关闭会话，换账户后与当前 bridge 账户完全无关。

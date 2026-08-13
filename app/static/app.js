@@ -1013,6 +1013,16 @@ function renderOverviewActions() {
 			action: "去系统接入",
 		});
 	});
+	(state.dashboardStatus?.observations || []).forEach((r) => {
+		items.push({
+			icon: "info",
+			tone: "warning",
+			title: `上游降级：${r.component}`,
+			detail: `${r.reason_code || "unknown"}${r.error ? ` · ${r.error}` : ""}`,
+			target: "settings",
+			action: "查看接入",
+		});
+	});
 	const sched = state.dashboardStatus?.components?.scheduler;
 	if (sched && sched.status && sched.status !== "ok") {
 		items.push({
@@ -1146,11 +1156,14 @@ async function loadOverview() {
 					fmtDateTime(dashboardResult.value.observed_at),
 				);
 				const risk = dashboardResult.value.risks?.[0];
+				const observation = dashboardResult.value.observations?.[0];
 				_setText(
 					"ov-primary-risk",
 					risk
 						? `最重要风险：${risk.component} · ${risk.reason_code}${risk.error ? ` · ${risk.error}` : ""}`
-						: "最重要风险：当前无阻断或降级项",
+						: observation
+							? `当前无主链风险；上游降级：${observation.component} · ${observation.reason_code}`
+							: "最重要风险：当前无阻断或降级项",
 				);
 			} else if (!isAbortError(dashboardResult.reason)) {
 				_setText("ov-health-status", "未知 (unknown)");

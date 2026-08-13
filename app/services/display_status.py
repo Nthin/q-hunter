@@ -77,7 +77,9 @@ def status_item(
     return payload
 
 
-def combine_status(items: Iterable[dict[str, Any]]) -> tuple[str, dict[str, Any] | None]:
+def combine_status(
+    items: Iterable[dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None]:
     materialized = list(items)
     if not materialized:
         return "unknown", None
@@ -193,10 +195,13 @@ def build_bridge_statuses(
         )
     else:
         account = normalize_bridge_account_snapshot(raw_account)
-        source_at = _first_timestamp(
-            raw_account,
-            ("source_at", "snapshot_at", "updated_at", "timestamp", "created_at"),
-        ) or observed
+        source_at = (
+            _first_timestamp(
+                raw_account,
+                ("source_at", "snapshot_at", "updated_at", "timestamp", "created_at"),
+            )
+            or observed
+        )
         trading_account = status_item(
             "ok",
             observed_at=observed,
@@ -210,8 +215,7 @@ def build_bridge_statuses(
                 "floating_pnl": account.get("floating_pnl"),
                 "frozen_cash": account.get("frozen_cash"),
                 "position_count": account.get("position_count"),
-                "provider": (bridge_health or {}).get("provider")
-                or "gmtrade_bridge",
+                "provider": (bridge_health or {}).get("provider") or "gmtrade_bridge",
             },
         )
 
@@ -246,7 +250,9 @@ def build_bridge_statuses(
             observed_at=observed,
             source_at=terminal_source,
             reason_code="terminal_quote_fallback",
-            error=(terminal or {}).get("message") if isinstance(terminal, dict) else None,
+            error=(terminal or {}).get("message")
+            if isinstance(terminal, dict)
+            else None,
             data={"provider_chain": ["bridge_snapshot", "pytdx", "sina", "tencent"]},
         )
     else:
@@ -330,19 +336,24 @@ def build_mcp_statuses(
     runtime = payload.get("runtime") or {}
     domains = runtime.get("domains") or {}
     scheduler_summary = (
-        ((payload.get("mirror_scheduler") or {}).get("state") or {}).get(
-            "last_summary"
-        )
-        or {}
-    )
+        (payload.get("mirror_scheduler") or {}).get("state") or {}
+    ).get("last_summary") or {}
     source_at = _latest_datetime(
         [
-            *(item.get("last_success_at") for item in domains.values() if isinstance(item, dict)),
+            *(
+                item.get("last_success_at")
+                for item in domains.values()
+                if isinstance(item, dict)
+            ),
             scheduler_summary.get("finished_at"),
             payload.get("generated_at"),
         ]
     )
     upstream_status = str(payload.get("upstream_status") or "unknown")
+    fallback_evidence = payload.get("main_chain_fallback") or {}
+    fallback_protected = upstream_status == "blocked" and bool(
+        fallback_evidence.get("protected")
+    )
     verdict = payload.get("verdict") or {}
     blockers = verdict.get("blockers") or []
     risks = verdict.get("risks") or []
@@ -369,8 +380,13 @@ def build_mcp_statuses(
             "domains": domains,
             "mirror_coverage": payload.get("mirror_coverage"),
             "mirror_scheduler": payload.get("mirror_scheduler"),
+            "main_chain_fallback": fallback_evidence,
+            "main_chain_fallback_protected": fallback_protected,
         },
     )
+    # 组件状态原样保留；unknown/degraded 属上游观察，blocked 仅在兜底证据不足时
+    # 升级主链风险。页面仍可在系统接入详情看到无证据/403 原始事实。
+    online_mcp["primary_risk"] = upstream_status == "blocked" and not fallback_protected
 
     tick = runtime.get("tick_coordinator")
     load_guard = runtime.get("load_guard") or {}
@@ -447,7 +463,10 @@ def build_dashboard_status(db: Session) -> dict[str, Any]:
         "scheduler": build_scheduler_status(observed),
         **build_mcp_statuses(observed),
     }
-    overall_status, worst = combine_status(components.values())
+    primary_components = [
+        item for item in components.values() if item.get("primary_risk", True)
+    ]
+    overall_status, worst = combine_status(primary_components)
     risks = [
         {
             "component": name,
@@ -456,7 +475,17 @@ def build_dashboard_status(db: Session) -> dict[str, Any]:
             "error": item.get("error"),
         }
         for name, item in components.items()
-        if item.get("status") != "ok"
+        if item.get("status") != "ok" and item.get("primary_risk", True)
+    ]
+    observations = [
+        {
+            "component": name,
+            "status": item.get("status"),
+            "reason_code": item.get("reason_code"),
+            "error": item.get("error"),
+        }
+        for name, item in components.items()
+        if item.get("status") != "ok" and not item.get("primary_risk", True)
     ]
     return {
         **status_item(
@@ -468,4 +497,5 @@ def build_dashboard_status(db: Session) -> dict[str, Any]:
         ),
         "components": components,
         "risks": risks,
+        "observations": observations,
     }

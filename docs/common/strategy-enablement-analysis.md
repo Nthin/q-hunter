@@ -1,10 +1,10 @@
 # 策略启用与盘中接入事实状态
 
-更新时间：2026-08-04
+更新时间：2026-08-13
 
 > 本文只回答两件事：策略在 registry 中是否启用，以及它是否真实进入模拟盘执行链并拿到所需数据。
 > 权威注册状态以 `app/domain/strategies/registry.py` 为准；会话运行成员以创建时冻结的 `group_snapshot.members` 为准。
-> 08-04 source cooldown/upstream_status 为已通过本地测试的待部署代码基线，qh 运行态仍须完成方案 §13.6.3–4 验收。
+> source cooldown/upstream_status 与 Eastmoney fallback 已在 qh 运行态读回；在线 MCP `unknown/degraded/blocked` 仍按组件事实保留。全局页面把 unknown/degraded 归上游观察，blocked 仅在兜底证据不足时算主链风险。
 
 ## 1. 总览
 
@@ -36,7 +36,7 @@
 1. registry 已不存在 EXPERIMENTAL 策略；`northbound_flow` 是唯一 DISABLED 策略。
 2. 4 个 tick 策略已有独立实现并真实进入盘中评估链，不再是占位实现；ENABLED 表示链路已接入，不代表在线 MCP 当前健康，08-04 实时可用性须读取 `upstream_status/runtime`。
 3. `index_rebalance` 已有真实事件输入并正式启用，不再依赖北向 lane 才能运行。
-4. `ENABLED` 不代表旧 session 自动执行；冻结 session 只有 `group_snapshot.members` 中已有的成员。
+4. `ENABLED` 不代表旧 session 自动执行；冻结 session 只有 `group_snapshot.members` 中已有的成员。一般变更需新建 session；唯一现行例外是启动时对“当日日级流程尚未执行”的 active session 最小补入缺失 `main_money_flow` 成员/指纹及缺失安全门禁，不覆盖其它冻结参数。
 5. `main_money_flow`（2026-08-03 新增）唯一消费 `money_flow_main` 因子，镜像闭源；
    该策略的 N+1 单票查询已由日级批次 `load_money_flow_batch` 消除（plan §5.5）。
 
@@ -51,8 +51,7 @@ paper_trading_intraday
   → FactorContext.extra.tick_data_loader
   → TickDataCoordinator
   → ITickProvider
-  → tick 专属 StockDBMcpProvider(failure_domain=tick)
-  → StockDB MCP get_ticks
+  → StockDB MCP get_ticks（优先）/ Eastmoney stock/details（仅当日 fallback）
   → compute_abr
   → 3 个 hunt + 1 个 avoid
 ```
@@ -61,11 +60,10 @@ paper_trading_intraday
 
 ### 2.2 `TickDataCoordinator` 约束
 
-- 周期远程上限：12 次。
-- 日远程上限：2880 次（12 × 240 个一分钟交易周期；tick 域独立日预算，
-  2026-08-03 起不再与镜像/非 tick 共享单一日计数器）。
-- 正缓存 TTL：900 秒；命中时仍按 `latest_tick_ts` 重检 15 分钟滞后门禁。
-- 负缓存 TTL：180 秒；失败标的不每周期重复烧预算。
+- 协调器周期远程上限：300 次；日远程上限：72000 次。
+- 正缓存 TTL：90 秒；负缓存 TTL：120 秒；命中时仍按 `latest_tick_ts` 重检 15 分钟滞后门禁。
+- 单周期实际远程请求窗口预算：25 秒；周期开始最多 4 线程预取，仍受 Eastmoney 12 qps 进程级令牌桶约束。
+- `stockdb_mcp_tick_daily_budget=2880` 是 MCP provider 的独立日预算，与协调器 72000 总预算分层；MCP 预算/403 不应连带禁用 Eastmoney fallback。
 - 请求：同步请求级 timeout=4 秒，`max_retries=0`，无 ThreadPool 后台残留请求。
 - client：协调器长期复用一个 `ITickProvider`；内部 tick client/session 与盘后镜像单例隔离。
 - failure domain：tick 与 metadata/index/billboard/valuation/money_flow 等镜像 domain 的熔断、policy/429 冷却和自适应 pacing 相互隔离；最小请求间隔仍共享，日预算分为 tick 与非 tick 两类（`stockdb_mcp_tick_daily_budget` / `stockdb_mcp_daily_budget`）。
@@ -78,15 +76,11 @@ paper_trading_intraday
 
 ### 2.3 `abr` 契约
 
-StockDB MCP `volume` 经 qh 实测为日内累计成交量，计算固定为：
+ABR 按后端使用两条确定性分支，禁止形态猜测：
 
-1. tick 按时间升序排序；
-2. `volume.diff().clip(lower=0).fillna(0)` 得到区间成交量；
-3. 必须存在 volume，禁止用成交笔数冒充成交量；
-4. 有一档买卖价时优先靠档判断主动方向，否则用相邻成交价变化近似；
-5. 总有效成交量为 0、字段不足或数据加载失败时返回 `MISSING_DATA/UNAVAILABLE`。
-
-`volume_mode` 固定记录为 `stockdb_cumulative_diff`，禁止根据数值形态自动猜测累计量或增量量。
+1. Eastmoney `stock/details` 同时提供单笔 `trade_volume` 与方向 `bs`：剔除 `bs=4` 中性/集合竞价后，`bs=1/2` 直接作为主动买/卖，`volume_mode=eastmoney_incremental_bs`；
+2. StockDB MCP `volume` 为日内累计量：tick 按时间升序，固定 `volume.diff().clip(lower=0).fillna(0)` 得区间量；有一档买卖价时优先靠档，否则用相邻价格变化近似，`volume_mode=stockdb_cumulative_diff`；
+3. 两分支都必须有成交量，禁止用笔数冒充；总有效量为 0、字段不足或加载失败时返回 `MISSING_DATA/UNAVAILABLE`。
 
 ### 2.4 四个策略
 

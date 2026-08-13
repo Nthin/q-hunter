@@ -220,6 +220,9 @@ def _get_intraday_load_guard(session_id: int) -> IntradayLoadGuard:
     return guard
 
 
+_TICK_PREFETCH_RESERVE_SECONDS = 30.0
+
+
 def _remaining_cycle_seconds(
     cycle_started_monotonic: float, interval_seconds: int
 ) -> float:
@@ -792,6 +795,30 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
             load_decision,
             _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
+    if "tick_data" not in load_decision.disabled_data_lanes:
+        try:
+            from app.services.data.tick_data_coordinator import (
+                get_tick_data_coordinator,
+            )
+
+            remaining = _remaining_cycle_seconds(
+                state.cycle_monotonic_start, interval_seconds
+            )
+            budget = float(
+                getattr(settings, "tick_cycle_fetch_budget_seconds", 25.0) or 0.0
+            )
+            max_seconds = (
+                min(budget, remaining - _TICK_PREFETCH_RESERVE_SECONDS)
+                if budget > 0
+                else remaining - _TICK_PREFETCH_RESERVE_SECONDS
+            )
+            get_tick_data_coordinator().prefetch(
+                candidates,
+                trade_date.isoformat(),
+                max_seconds=max(0.0, max_seconds),
+            )
+        except Exception:
+            logger.debug("tick_data_coordinator.prefetch 失败", exc_info=True)
     load_shed_removed_strategies = _drop_strategies_for_disabled_lanes(
         service,
         strategies,
@@ -2184,6 +2211,14 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)
     if tick_coord_stats:
         manifest["tick_data_coordinator"] = dict(tick_coord_stats)
+        try:
+            from app.services.data.eastmoney_quote_client import (
+                get_eastmoney_quote_client,
+            )
+
+            manifest["eastmoney_quote_client"] = get_eastmoney_quote_client().snapshot()
+        except Exception:
+            logger.debug("eastmoney_quote_client.snapshot 失败", exc_info=True)
     manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
         state.original_runtime_candidate_count

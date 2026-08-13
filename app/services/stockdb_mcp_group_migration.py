@@ -14,8 +14,9 @@
 3. 旧 ``northbound_flow`` 成员置 ``enabled=False, weight=0``（保留历史归因，
    不删除成员记录）。
 
-只动 ``strategy_group_members`` 当前表，不触碰旧 session 的冻结 group_snapshot
-（快照模式保证历史 session 不受影响）。
+``migrate_default_groups_add_main_money_flow`` 只动 live 组成员与组级
+``action_policy``，不触碰旧 session 冻结快照。冻结快照补齐必须由显式管理端点
+调用 ``backfill_active_session_main_money_flow``，禁止挂在进程启动路径。
 """
 
 from __future__ import annotations
@@ -283,5 +284,150 @@ def migrate_default_groups_add_main_money_flow(
         "migrated": migrated,
         "skipped": skipped,
         "updated_policy": updated_policy,
+        "errors": errors,
+    }
+
+
+def backfill_active_session_main_money_flow(
+    db: Session | None = None,
+    *,
+    session_id: int | None = None,
+) -> dict[str, Any]:
+    """将已启用但尚未进入旧 active session 的 main_money_flow 最小补入冻结快照。
+
+    仅处理当日日级流程尚未执行的 active session；只追加缺失成员/指纹与缺失的
+    ``min_triggered_hunts_for_open`` 安全门禁，不覆盖其它冻结参数。必须由管理端点
+    显式调用，不得在进程启动时自动执行。
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from app.db.models import PaperTradingSession
+    from app.domain.strategies.registry import get_registry
+    from app.services.strategy_runtime import build_group_snapshot
+
+    owns_session = db is None
+    session = db or SessionLocal()
+    updated: list[int] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    safety_gate_updated: list[int] = []
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    try:
+        query = session.query(PaperTradingSession).filter(
+            PaperTradingSession.status == "active"
+        )
+        if session_id is not None:
+            query = query.filter(PaperTradingSession.id == int(session_id))
+        active_sessions = query.all()
+        if session_id is not None and not active_sessions:
+            skipped.append(f"session={session_id}(不是 active 或不存在)")
+        registry = get_registry()
+        for paper_session in active_sessions:
+            try:
+                snapshot = dict(paper_session.group_snapshot or {})
+                snapshot_members = list(snapshot.get("members") or [])
+                if any(
+                    str(item.get("strategy_code") or "") == _MAIN_MONEY_FLOW_CODE
+                    for item in snapshot_members
+                    if isinstance(item, dict)
+                ):
+                    skipped.append(f"session={paper_session.id}(成员已存在)")
+                    continue
+                last_daily = paper_session.last_daily_executed_at
+                if last_daily is not None:
+                    if last_daily.tzinfo is None:
+                        executed_date = last_daily.date()
+                    else:
+                        executed_date = last_daily.astimezone(
+                            ZoneInfo("Asia/Shanghai")
+                        ).date()
+                    if executed_date >= today:
+                        skipped.append(f"session={paper_session.id}(当日日级已执行)")
+                        continue
+
+                group = session.get(StrategyGroup, paper_session.group_id)
+                member = (
+                    session.query(StrategyGroupMember)
+                    .filter(
+                        StrategyGroupMember.group_id == paper_session.group_id,
+                        StrategyGroupMember.strategy_code == _MAIN_MONEY_FLOW_CODE,
+                        StrategyGroupMember.enabled.is_(True),
+                    )
+                    .first()
+                )
+                if group is None or member is None:
+                    skipped.append(f"session={paper_session.id}(live 成员不可用)")
+                    continue
+                meta = registry.get_meta(_MAIN_MONEY_FLOW_CODE)
+                if meta is None or registry.get_instance(_MAIN_MONEY_FLOW_CODE) is None:
+                    skipped.append(f"session={paper_session.id}(registry 不可执行)")
+                    continue
+
+                _, fingerprints = build_group_snapshot(group, [member], registry)
+                snapshot_members.append(
+                    {
+                        "strategy_code": member.strategy_code,
+                        "weight": member.weight,
+                        "params_override": member.params_override or {},
+                        "role": member.role,
+                        "notes": member.notes,
+                        "display_order": member.display_order,
+                        "enabled": member.enabled,
+                    }
+                )
+                snapshot["members"] = snapshot_members
+
+                live_policy = dict(group.action_policy or {})
+                min_hunts = live_policy.get("min_triggered_hunts_for_open")
+                gate_written = False
+                if min_hunts is not None:
+                    snapshot_policy = dict(snapshot.get("action_policy") or {})
+                    if "min_triggered_hunts_for_open" not in snapshot_policy:
+                        snapshot_policy["min_triggered_hunts_for_open"] = min_hunts
+                        gate_written = True
+                    snapshot["action_policy"] = snapshot_policy
+                    action_policy = dict(paper_session.action_policy_snapshot or {})
+                    if "min_triggered_hunts_for_open" not in action_policy:
+                        action_policy["min_triggered_hunts_for_open"] = min_hunts
+                        gate_written = True
+                    paper_session.action_policy_snapshot = action_policy
+
+                paper_session.group_snapshot = snapshot
+                existing_fingerprints = dict(paper_session.strategy_fingerprints or {})
+                existing_fingerprints.update(fingerprints)
+                paper_session.strategy_fingerprints = existing_fingerprints
+                manifest = dict(paper_session.input_manifest or {})
+                manifest["main_money_flow_snapshot_backfilled_at"] = datetime.now(
+                    ZoneInfo("Asia/Shanghai")
+                ).isoformat(timespec="seconds")
+                paper_session.input_manifest = manifest
+                session.commit()
+                updated.append(paper_session.id)
+                if gate_written:
+                    safety_gate_updated.append(paper_session.id)
+            except Exception as exc:  # noqa: BLE001
+                session.rollback()
+                errors.append(
+                    f"session={paper_session.id}: {type(exc).__name__}: {exc}"
+                )
+                logger.warning(
+                    "active session main_money_flow 快照补齐失败 | session=%s",
+                    paper_session.id,
+                    exc_info=True,
+                )
+    except Exception as exc:  # noqa: BLE001 — 管理端点回填失败不得冒泡成 500 以外的崩溃
+        errors.append(f"outer: {type(exc).__name__}: {exc}")
+        logger.warning(
+            "active session main_money_flow 快照补齐外层失败",
+            exc_info=True,
+        )
+    finally:
+        if owns_session:
+            session.close()
+    return {
+        "updated_sessions": updated,
+        "skipped": skipped,
+        "safety_gate_updated": safety_gate_updated,
         "errors": errors,
     }

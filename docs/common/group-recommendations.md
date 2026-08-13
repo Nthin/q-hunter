@@ -1,6 +1,6 @@
 # 策略组推荐方案与创建入参
 
-更新时间：2026-08-04
+更新时间：2026-08-13
 
 > 当前 registry：**17 ENABLED / 0 EXPERIMENTAL / 1 DISABLED**。`northbound_flow` 已退役为 DISABLED；
 > `index_rebalance` 已接入指数成分月末 diff 镜像并启用；4 个 tick 策略已接入盘中模拟盘并启用；
@@ -10,14 +10,13 @@
 >
 > - `index_rebalance` 已恢复为可选启用成员，下面 JSON 已同步开启；
 > - `northbound_flow` 保留登记但 `enabled=false/weight=0`；
-> - 4 个 tick 策略虽然是 ENABLED，但 StockDB MCP tick 无实时 SLA，默认推荐组暂不自动加入。需要使用时应显式加入成员、
->   配置权重，并新建 session；缺 tick、policy_denied 或 source cooldown 时只产生 MISSING_DATA，不影响其它成员；是否已接入与上游当前是否健康必须分开判断；
+> - 4 个 tick 策略虽然是 ENABLED，但默认推荐 JSON 不自动扩张；当前 qh 的“激进型主策略组”已显式包含四个 tick 策略，均衡/保守组未包含。需要加入其它组时仍应显式配置权重并新建 session；StockDB MCP 403 时可由 Eastmoney 当日逐笔 fallback，只有两条后端均失败/陈旧或 lane 被禁用时才产生 MISSING_DATA；
 > - `liquidity_toxicity_alert.missing_data_escalatable=False`，strict 模式下 tick 缺失不会升级为全组 BLOCK/EXIT。
 >
 > `tail_execution_continuation` 保持 `intraday_windows=(("14:50","14:55"),)` +
 > `execute_in_daily_flow=False`；其 OPEN/ADD 使用策略专属窗口，EXIT/REDUCE 不受该窗口限制。
 >
-> session 的 `group_snapshot.members` 在创建时冻结。修改策略组成员后，必须新建 session 才会使用新增策略。
+> session 的 `group_snapshot.members` 在创建时冻结。修改策略组成员后通常必须新建 session；唯一现行例外是启动时对“当日日级流程尚未执行”的 active session 最小补入缺失 `main_money_flow` 成员/指纹与缺失安全门禁，不覆盖其它冻结参数。
 >
 > 本文基于当前策略注册表、`signal_aggregator.py` 和现有均衡组配置，给出相对激进与相对保守的推荐方案。推荐组不是
 > registry 全量启用清单；策略是否在 registry 中 ENABLED 与是否被某个推荐组采用是两个独立决策。
@@ -59,7 +58,7 @@
 
 ### 2. 默认推荐组对 tick 策略采用显式 opt-in
 
-4 个 tick 策略已经实现并启用，不再属于 experimental；但默认推荐 JSON 暂不自动加入，原因是 StockDB MCP tick 质量、覆盖和上游可用性仍需盘中持续观测。新建专门的 tick 组或向现有组加入时，应同时满足：
+4 个 tick 策略已经实现并启用，不再属于 experimental；默认推荐 JSON 仍不自动加入，现网仅激进型主策略组显式采用。新建专门的 tick 组或向其它现有组加入时，应同时满足：
 
 - 成员显式启用并设置权重；
 - 新建 session，使冻结 `group_snapshot` 包含新增成员；

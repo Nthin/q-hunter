@@ -199,6 +199,39 @@ class Settings(BaseSettings):
     # 按持仓优先 + 组轮转 + 稳定哈希公平截取，候选超限时 fail-closed，不回落全市场）
     stockdb_mcp_money_flow_max_symbols: int = 1800
 
+    # ---------- Eastmoney 直连兜底（2026-08-12 qh 复测推翻 2026-04-29 全量禁令）----------
+    # 禁令的真实对象是 push2his / push2 两组域名（实测 0/100）；push2test /
+    # push2delay 在 qh 出口 IP 上 100% 可用。host 白名单硬编码在
+    # app/services/data/eastmoney_quote_client.py，配置项不得放开被 block 的 host。
+    eastmoney_fallback_enabled: bool = True
+    # 客户端级限速：实测 ≤15 qps 零 RST（p95 0.15s），20~30 qps 起服务端排队；
+    # 取 12 qps 留 20% 余量。所有东财直连（资金流/逐笔/龙虎榜）共享同一令牌桶。
+    eastmoney_quote_max_qps: float = 12.0
+    eastmoney_quote_timeout_seconds: float = 6.0
+    # money_flow_daily 兜底：StockDB MCP 失败/无目标日行时补齐（source=eastmoney_fflow）
+    eastmoney_money_flow_fallback_enabled: bool = True
+    # 单票回补历史深度（上游硬上限 67 个交易日，超出无效）
+    eastmoney_money_flow_history_days: int = 10
+    # tick 兜底：details/get 仅有**当日**逐笔，历史日期不适用，必须由调用方门控
+    eastmoney_tick_enabled: bool = True
+    # 龙虎榜席位镜像：RPT_BILLBOARD_DAILYDETAILSBUY/SELL → billboard_daily（T+0）
+    eastmoney_billboard_seat_mirror_enabled: bool = True
+
+    # ---------- 盘中 tick 协调器（2026-08-12 能力边界实测后放宽）----------
+    # 旧值 12 次/周期 = 0.2 qps，运行池 150~250 需 15 分钟才轮转一圈，4 个 tick
+    # 策略近 4 日 96245/96245 全 missing_data。实测单次 pos=-200 仅 5.2KB/0.12s，
+    # 故按「运行池全量每周期刷新」重设，并用 qps + 墙钟双闸防止拖垮 60s 周期。
+    tick_max_fetches_per_cycle: int = 300
+    tick_max_fetches_per_day: int = 72000
+    # 正缓存 TTL：90s > 60s 周期，保证同周期内重复评估命中缓存、跨周期必刷新
+    tick_cache_ttl_seconds: float = 90.0
+    tick_negative_cache_ttl_seconds: float = 120.0
+    # 单周期用于 tick 取数的墙钟预算（秒）：超出即让路，保护下单截止时间
+    tick_cycle_fetch_budget_seconds: float = 25.0
+    # 周期开始时的并发预取线程数（受客户端 12 qps 令牌桶统一约束）
+    tick_prefetch_workers: int = 4
+    tick_fetch_timeout_seconds: float = 4.0
+
     # ---------- 模拟交易调度器 ----------
     # 15:35：对齐 StockDB 日 k 盘后约 15:30 更新，便于 daily_bars 走全市场截面主源；
     # 详见 docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md

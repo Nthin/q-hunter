@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from app.services.data.eastmoney_quote_client import (
+    BS_ACTIVE_BUY,
+    BS_ACTIVE_SELL,
+    BS_NEUTRAL_OR_AUCTION,
+)
 from app.services.data.provider_base import ProviderStatus
 
 from app.domain.factors.base import (
@@ -90,11 +95,33 @@ def compute_abr(ctx: FactorContext) -> FactorResult:
 
         prices = pd.to_numeric(df[price_col], errors="coerce")
         raw_volumes = pd.to_numeric(df[vol_col], errors="coerce")
-        volumes, volume_mode = _normalize_tick_volumes(raw_volumes)
+        excluded_auction_volume = 0.0
+        trade_flag_mode = "bs" in df.columns and "trade_volume" in df.columns
+        if trade_flag_mode:
+            bs = df["bs"].astype(str).str.strip()
+            trade_volumes = pd.to_numeric(df["trade_volume"], errors="coerce")
+            auction_mask = bs == BS_NEUTRAL_OR_AUCTION
+            excluded_auction_volume = float(
+                trade_volumes.where(auction_mask, 0.0).fillna(0.0).sum()
+            )
+            active_mask = ~auction_mask
+            df = df.loc[active_mask].copy()
+            prices = prices.loc[active_mask]
+            bs = bs.loc[active_mask]
+            trade_volumes = trade_volumes.loc[active_mask]
+            volumes = trade_volumes
+            volume_mode = "eastmoney_incremental_bs"
+        else:
+            volumes, volume_mode = _normalize_tick_volumes(raw_volumes)
 
         side = None
         method = "price_change"
-        if "a1_p" in df.columns and "b1_p" in df.columns:
+        if trade_flag_mode:
+            side = pd.Series(0.0, index=df.index, dtype="float64")
+            side = side.mask(bs == BS_ACTIVE_BUY, 1.0)
+            side = side.mask(bs == BS_ACTIVE_SELL, -1.0)
+            method = "trade_flag"
+        elif not trade_flag_mode and "a1_p" in df.columns and "b1_p" in df.columns:
             a1 = pd.to_numeric(df["a1_p"], errors="coerce")
             b1 = pd.to_numeric(df["b1_p"], errors="coerce")
             # 成交价 >= 卖一 → 主动买；<= 买一 → 主动卖；中间按价格变动兜底
@@ -132,6 +159,11 @@ def compute_abr(ctx: FactorContext) -> FactorResult:
                 "valid_rows": int(valid.sum()),
                 "buy_volume": buy_vol,
                 "total_volume": total,
+                **(
+                    {"excluded_auction_volume": excluded_auction_volume}
+                    if trade_flag_mode
+                    else {}
+                ),
             },
         )
     except Exception as e:  # noqa: BLE001

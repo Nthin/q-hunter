@@ -3,6 +3,8 @@
 端点列表：
   GET    /strategy-groups             — 列表
   POST   /strategy-groups             — 创建（含初始成员）
+  POST   /strategy-groups/migrate-main-money-flow
+  POST   /strategy-groups/backfill-active-session-main-money-flow
   GET    /strategy-groups/{id}        — 详情（含成员）
   PUT    /strategy-groups/{id}        — 更新组级参数
   DELETE /strategy-groups/{id}        — 删除
@@ -11,7 +13,9 @@
   DELETE /strategy-groups/{id}/members/{code}     — 移除成员
 """
 
-from fastapi import APIRouter, Depends, HTTPException
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.dependencies import get_db
@@ -81,6 +85,27 @@ def migrate_default_groups_main_money_flow(
     )
 
     result = migrate_default_groups_add_main_money_flow(db=db)
+    if result.get("errors"):
+        raise HTTPException(status_code=500, detail=result)
+    return result
+
+
+@router.post("/backfill-active-session-main-money-flow")
+def backfill_active_session_main_money_flow_api(
+    session_id: int | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """显式补齐 active session 冻结快照中缺失的 ``main_money_flow``。
+
+    不在进程启动时自动执行。仅当日日级尚未执行的 active session 可追加缺失
+    成员/指纹；缺失时才写入 ``min_triggered_hunts_for_open``，不覆盖已有门槛。
+    调用即视为人工确认改写冻结快照。
+    """
+    from app.services.stockdb_mcp_group_migration import (
+        backfill_active_session_main_money_flow,
+    )
+
+    result = backfill_active_session_main_money_flow(db=db, session_id=session_id)
     if result.get("errors"):
         raise HTTPException(status_code=500, detail=result)
     return result

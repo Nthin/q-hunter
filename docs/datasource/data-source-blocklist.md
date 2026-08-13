@@ -1,6 +1,6 @@
 # 数据源黑名单 / 不接入决策登记
 
-更新时间：2026-08-04（原 2026-05-08 从 `data-source-registry.md` 拆分；本次仅同步 StockDB 替代链的当前状态，历史下线裁决不变）
+更新时间：2026-08-13（保留历史下线裁决，并追加 Eastmoney host 级白名单与当前替代链）
 
 > 本文档只记录**已在 qh 目标验证环境实测失败、不稳定、或明确不接入生产主链**的数据路径，含：下线公告、qh 验真失败日志、不接入决策、替代源说明。
 >
@@ -17,16 +17,22 @@
 > 本节承载原 `data-source-registry.md` 第一节中 **下线状态** 的子条目（原 §15 / §15.1 / §15.2 / §15.5）。
 > 保留这些条目的目的是：① 字段契约迁移可追溯；② 下游调用方搜索时仍可找到历史路径；③ 防止后续重构误再接入。
 
-### 1.1 个股资金流向（日频辅助因子，已下线）
+### 1.1 个股资金流向（日频辅助因子，原始禁令与后续 host 级修正）
 
 | 项目       | 说明                                                                                                                                                                          |
 |----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 原数据源     | Eastmoney 非官方`qt/stock/fflow/kline/get` / `push2his...daykline/get`                                                                                                         |
 | 当前状态     | 2026-04-29 qh 盘中复测 `RemoteDisconnected`，已从生产链路下线                                                                                                                            |
-| Fallback | 无                                                                                                                                                                           |
-| 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_stock_money_flow_daily` / `get_stock_money_flow`（facade `provider.market_flow.<method>`）仅保留兼容签名，直接返回 `MISSING_DATA` |
-| 消费方      | `money_flow_main` 因子将按缺失处理；不得用 0 或旧缓存伪造贡献                                                                                                                                   |
-| 备注       | 后续不得重新接入 Eastmoney push2/push2his 资金流；若要恢复该维度，必须先另找 qh 稳定源并重写字段契约。**替代链当前状态（2026-08-04）**：StockDB 在线 MCP `get_money_flow` 已通过 `StockDBMcpProvider` 进入盘后镜像，写入 `money_flow_daily`；`main_money_flow` 已 ENABLED 且只读本地镜像，lag>2 交易日返回 MISSING_DATA，不回退 Eastmoney。08-04 上游出现 policy_denied 后已落地独立 domain 冷却、镜像首拒即停和分层可观测；代码默认总开关仍为 false，qh 实际启用状态以部署配置和 `data-source-registry.md` §17 为准。当前权威方案见 `docs/harness/stockdb-balanced-production-adjustment-plan-20260803.md` §13 |
+| Fallback | Eastmoney `fflow/daykline` 仅作为 `money_flow_daily` gap-fill；可用 host 受 `eastmoney_quote_client.py` 白名单约束，不改变本条原始禁用 host 记录                                                                                                                                                                           |
+| 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_stock_money_flow_daily` / `get_stock_money_flow`（facade `provider.market_flow.<method>`）；关闭东财双开关时保持 `MISSING_DATA`，开启时仅供 gap-fill 使用 |
+| 消费方      | `money_flow_main` 只读 `money_flow_daily`；MCP 主源或东财 gap-fill 行缺失/陈旧时按 `MISSING_DATA` 处理，不得用 0 或旧缓存伪造贡献                                                                                                                                   |
+| 备注       | **2026-04-29 原始裁决保留**。**2026-08-04 替代链记录**：StockDB 在线 MCP `get_money_flow` 已通过 `StockDBMcpProvider` 进入盘后镜像，写入 `money_flow_daily`；`main_money_flow` 已 ENABLED 且只读本地镜像，lag>2 交易日返回 `MISSING_DATA`；08-04 上游出现 `policy_denied` 后已落地独立 domain 冷却、镜像首拒即停和分层可观测；代码默认总开关仍为 false，qh 实际启用状态以部署配置和 `data-source-registry.md` §17 为准；当时权威方案见 `docs/harness/stockdb-balanced-production-adjustment-plan-20260803.md` §13。**2026-08-12 host 级修正**：host 白名单硬编码在 `eastmoney_quote_client.py`，不得用配置放开五个禁用 host；禁止 DNS monkey-patch；东财只作 fallback，不作主源。 |
+
+#### 2026-08-12 host 级复测修正
+
+- 五个禁用 host：`push2his.eastmoney.com`、`82.push2his.eastmoney.com`、`90.push2his.eastmoney.com`、`push2.eastmoney.com`、`82.push2.eastmoney.com`，qh 实测 0/100，保留原禁令。
+- 两个可用 quote host：`push2test.eastmoney.com`、`push2delay.eastmoney.com`，qh 实测 20/20，仅允许资金流 gap-fill与当日 tick；龙虎榜不走这两个 host，而走独立 `datacenter-web.eastmoney.com` 报表接口。
+- 资金流、tick 与独立 `datacenter-web` 龙虎榜报表共享同一 12 qps 进程级令牌桶；失败 fail-closed，不填 0、不用陈旧值；禁止 DNS monkey-patch。
 
 ### 1.2 概念资金流向（已下线）
 

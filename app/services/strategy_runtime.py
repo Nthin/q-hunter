@@ -15,7 +15,6 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.domain.factors.base import FactorCache, FactorContext
 from app.domain.strategies.base import StrategyCategory, StrategyContext, StrategyResult
 from app.domain.strategies.registry import StrategyRegistry
@@ -970,7 +969,9 @@ def _with_tick_data_loader(
     """
     if tick_data is not None or "tick_data_loader" in extra:
         return extra
-    if not allow_fetch or not settings.stockdb_mcp_enabled:
+    from app.services.data.itick_provider import tick_backend_enabled
+
+    if not allow_fetch or not tick_backend_enabled():
 
         def _disabled() -> Any:
             return None

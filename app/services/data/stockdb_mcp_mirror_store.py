@@ -136,7 +136,9 @@ _MONEY_FLOW_COLUMNS = (
 )
 
 
-def normalize_money_flow_row(row: dict[str, Any], symbol: str) -> dict[str, Any] | None:
+def normalize_money_flow_row(
+    row: dict[str, Any], symbol: str, source: str = MIRROR_SOURCE
+) -> dict[str, Any] | None:
     trade_date = to_date(row.get("date") or row.get("trade_date") or row.get("day"))
     if trade_date is None:
         return None
@@ -147,7 +149,7 @@ def normalize_money_flow_row(row: dict[str, Any], symbol: str) -> dict[str, Any]
         .zfill(6),
         "trade_date": trade_date,
         "data_asof_date": trade_date,
-        "source": MIRROR_SOURCE,
+        "source": str(source or MIRROR_SOURCE),
     }
     for column in _MONEY_FLOW_COLUMNS:
         record[column] = to_float(row.get(column))
@@ -706,7 +708,9 @@ def load_money_flow_batch(
 # ---------------------------------------------------------------------------
 
 
-def normalize_billboard_row(row: dict[str, Any]) -> dict[str, Any] | None:
+def normalize_billboard_row(
+    row: dict[str, Any], source: str = MIRROR_SOURCE
+) -> dict[str, Any] | None:
     trade_date = to_date(row.get("day") or row.get("date") or row.get("trade_date"))
     symbol_raw = row.get("code") or row.get("symbol") or row.get("sec_code")
     if trade_date is None or not symbol_raw:
@@ -721,8 +725,8 @@ def normalize_billboard_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "sales_depart_name": str(row.get("sales_depart_name") or "")[:256],
         "direction": str(row.get("direction") or "ALL")[:8],
         "rank": int(row["rank"])
-        if str(row.get("rank") or "").strip().isdigit()
-        else None,
+        if str(row.get("rank") if row.get("rank") is not None else "").strip().isdigit()
+        else 0,
         "buy_value": to_float(row.get("buy_value")),
         "buy_rate": to_float(row.get("buy_rate")),
         "sell_value": to_float(row.get("sell_value")),
@@ -730,7 +734,7 @@ def normalize_billboard_row(row: dict[str, Any]) -> dict[str, Any] | None:
         "net_value": to_float(row.get("net_value")),
         "amount": to_float(row.get("amount") or row.get("total_value")),
         "data_asof_date": trade_date,
-        "source": MIRROR_SOURCE,
+        "source": str(row.get("source") or source or MIRROR_SOURCE),
     }
 
 
@@ -739,6 +743,9 @@ def replace_billboard_rows(
 ) -> int:
     """按交易日整体替换龙虎榜镜像（幂等重跑）。"""
     records = [r for r in rows if r]
+    if not records:
+        logger.warning("龙虎榜镜像拒绝空写，保留既有数据 | trade_date=%s", trade_date)
+        return 0
     owns_session = db is None
     session = db or SessionLocal()
     written = 0
@@ -753,8 +760,8 @@ def replace_billboard_rows(
                 record["symbol"],
                 record["trade_date"],
                 record["abnormal_code"],
-                record["sales_depart_name"],
                 record["direction"],
+                record["rank"],
             )
             if key in seen:
                 continue
@@ -1456,14 +1463,14 @@ def load_billboard_daily(
     聚合规则（plan §6.3 步骤 2）：
     - 优先使用 ``direction='ALL'`` 汇总行（每 symbol 一条），禁止把 ALL 行与
       营业部 rank 行重复相加；
-    - 缺少 ALL 行时才按去重后的 rank 行聚合（buy 累加买入、sell 累加卖出、
-      net = buy - sell）；
-    - 重复 abnormal/rank 行不放大 ``net_buy``。
+      - 缺少 ALL 行时才按去重后的 rank 行聚合（buy 累加买入、sell 累加卖出、
+        net = buy - sell）；
+      - 重复 abnormal/direction/rank 行不放大 ``net_buy``；席位行的 ``buy_rate`` / ``sell_rate`` 已统一为百分数。
 
     返回：``{"rows": [dragon_tiger 契约行], "unit_verified": False}``。
-    ``unit_verified=False`` 表示镜像金额单位尚未与 AkShare（元）完成值级比对，
-    消费方不得按数值大小猜测单位；横向分位消费不受单位影响，绝对阈值消费
-    需在 5 日比对通过并切换 ``stockdb_mcp_billboard_prefer_mirror=true`` 后使用。
+    ``unit_verified=False`` 表示金额虽按元契约落库，但尚未完成与 AkShare 的值级比对；
+    消费方不得按数值大小猜测单位。横向分位消费不受单位影响，绝对阈值消费
+    仍需按镜像治理的值级比对门槛后使用。
     """
     owns_session = db is None
     session = db or SessionLocal()
@@ -1526,8 +1533,8 @@ def load_billboard_daily(
                 }
             )
             continue
-        # 无 ALL 行：去重 rank 行聚合（同 symbol+abnormal_code+rank 去重）
-        seen: set[tuple[str, str]] = set()
+        # 无 ALL 行：按存储唯一身份去重后聚合
+        seen: set[tuple[str, str, str]] = set()
         buy_total = 0.0
         sell_total = 0.0
         has_buy = False
@@ -1535,6 +1542,7 @@ def load_billboard_daily(
         for r in rank_buckets[symbol]:
             key = (
                 str(r.get("abnormal_code") or ""),
+                str(r.get("direction") or "").strip().upper(),
                 str(r.get("rank") if r.get("rank") is not None else ""),
             )
             if key in seen:
@@ -1548,7 +1556,14 @@ def load_billboard_daily(
             if sell_v is not None:
                 sell_total += sell_v
                 has_sell = True
-        net = (buy_total if has_buy else None) - (sell_total if has_sell else None)
+        if has_buy and has_sell:
+            net = buy_total - sell_total
+        elif has_buy:
+            net = buy_total
+        elif has_sell:
+            net = -sell_total
+        else:
+            net = None
         out_rows.append(
             {
                 "symbol": symbol,

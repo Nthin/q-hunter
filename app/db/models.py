@@ -824,9 +824,9 @@ class BillboardDaily(Base):
             "symbol",
             "trade_date",
             "abnormal_code",
-            "sales_depart_name",
             "direction",
-            name="uq_billboard_row",
+            "rank",
+            name="uq_billboard_row_v2",
         ),
         Index("ix_billboard_trade_date", "trade_date"),
     )
@@ -843,7 +843,9 @@ class BillboardDaily(Base):
     )
     # ALL / buy / sell（rank 行方向）
     direction: Mapped[str] = mapped_column(String(8), nullable=False, default="ALL")
-    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rank: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     buy_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     buy_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
     sell_value: Mapped[float | None] = mapped_column(Float, nullable=True)

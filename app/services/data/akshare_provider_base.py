@@ -72,6 +72,17 @@ class _ApiCircuitBreaker:
         with self._lock:
             self._failures = 0
 
+    def snapshot(self) -> dict[str, float | int | bool]:
+        """返回只读状态，避免调用方依赖内部字段。"""
+        with self._lock:
+            now = time.monotonic()
+            remaining = max(0.0, self._last_failure_at + self._cooldown - now)
+            return {
+                "open": bool(self._failures >= self._threshold and remaining > 0),
+                "cooldown_remaining_seconds": round(remaining, 1),
+                "failures": self._failures,
+            }
+
 
 # 模块级熔断器（保留同名导出，下游可继续 from akshare_provider_base import xxx）
 northbound_holdings_today_breaker = _ApiCircuitBreaker()

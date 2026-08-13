@@ -1,10 +1,9 @@
 """Tick 数据协调器：周期/日预算 + generation 轮转 + 请求级超时。
 
-设计约束（2026-08-02 评审 P1/P2；2026-08-03 覆盖校准）：
+设计约束（2026-08-02 评审 P1/P2；2026-08-12 Eastmoney 兜底校准）：
 - 同步请求级 timeout + tick 专属 client/失败域；无 ThreadPool 假硬超时；
-- 日预算按约 240 分钟周期（12×240=2880）；稳态覆盖约等于
-  ``max_fetches_per_cycle × (cache_ttl_seconds / interval_seconds)``，
-  默认 12×15≈180 只运行池标的/15 分钟，覆盖现网 150–250 量级运行池；
+- 生产单例从 settings 接线 300 次/周期、72000 次/日、正缓存 90s、负缓存 120s、
+  远程窗口预算 25s、预取线程 4；模块 ``DEFAULT_*`` 仅是配置缺失时的历史回退值；
 - **generation 轮转（按已尝试推进）**：
   - 每个 pass 内每个标的最多远程尝试 1 次（成功/失败都算尝试）；
   - 失败由负缓存控重试频率，不得因持续失败卡住 pass；
@@ -28,7 +27,7 @@ logger = logging.getLogger("data.tick_coordinator")
 _CST = ZoneInfo("Asia/Shanghai")
 
 _A_SHARE_MINUTE_CYCLES = 240
-# 运行池 150–250、正缓存 900s、周期 60s 时，12 次/周期可在约 15 分钟内轮转约 180 只。
+# 历史兼容回退值；生产单例由 settings 的 300/72000/90/120 配置覆盖。
 DEFAULT_MAX_FETCHES_PER_CYCLE = 12
 DEFAULT_MAX_FETCHES_PER_DAY = DEFAULT_MAX_FETCHES_PER_CYCLE * _A_SHARE_MINUTE_CYCLES
 DEFAULT_CACHE_TTL_SECONDS = 900.0
@@ -100,6 +99,16 @@ class TickDataCoordinator:
         self._last_upstream_error_message: str | None = None
         self._last_upstream_failure_at: float | None = None  # wall clock epoch
         self._cycle_outcome_counts: dict[str, int] = {}
+        self.cycle_fetch_budget_seconds = 0.0
+        self.prefetch_workers = 1
+        self._cycle_started_at = 0.0
+        self._cycle_fetch_elapsed_seconds = 0.0
+        self._remote_fetch_active = 0
+        self._remote_fetch_started_at = 0.0
+        self._prefetch_hits = 0
+        self._prefetch_elapsed_seconds = 0.0
+        self._cycle_holders = 0
+        self._prefetch_closed = False
 
     def begin_cycle(
         self,
@@ -108,22 +117,54 @@ class TickDataCoordinator:
         on_timeout: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
+            now = time.monotonic()
+            stale = (
+                self._cycle_holders > 0
+                and self._cycle_started_at > 0
+                and (now - self._cycle_started_at) > 90.0
+            )
+            join_existing = self._cycle_holders > 0 and not stale
             self._cycle_id = str(cycle_id)
+            self._on_timeout = on_timeout
+            if join_existing:
+                self._cycle_holders += 1
+                self._roll_day_if_needed_unlocked()
+                return
+            self._cycle_holders = 1
+            self._prefetch_closed = False
             self._cycle_seq += 1
             self._cycle_fetch_count = 0
             self._cycle_timeouts = 0
             self._cycle_rr_deferred = 0
             self._cycle_outcome_counts = {}
+            self._cycle_started_at = now
+            self._cycle_fetch_elapsed_seconds = 0.0
+            self._remote_fetch_active = 0
+            self._remote_fetch_started_at = 0.0
+            self._prefetch_hits = 0
+            self._prefetch_elapsed_seconds = 0.0
             self._seen_this_cycle.clear()
-            self._on_timeout = on_timeout
+            from app.core.config import settings
+
+            self.cycle_fetch_budget_seconds = float(
+                getattr(
+                    settings,
+                    "tick_cycle_fetch_budget_seconds",
+                    self.cycle_fetch_budget_seconds,
+                )
+                or 0.0
+            )
             self._roll_day_if_needed_unlocked()
             self._evict_expired_unlocked()
 
     def end_cycle(self) -> dict[str, Any]:
         with self._lock:
-            # 先按本周期实际候选裁剪注册集，再判定是否推进 pass
-            self._prune_unseen_registered_unlocked()
-            self._maybe_advance_pass_unlocked()
+            if self._cycle_holders > 0:
+                self._cycle_holders -= 1
+            last_holder = self._cycle_holders <= 0
+            if last_holder:
+                self._prune_unseen_registered_unlocked()
+                self._maybe_advance_pass_unlocked()
             now = time.monotonic()
             cooldown_remaining = max(0.0, self._source_cooldown_until - now)
             if cooldown_remaining <= 0 and self._source_cooldown_until:
@@ -151,9 +192,25 @@ class TickDataCoordinator:
                 "fetch_timeout_seconds": self.fetch_timeout_seconds,
                 "fetch_hard_timeout_seconds": self.fetch_timeout_seconds,
                 "outcome_counts": dict(self._cycle_outcome_counts),
+                "budget_seconds": self.cycle_fetch_budget_seconds,
+                "fetch_elapsed_seconds": round(self._fetch_elapsed_unlocked(now), 3),
+                "cycle_duration_seconds": round(
+                    max(0.0, time.monotonic() - self._cycle_started_at), 3
+                ),
+                "prefetch_hits": self._prefetch_hits,
+                "prefetch_elapsed_seconds": round(self._prefetch_elapsed_seconds, 3),
+                "budget_exhausted": self._cycle_outcome_counts.get(
+                    "budget_exhausted", 0
+                ),
+                "day_budget_exhausted": self._cycle_outcome_counts.get(
+                    "day_budget_exhausted", 0
+                ),
+                "cycle_holders": self._cycle_holders,
+                "shared_cycle": True,
                 **self._source_cooldown_snapshot_unlocked(cooldown_remaining),
             }
-            self._on_timeout = None
+            if last_holder:
+                self._on_timeout = None
             return stats
 
     def get(
@@ -162,6 +219,7 @@ class TickDataCoordinator:
         trade_date: str,
         *,
         allow_fetch: bool = True,
+        budget_seconds: float | None = None,
     ) -> TickFetchOutcome:
         key = (str(trade_date), str(symbol))
         now = time.monotonic()
@@ -242,6 +300,35 @@ class TickDataCoordinator:
                 self._count_outcome_unlocked(outcome.source)
                 return outcome
 
+            if budget_seconds is not None and self._prefetch_closed:
+                outcome = TickFetchOutcome(
+                    data=None,
+                    source="prefetch_skipped",
+                    reason="tick 预取已因预算耗尽收手",
+                    query_info={"cycle_id": self._cycle_id},
+                )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
+            effective_budget = float(self.cycle_fetch_budget_seconds)
+            if budget_seconds is not None:
+                cap = max(0.0, float(budget_seconds))
+                if effective_budget > 0:
+                    effective_budget = min(effective_budget, cap)
+                else:
+                    effective_budget = cap
+            if (
+                effective_budget > 0
+                and self._fetch_elapsed_unlocked(now) > effective_budget
+            ):
+                outcome = TickFetchOutcome(
+                    data=None,
+                    source="budget_exhausted",
+                    reason="tick 周期墙钟预算耗尽",
+                    query_info={"cycle_id": self._cycle_id},
+                )
+                self._count_outcome_unlocked(outcome.source)
+                return outcome
+
             if self._cycle_fetch_count >= self.max_fetches_per_cycle:
                 outcome = TickFetchOutcome(
                     data=None,
@@ -264,7 +351,7 @@ class TickDataCoordinator:
                     ),
                     query_info={"day_key": self._day_key},
                 )
-                self._count_outcome_unlocked("budget_exhausted")
+                self._count_outcome_unlocked("day_budget_exhausted")
                 return outcome
 
             # 本 pass 已尝试过 → 让路（成功或失败都算）
@@ -290,10 +377,15 @@ class TickDataCoordinator:
             self._day_fetch_count += 1
             # 占用远程额度即记尝试（成功/失败路径都会落到此之后的结果处理）
             self._mark_attempted_unlocked(str(symbol))
+            self._remote_fetch_active += 1
+            if self._remote_fetch_active == 1:
+                self._remote_fetch_started_at = time.monotonic()
 
         try:
             result = self._do_fetch(symbol, trade_date)
+            self._finish_remote_fetch()
         except Exception as exc:  # noqa: BLE001
+            self._finish_remote_fetch()
             timed_out = self._is_timeout_text(str(exc)) or self._is_timeout_exc(exc)
             if timed_out:
                 self._mark_timeout()
@@ -396,6 +488,66 @@ class TickDataCoordinator:
         self._count_outcome(outcome.source)
         return outcome
 
+    def prefetch(
+        self,
+        symbols: list[str] | tuple[str, ...] | set[str],
+        trade_date: str,
+        workers: int | None = None,
+        max_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """并发预热候选 tick；失败只记统计，不影响盘中主链。
+
+        ``max_seconds`` 只作为本次 ``get(..., budget_seconds=)`` 的软上限，
+        不改写进程单例上的 ``cycle_fetch_budget_seconds``。
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        started = time.monotonic()
+        hits = 0
+        worker_count = max(1, int(workers or self.prefetch_workers))
+        unique_symbols = list(dict.fromkeys(str(symbol) for symbol in symbols))
+        if max_seconds is not None and float(max_seconds) <= 0:
+            return {
+                "symbols": len(unique_symbols),
+                "hits": 0,
+                "elapsed_seconds": 0.0,
+            }
+        try:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [
+                    executor.submit(
+                        self.get,
+                        symbol,
+                        trade_date,
+                        allow_fetch=True,
+                        budget_seconds=max_seconds,
+                    )
+                    for symbol in unique_symbols
+                ]
+                for future in as_completed(futures):
+                    try:
+                        outcome = future.result()
+                        if outcome.data is not None:
+                            hits += 1
+                        if outcome.source == "budget_exhausted":
+                            with self._lock:
+                                self._prefetch_closed = True
+                            for pending in futures:
+                                pending.cancel()
+                            break
+                    except Exception:
+                        logger.debug("tick 预取单票异常", exc_info=True)
+        finally:
+            elapsed = time.monotonic() - started
+            with self._lock:
+                self._prefetch_hits += hits
+                self._prefetch_elapsed_seconds += elapsed
+        return {
+            "symbols": len(unique_symbols),
+            "hits": hits,
+            "elapsed_seconds": elapsed,
+        }
+
     def clear(self) -> None:
         with self._lock:
             self._cache.clear()
@@ -429,6 +581,23 @@ class TickDataCoordinator:
             }
 
     # ------------------------------------------------------------------
+
+    def _fetch_elapsed_unlocked(self, now: float) -> float:
+        elapsed = float(self._cycle_fetch_elapsed_seconds)
+        if self._remote_fetch_active > 0 and self._remote_fetch_started_at > 0:
+            elapsed += max(0.0, now - self._remote_fetch_started_at)
+        return elapsed
+
+    def _finish_remote_fetch(self) -> None:
+        with self._lock:
+            if self._remote_fetch_active <= 0:
+                return
+            self._remote_fetch_active -= 1
+            if self._remote_fetch_active == 0 and self._remote_fetch_started_at > 0:
+                self._cycle_fetch_elapsed_seconds += max(
+                    0.0, time.monotonic() - self._remote_fetch_started_at
+                )
+                self._remote_fetch_started_at = 0.0
 
     def _source_cooldown_snapshot_unlocked(self, remaining: float) -> dict[str, Any]:
         return {
@@ -742,5 +911,37 @@ def get_tick_data_coordinator() -> TickDataCoordinator:
     if _coordinator is None:
         with _coord_lock:
             if _coordinator is None:
-                _coordinator = TickDataCoordinator()
+                from app.core.config import settings
+
+                _coordinator = TickDataCoordinator(
+                    max_fetches_per_cycle=getattr(
+                        settings,
+                        "tick_max_fetches_per_cycle",
+                        DEFAULT_MAX_FETCHES_PER_CYCLE,
+                    ),
+                    max_fetches_per_day=getattr(
+                        settings,
+                        "tick_max_fetches_per_day",
+                        DEFAULT_MAX_FETCHES_PER_DAY,
+                    ),
+                    cache_ttl_seconds=getattr(
+                        settings, "tick_cache_ttl_seconds", DEFAULT_CACHE_TTL_SECONDS
+                    ),
+                    negative_cache_ttl_seconds=getattr(
+                        settings,
+                        "tick_negative_cache_ttl_seconds",
+                        DEFAULT_NEGATIVE_CACHE_TTL_SECONDS,
+                    ),
+                    fetch_timeout_seconds=getattr(
+                        settings,
+                        "tick_fetch_timeout_seconds",
+                        DEFAULT_FETCH_TIMEOUT_SECONDS,
+                    ),
+                )
+                _coordinator.cycle_fetch_budget_seconds = float(
+                    getattr(settings, "tick_cycle_fetch_budget_seconds", 0.0)
+                )
+                _coordinator.prefetch_workers = int(
+                    getattr(settings, "tick_prefetch_workers", 1)
+                )
     return _coordinator

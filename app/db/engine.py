@@ -1,9 +1,12 @@
+import logging
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
+
+logger = logging.getLogger("app.db")
 
 
 def _build_engine():
@@ -402,3 +405,50 @@ def init_db() -> None:
                 "ON stockdb_mcp_task_checkpoints (next_retry_at)"
             )
         )
+
+    _migrate_billboard_row_identity()
+
+
+def _migrate_billboard_row_identity() -> None:
+    """席位行唯一身份迁移：先去重再加唯一索引，失败只告警不阻断启动。"""
+    try:
+        with engine.begin() as conn:
+            already = conn.execute(
+                text("SELECT 1 FROM pg_indexes WHERE indexname = 'uq_billboard_row_v2'")
+            ).scalar()
+            if already:
+                return
+            conn.execute(text("UPDATE billboard_daily SET rank = 0 WHERE rank IS NULL"))
+            conn.execute(
+                text(
+                    "DELETE FROM billboard_daily a "
+                    "USING billboard_daily b "
+                    "WHERE a.ctid > b.ctid "
+                    "AND a.symbol IS NOT DISTINCT FROM b.symbol "
+                    "AND a.trade_date IS NOT DISTINCT FROM b.trade_date "
+                    "AND a.abnormal_code IS NOT DISTINCT FROM b.abnormal_code "
+                    "AND a.direction IS NOT DISTINCT FROM b.direction "
+                    "AND a.rank IS NOT DISTINCT FROM b.rank"
+                )
+            )
+            conn.execute(
+                text("ALTER TABLE billboard_daily ALTER COLUMN rank SET DEFAULT 0")
+            )
+            conn.execute(
+                text("ALTER TABLE billboard_daily ALTER COLUMN rank SET NOT NULL")
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE billboard_daily DROP CONSTRAINT IF EXISTS uq_billboard_row"
+                )
+            )
+            conn.execute(text("DROP INDEX IF EXISTS uq_billboard_row"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_billboard_row_v2 "
+                    "ON billboard_daily "
+                    "(symbol, trade_date, abnormal_code, direction, rank)"
+                )
+            )
+    except Exception:
+        logger.warning("billboard_daily 唯一索引迁移失败，不阻断启动", exc_info=True)

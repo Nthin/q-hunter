@@ -1,9 +1,9 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-08-04（本地 StockDB 重大架构升级 + 在线 MCP policy_denied 故障修正代码落地）
+> 更新时间：2026-08-13（本地 StockDB + 在线 MCP 分层状态 + Eastmoney tick fallback 生产读回）
 > 本地链路：qh `q_hunter_app` → Windows `gmtrade_bridge` → `stockdb.exe`；在线链路：qh 容器直连 StockDB MCP。
 > q-hunter 不加载 `stockdb.pyd`，本地库与在线 MCP 使用独立 provider 和护栏。
-> 当前状态：08-04 本地 StockDB 升级后 qh 端到端探针仍健康；在线 MCP 在 qh 新进程稳定返回 `HTTP 403 Request denied by policy`。在线能力“已接入”不等于上游“当前健康”，实时状态以 observe 的 `upstream_status/runtime` 为准。本轮冷却与可观测性修正已完成代码和测试，仍待 qh 部署后按方案 §13.6.3–4 读回验收。
+> 当前状态：本地 StockDB qh 端到端探针健康；在线 MCP 组件当前可能为 `unknown/degraded` 或返回 `HTTP 403 Request denied by policy`。冷却与可观测性已在 qh 读回生效；组件事实不得伪报 healthy。全局页面把 unknown/degraded 归上游观察，blocked 仅在 `main_chain_fallback.protected=false` 时升级主链风险。
 
 ## 1. 实测结论总览
 
@@ -18,7 +18,7 @@
 | bridge `GET /stockdb/daily-cross-section` | 全市场单日截面（P3-A） | ✅ 2026-07-26 实测：7516 行 / 3.5MB / 约 14s（`k1=fwd:000001,999999`） | `batch_get_share_info()` 在 ≥50 只且非交易时段时优先走截面，残差回退逐票批量 |
 | bridge `GET /stockdb/adjust-factors` | 复权因子事件表（P3-B） | ✅ 实测 600633/600000/000001 分别 25/27/32 条，含 `cum/mult/div/give/trans` | 用于 Sina+GM 双失败时生成 hfq 整段同源兑底 |
 | bridge `GET /stockdb/boards` | 板块镜像（P3-C） | ✅ 实测 1337 板块 / 1MB / 约 35ms（`cmd=get&t=板块*`） | 一次响应两个消费方：筛 `source=ths`+`type=concept` 修复 akshare THS 成分股断链；筛 `type=sw_1` 作为 `get_industry_board_map()` 申万一级主路径 |
-| 在线 MCP `get_ticks` | 盘中稀疏 tick 快照 | 能力历史实测可返回当日/历史 tick；08-04 qh 新进程连续 3 次为 `policy_denied`，当前可用性为 blocked/unknown 而非健康 | 已经 `ITickProvider → TickDataCoordinator` 接入 4 个 tick 策略；12 次/周期、2880 次/日、15 分钟门禁、正负缓存、generation 轮转、tick 独立失败域和 source cooldown；不进入实时行情主链、不落生产表 |
+| 在线 MCP `get_ticks` + Eastmoney `stock/details/get` | 盘中稀疏 tick 快照 | MCP 当前可能 `policy_denied`；Eastmoney 仅支持当日逐笔，qh 已读回客户端成功与协调器 fresh 产出 | 已经 `TickDataCoordinator → ITickProvider` 接入 4 个 tick 策略；协调器 300 次/周期、72000 次/日、TTL 90/120s、远程窗口预算 25s、预取 4 线程；MCP provider 另有 2880 次/日独立预算；15 分钟门禁、generation 轮转、失败域/source cooldown 保持，不进入实时行情主链、不落生产表 |
 
 ### 1.2 当前可用但未接入主链的能力
 
@@ -421,7 +421,7 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 4. 不得把 `turnover` 百分数直接写成 q-hunter 的小数比例字段。
 5. 不得绕过 `gmtrade_bridge` 从 Linux 容器直接依赖 `stockdb.pyd`。
 6. 不得把现有本地 StockDB provider / bridge 的 base_url 或 `_STOCKDB_HOST` 改指维护者在线 API。本地批量能力继续只打 `127.0.0.1:7899`；在线 MCP 使用独立 `StockDBMcpProvider`。
-   > 非 tick 维度只允许盘后镜像消费；tick 盘中例外只允许 `TickDataCoordinator → ITickProvider → get_ticks`，受 12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）、15 分钟门禁、4 秒请求 timeout、正负缓存、generation 轮转和 `failure_domain=tick` 约束。禁止其它盘中调用方绕过协调器。
+   > 非 tick 维度只允许盘后镜像消费；tick 盘中例外只允许 `TickDataCoordinator → ITickProvider → StockDB MCP get_ticks / Eastmoney 当日 details`。协调器受 300 次/周期、72000 次/日、TTL 90/120s、远程窗口预算 25s、预取 4 线程、15 分钟门禁与 generation 轮转约束；StockDB MCP provider 自身另受 2880 次/日独立预算和 `failure_domain=tick` 约束。禁止其它盘中调用方绕过协调器。
 
 ---
 

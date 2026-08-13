@@ -229,27 +229,53 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "money_flow_daily.net_amount_main": FieldDataContract(
         field_key="money_flow_daily.net_amount_main",
-        source="stockdb_mcp get_money_flow -> money_flow_daily（镜像消费模式）",
+        source="stockdb_mcp get_money_flow -> money_flow_daily；缺口由 Eastmoney fflow/daykline 补齐（source=stockdb_mcp/eastmoney_fflow）",
         update_frequency="daily_after_close",
         freshness_requirement="T-1；data_asof_date 交易日 lag<=2，超阈值按 MISSING_DATA",
         coverage_scope="候选池个股主力净额；money_flow_main 因子低频确认信号",
         missing_behavior="镜像缺失或陈旧时因子返回 MISSING_DATA，不用陈旧值冒充新值",
         hard_filter_ready=False,
         description=(
-            "东财源 2026-04-29 下线后的唯一源；消费方只读镜像，绝不直连 MCP。"
-            "单位为万元（聚宽口径），与东财旧源的元口径差 1e4 倍，"
+            "MCP 为主源，东财 push2test/push2delay 仅作 gap-fill fallback；消费方只读镜像，绝不直连上游。"
+            "单位为万元（聚宽口径），东财 fflow 元值写入前除以 1e4，"
             "消费方阈值（如 money_flow_confirm_min）必须按万元设定"
+        ),
+    ),
+    "tick_data.stockdb_mcp": FieldDataContract(
+        field_key="tick_data.stockdb_mcp",
+        source="StockDB MCP get_ticks -> ITickProvider -> TickDataCoordinator",
+        update_frequency="intraday_on_demand",
+        freshness_requirement="仅目标交易日；当日 latest tick 相对 CST now lag<=15min",
+        coverage_scope="4 个 tick 策略的 ABR/流动性因子；进程内缓存，不落生产表",
+        missing_behavior="policy_denied、source cooldown、超时、陈旧、预算/轮转未覆盖时返回 MISSING_DATA",
+        hard_filter_ready=False,
+        description=(
+            "volume 为日内累计成交量（手），按时间排序后固定 diff().clip(lower=0) "
+            "得到区间量；有一档报价时靠档判方向，否则用价格变动，禁止按笔数替代"
+        ),
+    ),
+    "tick_data.eastmoney_details": FieldDataContract(
+        field_key="tick_data.eastmoney_details",
+        source="Eastmoney push2test/push2delay stock/details/get -> ITickProvider fallback -> TickDataCoordinator",
+        update_frequency="intraday_on_demand",
+        freshness_requirement="仅当日；历史日期禁止回退；latest tick 相对 CST now lag<=15min",
+        coverage_scope="StockDB MCP 不可用时为同一 4 个 tick 策略提供当日逐笔；进程内缓存，不落生产表",
+        missing_behavior="两可用 host 均失败、解析为空、陈旧、协调器预算/轮转未覆盖时返回 MISSING_DATA",
+        hard_filter_ready=False,
+        description=(
+            "trade_volume 为单笔成交量（手），volume 为累计成交量（手），"
+            "bs=1/2/4 分别为主动买/主动卖/中性或集合竞价；ABR 剔除 bs=4"
         ),
     ),
     "billboard_daily.stockdb_mcp": FieldDataContract(
         field_key="billboard_daily.stockdb_mcp",
-        source="stockdb_mcp get_billboard_list -> billboard_daily",
+        source="stockdb_mcp get_billboard_list -> billboard_daily；MCP 0 行时由 Eastmoney datacenter-web 席位镜像补齐（source=eastmoney_billboard）",
         update_frequency="daily_after_close",
         freshness_requirement="T-1 全市场单次；data_asof_date=交易日",
         coverage_scope="龙虎榜含营业部明细；与 AkShare 并行比对 5 个交易日",
         missing_behavior="镜像缺失时龙虎榜维度仍走 AkShare 主源",
         hard_filter_ready=False,
-        description="比对达标后可反转为主源、AkShare 降兜底（plan §3 P1）",
+        description="金额单位为元；Eastmoney 同时写 ALL 汇总行与 buy/sell 席位行，AkShare 仍为消费主源",
     ),
     "index_weight_snapshots.stockdb_mcp": FieldDataContract(
         field_key="index_weight_snapshots.stockdb_mcp",

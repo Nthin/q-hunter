@@ -11,6 +11,8 @@ import hashlib
 import json
 import logging
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from threading import Event, Thread
 from typing import Any
@@ -21,7 +23,7 @@ from sqlalchemy import text
 from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.services.data import stockdb_mcp_mirror_store as store
-from app.services.data.provider_base import ProviderStatus
+from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.stockdb_mcp_provider import (
     StockDBMcpProvider,
     get_stockdb_mcp_provider,
@@ -309,7 +311,7 @@ class StockDBMcpMirrorService:
             # 评审修订 P2-6：flush 失败时已统计的 ok/missing/rows 不丢（返回
             # 带统计的 error dict），不再整步退化为无信息 error
             logger.error(
-                "money_flow checkpoint flush 失败，返回带统计摘要", exc_info=True
+                "money_flow checkpoint flush 失败，返回带统计摘要", exc_info=exc
             )
             return {
                 "status": "error",
@@ -398,6 +400,8 @@ class StockDBMcpMirrorService:
                         "scope_key": symbol,
                         "data_date": trade_date,
                         "status": "empty_completed",
+                        "last_error_type": "data_missing",
+                        "last_error_message": result.degrade_reason,
                     }
                 )
             else:
@@ -470,13 +474,139 @@ class StockDBMcpMirrorService:
                 except Exception as exc:  # 评审修订 P2-1：增量 flush 失败同样带统计
                     return _fail_flush(exc)
 
+        eastmoney_filled = 0
+        eastmoney_failed = 0
+        eastmoney_missing = 0
+        eastmoney_elapsed_seconds = 0.0
+        gap_symbols: list[str] = []
+        if (
+            settings.eastmoney_fallback_enabled
+            and settings.eastmoney_money_flow_fallback_enabled
+        ):
+            fallback_started = time.monotonic()
+            try:
+                mirrored_symbols = store.load_mirrored_money_flow_symbols(trade_date)
+                gap_symbols = [
+                    symbol for symbol in pool if symbol not in mirrored_symbols
+                ]
+                if gap_symbols:
+                    from app.services.data.akshare_market_flow_provider import (
+                        MarketFlowProvider,
+                    )
+
+                    from app.services.data.akshare_provider_base import _ProviderCache
+
+                    fallback_provider = MarketFlowProvider(_ProviderCache())
+
+                    def _fetch_fallback(symbol: str) -> tuple[str, ProviderResult]:
+                        return symbol, fallback_provider.get_stock_money_flow_daily(
+                            symbol,
+                            limit=1,
+                        )
+
+                    with ThreadPoolExecutor(max_workers=8) as executor:
+                        futures = [
+                            executor.submit(_fetch_fallback, symbol)
+                            for symbol in gap_symbols
+                        ]
+                        for future in as_completed(futures):
+                            symbol, fallback_result = future.result()
+                            query_info = fallback_result.query_info or {}
+                            if fallback_result.status == ProviderStatus.OK:
+                                records = [
+                                    store.normalize_money_flow_row(
+                                        row,
+                                        symbol,
+                                        source="eastmoney_fflow",
+                                    )
+                                    for row in (fallback_result.data or [])
+                                ]
+                                records = [
+                                    row
+                                    for row in records
+                                    if row and row["trade_date"] == trade_date
+                                ]
+                                if records:
+                                    rows_written += store.upsert_money_flow_rows(
+                                        records
+                                    )
+                                    eastmoney_filled += 1
+                                    checkpoint_updates.append(
+                                        {
+                                            "dimension": _MONEY_FLOW_CKPT_DIMENSION,
+                                            "scope_key": symbol,
+                                            "data_date": trade_date,
+                                            "status": "completed",
+                                            "rows_written": len(records),
+                                            "last_error_type": "eastmoney_fallback",
+                                            "last_error_message": "MCP 缺口由东财资金流兜底补齐",
+                                        }
+                                    )
+                                    continue
+                            if fallback_result.status == ProviderStatus.MISSING_DATA:
+                                if query_info.get("data_missing"):
+                                    eastmoney_missing += 1
+                                    empty_marks.append(symbol)
+                                    checkpoint_updates.append(
+                                        {
+                                            "dimension": _MONEY_FLOW_CKPT_DIMENSION,
+                                            "scope_key": symbol,
+                                            "data_date": trade_date,
+                                            "status": "empty_completed",
+                                            "last_error_type": "eastmoney_data_missing",
+                                            "last_error_message": fallback_result.degrade_reason,
+                                        }
+                                    )
+                                else:
+                                    eastmoney_failed += 1
+                                    checkpoint_updates.append(
+                                        {
+                                            "dimension": _MONEY_FLOW_CKPT_DIMENSION,
+                                            "scope_key": symbol,
+                                            "data_date": trade_date,
+                                            "status": "retryable_failed",
+                                            "last_error_type": (
+                                                "eastmoney_empty_rows"
+                                                if query_info.get("empty_rows")
+                                                else "eastmoney_unavailable"
+                                            ),
+                                            "last_error_message": fallback_result.degrade_reason,
+                                            "next_retry_at": retry_in,
+                                        }
+                                    )
+                                continue
+                            eastmoney_failed += 1
+                            checkpoint_updates.append(
+                                {
+                                    "dimension": _MONEY_FLOW_CKPT_DIMENSION,
+                                    "scope_key": symbol,
+                                    "data_date": trade_date,
+                                    "status": "retryable_failed",
+                                    "last_error_type": "eastmoney_unavailable",
+                                    "last_error_message": fallback_result.degrade_reason,
+                                    "next_retry_at": retry_in,
+                                }
+                            )
+            except Exception as exc:  # noqa: BLE001 — 兜底失败不得拖垮 MCP 汇总
+                accounted = eastmoney_filled + eastmoney_missing + eastmoney_failed
+                eastmoney_failed += max(0, len(gap_symbols) - accounted)
+                logger.warning(
+                    "东财资金流 gap-fill 异常 | trade_date=%s err=%s",
+                    trade_date,
+                    exc,
+                    exc_info=True,
+                )
+            finally:
+                eastmoney_elapsed_seconds = time.monotonic() - fallback_started
+
         # 空响应异常检测：MISSING 正常来源是停牌/新股（占比很小），若本轮样本
         # 足够（≥10）且 MISSING 占比 >20%，更可能是上游整体未出数/异常返回全空，
         # 此时 MISSING 不可信、不能据此终止整夜重试 → 回滚 empty_completed
-        attempted_outcomes = ok + missing
+        attempted_outcomes = ok + missing + eastmoney_filled + eastmoney_missing
         empty_anomaly = (
             attempted_outcomes >= _MISSING_ANOMALY_MIN_SAMPLE
-            and missing / attempted_outcomes > _MISSING_ANOMALY_RATIO
+            and (missing + eastmoney_missing) / attempted_outcomes
+            > _MISSING_ANOMALY_RATIO
         )
         if empty_anomaly:
             for item in checkpoint_updates:
@@ -503,7 +633,7 @@ class StockDBMcpMirrorService:
         # 抬高到 0.99 以上导致池内未镜像/失败标的提前停止重试。
         pool_set = set(pool)
         done_in_pool = len([s for s in done if s in pool_set])
-        resolved = done_in_pool + ok + missing
+        resolved = done_in_pool + ok + missing + eastmoney_filled + eastmoney_missing
         resolve_rate = round(resolved / len(pool), 4) if pool else 0.0
         retryable = circuit_open or empty_anomaly or resolve_rate < 0.99
         return {
@@ -534,6 +664,10 @@ class StockDBMcpMirrorService:
             "last_error_message": last_error_message,
             "pacing_extra_seconds": pacing_extra_seconds(),
             "error_samples": error_samples,
+            "eastmoney_filled": eastmoney_filled,
+            "eastmoney_failed": eastmoney_failed,
+            "eastmoney_missing": eastmoney_missing,
+            "eastmoney_elapsed_seconds": round(eastmoney_elapsed_seconds, 3),
             "retryable": retryable,
         }
 
@@ -742,12 +876,11 @@ class StockDBMcpMirrorService:
     # ------------------------------------------------------------------
 
     def mirror_billboard(self, trade_date: date) -> dict[str, Any]:
-        """龙虎榜镜像（与 AkShare 并行比对；checkpoint 化，plan §7.3）。
-
-        合法空结果（目标交易日已确认发布、无上榜）标记 empty_completed，不再重拉；
-        ERROR 标记 retryable_failed，宽窗内重试。
-        """
-        if not settings.stockdb_mcp_billboard_enabled:
+        """龙虎榜镜像；MCP 无产出时使用东财汇总+席位双层镜像。"""
+        if not (
+            settings.stockdb_mcp_billboard_enabled
+            or settings.eastmoney_billboard_seat_mirror_enabled
+        ):
             return {"status": "skipped", "reason": "billboard 子开关关闭"}
         ckpt = store.get_task_checkpoint("billboard", "all", trade_date)
         if ckpt and ckpt["status"] in ("completed", "empty_completed"):
@@ -756,10 +889,172 @@ class StockDBMcpMirrorService:
                 "reason": "本业务夜 billboard 已完成（checkpoint）",
                 "checkpoint": ckpt["status"],
             }
-        result = self._provider.get_billboard_list(
-            trade_date.isoformat(), trade_date.isoformat()
-        )
-        if result.status == ProviderStatus.MISSING_DATA:
+
+        mcp_result = None
+        if settings.stockdb_mcp_billboard_enabled:
+            mcp_result = self._provider.get_billboard_list(
+                trade_date.isoformat(), trade_date.isoformat()
+            )
+            if mcp_result.status == ProviderStatus.OK:
+                records = [
+                    store.normalize_billboard_row(row)
+                    for row in (mcp_result.data or [])
+                ]
+                records = [r for r in records if r]
+                if records:
+                    written = store.replace_billboard_rows(trade_date, records)
+                    store.upsert_task_checkpoint(
+                        "billboard",
+                        "all",
+                        trade_date,
+                        status="completed",
+                        attempt_count=1,
+                        rows_written=written,
+                        payload_meta={"symbols": len({r["symbol"] for r in records})},
+                    )
+                    return {
+                        "status": "ok",
+                        "source": "stockdb_mcp",
+                        "rows_returned": len(mcp_result.data or []),
+                        "rows_written": written,
+                        "symbols": len({r["symbol"] for r in records}),
+                        "actual_attempted": 1,
+                        "attempted": 1,
+                    }
+
+        if (
+            settings.eastmoney_fallback_enabled
+            and settings.eastmoney_billboard_seat_mirror_enabled
+        ):
+            try:
+                written, all_present, partial_failure = (
+                    self._mirror_billboard_eastmoney(trade_date)
+                )
+                mcp_retryable = bool(
+                    mcp_result is not None
+                    and mcp_result.status
+                    not in (ProviderStatus.OK, ProviderStatus.MISSING_DATA)
+                )
+                retryable = (
+                    partial_failure or mcp_retryable or (all_present and written == 0)
+                )
+                checkpoint_status = "retryable_failed" if retryable else "completed"
+                checkpoint_error_type = (
+                    "eastmoney_partial_report"
+                    if partial_failure
+                    else (
+                        "eastmoney_normalize_empty"
+                        if all_present and written == 0
+                        else (
+                            _error_type_from_result(mcp_result)
+                            if mcp_retryable
+                            else None
+                        )
+                    )
+                )
+                checkpoint_message = (
+                    "东财龙虎榜 BUY/SELL 部分报表缺失，已仅写 ALL，等待后续重试"
+                    if partial_failure
+                    else (
+                        "东财龙虎榜 ALL 报表有数据但字段映射为空，等待后续重试"
+                        if all_present and written == 0
+                        else (
+                            mcp_result.error_message or mcp_result.degrade_reason
+                            if mcp_retryable and mcp_result is not None
+                            else None
+                        )
+                    )
+                )
+                store.upsert_task_checkpoint(
+                    "billboard",
+                    "all",
+                    trade_date,
+                    status=checkpoint_status,
+                    attempt_count=1,
+                    rows_written=written,
+                    last_error_type=checkpoint_error_type,
+                    last_error_message=checkpoint_message,
+                    next_retry_at=(
+                        datetime.now(_CST)
+                        + timedelta(
+                            minutes=max(
+                                1,
+                                int(settings.stockdb_mcp_mirror_retry_interval_minutes),
+                            )
+                        )
+                        if retryable
+                        else None
+                    ),
+                )
+                return {
+                    "status": "degraded" if retryable else "ok",
+                    "source": "eastmoney_billboard",
+                    "rows_written": written,
+                    "all_report_present": all_present,
+                    "partial_report_failure": partial_failure,
+                    "actual_attempted": 1,
+                    "attempted": 1,
+                    "retryable": retryable,
+                }
+            except Exception as exc:  # noqa: BLE001 — 兜底失败也必须可重试
+                from app.services.data.eastmoney_quote_client import (
+                    EastmoneyDataMissing,
+                )
+
+                mcp_retryable = bool(
+                    mcp_result is not None
+                    and mcp_result.status
+                    not in (ProviderStatus.OK, ProviderStatus.MISSING_DATA)
+                )
+                if isinstance(exc, EastmoneyDataMissing) and not mcp_retryable:
+                    store.upsert_task_checkpoint(
+                        "billboard",
+                        "all",
+                        trade_date,
+                        status="empty_completed",
+                        attempt_count=1,
+                        last_error_type="eastmoney_data_missing",
+                        last_error_message=str(exc)[:500],
+                    )
+                    return {
+                        "status": "missing_data",
+                        "source": "eastmoney_billboard",
+                        "rows_written": 0,
+                        "actual_attempted": 1,
+                        "attempted": 1,
+                        "retryable": False,
+                    }
+                error_type = (
+                    _error_type_from_result(mcp_result)
+                    if mcp_retryable and mcp_result is not None
+                    else type(exc).__name__
+                )
+                store.upsert_task_checkpoint(
+                    "billboard",
+                    "all",
+                    trade_date,
+                    status="retryable_failed",
+                    attempt_count=1,
+                    last_error_type=error_type,
+                    last_error_message=str(exc)[:500],
+                    next_retry_at=datetime.now(_CST)
+                    + timedelta(
+                        minutes=max(
+                            1, int(settings.stockdb_mcp_mirror_retry_interval_minutes)
+                        )
+                    ),
+                )
+                return {
+                    "status": "unavailable",
+                    "reason": str(exc)[:500],
+                    "actual_attempted": 1,
+                    "attempted": 1,
+                    "last_error_type": error_type,
+                    "last_error_message": str(exc)[:500],
+                    "retryable": True,
+                }
+
+        if mcp_result is not None and mcp_result.status == ProviderStatus.MISSING_DATA:
             store.upsert_task_checkpoint(
                 "billboard",
                 "all",
@@ -775,56 +1070,153 @@ class StockDBMcpMirrorService:
                 "attempted": 1,
                 "retryable": False,
             }
-        if result.status != ProviderStatus.OK:
-            hard_stop = _classify_hard_stop(result.query_info)
-            err_type = _error_type_from_result(result)
-            store.upsert_task_checkpoint(
-                "billboard",
-                "all",
-                trade_date,
-                status="retryable_failed",
-                attempt_count=1,
-                last_error_type=err_type,
-                last_error_message=result.error_message,
-                next_retry_at=datetime.now(_CST)
-                + timedelta(
-                    minutes=max(
-                        1, int(settings.stockdb_mcp_mirror_retry_interval_minutes)
-                    )
-                ),
-            )
-            return {
-                "status": "unavailable",
-                "reason": result.degrade_reason or result.error_message,
-                "pending_count": 1,
-                "actual_attempted": 1,
-                "attempted": 1,
-                "stop_reason": hard_stop,
-                "stop_failure_domain": result.query_info.get("failure_domain"),
-                "last_error_type": err_type,
-                "last_error_message": result.error_message or result.degrade_reason,
-                "retryable": True,
-            }
-        records = [store.normalize_billboard_row(row) for row in (result.data or [])]
-        records = [r for r in records if r]
-        written = store.replace_billboard_rows(trade_date, records)
+
+        info = mcp_result.query_info if mcp_result is not None else {}
+        error_type = (
+            _error_type_from_result(mcp_result)
+            if mcp_result is not None
+            else "disabled"
+        )
+        message = (
+            (mcp_result.error_message or mcp_result.degrade_reason)
+            if mcp_result is not None
+            else "MCP billboard 未启用且东财 fallback 未启用"
+        )
         store.upsert_task_checkpoint(
             "billboard",
             "all",
             trade_date,
-            status="completed",
-            attempt_count=1,
-            rows_written=written,
-            payload_meta={"symbols": len({r["symbol"] for r in records})},
+            status="retryable_failed",
+            attempt_count=1 if mcp_result is not None else 0,
+            last_error_type=error_type,
+            last_error_message=message,
+            next_retry_at=datetime.now(_CST)
+            + timedelta(
+                minutes=max(1, int(settings.stockdb_mcp_mirror_retry_interval_minutes))
+            ),
         )
         return {
-            "status": "ok",
-            "rows_returned": len(result.data or []),
-            "rows_written": written,
-            "symbols": len({r["symbol"] for r in records}),
-            "actual_attempted": 1,
-            "attempted": 1,
+            "status": "unavailable",
+            "reason": message,
+            "stop_reason": _classify_hard_stop(info),
+            "stop_failure_domain": info.get("failure_domain"),
+            "actual_attempted": 1 if mcp_result is not None else 0,
+            "attempted": 1 if mcp_result is not None else 0,
+            "retryable": True,
         }
+
+    def _mirror_billboard_eastmoney(self, trade_date: date) -> tuple[int, bool, bool]:
+        from app.services.data.eastmoney_quote_client import get_eastmoney_quote_client
+
+        client = get_eastmoney_quote_client()
+        day = trade_date.isoformat()
+        all_rows = client.fetch_datacenter_report(
+            "RPT_DAILYBILLBOARD_DETAILSNEW", trade_date=day
+        )
+        all_present = bool(all_rows)
+        mapped: list[dict[str, Any]] = []
+        partial_failure = False
+        try:
+            buy_rows = client.fetch_datacenter_report(
+                "RPT_BILLBOARD_DAILYDETAILSBUY", trade_date=day
+            )
+        except Exception as exc:
+            logger.warning("东财龙虎榜买方席位缺失 | trade_date=%s err=%s", day, exc)
+            buy_rows = []
+            partial_failure = True
+        try:
+            sell_rows = client.fetch_datacenter_report(
+                "RPT_BILLBOARD_DAILYDETAILSSELL", trade_date=day
+            )
+        except Exception as exc:
+            logger.warning("东财龙虎榜卖方席位缺失 | trade_date=%s err=%s", day, exc)
+            sell_rows = []
+            partial_failure = True
+
+        def number(value: Any) -> float | None:
+            try:
+                return float(value) if value not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        def code(row: dict[str, Any]) -> str:
+            return (
+                str(row.get("SECURITY_CODE") or row.get("SECURITYCODE") or "")
+                .strip()
+                .zfill(6)
+            )
+
+        for row in all_rows:
+            symbol = code(row)
+            if symbol:
+                mapped.append(
+                    {
+                        "code": symbol,
+                        "trade_date": str(row.get("TRADE_DATE") or day)[:10],
+                        "abnormal_code": row.get("CHANGE_TYPE"),
+                        "abnormal_name": row.get("EXPLANATION"),
+                        "sales_depart_name": "",
+                        "direction": "ALL",
+                        "buy_value": number(row.get("BILLBOARD_BUY_AMT")),
+                        "sell_value": number(row.get("BILLBOARD_SELL_AMT")),
+                        "net_value": number(row.get("BILLBOARD_NET_AMT")),
+                        "amount": number(row.get("ACCUM_AMOUNT")),
+                        "buy_rate": number(row.get("BUY_RATIO")),
+                        "sell_rate": number(row.get("SELL_RATIO")),
+                        "source": "eastmoney_billboard",
+                    }
+                )
+        for direction, rows, amount_key in (
+            ("buy", buy_rows, "BUY"),
+            ("sell", sell_rows, "SELL"),
+        ):
+            grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in rows:
+                symbol = code(row)
+                key = (
+                    symbol,
+                    str(row.get("CHANGE_TYPE") or row.get("EXPLANATION") or ""),
+                )
+                if symbol:
+                    grouped.setdefault(key, []).append(row)
+            for (symbol, abnormal_code), group in grouped.items():
+                group.sort(
+                    key=lambda item: number(item.get(amount_key)) or 0.0, reverse=True
+                )
+                for rank, row in enumerate(group, 1):
+                    mapped.append(
+                        {
+                            "code": symbol,
+                            "trade_date": str(row.get("TRADE_DATE") or day)[:10],
+                            "abnormal_code": abnormal_code,
+                            "abnormal_name": row.get("EXPLANATION"),
+                            "sales_depart_name": row.get("OPERATEDEPT_NAME"),
+                            "direction": direction,
+                            "rank": rank,
+                            "buy_value": number(row.get("BUY")),
+                            "sell_value": number(row.get("SELL")),
+                            "net_value": number(row.get("NET")),
+                            "buy_rate": (
+                                (number(row.get("TOTAL_BUYRIO")) or 0.0) * 100.0
+                                if direction == "buy"
+                                and number(row.get("TOTAL_BUYRIO")) is not None
+                                else None
+                            ),
+                            "sell_rate": (
+                                (number(row.get("TOTAL_SELLRIO")) or 0.0) * 100.0
+                                if direction == "sell"
+                                and number(row.get("TOTAL_SELLRIO")) is not None
+                                else None
+                            ),
+                            "source": "eastmoney_billboard",
+                        }
+                    )
+        records = [store.normalize_billboard_row(row) for row in mapped]
+        records = [row for row in records if row]
+        if not records:
+            return 0, all_present, partial_failure
+        written = store.replace_billboard_rows(trade_date, records)
+        return written, all_present, partial_failure
 
     # ------------------------------------------------------------------
     # P1-2 估值补源（get_fundamentals(table=valuation)；含 ps_ttm）

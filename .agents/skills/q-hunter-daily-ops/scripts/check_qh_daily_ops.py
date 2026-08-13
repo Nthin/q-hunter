@@ -47,6 +47,7 @@ TICK_HUNT_STRATEGY_CODES = (
 )
 TICK_STRATEGY_CODES = TICK_HUNT_STRATEGY_CODES + ("liquidity_toxicity_alert",)
 INDEX_REBALANCE_STRATEGY_CODE = "index_rebalance"
+MAIN_MONEY_FLOW_CODE = "main_money_flow"
 
 
 def run(cmd):
@@ -301,7 +302,7 @@ try:
             " (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date"
             " AND signal.value->>'strategy_code' IN ("
             " 'impact_sweep_recovery','liquidity_crash_recovery',"
-            " 'intraday_execution_follow','index_rebalance')"
+            " 'intraday_execution_follow','index_rebalance','main_money_flow')"
             "), latest AS ("
             " SELECT DISTINCT ON (symbol, signal->>'strategy_code')"
             " symbol, decision_time, signal"
@@ -446,6 +447,9 @@ missing_tick_session_members = sorted(set(TICK_STRATEGY_CODES) - enabled_member_
 index_rebalance_enabled_member = INDEX_REBALANCE_STRATEGY_CODE in enabled_member_codes
 tick_coordinator_stats = session_input_manifest.get("tick_data_coordinator") or {}
 disabled_data_lanes = list(session_input_manifest.get("disabled_data_lanes") or [])
+# 东财直连客户端只读快照（paper_trading_intraday 写入 intraday manifest）；
+# 仅在 active session 完成一个盘中周期后存在，非盘中为空。
+eastmoney_client_snapshot = session_input_manifest.get("eastmoney_quote_client") or {}
 
 # 日级 worker 耗时观测（daily_perf_probe）：分步耗时 + provider 回源来源分布
 daily_perf = session_input_manifest.get("daily_perf") or {}
@@ -490,7 +494,7 @@ strategy_status_rows = (
     else []
 )
 strategy_status_summary = {}
-for code in TICK_HUNT_STRATEGY_CODES + (INDEX_REBALANCE_STRATEGY_CODE,):
+for code in TICK_HUNT_STRATEGY_CODES + (INDEX_REBALANCE_STRATEGY_CODE, MAIN_MONEY_FLOW_CODE):
     counts = {
         str(row.get("status")): int(row.get("symbol_count") or 0)
         for row in strategy_status_rows
@@ -687,6 +691,17 @@ stockdb_mcp_state = stockdb_mcp_scheduler.get("state") or {}
 stockdb_mcp_last_summary = stockdb_mcp_state.get("last_summary") or {}
 stockdb_mcp_runtime = stockdb_mcp_data.get("runtime") or {}
 stockdb_mcp_upstream = stockdb_mcp_data.get("upstream_status")
+# 东财资金流 gap-fill 指标来自 money_flow 镜像步骤摘要（plan §4.2/§6）
+_mf_step = (stockdb_mcp_last_summary.get("steps") or {}).get("money_flow") or {}
+mf_gap_fill = {
+    "eastmoney_filled": _mf_step.get("eastmoney_filled"),
+    "eastmoney_failed": _mf_step.get("eastmoney_failed"),
+    "eastmoney_missing": _mf_step.get("eastmoney_missing"),
+    "eastmoney_elapsed_seconds": _mf_step.get("eastmoney_elapsed_seconds"),
+    "empty_anomaly": _mf_step.get("empty_anomaly"),
+    "retryable": _mf_step.get("retryable"),
+    "status": _mf_step.get("status"),
+}
 stockdb_mcp_summary = {
     "endpoint": {
         "ok": stockdb_mcp_observe.get("ok"),
@@ -714,11 +729,23 @@ else:
     ]
     if disabled_dimensions:
         risks.append("StockDB MCP 维度开关未全部启用：" + ",".join(disabled_dimensions))
-    # observe 200 ≠ MCP healthy；独立 upstream_status 分层裁决（plan §13.3.4）
+    # observe 200 ≠ MCP healthy；降级裁决只消费服务端单一证据矩阵，禁止脚本重算。
+    money_flow_mirror = stockdb_mcp_coverage.get("money_flow") or {}
+    money_flow_pool = stockdb_mcp_coverage.get("money_flow_candidate_coverage") or {}
+    fallback_evidence = stockdb_mcp_data.get("main_chain_fallback") or {}
+    fallback_protected = (
+        stockdb_mcp_upstream == "blocked"
+        and fallback_evidence.get("protected") is True
+    )
     if stockdb_mcp_upstream == "blocked":
-        risks.append(
+        target = suggestions if fallback_protected else risks
+        target.append(
             "StockDB 在线 MCP upstream_status=blocked（policy_denied/domain 冷却）；"
-            "observe HTTP 200 不代表 MCP healthy"
+            + (
+                "当前镜像/Eastmoney/tick 正向证据完整，按上游降级观察，不升级为主链风险"
+                if fallback_protected
+                else "observe HTTP 200 不代表 MCP healthy，且兜底消费证据不完整"
+            )
         )
     elif stockdb_mcp_upstream == "degraded":
         suggestions.append(
@@ -740,7 +767,8 @@ else:
         creason = dst.get("cooldown_reason")
         crem = float(dst.get("cooldown_remaining_seconds") or 0)
         if creason == "policy_denied" and crem > 0:
-            risks.append(
+            target = suggestions if fallback_protected else risks
+            target.append(
                 f"StockDB MCP domain={dname} policy_denied 冷却 remaining={crem:.0f}s"
             )
         elif creason in ("circuit_open", "rate_limited") and crem > 0:
@@ -787,7 +815,8 @@ else:
     ]
     real_blockers = [str(b) for b in verdict_blockers if str(b) not in phase0_blockers]
     if real_blockers:
-        risks.append("StockDB MCP 验收 verdict blockers：" + "；".join(real_blockers))
+        target = suggestions if fallback_protected else risks
+        target.append("StockDB MCP 验收 verdict blockers：" + "；".join(real_blockers))
     if not verdict_passes and not verdict_blockers:
         suggestions.append(
             "StockDB MCP 验收 verdict 为空（passes/blockers 均无），面板可能空白，"
@@ -808,7 +837,8 @@ else:
             continue
         stop = step.get("stop_reason")
         if stop == "policy_denied":
-            risks.append(
+            target = suggestions if fallback_protected else risks
+            target.append(
                 f"StockDB MCP 镜像步骤 {step_name} policy_denied 停止"
                 f" actual_attempted={step.get('actual_attempted')}"
                 f" pending_count={step.get('pending_count')}"
@@ -832,7 +862,6 @@ else:
     if stockdb_mcp_state.get("last_error"):
         suggestions.append("StockDB MCP 最近镜像异常：" + str(stockdb_mcp_state.get("last_error")))
 
-    money_flow_mirror = stockdb_mcp_coverage.get("money_flow") or {}
     if not money_flow_mirror.get("rows"):
         suggestions.append("StockDB MCP money_flow 镜像尚无数据；当前按 MISSING_DATA 降级，不阻断交易主链")
     elif money_flow_mirror.get("fresh") is not True:
@@ -841,11 +870,53 @@ else:
             f"latest={money_flow_mirror.get('latest_date')} lag={money_flow_mirror.get('lag_days')}；"
             "消费方按 MISSING_DATA 降级"
         )
-    money_flow_pool = stockdb_mcp_coverage.get("money_flow_candidate_coverage") or {}
     if money_flow_pool.get("coverage") is not None and money_flow_pool.get("pass") is not True:
         suggestions.append(
             f"StockDB MCP money_flow 候选池覆盖率 {money_flow_pool.get('coverage')} < 0.90，继续观察宽窗补齐"
         )
+
+    # 东方财富直连兜底护栏（plan §6/§11）：RST 是一级告警→关总闸，gap-fill 命中率作观察项。
+    # http_error 桶承载网络层异常（含 RemoteDisconnected）；data_missing/empty_rows 不是 RST。
+    _em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
+    _em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
+    _em_http_error_total = 0
+    for _d, _c in _em_counters.items():
+        if isinstance(_c, dict):
+            _em_http_error_total += int(_c.get("http_error") or 0)
+    _em_rst_hit = any(
+        _msg and ("RemoteDisconnected" in str(_msg) or "ConnectionReset" in str(_msg) or "RST" in str(_msg))
+        for _msg in _em_last_errors.values()
+    )
+    if _em_http_error_total > 0 or _em_rst_hit:
+        risks.append(
+            f"东财兜底客户端 http_error={_em_http_error_total}（含 RemoteDisconnected/RST={_em_rst_hit}）；"
+            "push2test/push2delay 行为变化，立刻关 eastmoney_fallback_enabled 总闸"
+        )
+    _mf_filled = int(mf_gap_fill.get("eastmoney_filled") or 0)
+    _mf_failed = int(mf_gap_fill.get("eastmoney_failed") or 0)
+    _mf_missing = int(mf_gap_fill.get("eastmoney_missing") or 0)
+    _mf_elapsed = float(mf_gap_fill.get("eastmoney_elapsed_seconds") or 0.0)
+    _mf_gap_total = _mf_filled + _mf_failed + _mf_missing
+    if _mf_gap_total > 0:
+        _mf_fill_ratio = _mf_filled / _mf_gap_total
+        if _mf_fill_ratio < 0.80:
+            suggestions.append(
+                f"东财资金流 gap-fill 命中 {_mf_filled}/{_mf_gap_total}（{_mf_fill_ratio:.1%}）< 80%；"
+                f"failed={_mf_failed} elapsed={_mf_elapsed:.0f}s，查客户端 snapshot 失败分类"
+            )
+        if _mf_elapsed > 900:
+            suggestions.append(
+                f"东财资金流 gap-fill 耗时 {_mf_elapsed:.0f}s > 900s，建议下调 eastmoney_money_flow_history_days"
+            )
+        if _mf_step.get("empty_anomaly") is True and _mf_step.get("retryable") is not True:
+            risks.append(
+                "资金流 empty_anomaly=true 但 retryable 未保持；"
+                "empty_completed 可能已绕过守卫并终结当晚重试"
+            )
+        elif _mf_step.get("empty_anomaly") is True:
+            suggestions.append(
+                "资金流 empty_anomaly=true，应保持 retryable 并把 empty_completed 回滚为 retryable_failed"
+            )
 
     listed_missing = stockdb_mcp_coverage.get("listed_date_missing")
     if isinstance(listed_missing, int) and listed_missing > 0:
@@ -903,6 +974,11 @@ new_data_quality_summary = {
             INDEX_REBALANCE_STRATEGY_CODE
         ),
     },
+    "main_money_flow": {
+        "in_frozen_session": MAIN_MONEY_FLOW_CODE in enabled_member_codes,
+        "latest_strategy_status": strategy_status_summary.get(MAIN_MONEY_FLOW_CODE),
+        "v2_gate": "15:35",
+    },
     "db_probe": {
         "ok": new_data_db_probe.get("ok"),
         "error": new_data_db_probe.get("error"),
@@ -946,6 +1022,27 @@ if selected_session_is_active:
         day_limit = int(tick_coordinator_stats.get("max_fetches_per_day") or 0)
         if day_limit > 0 and day_fetches >= day_limit:
             suggestions.append(f"tick 日预算已耗尽：{day_fetches}/{day_limit}，后续策略将 MISSING_DATA")
+        # 东财 tick 当日兜底安全网（plan §6/§11）：stale_rejected 占比 > 50% 即杀闸。
+        _outcome_counts = tick_coordinator_stats.get("outcome_counts") or {}
+        _tk_fresh = int(_outcome_counts.get("fresh") or 0)
+        _tk_stale = int(_outcome_counts.get("stale_rejected") or 0)
+        _tk_remote = int(tick_coordinator_stats.get("remote_fetches") or 0)
+        if _tk_remote > 0 and _tk_fresh == 0:
+            suggestions.append("tick outcome_counts.fresh=0 但有远程取数，tick 链可能未通")
+        if (_tk_fresh + _tk_stale) > 0 and _tk_stale / (_tk_fresh + _tk_stale) > 0.5:
+            risks.append(
+                f"tick stale_rejected 占比 {_tk_stale / (_tk_fresh + _tk_stale):.1%} > 50%；"
+                "东财盘中延迟超 15 分钟，立刻关 eastmoney_tick_enabled"
+            )
+        _budget_s = float(tick_coordinator_stats.get("budget_seconds") or 0.0)
+        if _budget_s > 0 and abs(_budget_s - 25.0) > 0.01:
+            risks.append(
+                f"tick budget_seconds={_budget_s} 不是 25；P1-N4 棘轮可能仍在或 round-3 修复未部署"
+            )
+        if tick_coordinator_stats and tick_coordinator_stats.get("cycle_holders") is None:
+            suggestions.append(
+                "tick manifest 缺 cycle_holders，round-4 共享周期口径可能未部署"
+            )
         for code in TICK_HUNT_STRATEGY_CODES:
             status = strategy_status_summary.get(code) or {}
             total = int(status.get("latest_symbol_count") or 0)
@@ -959,6 +1056,22 @@ if selected_session_is_active:
                 )
     if active_trading_window and not index_rebalance_enabled_member:
         suggestions.append("active session 未启用 index_rebalance，无法观察其真实策略贡献")
+    _mmf_in_session = MAIN_MONEY_FLOW_CODE in enabled_member_codes
+    _mmf_status = strategy_status_summary.get(MAIN_MONEY_FLOW_CODE) or {}
+    _after_v2_gate = now_cst.hour > 15 or (now_cst.hour == 15 and now_cst.minute >= 35)
+    if not _mmf_in_session:
+        suggestions.append(
+            "active session 冻结快照无 main_money_flow，V2 不可观察；"
+            "需显式 POST /api/strategy-groups/backfill-active-session-main-money-flow"
+        )
+    elif not _after_v2_gate:
+        suggestions.append(
+            "V2（main_money_flow 正式日级决策快照）仍等 15:35 日级流程，禁止用盘中快照冒充"
+        )
+    elif int(_mmf_status.get("latest_symbol_count") or 0) == 0:
+        suggestions.append(
+            "15:35 已过但今日决策快照尚无 main_money_flow，V2 未闭环"
+        )
     index_status = strategy_status_summary.get(INDEX_REBALANCE_STRATEGY_CODE) or {}
     index_missing = int((index_status.get("status_counts") or {}).get("missing_data") or 0)
     if index_missing > 0:
@@ -1583,6 +1696,11 @@ result = {
     "stockdb": stockdb_probe_summary,
     "stockdb_mcp": stockdb_mcp_summary,
     "new_data_quality": new_data_quality_summary,
+    "eastmoney_fallback": {
+        "client_snapshot": eastmoney_client_snapshot,
+        "money_flow_gap_fill": mf_gap_fill,
+        "note": "snapshot 仅在 active session 完成一个盘中周期后落入 input_manifest；counters.*.http_error 含 RemoteDisconnected 为一级告警",
+    },
     "disk": {
         "root_usage": root_usage,
         "df_h": df_h,

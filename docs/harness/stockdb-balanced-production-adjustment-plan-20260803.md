@@ -97,7 +97,7 @@ Windows `stockdb.exe` 恢复后 qh 实测：
 - `dragon_tiger` 为 ENABLED 策略，依赖 `dragon_tiger_strength`；
 - 当前消费链仍走 `MarketFlowProvider.get_dragon_tiger_standardized()` 的 AkShare/Eastmoney 路径；
 - qh 对 2026-07-31 实测返回 83 条，当前主源可用；
-- MCP `billboard_daily` 是原设计的影子/候选替代源，但尚未接入正式读取链，因此并非“没有业务需求”，而是消费接线未完成。
+- `billboard_daily` 已接入 `get_dragon_tiger_standardized()` 的镜像 fallback/shadow 读取链；2026-08-13 qh 已由 Eastmoney 三报表写入 627 行。AkShare 仍为主源，连续 5 日值级验收前不切镜像优先。
 
 ### 3.4 估值
 
@@ -114,7 +114,7 @@ Windows `stockdb.exe` 恢复后 qh 实测：
 
 - `index_rebalance` 已 ENABLED，真实消费 `index_constituent_events`；当前权重表尚未进入评分；
 - `index_weights` 调用量极低，应保留并作为调仓强度补充；
-- 4 个 tick 策略已 ENABLED，当前受 `TickDataCoordinator` 保护：每周期最多 12 次、每日最多 2880 次（tick 独立日预算，KD-5 分域）、正缓存 900 秒、负缓存 180 秒、timeout=4 秒、`max_retries=0`；
+- 4 个 tick 策略已 ENABLED，当前受 `TickDataCoordinator` 保护：300 次/周期、72000 次/日、正缓存 90 秒、负缓存 120 秒、单周期远程窗口 25 秒、预取 4 线程；StockDB MCP provider 另有 2880 次/日独立预算，MCP 失败后可走 Eastmoney 当日逐笔 fallback；
 - 官方明确提供 ticks/实时能力，因此当前受控稀疏模型保留；非交易时段返回收盘附近数据不能证明交易时段不实时，必须盘中观察时间戳；
 - `is_st` 和 `industry` 当前是按需诊断，不是夜间自动批量任务。
 
@@ -307,18 +307,14 @@ score_method = money_flow_xs_pct_norm
 生产初始预算建议（2026-08-03 评审修订，KD-5 分域）：
 
 - 全局总闸 `stockdb_mcp_daily_budget=5000`（CST 自然日，仅非 tick 域共享）；
-- tick 独立日预算 `stockdb_mcp_tick_daily_budget=2880`（= 12 次/周期 × 240 周期，
-  与 `TickDataCoordinator` 实际配额一致，独立计数，不再与镜像/非 tick 共享）；
+- StockDB MCP provider 独立日预算 `stockdb_mcp_tick_daily_budget=2880`，与镜像/非 tick 分域；该值不再等于协调器总预算，`TickDataCoordinator` 当前上限为 72000 次/日，额外空间用于 Eastmoney 当日 fallback；
 - 业务夜镜像预算 `stockdb_mcp_mirror_session_budget=2000`（19:30–次日 08:30 同
   `mirror_session_key` 计数，午夜不重置）；
 - money flow 每日最多 1800 个实际消费候选；
 - 其余维度预留至少 100 次；
 - 成功取得目标交易日数据的 symbol 当晚不得重复调用。
 
-> 预算分域原因（评审结论）：tick 实际配额为 2880（`DEFAULT_MAX_FETCHES_PER_CYCLE`
-> × 240），但旧单一日计数器上限 2500 会让 tick 下午撞限、4 个 tick 策略后半场静默
-> MISSING_DATA，且 coordinator 自认为还剩额度、事后无法归因；19:30–24:00 镜像还与
-> 当日 tick 抢同一份额度。分域后 tick、镜像互不蚕食，`daily_budget` 只作非 tick 总闸。
+> 预算分域原因（评审结论）：旧单一日计数器会让 tick 与盘后镜像互相蚕食。当前为三层约束：非 tick 总闸、MCP tick provider 2880 次/日、协调器 72000 次/日 + 25 秒/周期墙钟预算；MCP 预算耗尽或 403 只关闭 MCP 后端，不应吞掉 Eastmoney 当日 fallback。
 
 若实际消费候选超过 1800：不得提高到全市场无界扫描；按上述公平顺序截取，并对覆盖不足的 symbol fail-closed。后续是否提高上限必须依据 qh 的 429、403、延迟和当日成功率观测单独决定。
 
@@ -351,7 +347,7 @@ score_method = money_flow_xs_pct_norm
    幂等补 `action_policy.min_triggered_hunts_for_open=2`，且仅在 key 缺省时补、不覆盖
    运维显式配置的值（2026-08-03 五轮裁决 a：收窄兜底边界）；
 6. 迁移必须幂等；
-7. 旧 session 快照不变，新 session 才读取新成员；
+7. 一般旧 session 快照不变，新 session 才读取新成员；`main_money_flow` 当前有最小启动迁移例外：仅当日日级流程尚未执行时补成员/指纹/缺失安全门禁，不覆盖其它冻结参数；
 8. 迁移动作（评审补充，2026-08-03）还包括幂等补 `min_triggered_hunts_for_open`
    （保守 3 / 均衡 2 / 激进 2，缺省或 < 该组 target 时补齐，已满足不降级，见 §5.4 注），摘要新增
    `updated_policy` 字段区分「新增成员」与「仅补 policy」；默认组改名导致名称不匹配时
@@ -364,10 +360,9 @@ score_method = money_flow_xs_pct_norm
 
 保持 4 个 tick 策略和现有协调器，不因维护者的非硬性提醒全面停用：
 
-- 每周期最多 12 次、每日最多 2880 次（`12 × 240` 分钟周期，与 `TickDataCoordinator`
-  `DEFAULT_MAX_FETCHES_PER_DAY` 一致）；
+- 协调器最多 300 次/周期、72000 次/日；StockDB MCP provider 另受 `stockdb_mcp_tick_daily_budget=2880` 独立约束，Eastmoney 当日 fallback 不共用该 MCP 预算；
 - 只访问实际运行池候选；
-- 正负缓存、generation 轮转、4 秒 timeout、0 重试保持；
+- 正缓存 90 秒、负缓存 120 秒、generation 轮转、4 秒 timeout、单周期远程窗口 25 秒与 4 线程预取保持；
 - tick 使用独立 failure domain；
 - tick 日预算独立计数（`stockdb_mcp_tick_daily_budget=2880`），不与镜像/非 tick 域
   共享单一日计数器（2026-08-03 评审修订，见 §5.6）；
@@ -749,7 +744,7 @@ Phase A 未完成前，不进行全量 money flow 或 valuation 生产回补。
 - listed_date 空洞从当前 4 降为 0，已有非空值不被覆盖；
 - 全量 securities 同一业务夜成功后不重复调用；
 - is_st/industry 只在 observe 显式参数下调用；
-- tick 每周期远程调用 <=12、每日 <=2880（tick 独立日预算，KD-5 分域）；
+- 协调器 tick 每周期远程调用 <=300、每日 <=72000；StockDB MCP provider 每日 <=2880，Eastmoney 当日 fallback 不共用该 MCP 预算；
 - tick 超时、陈旧或预算耗尽只影响 4 个 tick 策略；
 - 连续 5 个交易日记录交易时段 `latest_tick_ts` lag P50/P90/P99、timeouts、stale_rejected、策略 MISSING_DATA 比例；
 - 在获得盘中分布证据前，不修改 15 分钟新鲜度门禁。

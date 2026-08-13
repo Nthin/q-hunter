@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
 from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,13 +31,20 @@ from app.services.data.provider_base import ProviderResult, ProviderStatus
 logger = logging.getLogger("data.itick")
 
 
-def _tick_backend_enabled() -> bool:
-    """tick 子开关（plan §7.1）：总开关 + ``stockdb_mcp_tick_enabled``。
+def tick_backend_enabled() -> bool:
+    """任一 tick 后端开启即可；具体请求仍按 MCP 优先、东财仅当日兜底。"""
+    return bool(
+        (settings.stockdb_mcp_enabled and settings.stockdb_mcp_tick_enabled)
+        or (settings.eastmoney_fallback_enabled and settings.eastmoney_tick_enabled)
+    )
 
-    tick 与镜像解耦：镜像开启而 tick 关闭时，tick 策略 registry 保持 ENABLED
-    但运行时恒 MISSING（缺数 fail-closed），不占用 tick 周期预算。
-    """
+
+def _stockdb_tick_enabled() -> bool:
     return bool(settings.stockdb_mcp_enabled and settings.stockdb_mcp_tick_enabled)
+
+
+def _eastmoney_tick_enabled() -> bool:
+    return bool(settings.eastmoney_fallback_enabled and settings.eastmoney_tick_enabled)
 
 
 _BACKEND = "stockdb_mcp"
@@ -45,6 +54,9 @@ _MAX_LAST_TICK_CALENDAR_LAG_DAYS = 3
 # 目标日=当日时，最新 tick 相对 CST now 的最大可接受滞后（秒）。
 # 用户接受定期批量延迟，但不允许上午 tick 下午仍驱动 OPEN/ADD。
 _MAX_INTRADAY_TICK_LAG_SECONDS = 15 * 60
+# MCP tick 连续超时后短路，避免 4 个预取线程对每个标的各等待 4s；冷却到期
+# 后仍由下一次请求优先探测 MCP，健康时不改变 MCP-first 顺序。
+_MCP_TICK_FAILURE_COOLDOWN_SECONDS = 30.0
 
 
 class ITickProvider:
@@ -57,6 +69,9 @@ class ITickProvider:
         self._mcp = mcp_provider
         # 盘中短超时路径专用 provider（独立 client，永不改共享单例 timeout）
         self._tick_mcp: Any | None = None
+        self._mcp_tick_state_lock = threading.Lock()
+        self._mcp_tick_cooldown_until = 0.0
+        self._mcp_tick_last_failure: str | None = None
 
     # -- 非 tick 能力：明确未接入，避免伪可用 ----------------------
 
@@ -121,52 +136,138 @@ class ITickProvider:
         盘中协调器应传 ``max_retries=0`` + 短 ``request_timeout_seconds``，
         避免默认 30s×4 重试拖死 60s 周期。
         """
-        if not _tick_backend_enabled():
+        if not tick_backend_enabled():
             return self._unavailable(
                 "tick_data",
-                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
+                reason="StockDB MCP 与东财 tick 后端均未启用",
+            )
+        expected_day = self._parse_date(trade_date)
+        today = datetime.now(_CST).date()
+        mcp_result: ProviderResult | None = None
+        mcp_short_circuited = (
+            _stockdb_tick_enabled() and self._mcp_tick_short_circuit_active()
+        )
+        if expected_day != today and not _stockdb_tick_enabled():
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    "provider": self.provider_name,
+                    "backend": "eastmoney_details",
+                    "method": "tick_data",
+                    "symbol": symbol,
+                    "historical_guard": True,
+                },
+                degrade_reason="目标日非今日（东财逐笔无历史）且 StockDB MCP tick 未启用",
+            )
+        if _stockdb_tick_enabled() and not mcp_short_circuited:
+            try:
+                provider = (
+                    self._get_tick_mcp(request_timeout_seconds)
+                    if request_timeout_seconds is not None
+                    else self._get_mcp()
+                )
+                end_dt = self._as_end_dt(trade_date)
+                result = provider.get_ticks(
+                    str(symbol),
+                    end_dt=end_dt,
+                    count=int(count),
+                    max_retries=max_retries,
+                    request_timeout_seconds=request_timeout_seconds,
+                )
+                mcp_result = self._wrap_mcp_result(
+                    result,
+                    method="tick_data",
+                    symbol=symbol,
+                    expected_date=self._as_iso_date(trade_date),
+                )
+                if mcp_result.available:
+                    self._record_mcp_tick_success()
+                    return mcp_result
+                if self._mcp_tick_result_is_timeout(mcp_result):
+                    self._record_mcp_tick_failure(
+                        mcp_result.error_message or mcp_result.degrade_reason
+                    )
+                else:
+                    self._record_mcp_tick_success()
+            except Exception as exc:  # noqa: BLE001 — 继续尝试兜底
+                self._record_mcp_tick_failure(str(exc))
+                logger.warning(
+                    "itick MCP 降级 | symbol=%s trade_date=%s err=%s",
+                    symbol,
+                    trade_date,
+                    exc,
+                )
+        if not _eastmoney_tick_enabled() or expected_day != today:
+            if mcp_result is not None:
+                return mcp_result
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    "provider": self.provider_name,
+                    "backend": _BACKEND,
+                    "method": "tick_data",
+                    "symbol": symbol,
+                    "mcp_short_circuited": mcp_short_circuited,
+                },
+                degrade_reason=(
+                    "东财逐笔未启用"
+                    if not _eastmoney_tick_enabled()
+                    else "目标日非今日，东财逐笔无历史能力"
+                ),
             )
         try:
-            # 盘中收紧超时：走专属 client，禁止碰共享 MCP 单例状态
-            provider = (
-                self._get_tick_mcp(request_timeout_seconds)
-                if request_timeout_seconds is not None
-                else self._get_mcp()
+            from app.services.data.eastmoney_quote_client import (
+                get_eastmoney_quote_client,
             )
-            end_dt = self._as_end_dt(trade_date)
-            result = provider.get_ticks(
-                str(symbol),
-                end_dt=end_dt,
-                count=int(count),
-                max_retries=max_retries,
-                request_timeout_seconds=request_timeout_seconds,
+
+            rows = get_eastmoney_quote_client().fetch_tick_details(
+                symbol,
+                trade_date=self._as_iso_date(trade_date),
+                count=200,
+                timeout=request_timeout_seconds,
+            )
+            eastmoney_result = ProviderResult(
+                status=ProviderStatus.DEGRADED,
+                data=rows,
+                query_info={"backend": "eastmoney_details", "provider": "eastmoney"},
+                degrade_reason="东财逐笔 fallback",
             )
             return self._wrap_mcp_result(
-                result,
+                eastmoney_result,
                 method="tick_data",
                 symbol=symbol,
                 expected_date=self._as_iso_date(trade_date),
             )
         except Exception as exc:  # noqa: BLE001 — 门面必须吞掉一切后端异常
             logger.warning(
-                "itick.get_tick_data 降级 | symbol=%s trade_date=%s err=%s",
+                "itick 东财逐笔降级 | symbol=%s trade_date=%s err=%s",
                 symbol,
                 trade_date,
                 exc,
             )
-            return self._fail_closed(
-                method="tick_data",
-                symbol=symbol,
-                reason=f"tick 后端异常已降级: {type(exc).__name__}",
+            if mcp_result is not None and not mcp_short_circuited:
+                return mcp_result
+            return ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                data=None,
+                query_info={
+                    "provider": self.provider_name,
+                    "backend": "eastmoney_details",
+                    "method": "tick_data",
+                    "symbol": symbol,
+                },
+                degrade_reason=f"tick 后端异常已降级: {type(exc).__name__}",
                 error_message=str(exc)[:300],
             )
 
     def get_last_tick(self, symbol: str, *, count: int = 1) -> ProviderResult:
         """最新 tick 快照；时间滞后超阈值则 MISSING_DATA，不进入实时主链。"""
-        if not _tick_backend_enabled():
+        if not _stockdb_tick_enabled():
             return self._unavailable(
                 "last_tick",
-                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
+                reason="StockDB MCP tick 后端未启用，东财无 last_tick 能力",
             )
         try:
             provider = self._get_mcp()
@@ -197,10 +298,10 @@ class ITickProvider:
         trade_date: str,
     ) -> ProviderResult:
         """用集合竞价五档近似盘口快照；日期不匹配则清空 data 降级。"""
-        if not _tick_backend_enabled():
+        if not _stockdb_tick_enabled():
             return self._unavailable(
                 "order_book_snapshot",
-                reason="stockdb_mcp_tick_enabled=false，tick 后端未启用",
+                reason="StockDB MCP tick 后端未启用，东财无 order_book 能力",
             )
         try:
             provider = self._get_mcp()
@@ -230,9 +331,43 @@ class ITickProvider:
 
     def backend_status(self) -> str:
         """会话 manifest 用：只读配置，不发网络请求。"""
-        if not _tick_backend_enabled():
+        if not tick_backend_enabled():
             return "unavailable"
         return "degraded"  # MCP tick 可用但非实时保证，不以 active 误导
+
+    def _mcp_tick_short_circuit_active(self) -> bool:
+        with self._mcp_tick_state_lock:
+            if time.monotonic() >= self._mcp_tick_cooldown_until:
+                return False
+            return True
+
+    def _record_mcp_tick_failure(self, reason: str | None) -> None:
+        with self._mcp_tick_state_lock:
+            self._mcp_tick_cooldown_until = max(
+                self._mcp_tick_cooldown_until,
+                time.monotonic() + _MCP_TICK_FAILURE_COOLDOWN_SECONDS,
+            )
+            self._mcp_tick_last_failure = str(reason or "MCP tick 超时")[:300]
+
+    def _record_mcp_tick_success(self) -> None:
+        with self._mcp_tick_state_lock:
+            self._mcp_tick_cooldown_until = 0.0
+            self._mcp_tick_last_failure = None
+
+    @staticmethod
+    def _mcp_tick_result_is_timeout(result: ProviderResult) -> bool:
+        info = result.query_info or {}
+        text = " ".join(
+            str(value or "")
+            for value in (
+                result.error_message,
+                result.degrade_reason,
+                info.get("upstream_error"),
+                info.get("last_upstream_error"),
+                info.get("last_error_message"),
+            )
+        ).lower()
+        return "timeout" in text or "timed out" in text or "超时" in text
 
     def _get_mcp(self) -> Any:
         if self._mcp is None:
@@ -281,7 +416,7 @@ class ITickProvider:
         info.update(
             {
                 "provider": self.provider_name,
-                "backend": _BACKEND,
+                "backend": info.get("backend") or _BACKEND,
                 "method": method,
                 "symbol": symbol,
             }

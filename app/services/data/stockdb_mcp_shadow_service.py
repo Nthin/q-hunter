@@ -1000,6 +1000,7 @@ class StockDBMcpShadowService:
             )
         payload["upstream_status"] = self._derive_upstream_status(payload)
         payload["verdict"] = self._build_verdict(payload)
+        payload["main_chain_fallback"] = self._main_chain_fallback_evidence(payload)
         return payload
 
     def _run_low_freq_checks(
@@ -1535,6 +1536,57 @@ class StockDBMcpShadowService:
                 },
                 "phase1_listed_date_missing": 0,
             },
+        }
+
+    @staticmethod
+    def _main_chain_fallback_evidence(payload: dict[str, Any]) -> dict[str, Any]:
+        """MCP 阻断是否仅算上游降级的单一证据矩阵。"""
+        coverage = payload.get("mirror_coverage") or {}
+        money_flow = coverage.get("money_flow") or {}
+        pool = coverage.get("money_flow_candidate_coverage") or {}
+        config = payload.get("config") or {}
+        switches = config.get("dimension_switches") or {}
+        billboard = coverage.get("billboard") or {}
+        runtime = payload.get("runtime") or {}
+        load_guard = runtime.get("load_guard") or {}
+        tick = runtime.get("tick_coordinator") or {}
+        outcomes = tick.get("outcome_counts") or {}
+
+        money_flow_ready = (
+            bool(money_flow.get("rows"))
+            and money_flow.get("fresh") is True
+            and pool.get("pass") is True
+        )
+        billboard_ready = switches.get("billboard_prefer_mirror") is not True or (
+            bool(billboard.get("rows")) and billboard.get("fresh") is True
+        )
+        try:
+            active_sessions = int(load_guard.get("active_sessions") or 0)
+        except (TypeError, ValueError):
+            active_sessions = 0
+        tick_positive = (
+            sum(int(outcomes.get(name) or 0) for name in ("fresh", "cache")) > 0
+            or int(tick.get("day_remote_fetches") or 0) > 0
+        )
+        tick_ready = active_sessions <= 0 or (
+            not bool(load_guard.get("tick_data_disabled"))
+            and not (
+                tick.get("source_cooldown_reason")
+                and float(tick.get("source_cooldown_remaining_seconds") or 0) > 0
+            )
+            and bool(tick.get("day_key"))
+            and tick_positive
+        )
+        evidence = {
+            "money_flow_ready": money_flow_ready,
+            "billboard_ready": billboard_ready,
+            "tick_required": active_sessions > 0,
+            "tick_ready": tick_ready,
+            "active_sessions": active_sessions,
+        }
+        return {
+            "protected": all((money_flow_ready, billboard_ready, tick_ready)),
+            "evidence": evidence,
         }
 
     @staticmethod

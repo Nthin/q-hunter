@@ -1,16 +1,16 @@
 # 数据源全景登记表
 
-更新时间：2026-08-04
+更新时间：2026-08-13
 
 > 本文记录系统当前实际消费的数据源链路、缓存、入口、字段契约和降级边界；数据源状态只以 qh 环境实测为准。
-> 2026-08-04 policy/source cooldown 与分层可观测已在待部署代码基线落地并通过本地测试，qh 运行态是否生效仍以方案 §13.6.3–4 的部署后读回为准。
+> 2026-08-13 qh 已读回 policy/source cooldown、分层可观测、Eastmoney 三条 fallback 与生产持久状态。在线 MCP 组件必须原样报告 `unknown/degraded/blocked`，不得据 observe HTTP 200 推断 healthy；全局页面把 `unknown/degraded` 归为上游观察，`blocked` 仅在 `main_chain_fallback.protected=false` 时升级主链风险。
 >
 > 当前策略相关状态：
 >
 > - `northbound_flow`：北向双源已退役，策略 `status=DISABLED`；provider/因子仅作为软依赖兼容能力保留。
 > - `index_rebalance`：已启用。StockDB MCP 月末成分 diff 写入 `index_constituent_events`，经事件链确定性评分消费。
-> - 4 个 tick 策略：已启用并进入模拟盘盘中链；StockDB MCP tick 质量不可靠，统一由 `TickDataCoordinator`
->   进行预算、缓存、新鲜度、generation 轮转、failure-domain 隔离与 source cooldown，缺数 fail-closed；能力已接入不代表上游当前健康。
+> - 4 个 tick 策略：已启用并进入模拟盘盘中链；`ITickProvider` 为 StockDB MCP 优先、Eastmoney 当日逐笔 fallback，统一由 `TickDataCoordinator`
+>   进行预算、缓存、新鲜度、generation 轮转、failure-domain 隔离与 source cooldown，缺数 fail-closed；能力已接入不代表 MCP 上游当前健康。
 >
 > 与本文件配套阅读：`data-source-blocklist.md` 记录已下线/不接入/验真失败的数据源；
 > `free-stockdb-datasource-api.md` 记录本地 StockDB 与在线 MCP 的实测契约。
@@ -54,12 +54,12 @@
 
 | 项目 | 说明 |
 |---|---|
-| 数据源 | StockDB 在线 MCP `get_ticks`；不经 gmtrade_bridge，不替代实时行情快照主链 |
-| 代码入口 | `ITickProvider.get_tick_data` → `TickDataCoordinator` → tick 专属 `StockDBMcpProvider(failure_domain="tick")` |
-| 缓存与预算 | 正缓存 900s、负缓存 180s；12 次/周期、2880 次/日（tick 独立日预算 `tick_daily_budget`，KD-5 分域）；generation 按已尝试推进并裁剪离开运行池的标的 |
+| 数据源 | StockDB 在线 MCP `get_ticks` 优先；失败/不可用时 Eastmoney `stock/details/get` 仅当日 fallback；均不经 gmtrade_bridge，不替代实时行情快照主链 |
+| 代码入口 | `TickDataCoordinator → ITickProvider.get_tick_data` → tick 专属 `StockDBMcpProvider(failure_domain="tick")` / `EastmoneyQuoteClient.fetch_tick_details` |
+| 缓存与预算 | 协调器生产配置：正缓存 90s、负缓存 120s、300 次/周期、72000 次/日、远程窗口预算 25s、预取 4 线程；MCP provider 另有独立 `stockdb_mcp_tick_daily_budget=2880`，该预算不限制 Eastmoney fallback；generation 按已尝试推进并裁剪离开运行池的标的 |
 | 新鲜度 | 目标日为今日时，最新 tick 相对 CST now 滞后 >15 分钟即 MISSING_DATA；正缓存命中仍重检 |
 | 超时与隔离 | 请求级 timeout=4s、`max_retries=0`；tick 与 metadata/index/billboard/valuation/money_flow 等镜像 domain 的熔断、policy/429 冷却和 pacing 隔离；tick 日预算独立计数，最小间隔共享；source cooldown 内不换 symbol 放大、不增协调器远程计数 |
-| 字段契约 | `volume` 为 StockDB 日内累计成交量，ABR 固定按时间排序后 `diff().clip(lower=0)`；禁止形态猜测或按笔数替代 |
+| 字段契约 | StockDB：`volume` 为日内累计成交量，ABR 按时间排序后固定 `diff().clip(lower=0)`；Eastmoney：`trade_volume` 为单笔量、`volume` 为累计量、`bs=1/2/4` 为主动买/主动卖/中性或集合竞价，ABR 剔除 `bs=4` 后按真实方向计算；禁止形态猜测或按笔数替代 |
 | 消费方 | `impact_sweep_recovery`、`liquidity_crash_recovery`、`intraday_execution_follow`、`liquidity_toxicity_alert` |
 | 降级 | policy_denied/source cooldown、超时、错误、陈旧、预算耗尽或轮转未覆盖 → 相关策略 MISSING_DATA；load guard 与上游冷却分层报告，不写生产行情表、不抛主链 |
 
@@ -99,11 +99,11 @@
 | 项目       | 说明                                                                                                                                                                                                 |
 |----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | 主数据源     | AkShare`stock_lhb_detail_em` → 标准化处理                                                                                                                                                               |
-| Fallback | Eastmoney `RPT_DAILYBILLBOARD_DETAILS` 直连同源兜底（复用 `_eastmoney_get_json` + 熔断 `dragon_tiger_eastmoney_breaker`）；AkShare 异常 / 熔断开 / 返回空 时低频触发，盘后预热磁盘缓存、盘中只读                                                                                                                              |
+| Fallback | Eastmoney `RPT_DAILYBILLBOARD_DETAILS` 直连同源兜底，统一经 `EastmoneyQuoteClient.fetch_datacenter_report` 完整分页，并保留 `dragon_tiger_eastmoney_breaker` 调用侧熔断；AkShare 异常 / 熔断开 / 返回空时低频触发，盘后预热 Redis 静态缓存、盘中只读 |
 | 缓存层级     | 进程内缓存 → Redis 静态缓存（7 天 TTL）/ 盘中按 trade_date 缓存（T-1 静态数据）/ 30 分钟短熔断                                                                                                                                 |
 | 代码入口     | `akshare_market_flow_provider.py:MarketFlowProvider.get_dragon_tiger_standardized`（facade `provider.market_flow.get_dragon_tiger_standardized`），熔断器`akshare_provider_base.py:dragon_tiger_breaker` |
 | 消费方      | dragon_tiger 策略、板块统计龙头评分                                                                                                                                                                           |
-| 备注       | qh 容器调用 `ak.stock_lhb_detail_em(start_date="20260424", end_date="20260424")` 返回 85 行，源可用；但近期策略快照 100/100 `not_triggered` 表示目标标的未贡献或消费链路 / 样本未命中，不等同数据源不可用；仍不建议进入高频热路径，原因是 T-1 / 低频静态源且缺少稳定事实表与覆盖统计。**2026-07-30 起并行比对**：StockDB 在线 MCP `get_billboard_list` 单次返回全市场（289KB）且含营业部明细，镜像表 `billboard_daily` 已建立但截至 2026-08-12 仍为 0 行（checkpoint `empty_completed`，尚未实际写入）；连续 5 个交易日比对达标后允许反转为主源、AkShare 降兜底（见 §17） |
+| 备注       | AkShare 仍为正式主源。2026-08-13 qh 已由 Eastmoney 三报表镜像写入 57 条 ALL + 285 条 buy + 285 条 sell，共 627 行；修复同名“机构专用”静默折叠后唯一身份为 `(symbol, trade_date, abnormal_code, direction, rank)`。当日与 AkShare 22 个重叠标的金额平均相对差 0，单位验证通过 1/5 日；连续 5 个交易日比对达标前仍禁止切 `stockdb_mcp_billboard_prefer_mirror=true`。 |
 
 ### 7. 公告事件
 
@@ -266,17 +266,17 @@
 #### 17.1 两种消费模式
 
 1. **镜像消费模式（所有非 tick 维度）**：盘后宽窗任务访问 MCP，写入 PostgreSQL；因子、策略和过滤器只读镜像。
-2. **tick 盘中稀疏直连例外**：只允许 `TickDataCoordinator → ITickProvider → get_ticks`；禁止其它盘中调用方绕过协调器。
+2. **tick 盘中稀疏直连例外**：只允许 `TickDataCoordinator → ITickProvider → StockDB MCP get_ticks / Eastmoney 当日 details`；禁止其它盘中调用方绕过协调器。
 
 | 维度 | MCP 工具 | 角色与消费 | 镜像/缓存 |
 |---|---|---|---|
-| 个股资金流 | `get_money_flow` | 唯一源；唯一硬消费策略 `main_money_flow` 已 ENABLED（plan 2026-08-03 §5.1），日级批量读取消除 N+1 | `money_flow_daily` |
+| 个股资金流 | `get_money_flow`；MCP 缺口由 Eastmoney `fflow/daykline` 补齐 | MCP 主源；`StockDBMcpMirrorService.mirror_money_flow` gap-fill 只补未覆盖标的，`source` 区分 `stockdb_mcp/eastmoney_fflow`；共享 12 qps | `money_flow_daily`；有效标的覆盖基线约 100% |
 | listed_date / 退市日 | `get_all_securities` + `get_security_info` | GM 主源补空，不覆盖已有值 | `security_instruments.listed_date` |
-| 龙虎榜 | `get_billboard_list` | 与 AkShare 并行比对，达标后可反转主源 | `billboard_daily` |
+| 龙虎榜 | `get_billboard_list`；MCP 0 行时 Eastmoney datacenter-web 三报表 | 所有 Eastmoney datacenter 直连统一经 `EastmoneyQuoteClient.fetch_datacenter_report`，按 `result.pages/count` 完整翻页；`mirror_billboard` 同时写 ALL 汇总与 buy/sell 席位，金额元、比率统一百分数、共享 12 qps；MCP 报错时保留 retryable checkpoint | `billboard_daily`；约 57 ALL + 570 席位行/日 |
 | PE/PB/ps_ttm/市值 | `get_fundamentals(table=valuation)` | 雪球并列补源，只补空 | `daily_basic_snapshots` |
 | 指数权重/历史成分 | `get_index_weights` / `get_index_stocks` | 唯一源；月末 diff 驱动已启用 `index_rebalance` | `index_weight_snapshots` / `index_constituent_events` |
 | ST/行业 | `get_extras(is_st)` / `get_industry` | 低频诊断，不替换主链 | 不落表 |
-| 盘中 tick | `get_ticks` | 4 个 ENABLED tick 策略的 ABR 输入 | `TickDataCoordinator` 进程内正负缓存，不落生产表 |
+| 盘中 tick | `get_ticks`；MCP 失败时 Eastmoney `stock/details/get`（仅当日） | `ITickProvider.get_tick_data` MCP 优先、东财兜底；12 qps 共享桶，15 分钟滞后门禁；协调器 300 次/周期、72000 次/日、TTL 90s、tick 远程取数累计墙钟预算 25s | `TickDataCoordinator` 进程内正负缓存，不落生产表 |
 | 竞价/两融 | `get_call_auction` / `get_mtss` | 当前无生产消费方 | 研究入口 |
 
 #### 17.2 指数调仓事件契约
@@ -292,7 +292,7 @@
 #### 17.3 Tick 护栏契约
 
 - `allow_tick_fetch` 默认 False，仅盘中确认 `tick_data` lane 可用时显式开启。
-- 协调器上限 12 次/周期、2880 次/日（tick 独立日预算，KD-5 分域）；正缓存 900s、负缓存 180s。
+- 协调器上限 300 次/周期、72000 次/日；正缓存 90s、负缓存 120s，tick 远程取数累计墙钟预算 25s，周期开始按 4 线程预取。StockDB MCP provider 另有 2880 次/日独立预算，Eastmoney fallback 不共用该预算。
 - 当前日最新 tick 滞后 >15 分钟时清空数据并返回 MISSING_DATA；缓存命中仍重检。
 - 同步请求 timeout=4s、`max_retries=0`；长期复用 tick 专属 client/session。
 - 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / 镜像各 domain；日预算分域（tick 独立）。
@@ -308,7 +308,8 @@
 |---|---|---|
 | `money_flow_daily.net_amount_main` | T-1；交易日 lag≤2；单位万元 | 缺失或陈旧 → MISSING_DATA |
 | `index_constituent_events.stockdb_mcp` | 相邻月末成分 diff | 任一侧为空不产事件；无事件 → index_rebalance 0 分 |
-| `tick_data.stockdb_mcp` | 当日最新时刻 lag≤15min；volume=累计量 | 缺失/陈旧/预算/轮转 miss → 4 策略 MISSING_DATA |
+| `tick_data.stockdb_mcp` | 当日最新时刻 lag≤15min；`volume`=累计手数，固定差分后用于 ABR | MCP 缺失/陈旧/policy/预算/轮转 miss 且无东财可用 fallback → 4 策略 MISSING_DATA |
+| `tick_data.eastmoney_details` | 仅当日；`trade_volume`=单笔手数、`volume`=累计手数、`bs=1/2/4` | 历史日期、两 host 均失败、陈旧、协调器预算/轮转 miss 或 lane 禁用 → 4 策略 MISSING_DATA |
 | `daily_basic.ps_ttm` | 写入前交易日 lag≤3 | 只 UPDATE 补空，不 INSERT |
 | `security_instruments.listed_date` | 24h | 只补 NULL，不覆盖 GM |
 
@@ -320,11 +321,11 @@
 - policy_denied 写独立 domain 冷却，冷却期内不发 HTTP、不扣预算；domain 间隔离。
 - money_flow 候选池按持仓优先 + 策略组轮转 + 稳定哈希公平排序，截断至
   `STOCKDB_MCP_MONEY_FLOW_MAX_SYMBOLS`（默认 1800）；候选超限 fail-closed，不回落全市场。
-- 龙虎榜镜像默认 shadow（`STOCKDB_MCP_BILLBOARD_PREFER_MIRROR=false`）：AkShare 为主源、镜像 fallback；
+- 龙虎榜镜像默认 shadow（`STOCKDB_MCP_BILLBOARD_PREFER_MIRROR=false`）：AkShare 为主源、镜像 fallback；MCP 报错时即使东财写入成功也保留 retryable checkpoint，允许后续 MCP 覆盖；BUY/SELL 部分报表缺失时只写 ALL 并保留重试；
   连续 5 日完成覆盖/金额/新鲜度/值级比对（`mean_abs_rel_diff≤10%` 且样本 ≥10）前禁止切 true。
 - 观察：`upstream_status` 与 `runtime`（预算/domain 冷却/tick coordinator）；observe 200 ≠ MCP healthy。
 
-代码默认总开关仍为 false；qh 环境是否启用以部署配置为准。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
+代码默认 Eastmoney fallback 与 tick 放宽开关为 true，按用户裁决直接开启并观察；StockDB MCP 仍为主源。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
 
 ## 二、运行期隐形缺失 / 近零贡献清单
 
