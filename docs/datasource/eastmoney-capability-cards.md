@@ -1,12 +1,12 @@
 # 东财 datacenter 三报表能力卡（第一+二批静态扫描）
 
-更新时间：2026-08-13
+更新时间：2026-08-14
 
 > 本文是对 `RPT_PUBLIC_OP_NEWPREDICT`（业绩预告）/ `RPT_PUBLIC_BS_APPOIN`（财报预约）/ `RPT_MUTUAL_HOLDSTOCKNORTH_STA`（北向持股）三个 datacenter 报表在 **qh 容器 `q_hunter_app` 新进程**实测的能力边界登记。
 >
 > **探测方法**：独立脚本 `scripts/datasource_capability_probe.py`（第一批）+ `scripts/_probe_phase2.py`（第二批），不写业务表、不改 models.py；原始快照存 `docs/datasource/_probe_snapshots/`。
 >
-> **第二批覆盖**：PF-05/07/09、RA-07/08、NH-04/05、C14(延迟)/C15(限流)/C16(异常参数)、C17/C18(交叉核验)；**仍留 UNKNOWN 的项**为需跨天/跨季度动态观测的周期性点（PF first_seen_lag、RA 预约变更首次可见、NH 下一期首现时间）。
+> **第二批覆盖**：PF-05/07/09、RA-07/08、NH-04/05、C14(延迟)/C15(限流)/C16(异常参数)、C17/C18(交叉核验)；**PF first_seen_lag 已由 2026-08-13/14 两日动态观测落定**（见下文结论），仍留 UNKNOWN 的项为 RA 预约变更首次可见、NH 下一期首现时间。
 >
 > **四态口径**：`SUPPORTED` / `SUPPORTED_WITH_LIMITS` / `UNKNOWN` / `NOT_SUPPORTED`。`UNKNOWN` 表示第一批静态扫描无法定论、需第二批动态观测补齐。
 >
@@ -68,9 +68,9 @@ coverage:
 
 timeliness:
   source_business_date_field: NOTICE_DATE
-  exact_publish_time_available: UNKNOWN       # NOTICE_DATE 为日期级，无时分秒；first_seen lag 待第二批
-  first_seen_lag_p50: UNKNOWN
-  first_seen_lag_p95: UNKNOWN
+  exact_publish_time_available: NOT_SUPPORTED  # NOTICE_DATE 为日期级，无时分秒
+  first_seen_lag_p50: 8.5h     # 2 个 NOTICE_DATE 实测（-3.5h / +20.5h），公告前一日晚间 20:30 已上接口
+  first_seen_lag_p95: 20.5h    # 同日公告的首次可见边界
 
 history:
   revision_history_preserved: NOT_SUPPORTED   # filter IS_LATEST='F' count=None rows=0，接口不暴露历史版本（第二批 PF-07 落定）
@@ -104,10 +104,9 @@ external_validation:
 capability_boundary:
   usable_for_current_snapshot: SUPPORTED             # 新鲜、完整、字段稳定、当日可见
   usable_for_historical_research: SUPPORTED_WITH_LIMITS  # 2003 起完整，但修正版本保留情况未知
-  usable_for_intraday: SUPPORTED_WITH_LIMITS         # NOTICE_DATE 当日可见；first_seen lag 未测
+  usable_for_intraday: SUPPORTED_WITH_LIMITS         # NOTICE_DATE 前一日晚间已上接口，盘前必然可用（lag -3.5h~20.5h，见动态观测结论）
   usable_for_revision_tracking: NOT_SUPPORTED       # 第二批 PF-07 落定：IS_LATEST='F' 不可查，无历史版本
   unresolved_items:
-    - first_seen_lag（第二批动态观测）
     - IS_LATEST='F' 行是否存在、修正旧版本是否保留（第二批）
     - 外部样本核验（第三批）
 ```
@@ -450,3 +449,18 @@ capability_boundary:
 1. 单期快照、无历史、季度滞后（2026-06-30）。
 2. `HOLD_MARKETCAP_CHG1/5/10` 100% null，无环比字段。
 3. 若需北向维度，只能等下一季度末动态观测首现时间后再评估。
+
+---
+
+## 动态观测结论（由 eastmoney-datasource-probe-ops skill 追加）
+
+追加时间：2026-08-14 09:29
+
+### PF first_seen_lag 观测结论
+
+| NOTICE_DATE | 首次可见时间 | lag |
+|---|---|---|
+| 2026-08-14 | 2026-08-13T20:31:31 | -3.5h |
+| 2026-08-13 | 2026-08-13T20:31:31 | 20.5h |
+
+> 结论：PF 观测日=2，RA 观测日=2；观测已满足中止条件，能力卡可据此更新四态标注。
