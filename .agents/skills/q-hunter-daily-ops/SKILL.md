@@ -112,7 +112,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 
 判定线（脚本已自动写入 risks/suggestions）：
 
-1. **RST 杀闸（一级告警）**：`counters.*.http_error > 0` 或 `last_errors` 命中 `RemoteDisconnected`/`ConnectionReset`/`RST` → **risks，立刻关 `eastmoney_fallback_enabled` 总闸**。push2test 行为变化只会靠监控发现，`data_missing`/`empty_rows` 不计 RST。
+1. **RST 杀闸（一级告警）**：`last_errors` 命中 `RemoteDisconnected`/`ConnectionReset`/`RST` → **risks，立刻关 `eastmoney_fallback_enabled` 总闸**。push2test 行为变化只会靠监控发现，`data_missing`/`empty_rows` 不计 RST。**其余 `http_error`（如 `SSLError: Max retries exceeded`、超时）由 host failover（KD-2）+ 按域熔断吸收，降为 suggestion 观察**；当 host_hits 显示失败已被备用 host 全量兜底（如 push2test 失败计数 = push2delay 命中计数）时，确认 failover 生效即可，不计一级告警。判定口径以 `docs/harness/eastmoney-fallback-integration-plan-20260812.md` §6 `RemoteDisconnected`/RST 行为准。
 2. **tick 延迟杀闸**：tick 协调器 `outcome_counts.stale_rejected / (fresh + stale_rejected) > 50%` → **risks，立刻关 `eastmoney_tick_enabled`**（东财盘中延迟超 15 分钟门禁）。`fresh=0` 且有远程取数 → tick 链未通（suggestions）。
 3. **资金流 gap-fill 命中率**：`filled/(filled+failed+missing) < 80%` → suggestions，查客户端 snapshot 失败分类；`elapsed_seconds > 900` → suggestions，下调 `eastmoney_money_flow_history_days`。
 4. **empty_anomaly 守卫（2026-08-13 必看）**：`money_flow_gap_fill.empty_anomaly=true` 时必须 `retryable=true`，东财双 host 全空不得写成终结态 `empty_completed`。脚本在 `empty_anomaly=true 且 retryable 不为 true` 时进 **risks**（当晚会停止重试且报健康）。
@@ -348,7 +348,7 @@ tick/index 首次验收应在 active session 至少完成一个盘中周期后�
 - 不要把 tick 协调器 `budget_exhausted` 直接判为异常：预取阶段（300 只/12 qps）出现属正常让路，只有评估阶段持续耗尽才调参。`budget_seconds` 偏离 25 才是 P1-N4 级故障。
 - 不要用盘中决策快照冒充 V2：`main_money_flow` 正式日级证据必须等 15:35 之后的 `decision_snapshots`。
 - 不要把 `empty_anomaly=true` 且 `retryable=false` 当成“缺口已完成”：那是把上游全空固化成 `empty_completed`，当晚不会再重试。
-- 不要把 `counters.*.data_missing`/`empty_rows` 当作 RST 杀闸触发项：前者是标的退市/停牌的确定性结论，后者是该 host 无此能力，只有 `http_error`/`last_errors` 命中 `RemoteDisconnected` 才关总闸。
+- 不要把 `counters.*.data_missing`/`empty_rows` 当作 RST 杀闸触发项：前者是标的退市/停牌的确定性结论，后者是该 host 无此能力，只有 `last_errors` 命中 `RemoteDisconnected`/`ConnectionReset`/`RST` 才关总闸；其余 `http_error`（SSL `Max retries exceeded`/超时）靠 host failover + 按域熔断吸收，降为 suggestion 观察。
 - 不要用东财 tick 数据回答历史日请求：`stock/details/get` 无历史，`trade_date != 今日` 直接 MISSING_DATA 是设计门禁，不是缺陷。
 - 不要把 StockDB MCP 镜像为空、陈旧、重试或熔断直接判为交易链路故障；先确认消费侧是否已按 `MISSING_DATA` 降级。
 - 不要因缺少 Phase 0 连续 5 日探测证据阻止 MCP 现网启用；该证据仅作趋势观察。

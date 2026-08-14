@@ -875,8 +875,10 @@ else:
             f"StockDB MCP money_flow 候选池覆盖率 {money_flow_pool.get('coverage')} < 0.90，继续观察宽窗补齐"
         )
 
-    # 东方财富直连兜底护栏（plan §6/§11）：RST 是一级告警→关总闸，gap-fill 命中率作观察项。
-    # http_error 桶承载网络层异常（含 RemoteDisconnected）；data_missing/empty_rows 不是 RST。
+    # 东方财富直连兜底护栏（plan §6/§11 + §10 已知限制 5）：
+    # 杀闸只认 RemoteDisconnected/ConnectionReset/RST（一级告警→关总闸）；
+    # 其余 http_error（SSL "Max retries exceeded"/超时）由 host failover（KD-2）+ 按域熔断吸收，
+    # 降为 suggestion 观察。当 host_hits 表明失败已被备用 host 全量吸收时仅确认 failover 生效。
     _em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
     _em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
     _em_http_error_total = 0
@@ -887,10 +889,15 @@ else:
         _msg and ("RemoteDisconnected" in str(_msg) or "ConnectionReset" in str(_msg) or "RST" in str(_msg))
         for _msg in _em_last_errors.values()
     )
-    if _em_http_error_total > 0 or _em_rst_hit:
+    if _em_rst_hit:
         risks.append(
-            f"东财兜底客户端 http_error={_em_http_error_total}（含 RemoteDisconnected/RST={_em_rst_hit}）；"
+            "东财兜底客户端 last_errors 命中 RemoteDisconnected/ConnectionReset/RST；"
             "push2test/push2delay 行为变化，立刻关 eastmoney_fallback_enabled 总闸"
+        )
+    elif _em_http_error_total > 0:
+        suggestions.append(
+            f"东财兜底客户端 http_error={_em_http_error_total}（非 RST，SSL/超时由 host failover + 按域熔断吸收）；"
+            "观察 push2test/push2delay 命中率与 breaker 状态，出现 RemoteDisconnected/RST 再关 eastmoney_fallback_enabled 总闸"
         )
     _mf_filled = int(mf_gap_fill.get("eastmoney_filled") or 0)
     _mf_failed = int(mf_gap_fill.get("eastmoney_failed") or 0)
