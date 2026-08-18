@@ -3,6 +3,7 @@
 通过 OpenAI SDK 调用 LLM 对 A 股公告进行精细情感评分和风险标记。
 兼容 OpenAI / OpenRouter / DeepSeek / 通义千问等 OpenAI 兼容 API。
 """
+
 from __future__ import annotations
 
 import json
@@ -106,7 +107,7 @@ def _extract_balanced_json_segments(text: str, opener: str, closer: str) -> list
         if char == closer and depth > 0:
             depth -= 1
             if depth == 0 and start is not None:
-                segments.append(text[start:idx + 1])
+                segments.append(text[start : idx + 1])
                 start = None
 
     return segments
@@ -136,9 +137,11 @@ class LLMEventScorer:
         if self._client is not None:
             return self._client
         from app.core.config import settings
+
         if not settings.llm_enabled:
             return None
         from openai import OpenAI
+
         kwargs: dict[str, Any] = {
             "api_key": settings.llm_api_key,
             "timeout": settings.llm_timeout,
@@ -149,24 +152,26 @@ class LLMEventScorer:
         return self._client
 
     def score(
-            self,
-            symbol: str,
-            title: str,
-            event_type: str,
+        self,
+        symbol: str,
+        title: str,
+        event_type: str,
     ) -> dict[str, Any] | None:
         """调用 LLM 对单条公告评分。
 
         返回 {"score": float, "risk_flag": bool, "reasoning": str, "model": str}
         失败或未启用时返回 None。
         """
-        batch_result = self.score_batch([
-            {
-                "index": 0,
-                "symbol": symbol,
-                "title": title,
-                "event_type": event_type,
-            }
-        ])
+        batch_result = self.score_batch(
+            [
+                {
+                    "index": 0,
+                    "symbol": symbol,
+                    "title": title,
+                    "event_type": event_type,
+                }
+            ]
+        )
         return batch_result.get(0)
 
     def score_batch(self, events: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
@@ -188,30 +193,43 @@ class LLMEventScorer:
 
         from app.core.config import settings
 
+        # gpt-5 系列 / gpt-chat-latest 上游只接受默认 temperature=1，传其它值会被 400 拒绝
+        # （OpenAI 兼容协议模型兼容层：仅对明确不支持自定义 temperature 的模型跳过）
+        model_lower = (settings.llm_model or "").lower()
+        model_supports_temperature = not (
+            model_lower.startswith("gpt-5") or model_lower.endswith("gpt-chat-latest")
+        )
+
         request_items: list[dict[str, Any]] = []
         for idx, item in enumerate(events):
-            request_items.append({
-                "index": item.get("index", idx),
-                "symbol": item.get("symbol", ""),
-                "title": item.get("title", ""),
-                "event_type": item.get("event_type", ""),
-            })
+            request_items.append(
+                {
+                    "index": item.get("index", idx),
+                    "symbol": item.get("symbol", ""),
+                    "title": item.get("title", ""),
+                    "event_type": item.get("event_type", ""),
+                }
+            )
 
         user_msg = _BATCH_USER_TEMPLATE.format(
             items_json=json.dumps(request_items, ensure_ascii=False),
         )
-        max_completion_tokens = min(max(settings.llm_max_tokens, 256 + 72 * len(request_items)), 4096)
+        max_completion_tokens = min(
+            max(settings.llm_max_tokens, 256 + 72 * len(request_items)), 4096
+        )
 
         try:
-            response = client.chat.completions.create(
-                model=settings.llm_model,
-                messages=[
+            kwargs: dict[str, Any] = {
+                "model": settings.llm_model,
+                "messages": [
                     {"role": "system", "content": _BATCH_SYSTEM_PROMPT},
                     {"role": "user", "content": user_msg},
                 ],
-                temperature=settings.llm_temperature,
-                max_completion_tokens=max_completion_tokens,
-            )
+                "max_completion_tokens": max_completion_tokens,
+            }
+            if model_supports_temperature:
+                kwargs["temperature"] = settings.llm_temperature
+            response = client.chat.completions.create(**kwargs)
             raw_text = response.choices[0].message.content or ""
             parsed = self._parse_batch_response(raw_text)
             for item in parsed.values():
@@ -234,7 +252,11 @@ class LLMEventScorer:
         if not text.startswith("```"):
             return text
 
-        blocks = [block.strip() for block in _JSON_BLOCK_PATTERN.findall(text) if block.strip()]
+        blocks = [
+            block.strip()
+            for block in _JSON_BLOCK_PATTERN.findall(text)
+            if block.strip()
+        ]
         if blocks:
             return blocks[0]
 
@@ -293,10 +315,18 @@ class LLMEventScorer:
         """从 LLM 响应中提取 JSON。"""
         data = LLMEventScorer._load_json_candidate(raw)
         if data is None:
-            logger.warning("LLM 响应中无 JSON | raw_len=%d preview=%s", len(raw), _preview_text(raw))
+            logger.warning(
+                "LLM 响应中无 JSON | raw_len=%d preview=%s",
+                len(raw),
+                _preview_text(raw),
+            )
             return None
         if not isinstance(data, dict):
-            logger.warning("LLM 响应 JSON 类型错误 | type=%s preview=%s", type(data).__name__, _preview_text(raw))
+            logger.warning(
+                "LLM 响应 JSON 类型错误 | type=%s preview=%s",
+                type(data).__name__,
+                _preview_text(raw),
+            )
             return None
 
         score = data.get("score")
@@ -318,7 +348,11 @@ class LLMEventScorer:
         """从 LLM 响应中提取批量 JSON 数组。"""
         data = LLMEventScorer._load_json_candidate(raw)
         if data is None:
-            logger.warning("LLM 批量响应中无可解析 JSON | raw_len=%d preview=%s", len(raw), _preview_text(raw))
+            logger.warning(
+                "LLM 批量响应中无可解析 JSON | raw_len=%d preview=%s",
+                len(raw),
+                _preview_text(raw),
+            )
             return {}
 
         normalized = LLMEventScorer._normalize_batch_payload(data)
