@@ -164,7 +164,12 @@ _BUILTIN_METAS: list[StrategyMeta] = [
         category=StrategyCategory.HUNT,
         status=StrategyStatus.ENABLED,
         description="通过关键词/LLM 对公告情感评分，识别重大正面催化剂。",
-        factor_dependencies=["event_score", "risk_flag", "gap"],
+        factor_dependencies=[
+            "event_score",
+            "financial_event_score",
+            "risk_flag",
+            "gap",
+        ],
         data_dependencies=["daily_bars", "events"],
         holding_period="1d",
         default_params={"event_score_min": 0.6, "risk_flag_block": True},

@@ -593,6 +593,23 @@ class DailyRunService(BasePaperSubService):
                 exc_info=True,
             )
             perf.incr("market_events_score_failed", 1)
+        # Eastmoney PF/RA：仅日级全市场预加载；不改变 market_events_ok 健康口径。
+        try:
+            with perf.step("preload.merge_eastmoney_financial_events"):
+                day_events, day_event_scores = ep.merge_eastmoney_financial_events(
+                    day_events,
+                    day_event_scores,
+                    trade_date,
+                    symbols=target_symbols,
+                    session=session,
+                )
+        except Exception:
+            logger.warning(
+                "模拟盘 Eastmoney PF/RA 注入异常 | trade_date=%s",
+                trade_date,
+                exc_info=True,
+            )
+
         # index_constituent_events → event_type=index_rebalance（确定性评分，不走 LLM）
         try:
             with perf.step("preload.merge_index_rebalance"):

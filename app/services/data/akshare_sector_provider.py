@@ -441,6 +441,232 @@ class SectorProvider(BaseAkshareProvider):
     # 业绩预告（Eastmoney 数据中心）
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _filter_eastmoney_market_result(
+        result: ProviderResult, target_symbols: set[str] | None
+    ) -> ProviderResult:
+        if (
+            not target_symbols
+            or not result.available
+            or not isinstance(result.data, list)
+        ):
+            return result
+        normalized_targets = {str(s).strip().zfill(6) for s in target_symbols if s}
+        filtered = [
+            item
+            for item in result.data
+            if str(item.get("symbol") or "").zfill(6) in normalized_targets
+        ]
+        return ProviderResult(
+            status=result.status,
+            data=filtered,
+            query_info={
+                **(result.query_info or {}),
+                "row_count": len(filtered),
+                "target_filtered": True,
+                "target_symbol_count": len(normalized_targets),
+            },
+            error_message=result.error_message,
+            degrade_reason=result.degrade_reason,
+        )
+
+    def _fetch_eastmoney_market_rows(
+        self,
+        report_name: str,
+        columns: str,
+        filter_expr: str,
+        query: dict[str, Any],
+        *,
+        use_cache: bool,
+        cache_key: tuple[Any, ...],
+        row_mapper,
+        target_symbols: set[str] | None = None,
+    ) -> ProviderResult:
+        if target_symbols is not None and not target_symbols:
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=[],
+                query_info={**query, "row_count": 0, "target_filtered": True},
+            )
+        if use_cache:
+            cached = self._get_cache(cache_key)
+            if cached is not None:
+                return self._filter_eastmoney_market_result(cached, target_symbols)
+        if p0_datacenter_breaker.is_open:
+            result = ProviderResult(
+                status=ProviderStatus.MISSING_DATA,
+                query_info=query,
+                degrade_reason="Eastmoney datacenter 接口短时熔断中，跳过请求",
+            )
+            if use_cache:
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return result
+        try:
+            rows: list[dict[str, Any]] = []
+            page_no = 1
+            page_size = 500
+            total_count: int | None = None
+            complete = True
+            while True:
+                payload = self._eastmoney_get_json(
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                    params={
+                        "reportName": report_name,
+                        "columns": columns,
+                        "quoteColumns": "",
+                        "filter": filter_expr,
+                        "pageNumber": str(page_no),
+                        "pageSize": str(page_size),
+                        "sortTypes": "-1",
+                        "sortColumns": "NOTICE_DATE"
+                        if report_name == "RPT_PUBLIC_OP_NEWPREDICT"
+                        else "REPORT_DATE",
+                        "source": "WEB",
+                        "client": "WEB",
+                        "v": "1",
+                    },
+                    referer="https://data.eastmoney.com/",
+                )
+                p0_datacenter_breaker.record_success()
+                if int(payload.get("rc", 0)) != 0:
+                    raise RuntimeError(
+                        f"Eastmoney {report_name} rc={payload.get('rc')}"
+                    )
+                data = payload.get("result") or {}
+                if total_count is None:
+                    raw_total = data.get("count") or data.get("total")
+                    try:
+                        total_count = int(raw_total) if raw_total is not None else None
+                    except (TypeError, ValueError):
+                        total_count = None
+                page_rows = data.get("data") or []
+                if not isinstance(page_rows, list):
+                    page_rows = []
+                rows.extend(row for row in page_rows if isinstance(row, dict))
+                if total_count is None:
+                    complete = False
+                    break
+                if len(rows) >= total_count:
+                    break
+                if not page_rows:
+                    complete = False
+                    break
+                page_no += 1
+            items = [row_mapper(row) for row in rows]
+            status = ProviderStatus.OK if complete else ProviderStatus.DEGRADED
+            result = ProviderResult(
+                status=status,
+                data=items,
+                query_info={
+                    **query,
+                    "source": "eastmoney_datacenter_web",
+                    "page_size": page_size,
+                    "pages_fetched": page_no,
+                    "total_count": total_count,
+                    "raw_row_count": len(rows),
+                    "row_count": len(items),
+                    "target_filtered": False,
+                    "pagination_complete": complete,
+                },
+                degrade_reason=None if complete else "Eastmoney 分页计数不完整",
+            )
+            if use_cache:
+                self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+            return self._filter_eastmoney_market_result(result, target_symbols)
+        except Exception as exc:
+            p0_datacenter_breaker.record_failure()
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                error_message=self._build_error_message(
+                    f"{report_name} 全市场查询", query, exc
+                ),
+                query_info=query,
+            )
+
+    def get_performance_forecast_market(
+        self,
+        notice_date_from: str,
+        notice_date_to: str,
+        *,
+        target_symbols: set[str] | None = None,
+        use_cache: bool = True,
+    ) -> ProviderResult:
+        query = {
+            "provider": self.provider_name,
+            "operation": "performance_forecast_market",
+            "notice_date_from": notice_date_from,
+            "notice_date_to": notice_date_to,
+        }
+        columns = "SECURITY_CODE,SECURITY_NAME_ABBR,NOTICE_DATE,REPORT_DATE,PREDICT_TYPE,PREDICT_FINANCE_CODE,PREDICT_FINANCE,PREDICT_AMT_LOWER,PREDICT_AMT_UPPER,PREDICT_RATIO_LOWER,PREDICT_RATIO_UPPER,ADD_AMP_LOWER,ADD_AMP_UPPER,PREYEAR_SAME_PERIOD,IS_LATEST,FORECAST_STATE,PREDICT_CONTENT,CHANGE_REASON_EXPLAIN"
+        return self._fetch_eastmoney_market_rows(
+            "RPT_PUBLIC_OP_NEWPREDICT",
+            columns,
+            f"(NOTICE_DATE>='{notice_date_from}')(NOTICE_DATE<='{notice_date_to}')",
+            query,
+            use_cache=use_cache,
+            cache_key=("performance_forecast_market", notice_date_from, notice_date_to),
+            target_symbols=target_symbols,
+            row_mapper=lambda row: {
+                "symbol": row.get("SECURITY_CODE"),
+                "security_name_abbr": row.get("SECURITY_NAME_ABBR"),
+                "notice_date": row.get("NOTICE_DATE"),
+                "report_date": row.get("REPORT_DATE"),
+                "predict_type": row.get("PREDICT_TYPE"),
+                "predict_finance_code": row.get("PREDICT_FINANCE_CODE"),
+                "predict_finance": row.get("PREDICT_FINANCE"),
+                "predict_amt_lower": row.get("PREDICT_AMT_LOWER"),
+                "predict_amt_upper": row.get("PREDICT_AMT_UPPER"),
+                "predict_ratio_lower": row.get("PREDICT_RATIO_LOWER"),
+                "predict_ratio_upper": row.get("PREDICT_RATIO_UPPER"),
+                "add_amp_lower": row.get("ADD_AMP_LOWER"),
+                "add_amp_upper": row.get("ADD_AMP_UPPER"),
+                "preyear_same_period": row.get("PREYEAR_SAME_PERIOD"),
+                "is_latest": row.get("IS_LATEST"),
+                "forecast_state": row.get("FORECAST_STATE"),
+                "predict_content": row.get("PREDICT_CONTENT"),
+                "change_reason_explain": row.get("CHANGE_REASON_EXPLAIN"),
+            },
+        )
+
+    def get_report_appointment_market(
+        self,
+        report_date: str,
+        *,
+        target_symbols: set[str] | None = None,
+        use_cache: bool = True,
+    ) -> ProviderResult:
+        query = {
+            "provider": self.provider_name,
+            "operation": "report_appointment_market",
+            "report_date": report_date,
+        }
+        columns = "SECURITY_CODE,SECURITY_NAME_ABBR,REPORT_DATE,FIRST_APPOINT_DATE,APPOINT_PUBLISH_DATE,FIRST_CHANGE_DATE,SECOND_CHANGE_DATE,THIRD_CHANGE_DATE,APPOINT_CHANGE_DAYS,RESIDUAL_DAYS,IS_PUBLISH,ACTUAL_PUBLISH_DATE"
+        return self._fetch_eastmoney_market_rows(
+            "RPT_PUBLIC_BS_APPOIN",
+            columns,
+            f'(REPORT_DATE="{report_date}")',
+            query,
+            use_cache=use_cache,
+            cache_key=("report_appointment_market", report_date),
+            target_symbols=target_symbols,
+            row_mapper=lambda row: {
+                "symbol": row.get("SECURITY_CODE"),
+                "security_name_abbr": row.get("SECURITY_NAME_ABBR"),
+                "report_date": row.get("REPORT_DATE"),
+                "first_appoint_date": row.get("FIRST_APPOINT_DATE"),
+                "effective_appoint_date": row.get("APPOINT_PUBLISH_DATE")
+                or row.get("FIRST_APPOINT_DATE"),
+                "first_change_date": row.get("FIRST_CHANGE_DATE"),
+                "second_change_date": row.get("SECOND_CHANGE_DATE"),
+                "third_change_date": row.get("THIRD_CHANGE_DATE"),
+                "appoint_change_days": row.get("APPOINT_CHANGE_DAYS"),
+                "residual_days": row.get("RESIDUAL_DAYS"),
+                "is_publish": row.get("IS_PUBLISH"),
+                "actual_publish_date": row.get("ACTUAL_PUBLISH_DATE"),
+                "effective_date_degraded": not bool(row.get("APPOINT_PUBLISH_DATE")),
+            },
+        )
+
     def get_performance_forecast(
         self,
         symbol: str,
@@ -485,7 +711,8 @@ class SectorProvider(BaseAkshareProvider):
                             "SECURITY_CODE,SECURITY_NAME_ABBR,NOTICE_DATE,"
                             "REPORT_DATE,PREDICT_TYPE,PREDICT_FINANCE_CODE,"
                             "PREDICT_FINANCE,PREDICT_AMT_LOWER,PREDICT_AMT_UPPER,"
-                            "CHANGE_REASON_EXPLAIN"
+                            "PREDICT_RATIO_LOWER,PREDICT_RATIO_UPPER,ADD_AMP_LOWER,ADD_AMP_UPPER,"
+                            "PREYEAR_SAME_PERIOD,IS_LATEST,FORECAST_STATE,PREDICT_CONTENT,CHANGE_REASON_EXPLAIN"
                         ),
                         "quoteColumns": "",
                         "filter": f'(SECURITY_CODE="{symbol_6}")',
@@ -554,6 +781,14 @@ class SectorProvider(BaseAkshareProvider):
                         "predict_finance": row.get("PREDICT_FINANCE"),
                         "predict_amt_lower": row.get("PREDICT_AMT_LOWER"),
                         "predict_amt_upper": row.get("PREDICT_AMT_UPPER"),
+                        "predict_ratio_lower": row.get("PREDICT_RATIO_LOWER"),
+                        "predict_ratio_upper": row.get("PREDICT_RATIO_UPPER"),
+                        "add_amp_lower": row.get("ADD_AMP_LOWER"),
+                        "add_amp_upper": row.get("ADD_AMP_UPPER"),
+                        "preyear_same_period": row.get("PREYEAR_SAME_PERIOD"),
+                        "is_latest": row.get("IS_LATEST"),
+                        "forecast_state": row.get("FORECAST_STATE"),
+                        "predict_content": row.get("PREDICT_CONTENT"),
                         "change_reason_explain": row.get("CHANGE_REASON_EXPLAIN"),
                     }
                 )
@@ -657,9 +892,9 @@ class SectorProvider(BaseAkshareProvider):
                     params={
                         "reportName": "RPT_PUBLIC_BS_APPOIN",
                         "columns": (
-                            "SECURITY_CODE,SECURITY_NAME_ABBR,FIRST_APPOINT_DATE,"
-                            "FIRST_CHANGE_DATE,SECOND_CHANGE_DATE,THIRD_CHANGE_DATE,"
-                            "ACTUAL_PUBLISH_DATE,IS_PUBLISH,REPORT_DATE"
+                            "SECURITY_CODE,SECURITY_NAME_ABBR,FIRST_APPOINT_DATE,APPOINT_PUBLISH_DATE,"
+                            "FIRST_CHANGE_DATE,SECOND_CHANGE_DATE,THIRD_CHANGE_DATE,APPOINT_CHANGE_DAYS,"
+                            "RESIDUAL_DAYS,ACTUAL_PUBLISH_DATE,IS_PUBLISH,REPORT_DATE"
                         ),
                         "quoteColumns": "",
                         "filter": filter_expr,
@@ -723,9 +958,13 @@ class SectorProvider(BaseAkshareProvider):
                         "security_name_abbr": row.get("SECURITY_NAME_ABBR"),
                         "report_date": row.get("REPORT_DATE"),
                         "first_appoint_date": row.get("FIRST_APPOINT_DATE"),
+                        "effective_appoint_date": row.get("APPOINT_PUBLISH_DATE")
+                        or row.get("FIRST_APPOINT_DATE"),
                         "first_change_date": row.get("FIRST_CHANGE_DATE"),
                         "second_change_date": row.get("SECOND_CHANGE_DATE"),
                         "third_change_date": row.get("THIRD_CHANGE_DATE"),
+                        "appoint_change_days": row.get("APPOINT_CHANGE_DAYS"),
+                        "residual_days": row.get("RESIDUAL_DAYS"),
                         "actual_publish_date": row.get("ACTUAL_PUBLISH_DATE"),
                         "is_publish": row.get("IS_PUBLISH"),
                     }

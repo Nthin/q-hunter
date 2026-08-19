@@ -1119,45 +1119,157 @@ class BarsProvider(BaseAkshareProvider):
         if cached is not None:
             return cached
 
-        # GM 前置：优先通过掘金 bridge 获取交易日历
-        try:
-            gm = _get_gm_provider()
-            gm_result = gm.get_trade_calendar(start_date, end_date, exchange)
-            if gm_result.available and gm_result.data:
-                result = ProviderResult(
-                    status=ProviderStatus.OK,
-                    data=gm_result.data,
-                    query_info={**query, "source": "gm_provider"},
-                )
-                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
-                logger.info(
-                    "get_trade_calendar GM 命中 | count=%d", len(gm_result.data)
-                )
-                return result
-        except Exception as exc:
-            logger.debug("get_trade_calendar GM 前置失败，降级 AkShare | err=%s", exc)
-
-        # 尝试磁盘缓存（全量交易日历，TTL 7 天）
-        disk_cache = self._get_disk_cache()
-        disk_key = f"trade_calendar_{exchange}"
-        all_dates_cached = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
-
         def _norm(d: str) -> str:
-            d = d.strip()
+            d = str(d).strip()
             if len(d) == 8 and "-" not in d:
                 return f"{d[:4]}-{d[4:6]}-{d[6:]}"
             return d[:10]
 
-        if all_dates_cached is not None:
-            sd = _norm(start_date)
-            ed = _norm(end_date)
-            filtered = [d for d in all_dates_cached if sd <= d <= ed]
-            result = ProviderResult(
-                status=ProviderStatus.OK,
+        def _calendar_result(
+            data: list[str],
+            source: str,
+            *,
+            full_dates: list[str] | None = None,
+            coverage_complete: bool | None = None,
+        ) -> ProviderResult:
+            normalized = sorted({_norm(d) for d in (full_dates or data) if d})
+            sd, ed = _norm(start_date), _norm(end_date)
+            filtered = [d for d in normalized if sd <= d <= ed]
+            actual_min = normalized[0] if normalized else None
+            actual_max = normalized[-1] if normalized else None
+            if coverage_complete is None:
+                coverage_complete = bool(
+                    normalized and actual_min <= sd and actual_max >= ed
+                )
+            return ProviderResult(
+                status=ProviderStatus.OK
+                if coverage_complete
+                else ProviderStatus.DEGRADED,
                 data=filtered,
-                query_info={**query, "source": "disk_cache"},
+                query_info={
+                    **query,
+                    "source": source,
+                    "actual_min_date": actual_min,
+                    "actual_max_date": actual_max,
+                    "coverage_complete": coverage_complete,
+                },
+                degrade_reason=None if coverage_complete else "交易日历实际覆盖不足",
             )
-            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+
+        # GM 只返回交易日；前后增加缓冲，避免请求起止日落在周末/节假日时
+        # 用首尾交易日直接比较造成误判。缓冲区内同时出现请求区间两侧的交易日，
+        # 才把 GM 响应标为可证明覆盖。
+        gm_status = "not_attempted"
+        gm_error = ""
+        gm_query = None
+        gm_attempts: list[dict[str, object]] = []
+        for buffer_days in (7, 14, 31):
+            try:
+                gm = _get_gm_provider()
+                sd = date.fromisoformat(_norm(start_date))
+                ed = date.fromisoformat(_norm(end_date))
+                gm_start = (sd - timedelta(days=buffer_days)).isoformat()
+                gm_end = (ed + timedelta(days=buffer_days)).isoformat()
+                gm_query = {
+                    "start_date": gm_start,
+                    "end_date": gm_end,
+                    "buffer_days": buffer_days,
+                }
+                gm_result = gm.get_trade_calendar(gm_start, gm_end, exchange)
+                gm_status = str(gm_result.status)
+                if gm_result.available and gm_result.data:
+                    gm_dates = sorted({_norm(d) for d in gm_result.data if d})
+                    requested_start = _norm(start_date)
+                    requested_end = _norm(end_date)
+                    gm_coverage = bool(
+                        gm_dates
+                        and any(d <= requested_start for d in gm_dates)
+                        and any(d >= requested_end for d in gm_dates)
+                    )
+                    result = _calendar_result(
+                        gm_dates,
+                        "gm_provider",
+                        full_dates=gm_dates,
+                        coverage_complete=gm_coverage,
+                    )
+                    gm_attempts.append(
+                        {
+                            "status": gm_status,
+                            "error": "" if gm_coverage else "GM 日历覆盖不足",
+                            "query": gm_query,
+                            "coverage_complete": gm_coverage,
+                        }
+                    )
+                    if gm_coverage:
+                        gm_error = ""
+                        result.query_info.update(
+                            {
+                                "gm_status": gm_status,
+                                "gm_error": gm_error,
+                                "gm_query": gm_query,
+                                "gm_attempts": gm_attempts,
+                                "fallback_from": None,
+                            }
+                        )
+                        self._set_cache(
+                            cache_key, ttl_seconds=24 * 60 * 60, result=result
+                        )
+                    else:
+                        gm_error = "GM 日历覆盖不足"
+                    logger.info(
+                        "get_trade_calendar GM 命中 | count=%d coverage_complete=%s",
+                        len(gm_dates),
+                        gm_coverage,
+                    )
+                    if gm_coverage:
+                        return result
+                    gm_error = "GM 日历覆盖不足"
+                else:
+                    gm_error = (
+                        gm_result.error_message
+                        or gm_result.degrade_reason
+                        or "GM 日历无可用数据"
+                    )
+                    gm_attempts.append(
+                        {
+                            "status": gm_status,
+                            "error": gm_error,
+                            "query": gm_query,
+                            "coverage_complete": False,
+                        }
+                    )
+            except Exception as exc:
+                gm_status = "exception"
+                gm_error = str(exc)
+                gm_attempts.append(
+                    {
+                        "status": gm_status,
+                        "error": gm_error,
+                        "query": gm_query,
+                        "coverage_complete": False,
+                    }
+                )  # 尝试磁盘缓存（全量交易日历，TTL 7 天）
+        disk_cache = self._get_disk_cache()
+        disk_key = f"trade_calendar_{exchange}"
+        all_dates_cached = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+
+        if all_dates_cached is not None:
+            result = _calendar_result(
+                list(all_dates_cached), "disk_cache", full_dates=list(all_dates_cached)
+            )
+            result.query_info.update(
+                {
+                    "gm_status": gm_status,
+                    "gm_error": gm_error,
+                    "gm_query": gm_query,
+                    "gm_attempts": gm_attempts,
+                    "fallback_from": "gm_provider"
+                    if gm_status != "not_attempted"
+                    else None,
+                }
+            )
+            if result.ok and result.query_info.get("coverage_complete"):
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
             return result
 
         try:
@@ -1165,30 +1277,41 @@ class BarsProvider(BaseAkshareProvider):
             if df is None or df.empty:
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
-                    query_info=query,
+                    query_info={
+                        **query,
+                        "gm_status": gm_status,
+                        "gm_error": gm_error,
+                        "gm_query": gm_query,
+                        "gm_attempts": gm_attempts,
+                        "fallback_from": "gm_provider"
+                        if gm_status != "not_attempted"
+                        else None,
+                    },
                     degrade_reason="akshare 交易日历返回空数据",
                 )
-                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
                 return result
             col = df.columns[0]
-            dates = df[col].astype(str).tolist()
-            dates = [_norm(d) for d in dates]
+            dates = [_norm(d) for d in df[col].astype(str).tolist()]
 
-            # 写入磁盘缓存（全量日历）
             try:
                 disk_cache.put_static(disk_key, dates)
             except Exception:
                 logger.debug("交易日历磁盘缓存写入失败", exc_info=True)
 
-            sd = _norm(start_date)
-            ed = _norm(end_date)
-            filtered = [d for d in dates if sd <= d <= ed]
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data=filtered,
-                query_info=query,
+            result = _calendar_result(dates, "akshare_sina", full_dates=dates)
+            result.query_info.update(
+                {
+                    "gm_status": gm_status,
+                    "gm_error": gm_error,
+                    "gm_query": gm_query,
+                    "gm_attempts": gm_attempts,
+                    "fallback_from": "gm_provider"
+                    if gm_status != "not_attempted"
+                    else None,
+                }
             )
-            self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
+            if result.ok and result.query_info.get("coverage_complete"):
+                self._set_cache(cache_key, ttl_seconds=24 * 60 * 60, result=result)
             return result
         except Exception as e:
             return ProviderResult(
@@ -1198,7 +1321,16 @@ class BarsProvider(BaseAkshareProvider):
                     query,
                     e,
                 ),
-                query_info=query,
+                query_info={
+                    **query,
+                    "gm_status": gm_status,
+                    "gm_error": gm_error,
+                    "gm_query": gm_query,
+                    "gm_attempts": gm_attempts,
+                    "fallback_from": "gm_provider"
+                    if gm_status != "not_attempted"
+                    else None,
+                },
             )
 
     # ------------------------------------------------------------------

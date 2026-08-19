@@ -49,7 +49,11 @@ def _resolve_event_score_method(
         if not isinstance(llm_response, dict):
             continue
         method = llm_response.get("score_method")
-        if method == "index_constituent_mirror":
+        if method in {
+            "index_constituent_mirror",
+            "eastmoney_performance_forecast_v1",
+            "eastmoney_report_appointment_v1",
+        }:
             continue
         if isinstance(method, str) and method:
             methods.append(method)
@@ -77,11 +81,12 @@ class AnnouncementEventStrategy:
         trade_date = ctx.factor_ctx.trade_date
 
         es_r = ctx.get_factor("event_score")
+        financial_r = ctx.get_factor("financial_event_score")
         rf_r = ctx.get_factor("risk_flag")
         gap_r = ctx.get_factor("gap")
 
-        # 无事件分数时视为 MISSING_DATA
-        if not es_r.available:
+        # 财务事件是可选增强依赖；仅当原公告与财务事件都缺失时才 MISSING。
+        if not es_r.available and not financial_r.available:
             return StrategyResult(
                 strategy_code=self.meta.code,
                 symbol=symbol,
@@ -90,7 +95,21 @@ class AnnouncementEventStrategy:
                 reason=f"event_score 不可用：{es_r.reason}",
             )
 
-        event_score = float(es_r.value)
+        base_event_score = (
+            float(es_r.value) if es_r.available and es_r.value is not None else None
+        )
+        financial_event_score = (
+            float(financial_r.value)
+            if financial_r.available and financial_r.value is not None
+            else None
+        )
+        event_score = max(
+            base_event_score if base_event_score is not None else -1.0,
+            financial_event_score if financial_event_score is not None else -1.0,
+        )
+        selected_financial = financial_event_score is not None and (
+            base_event_score is None or financial_event_score >= base_event_score
+        )
         risk_flag = (
             bool(rf_r.value) if rf_r.available and rf_r.value is not None else False
         )
@@ -109,9 +128,13 @@ class AnnouncementEventStrategy:
                 reason="风险标记触发，策略阻断",
                 detail={
                     "event_score": event_score,
+                    "base_event_score": base_event_score,
+                    "financial_event_score": financial_event_score,
                     "risk_flag": risk_flag,
                     "gap": gap_val,
-                    "score_method": _resolve_event_score_method(
+                    "score_method": "eastmoney_financial_event_v1"
+                    if selected_financial
+                    else _resolve_event_score_method(
                         ctx, symbol, fallback="event_score_0_1"
                     ),
                 },
@@ -132,9 +155,13 @@ class AnnouncementEventStrategy:
                 # 反映真实 LLM 链路健康度；无快照时 fallback 到 "event_score_0_1"。
                 detail={
                     "event_score": event_score,
+                    "base_event_score": base_event_score,
+                    "financial_event_score": financial_event_score,
                     "risk_flag": risk_flag,
                     "gap": gap_val,
-                    "score_method": _resolve_event_score_method(
+                    "score_method": "eastmoney_financial_event_v1"
+                    if selected_financial
+                    else _resolve_event_score_method(
                         ctx, symbol, fallback="event_score_0_1"
                     ),
                 },
@@ -148,9 +175,13 @@ class AnnouncementEventStrategy:
             reason=f"事件评分 {event_score:.3f} 低于阈值 {event_score_min}",
             detail={
                 "event_score": event_score,
+                "base_event_score": base_event_score,
+                "financial_event_score": financial_event_score,
                 "risk_flag": risk_flag,
                 "gap": gap_val,
-                "score_method": _resolve_event_score_method(
+                "score_method": "eastmoney_financial_event_v1"
+                if selected_financial
+                else _resolve_event_score_method(
                     ctx, symbol, fallback="event_score_0_1"
                 ),
             },

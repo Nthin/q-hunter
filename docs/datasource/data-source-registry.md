@@ -235,25 +235,25 @@
 | 代码入口     | `bridge_adapter.py:get_account_snapshot` / `place_order` / `cancel_order` / `get_order` |
 | 消费方      | 持仓同步、资金管理、下单执行、真实撤单、订单对账                                                                |
 
-### 15. 业绩预告（辅助信号）
+### 15. 业绩预告（财务事件辅助信号，代码已落地，T7 功能点已读回验证：PF 评分冻结落库 + announcement_event 真实消费）
 
 | 项目   | 说明                                                                                                                                                                                      |
 |------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源 | Eastmoney `datacenter-web` `RPT_PUBLIC_OP_NEWPREDICT`，qh 验真通过                                                                                                                           |
+| 主数据源 | Eastmoney `datacenter-web` `RPT_PUBLIC_OP_NEWPREDICT`，静态能力已验真；2026-08-19 qh 新进程已读回验证（批量分页完整、评分冻结落库、`announcement_event` 真实消费） |
 | 缓存层级 | 内存 4 小时 TTL                                                                                                                                                                             |
-| 代码入口 | `akshare_sector_provider.py:SectorProvider.get_performance_forecast`（facade `provider.sector.get_performance_forecast`）                                                                 |
-| 消费方  | 当前无生产策略 / 因子直接消费；仅在字段契约中登记为辅助信号候选                                                                                                                                                       |
-| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `PREDICT_FINANCE` / `PREDICT_AMT_*` / `NOTICE_DATE`，provider 返回中还保留证券简称、报告期、预告类型、变动原因等辅助字段；与 THS 低频事件增强中的 `get_profit_forecast(stock_profit_forecast_em)` 不是同一路径。**能力边界（2026-08-13 两批实测）**：①粒度=一行一个预测财务指标，同公告日均 1.35 指标行（688836 一日 3 行 3 种 type），必须按 `(SECURITY_CODE, REPORT_DATE)` 聚合，不能逐行评分；②原始 API 27 字段、provider 只暴露 10 个，丢弃 `PREDICT_RATIO_LOWER/UPPER`（同比比例百分点）、`ADD_AMP_LOWER/UPPER`（增幅）、`PREYEAR_SAME_PERIOD`、`IS_LATEST`、`FORECAST_STATE`、`PREDICT_CONTENT` 等 17 个；③历史 2003 起完整但 `IS_LATEST='F'` 不可查（不保留修正历史）；④分页上限 500（超过静默截断）；⑤first_seen_lag 实测 2 个 NOTICE_DATE（2026-08-13/14）：NOTICE_DATE=2026-08-14 的公告在前一日 20:31 已上接口（lag=-3.5h），NOTICE_DATE=2026-08-13 的公告在 20:31 首次可见（lag=20.5h，为当日公告边界附近），即**业绩预告前一日晚间已上接口，盘前必然可用** |
+| 代码入口 | `akshare_sector_provider.py:SectorProvider.get_performance_forecast_market`（facade `provider.sector.get_performance_forecast_market`；保留单票 API） |
+| 消费方  | `EventDataProvider.merge_eastmoney_financial_events` 日级预加载 → `financial_event_score` → `announcement_event`；失败不阻断公告主链 |
+| 备注   | 仅辅助/软信号，不进入硬过滤；日级全市场结果按 `(SECURITY_CODE, REPORT_DATE)` 聚合并使用确定性评分，持久化读回后才注入 `announcement_event`；不走 LLM、不做盘中或逐标的 cold fetch。字段契约保持 `hard_filter_ready=False`；与 THS 低频事件增强不是同一路径。**能力边界**：分页 `pageSize=500`，窗口按 `NOTICE_DATE` 过滤，历史修正不作 point-in-time 回放；动态观测已确认 6 个 `NOTICE_DATE`，first_seen_lag 范围 `-3.5h~57.9h`（57.9h 为跨周末边界）。 |
 
-### 16. 财报预约（辅助信号）
+### 16. 财报预约（财务事件辅助信号，代码已落地，T7 功能点已读回验证：RA 日历/缓存/fail-closed 逻辑真实跑通，东财上游当前返回空导致无评分样例）
 
 | 项目   | 说明                                                                                                                                   |
 |------|--------------------------------------------------------------------------------------------------------------------------------------|
-| 主数据源 | Eastmoney `datacenter-web` `RPT_PUBLIC_BS_APPOIN`，qh 验真通过                                                                            |
+| 主数据源 | Eastmoney `datacenter-web` `RPT_PUBLIC_BS_APPOIN`，静态能力已验真；2026-08-19 qh 新进程已读回验证（交易日历 GM 缓冲 + 逐行 fail-closed 真实跑通，东财上游当前报告期返回空导致无评分样例） |
 | 缓存层级 | 内存 4 小时 TTL                                                                                                                          |
-| 代码入口 | `akshare_sector_provider.py:SectorProvider.get_report_appointment`（facade `provider.sector.get_report_appointment`）                  |
-| 消费方  | 当前无生产策略 / 因子直接消费；仅在字段契约中登记为辅助信号候选                                                                                                    |
-| 备注   | 仅辅助/软信号，不进入硬过滤；字段契约只登记 `FIRST_APPOINT_DATE`、`ACTUAL_PUBLISH_DATE`、`IS_PUBLISH`；provider 返回中还保留证券简称、报告期与多次变更日期；**禁止使用 `UPDATE_DATE`**。**能力边界（2026-08-13 两批实测）**：①原始 API 含 `APPOINT_PUBLISH_DATE`（**当前有效预约日**，变更后覆盖首次日），provider 未暴露、只给 `FIRST_APPOINT_DATE`，属 provider 层信息损失，接入前需补 expose；②`IS_PUBLISH` 与 `ACTUAL_PUBLISH_DATE` 完全一致（15000 行样本 0 矛盾）；③预约日 21.5% 落周末，距披露日天数必须用交易日历；④已披露样本按期率 97.44%（中位偏差 0 天）；⑤分页上限 500；⑥变更比例 8.1%（`FIRST_CHANGE_DATE`），三档变更字段 + `APPOINT_CHANGE_DAYS` 齐全但 provider 全丢 |
+| 代码入口 | `akshare_sector_provider.py:SectorProvider.get_report_appointment_market`（facade `provider.sector.get_report_appointment_market`；保留单票 API） |
+| 消费方  | `EventDataProvider.merge_eastmoney_financial_events` 日级预加载 → `financial_event_score`（仅作 PF 有界修正）→ `announcement_event` |
+| 备注   | 仅辅助/软信号，不进入硬过滤；按当前报告期全市场读取，使用 `APPOINT_PUBLISH_DATE` 作为有效预约日，交易日差由统一交易日历重算；`IS_PUBLISH` 与实际披露日矛盾时丢弃评分并计 `contract_error`。**禁止使用 `UPDATE_DATE`**；动态观测累计捕获 528 个 RA 变更事件；RA 单独贡献不超过 0.075，不能独立触发 `announcement_event`。 |
 
 > 已下线 / 已评估不接入的数据源子条目（原 §15 个股资金流向、§15.1 概念资金流向、§15.2 市场宽度、§15.5 新浪 WebSocket
 > 实时行情推送）集中迁移到 `data-source-blocklist.md` 第一节，便于与验真失败清单同处一栏阅读。

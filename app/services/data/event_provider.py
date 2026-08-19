@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -1226,6 +1226,686 @@ class EventDataProvider:
             events.append(event)
             scores[event.event_fingerprint] = score_result
         return events, scores
+
+    @staticmethod
+    def _financial_float(value: Any) -> float | None:
+        try:
+            if value is None or str(value).strip() == "":
+                return None
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _financial_date(value: Any) -> date | None:
+        if value is None:
+            return None
+        try:
+            return date.fromisoformat(str(value)[:10])
+        except ValueError:
+            return None
+
+    @classmethod
+    def _score_performance_forecast_group(
+        cls, rows: list[dict[str, Any]]
+    ) -> tuple[float, dict[str, Any]]:
+        baselines = {
+            "扭亏": 0.75,
+            "预增": 0.65,
+            "略增": 0.50,
+            "减亏": 0.45,
+            "续盈": 0.35,
+            "略减": -0.45,
+            "预减": -0.60,
+            "续亏": -0.70,
+            "首亏": -0.80,
+            "增亏": -0.80,
+        }
+        weights = {
+            "归母净利润": 1.0,
+            "归属于上市公司股东的净利润": 1.0,
+            "扣非净利润": 0.9,
+            "扣除非经常性损益后的净利润": 0.9,
+            "营业收入": 0.6,
+        }
+        chosen: dict[str, dict[str, Any]] = {}
+        ordered_rows = sorted(
+            rows,
+            key=lambda item: (
+                str(item.get("predict_finance_code") or ""),
+                str(item.get("predict_finance") or ""),
+            ),
+        )
+        for row in sorted(
+            ordered_rows,
+            key=lambda item: str(item.get("notice_date") or ""),
+            reverse=True,
+        ):
+            key = str(
+                row.get("predict_finance_code") or row.get("predict_finance") or "other"
+            )
+            chosen.setdefault(key, row)
+        metric_scores: list[float] = []
+        metric_weights: list[float] = []
+        ratios: dict[str, float | None] = {}
+        predict_types: list[str] = []
+        for key, row in chosen.items():
+            base = float(baselines.get(str(row.get("predict_type") or ""), 0.0))
+            lo = cls._financial_float(row.get("predict_ratio_lower"))
+            hi = cls._financial_float(row.get("predict_ratio_upper"))
+            ratio = (
+                (lo + hi) / 2
+                if lo is not None and hi is not None
+                else (lo if lo is not None else hi)
+            )
+            ratios[key] = ratio
+            bonus = (
+                0.0
+                if ratio is None or base == 0
+                else (
+                    0.15
+                    if abs(ratio) >= 100
+                    else 0.10
+                    if abs(ratio) >= 50
+                    else 0.05
+                    if abs(ratio) >= 20
+                    else 0.0
+                )
+            )
+            metric_scores.append(
+                max(-1.0, min(1.0, base + (bonus if base > 0 else -bonus)))
+            )
+            name = str(row.get("predict_finance") or "")
+            metric_weights.append(
+                next(
+                    (weight for label, weight in weights.items() if label in name), 0.5
+                )
+            )
+            predict_types.append(str(row.get("predict_type") or "未知"))
+        aggregate = (
+            sum(score * weight for score, weight in zip(metric_scores, metric_weights))
+            / sum(metric_weights)
+            if metric_weights
+            else 0.0
+        )
+        metric_payload = [
+            {
+                "predict_finance_code": key,
+                "predict_finance": chosen[key].get("predict_finance"),
+                "predict_type": chosen[key].get("predict_type"),
+                "predict_ratio_lower": chosen[key].get("predict_ratio_lower"),
+                "predict_ratio_upper": chosen[key].get("predict_ratio_upper"),
+            }
+            for key in sorted(chosen)
+        ]
+        return max(-1.0, min(1.0, aggregate)), {
+            "metric_count": len(metric_scores),
+            "metric_scores": metric_scores,
+            "metric_weights": metric_weights,
+            "predict_types": predict_types,
+            "ratio_mid_by_metric": ratios,
+            "metric_payload": metric_payload,
+        }
+
+    @classmethod
+    def _score_report_appointment_row(
+        cls,
+        row: dict[str, Any],
+        trading_calendar: set[str],
+        *,
+        calendar_start: str,
+        calendar_end: str,
+        calendar_source: str,
+    ) -> tuple[float, dict[str, Any]]:
+        def td_between(start_value: Any, end_value: Any) -> int:
+            start, end = (
+                cls._financial_date(start_value),
+                cls._financial_date(end_value),
+            )
+            if start is None or end is None:
+                raise ValueError("RA 日期字段无效")
+            if start == end:
+                return 0
+            if not trading_calendar:
+                raise ValueError("RA 交易日历不可用")
+            if (
+                str(min(start, end))[:10] < calendar_start
+                or str(max(start, end))[:10] > calendar_end
+            ):
+                raise ValueError("RA 交易日历覆盖不足")
+            sign = 1 if end > start else -1
+            lo, hi = (start, end) if sign > 0 else (end, start)
+            return sign * sum(
+                1 for day in trading_calendar if lo < cls._financial_date(day) <= hi
+            )
+
+        first = row.get("first_appoint_date")
+        effective = row.get("effective_appoint_date") or first
+        actual = row.get("actual_publish_date")
+        change_td = td_between(first, effective)
+        appointment_score = (
+            0.0
+            if change_td == 0
+            else (
+                min(0.25, 0.05 + 0.03 * abs(change_td))
+                if change_td < 0
+                else -min(0.40, 0.10 + 0.04 * change_td)
+            )
+        )
+        publish_td = (
+            td_between(effective, actual)
+            if row.get("is_publish") in (1, "1", True) and actual
+            else 0
+        )
+        if row.get("is_publish") in (1, "1", True):
+            actual_score = (
+                0.10
+                if publish_td == 0
+                else (
+                    min(0.20, 0.05 + 0.03 * abs(publish_td))
+                    if publish_td < 0
+                    else -min(0.50, 0.15 + 0.05 * publish_td)
+                )
+            )
+            score = actual_score
+        else:
+            actual_score = None
+            score = appointment_score
+        return max(-0.5, min(0.5, score)), {
+            "change_trading_days": change_td,
+            "publish_trading_days": publish_td,
+            "appointment_score": appointment_score,
+            "actual_publish_score": actual_score,
+            "aggregate_score": score,
+            "calendar_source": calendar_source,
+            "calendar_start": calendar_start,
+            "calendar_end": calendar_end,
+        }
+
+    def merge_eastmoney_financial_events(
+        self,
+        events: list[RawEventItem],
+        scores: dict[str, EventScoreResult],
+        trade_date: str,
+        *,
+        symbols: set[str] | None = None,
+        session: Any | None = None,
+    ) -> tuple[list[RawEventItem], dict[str, EventScoreResult]]:
+        """日级批量加载 PF/RA，确定性评分并以冻结快照读回结果注入。"""
+        if symbols is not None and not symbols:
+            return events, scores
+        target_symbols = {str(s).strip().zfill(6) for s in symbols or ()}
+        counters: dict[str, int] = {}
+        calendar_verdict: dict[str, Any] = {
+            "status": "not_attempted",
+            "source": None,
+            "actual_min_date": None,
+            "actual_max_date": None,
+            "coverage_complete": False,
+            "calendar_source": None,
+            "gm_status": None,
+            "gm_error": None,
+            "gm_query": None,
+            "gm_attempts": [],
+            "fallback_from": None,
+        }
+
+        def count(key: str, value: int = 1) -> None:
+            counters[key] = counters.get(key, 0) + value
+
+        try:
+            td = date.fromisoformat(trade_date)
+            pf = self._get_akshare().sector.get_performance_forecast_market(
+                (td - timedelta(days=5)).isoformat(),
+                trade_date,
+                target_symbols=target_symbols or None,
+            )
+            count(
+                "financial_events.pf.provider_ok"
+                if pf.status == ProviderStatus.OK
+                else "financial_events.pf.missing"
+                if pf.status == ProviderStatus.MISSING_DATA
+                else "financial_events.pf.error"
+            )
+            if pf.status in (ProviderStatus.ERROR, ProviderStatus.DEGRADED):
+                logger.warning(
+                    "Eastmoney PF provider 非 OK | status=%s query=%s",
+                    pf.status,
+                    pf.query_info,
+                )
+            pf_rows = list(pf.data or []) if pf.available else []
+            groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in pf_rows:
+                symbol, report_date, notice_date = (
+                    _normalize_symbol_text(row.get("symbol")),
+                    str(row.get("report_date") or "")[:10],
+                    str(row.get("notice_date") or "")[:10],
+                )
+                if (
+                    not symbol
+                    or not report_date
+                    or not notice_date
+                    or (target_symbols and symbol not in target_symbols)
+                ):
+                    continue
+                groups.setdefault((symbol, report_date), []).append(row)
+            count("financial_events.pf.raw_rows", len(pf_rows))
+            count("financial_events.pf.accepted_rows", sum(map(len, groups.values())))
+            count(
+                "financial_events.pf.rejected_rows",
+                len(pf_rows) - sum(map(len, groups.values())),
+            )
+            count("financial_events.pf.groups", len(groups))
+            generated: list[tuple[EventScoreResult, str]] = []
+            generated_events: list[RawEventItem] = []
+            for (symbol, report_date), rows in groups.items():
+                score, detail = self._score_performance_forecast_group(rows)
+                notice_date = max(
+                    str(row.get("notice_date") or "")[:10] for row in rows
+                )
+                payload = json.dumps(
+                    detail["metric_payload"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                fp = hashlib.sha256(
+                    f"{symbol}|{report_date}|{notice_date}|{hashlib.sha256(payload.encode()).hexdigest()}".encode()
+                ).hexdigest()
+                event_type = (
+                    "performance_forecast_positive"
+                    if score > 0.05
+                    else "performance_forecast_negative"
+                    if score < -0.05
+                    else "performance_forecast_neutral"
+                )
+                event = RawEventItem(
+                    fp,
+                    symbol,
+                    event_type,
+                    f"Eastmoney业绩预告 {symbol} {report_date}",
+                    publish_time=notice_date,
+                    extra={
+                        "source": "eastmoney",
+                        "report_date": report_date,
+                        "notice_date": notice_date,
+                        "score_method": "eastmoney_performance_forecast_v1",
+                    },
+                )
+                generated_events.append(event)
+                generated.append(
+                    (
+                        EventScoreResult(
+                            fp,
+                            symbol,
+                            event_type,
+                            score,
+                            False,
+                            "eastmoney_performance_forecast_v1",
+                            {
+                                "method": "deterministic",
+                                "score_method": "eastmoney_performance_forecast_v1",
+                                "source": "eastmoney_datacenter_web",
+                                "notice_date": notice_date,
+                                "report_date": report_date,
+                                "aggregate_score": score,
+                                "risk_flag": False,
+                                **detail,
+                            },
+                            scored_at=datetime.now(timezone.utc).isoformat(),
+                        ),
+                        event.raw_text,
+                    )
+                )
+            persisted = self._persist_scores_batch(generated)
+            readback = self._load_frozen_scores(list(persisted))
+            count("financial_events.pf.persist_requested", len(generated))
+            count("financial_events.pf.persisted_readback", len(readback))
+            count("financial_events.pf.injected", len(readback))
+            if len(generated) != len(readback):
+                logger.warning(
+                    "Eastmoney PF 持久化读回不守恒 | requested=%d readback=%d",
+                    len(generated),
+                    len(readback),
+                )
+            if pf_rows and not generated:
+                logger.warning(
+                    "Eastmoney PF 有原始行但未生成事件 | raw_rows=%d", len(pf_rows)
+                )
+            for event in generated_events:
+                if event.event_fingerprint in readback:
+                    events.append(event)
+                    scores[event.event_fingerprint] = readback[event.event_fingerprint]
+        except Exception:
+            logger.warning("Eastmoney PF 日级合并失败", exc_info=True)
+            count("financial_events.pf.error")
+
+        try:
+            ra = self._get_akshare().sector.get_report_appointment_market(
+                self._resolve_report_date(trade_date),
+                target_symbols=target_symbols or None,
+            )
+            count(
+                "financial_events.ra.provider_ok"
+                if ra.status == ProviderStatus.OK
+                else "financial_events.ra.missing"
+                if ra.status == ProviderStatus.MISSING_DATA
+                else "financial_events.ra.error"
+            )
+            if ra.status in (ProviderStatus.ERROR, ProviderStatus.DEGRADED):
+                logger.warning(
+                    "Eastmoney RA provider 非 OK | status=%s query=%s",
+                    ra.status,
+                    ra.query_info,
+                )
+            ra_rows = list(ra.data or []) if ra.available else []
+            count("financial_events.ra.raw_rows", len(ra_rows))
+            ra_dates = [
+                str(row.get(field) or "")[:10]
+                for row in ra_rows
+                for field in (
+                    "first_appoint_date",
+                    "effective_appoint_date",
+                    "actual_publish_date",
+                )
+                if row.get(field)
+            ]
+            calendar_start = min(ra_dates) if ra_dates else trade_date
+            calendar_end = max(ra_dates) if ra_dates else trade_date
+            try:
+                calendar_result = self._get_akshare().bars.get_trade_calendar(
+                    calendar_start, calendar_end
+                )
+            except Exception as exc:
+                calendar_result = ProviderResult(
+                    status=ProviderStatus.ERROR,
+                    query_info={
+                        "source": "trade_calendar",
+                        "gm_status": "exception",
+                        "gm_error": str(exc),
+                        "gm_attempts": [],
+                        "fallback_from": "trade_calendar",
+                    },
+                    error_message=str(exc),
+                )
+            calendar_info = calendar_result.query_info or {}
+            calendar_verdict.update(
+                {
+                    "status": getattr(
+                        calendar_result.status, "value", calendar_result.status
+                    ),
+                    "source": calendar_info.get("source"),
+                    "actual_min_date": calendar_info.get("actual_min_date"),
+                    "actual_max_date": calendar_info.get("actual_max_date"),
+                    "coverage_complete": bool(calendar_info.get("coverage_complete")),
+                    "calendar_source": calendar_info.get("source"),
+                    "gm_status": calendar_info.get("gm_status"),
+                    "gm_error": calendar_info.get("gm_error"),
+                    "gm_query": calendar_info.get("gm_query"),
+                    "gm_attempts": calendar_info.get("gm_attempts", []),
+                    "fallback_from": calendar_info.get("fallback_from"),
+                }
+            )
+            actual_min_date = str(calendar_info.get("actual_min_date") or "")[:10]
+            actual_max_date = str(calendar_info.get("actual_max_date") or "")[:10]
+            coverage_complete = bool(calendar_info.get("coverage_complete")) and (
+                actual_min_date <= calendar_start and actual_max_date >= calendar_end
+            )
+            calendar = (
+                {str(item)[:10] for item in (calendar_result.data or [])}
+                if calendar_result.available
+                else set()
+            )
+            # 全局请求区间不完整不应抹掉其中已经被真实日历覆盖的行；逐行
+            # 由 actual_min/max 对 appointment/effective/publish 日期做门禁。
+            row_calendar_start = actual_min_date
+            row_calendar_end = actual_max_date
+            calendar_source = str(calendar_info.get("source") or "")
+            if not calendar_result.available or not coverage_complete:
+                logger.warning(
+                    "Eastmoney RA 交易日历整体覆盖不足 | status=%s actual_min=%s actual_max=%s requested=%s..%s",
+                    calendar_result.status,
+                    actual_min_date,
+                    actual_max_date,
+                    calendar_start,
+                    calendar_end,
+                )
+            ra_scores: list[tuple[EventScoreResult, str]] = []
+            ra_events: list[RawEventItem] = []
+            ra_accepted = 0
+            ra_rejected = 0
+            duplicate_count = 0
+            conflict_count = 0
+            ra_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for row in ra_rows:
+                symbol = _normalize_symbol_text(row.get("symbol"))
+                report_date = str(row.get("report_date") or "")[:10]
+                if (
+                    not symbol
+                    or not report_date
+                    or (target_symbols and symbol not in target_symbols)
+                ):
+                    ra_rejected += 1
+                    continue
+                ra_groups.setdefault((symbol, report_date), []).append(row)
+            for canonical_key, group_rows in ra_groups.items():
+                symbol, report_date = canonical_key
+                canonical_rows = [
+                    json.dumps(
+                        {
+                            key: row.get(key)
+                            for key in (
+                                "first_appoint_date",
+                                "effective_appoint_date",
+                                "first_change_date",
+                                "second_change_date",
+                                "third_change_date",
+                                "appoint_change_days",
+                                "residual_days",
+                                "is_publish",
+                                "actual_publish_date",
+                                "effective_date_degraded",
+                            )
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                        default=str,
+                        separators=(",", ":"),
+                    )
+                    for row in group_rows
+                ]
+                unique_payloads = set(canonical_rows)
+                duplicate_rows = len(group_rows) - len(unique_payloads)
+                duplicate_count += duplicate_rows
+                if len(unique_payloads) > 1:
+                    conflict_count += 1
+                    # 冲突组按原始行数一次性拒绝；不能再叠加 duplicate_rows。
+                    ra_rejected += len(group_rows)
+                    count("financial_events.ra.contract_error")
+                    continue
+                # 唯一 payload 时，合并掉的完全重复行计入 rejected，保持
+                # raw_rows = accepted_rows + rejected_rows。
+                ra_rejected += duplicate_rows
+                row = group_rows[0]
+                if (row.get("is_publish") in (1, "1", True)) != bool(
+                    row.get("actual_publish_date")
+                ):
+                    ra_rejected += 1
+                    count("financial_events.ra.contract_error")
+                    continue
+                if not actual_min_date or not actual_max_date:
+                    ra_rejected += 1
+                    count("financial_events.ra.contract_error")
+                    continue
+                if row.get("effective_date_degraded"):
+                    ra_rejected += 1
+                    count("financial_events.ra.contract_error")
+                    continue
+                if not calendar:
+                    ra_rejected += 1
+                    count("financial_events.ra.contract_error")
+                    continue
+                try:
+                    score, detail = self._score_report_appointment_row(
+                        row,
+                        calendar,
+                        calendar_start=row_calendar_start,
+                        calendar_end=row_calendar_end,
+                        calendar_source=calendar_source,
+                    )
+                except ValueError as exc:
+                    ra_rejected += 1
+                    count("financial_events.ra.contract_error")
+                    logger.warning(
+                        "Eastmoney RA 日期评分拒绝 | symbol=%s reason=%s", symbol, exc
+                    )
+                    continue
+                ra_accepted += 1
+                payload = json.dumps(
+                    {
+                        key: row.get(key)
+                        for key in (
+                            "first_appoint_date",
+                            "effective_appoint_date",
+                            "first_change_date",
+                            "second_change_date",
+                            "third_change_date",
+                            "appoint_change_days",
+                            "residual_days",
+                            "is_publish",
+                            "actual_publish_date",
+                        )
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                    separators=(",", ":"),
+                )
+                fp = hashlib.sha256(
+                    f"{symbol}|{report_date}|{hashlib.sha256(payload.encode()).hexdigest()}".encode()
+                ).hexdigest()
+                event_type = (
+                    "report_appointment_positive"
+                    if score > 0.05
+                    else "report_appointment_negative"
+                    if score < -0.05
+                    else "report_appointment_neutral"
+                )
+                event = RawEventItem(
+                    fp,
+                    symbol,
+                    event_type,
+                    f"Eastmoney财报预约 {symbol} {report_date}",
+                    publish_time=report_date,
+                    extra={
+                        "source": "eastmoney",
+                        "report_date": report_date,
+                        "score_method": "eastmoney_report_appointment_v1",
+                    },
+                )
+                ra_events.append(event)
+                ra_scores.append(
+                    (
+                        EventScoreResult(
+                            fp,
+                            symbol,
+                            event_type,
+                            score,
+                            False,
+                            "eastmoney_report_appointment_v1",
+                            {
+                                "method": "deterministic",
+                                "score_method": "eastmoney_report_appointment_v1",
+                                "source": "eastmoney_datacenter_web",
+                                "report_date": report_date,
+                                "first_appoint_date": row.get("first_appoint_date"),
+                                "effective_appoint_date": row.get(
+                                    "effective_appoint_date"
+                                ),
+                                "first_change_date": row.get("first_change_date"),
+                                "second_change_date": row.get("second_change_date"),
+                                "third_change_date": row.get("third_change_date"),
+                                "appoint_change_days": row.get("appoint_change_days"),
+                                "residual_days": row.get("residual_days"),
+                                "is_publish": row.get("is_publish"),
+                                "actual_publish_date": row.get("actual_publish_date"),
+                                "effective_date_degraded": bool(
+                                    row.get("effective_date_degraded")
+                                ),
+                                "risk_flag": False,
+                                **detail,
+                            },
+                            scored_at=datetime.now(timezone.utc).isoformat(),
+                        ),
+                        event.raw_text,
+                    )
+                )
+            count("financial_events.ra.accepted_rows", ra_accepted)
+            count("financial_events.ra.unique_keys", len(ra_groups))
+            count("financial_events.ra.duplicate_rows", duplicate_count)
+            count("financial_events.ra.conflict_keys", conflict_count)
+            count("financial_events.ra.rejected_rows", ra_rejected)
+            if duplicate_count or conflict_count:
+                logger.warning(
+                    "Eastmoney RA duplicate/conflict | duplicates=%d conflicts=%d",
+                    duplicate_count,
+                    conflict_count,
+                )
+            persisted = self._persist_scores_batch(ra_scores)
+            readback = self._load_frozen_scores(list(persisted))
+            count("financial_events.ra.persist_requested", len(ra_scores))
+            count("financial_events.ra.persisted_readback", len(readback))
+            count("financial_events.ra.injected", len(readback))
+            count("financial_events.ra.events", len(ra_scores))
+            if len(ra_scores) != len(readback):
+                logger.warning(
+                    "Eastmoney RA 持久化读回不守恒 | requested=%d readback=%d",
+                    len(ra_scores),
+                    len(readback),
+                )
+            if ra_rows and not ra_scores:
+                logger.warning(
+                    "Eastmoney RA 有原始行但未生成事件 | raw_rows=%d", len(ra_rows)
+                )
+            for event in ra_events:
+                if event.event_fingerprint in readback:
+                    events.append(event)
+                    scores[event.event_fingerprint] = readback[event.event_fingerprint]
+        except Exception:
+            logger.warning("Eastmoney RA 日级合并失败", exc_info=True)
+            count("financial_events.ra.error")
+        try:
+            if session is not None:
+                manifest = dict(session.input_manifest or {})
+                manifest["financial_events.trade_calendar"] = calendar_verdict
+                session.input_manifest = manifest
+        except Exception:
+            logger.debug("Eastmoney 交易日历 verdict 持久化失败", exc_info=True)
+        count(
+            "financial_events.total_injected",
+            counters.get("financial_events.pf.injected", 0)
+            + counters.get("financial_events.ra.injected", 0),
+        )
+        for key, value in counters.items():
+            try:
+                from app.services import daily_perf_probe as perf
+
+                perf.incr(key, value)
+            except Exception:
+                pass
+        return events, scores
+
+    @staticmethod
+    def _resolve_report_date(trade_date: str) -> str:
+        dt = date.fromisoformat(trade_date)
+        quarter = (dt.month - 1) // 3
+        if quarter == 0:
+            return date(dt.year - 1, 12, 31).isoformat()
+        month = quarter * 3
+        next_month = date(
+            dt.year + (1 if month == 12 else 0), 1 if month == 12 else month + 1, 1
+        )
+        return (next_month - timedelta(days=1)).isoformat()
 
     def merge_index_rebalance_events(
         self,

@@ -37,6 +37,7 @@
 >   `index_constituent_events`，事件链转换为 `event_type=index_rebalance`；add/remove 使用确定性评分（可选叠加
 >   当月权重横截面分位 bonus，无权重或样本不足回落基线），`lookback_days=10`、`lookforward_days=0`，缺镜像时
 >   `score=0 / NOT_TRIGGERED`，不阻断主链。
+> - `financial_event`（PF/RA 财务事件辅助信号）：`status=ENABLED`（作为 `announcement_event` 的软增强，非独立因子）。日级 `DailyRunService._step_preload_market_data` 经 `EventDataProvider.merge_eastmoney_financial_events` 合并 Eastmoney datacenter 的业绩预告（`RPT_PUBLIC_OP_NEWPREDICT`）与财报预约（`RPT_PUBLIC_BS_APPOIN`）确定性事件，冻结写入 `event_score_snapshots` 后由 `financial_event_score` 因子读回；PF 正向强事件可独立触发 `announcement_event`，RA 仅作 PF 有界修正（单独贡献 ≤0.075，不能越过 `event_score_min=0.6`）；两者均 `risk_flag=False`，不进入候选池硬过滤、不做盘中 cold fetch。2026-08-19 qh 新进程已读回验证（PF 冻结落库 + 主链消费；RA 因东财上游当前报告期返回空被 fail-closed）。
 > - `main_money_flow`：`status=ENABLED`（plan 2026-08-03 §5.1）。主力资金净流入 + 趋势/动量/横截面四重门禁；
 >   只读本地 `money_flow_daily` 镜像，镜像陈旧或无分位样本时 `MISSING_DATA`，不退回未校准的固定阈值评分。
 > - 4 个 tick 策略：`impact_sweep_recovery`、`liquidity_crash_recovery`、
@@ -799,7 +800,8 @@ Phase 1 允许用户调整的有：
 
 | 因子ID                         | 名称         | 说明                                        | 数据来源                                  | 实际注册                                             |
 |------------------------------|------------|-------------------------------------------|---------------------------------------|--------------------------------------------------|
-| `event_score`                | 事件评分       | 关键词粗分 + LLM 对公告的正负情感 + 评分冻结；单字段承载合并后的情绪语义 | 巨潮 / AkShare 公告 + LLM                 | ✅                                                |
+| `event_score`                | 事件评分       | 关键词粗分 + LLM 对公告的正负情感 + 评分冻结；明确排除 Eastmoney PF/RA 与指数调仓 | 巨潮 / AkShare 公告 + LLM                 | ✅                                                |
+| `financial_event_score`     | 财务事件评分   | PF 确定性公司级聚合分 + 0.15×RA 有界修正；持久化读回后注入 | Eastmoney datacenter PF/RA | ✅代码已落地，T7 待读回 |
 | `risk_flag`                  | 风险标记       | 监管函 / 问询 / ST / 减持 / 大额质押 / 诉讼等硬风险信号      | 公告解析（关键词规则）                           | ✅                                                |
 | `dragon_tiger_strength`      | 龙虎榜机构席位强度  | 机构席位净买入占比（原 PRD 中的 `InstitScore`）         | AkShare 龙虎榜                           | ✅                                                |
 | `index_rebalance_score`      | 指数调仓事件驱动分值 | 月末成分 diff 的 add/remove 确定性评分 | `index_constituent_events` + event_scores | ✅ 已进入 ENABLED `index_rebalance`；无事件时为 0 |
@@ -808,7 +810,7 @@ Phase 1 允许用户调整的有：
 | `business_relevance`         | 主营业务相关度    | 主营业务关键词与事件文本命中率（THS 低频增强）                 | AkShare `stock_zyjs_ths`              | ✅                                                |
 | `ths_sector_purity`          | THS 概念纯度   | THS 概念板块覆盖度与关联标的数                         | AkShare `stock_board_concept_cons_em` | ✅                                                |
 | `holder_change_signal`       | 股东/高管变动信号  | 股东与高管增减持方向与幅度                             | AkShare 股东高管变动接口                      | ❌ 2026-08-13 下线（见 event-view-cold-fetch plan） |
-| `earnings_expectation_delta` | 盈利预测变动     | 业绩预告 / 盈利预测环比变动                           | AkShare 业绩预测接口                        | ❌ 2026-08-13 下线（见 event-view-cold-fetch plan） |
+| `earnings_expectation_delta` | 盈利预测变动     | 旧逐标的盈利预测变动因子                           | AkShare 业绩预测接口                        | ❌ 2026-08-13 下线；新 PF 走 `financial_event_score` 日级批量链路 |
 
 > 原 PRD 中的 `SentimentScore`（情感评分）与 `EventScore`（事件评分）在本系统中**不是两个独立字段**，已合并为单一的
 `event_score`；关键词粗分承担 neutral / LLM-worthy 分类，LLM 承担 regulatory / announcement_positive /

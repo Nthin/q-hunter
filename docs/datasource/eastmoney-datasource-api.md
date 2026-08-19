@@ -1,6 +1,6 @@
 # 东方财富非官方 API 实测文档（qh 环境）
 
-> 更新时间：2026-08-13
+> 更新时间：2026-08-19
 >
 > 测试位置：qh 目标验证环境（容器 `q_hunter_app`）
 > 结论口径：当前接入只认本文件、`data-source-blocklist.md` 与 `data-source-registry.md` 的一致结论；2026-04-26/27 的短暂成功记录仅作历史反例，不得覆盖 2026-04-29 与 2026-08-12/13 的 qh 复测。
@@ -95,7 +95,7 @@ GET https://push2test.eastmoney.com/api/qt/stock/details/get
 | `push2.../stock/fflow/kline/get` 旧资金流 | 禁用 host，不接入 |
 | 板块资金流 `dataapi/bkzj/getbkzj` | 仅历史候选；分类体系与现有行业映射不同，无明确生产消费方 |
 | `RPT_MUTUAL_STOCK_NORTHSTA` | 2026-08-13 qh 复测 result.data 为空（count=None），无任何样本返回 |
-| 北向持股、业绩预告、财报预约 | 北向持股`RPT_MUTUAL_HOLDSTOCKNORTH_STA` 只保留最新单期快照（2026-06-30，无历史），不可作序列；业绩预告/财报预约仍为辅助候选，未自动启用；可用北向日频替代：`RPT_MUTUAL_HOLD_DET`（个股持股，2022-04-14 起）/ `RPT_MUTUAL_DEAL_HISTORY`（总量，2014-11-17 起） |
+| 北向持股、业绩预告、财报预约 | 北向持股`RPT_MUTUAL_HOLDSTOCKNORTH_STA` 只保留最新单期快照（2026-06-30，无历史），不可作序列；PF/RA 已接入日级全市场事件链路，2026-08-19 qh 新进程已读回验证：PF 评分冻结落库 + `announcement_event` 真实消费，RA 日历/缓存/fail-closed 逻辑真实跑通（东财上游对 `report_date=2026-06-30` 当前返回空导致无评分样例）；仅作 `announcement_event` 辅助信号，不进入硬过滤、不做盘中 cold fetch；可用北向日频替代：`RPT_MUTUAL_HOLD_DET`（个股持股，2022-04-14 起）/ `RPT_MUTUAL_DEAL_HISTORY`（总量，2014-11-17 起） |
 | 基金估值/搜索/详情 | 与当前 A 股交易主流程无关；基金详情曾业务失败，不接入 |
 
 ## 5. 通用护栏
@@ -141,6 +141,6 @@ qh 2026-08-13 复测：HTTP 200，最新样本日期 2026-06-30，**只保留最
 | `fundgz.1234567.com.cn/js/{code}.js` | JSONP 可解析 | 与 A 股主流程无关 | 不接入 |
 | `FundSearchAPI.ashx` | `ErrCode=0` | 与 A 股主流程无关 | 不接入 |
 | `82.push2.../clist/get` 概念资金流 / 市场宽度 | HTTP 200，`rc=0` | 低频辅助候选 | host 禁用；兼容入口保持 `MISSING_DATA` |
-| `RPT_PUBLIC_OP_NEWPREDICT` 业绩预告 | HTTP 200，含 `NOTICE_DATE` / `PREDICT_FINANCE` | 事件辅助候选 | 未因本轮 fallback 自动启用 |
-| `RPT_PUBLIC_BS_APPOIN` 财报预约 | HTTP 200，含 `FIRST_APPOINT_DATE` | 可作辅助；**禁止用 `UPDATE_DATE` 过滤** | 未因本轮 fallback 自动启用 |
+| `RPT_PUBLIC_OP_NEWPREDICT` 业绩预告 | HTTP 200，含 `NOTICE_DATE` / `PREDICT_FINANCE` | 日级 PF 确定性事件 | 2026-08-19 qh 已读回：批量接口 `total_count=31/31` 分页完整，评分冻结落库（`frozen=true`），`announcement_event` 经 `financial_event_score` 真实消费 |
+| `RPT_PUBLIC_BS_APPOIN` 财报预约 | HTTP 200，含 `FIRST_APPOINT_DATE` | 日级 RA 有界修正；**禁止用 `UPDATE_DATE` 过滤** | 2026-08-19 qh 已读回：交易日历 GM 缓冲 + 逐行覆盖 fail-closed 逻辑真实跑通；东财对当前报告期返回空，无评分样例，符合 fail-closed 设计 |
 | `push2his.../fflow/daykline/get` | 当时 5 条 klines | 日频辅助候选 | 该 host 已禁用；改走 `push2test`/`push2delay` gap-fill |

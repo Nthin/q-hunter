@@ -76,15 +76,19 @@ def _term_matches_event_text(term: str, event_text: str) -> bool:
     return False
 
 
-def _is_index_rebalance_score(score_obj: object) -> bool:
-    """判定 event_scores 条目是否为指数调仓事件，避免污染公告/监管通用评分。"""
+def _is_non_general_event_score(score_obj: object) -> bool:
+    """排除指数调仓与 Eastmoney PF/RA，避免通用公告评分重复消费。"""
     event_type = _event_get(score_obj, "event_type")
     if event_type == "index_rebalance":
         return True
     llm_response = _event_get(score_obj, "llm_response", {}) or {}
     if isinstance(llm_response, dict):
         method = llm_response.get("score_method") or llm_response.get("method")
-        if method == "index_constituent_mirror":
+        if method in {
+            "index_constituent_mirror",
+            "eastmoney_performance_forecast_v1",
+            "eastmoney_report_appointment_v1",
+        }:
             return True
     return False
 
@@ -108,7 +112,7 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
             for v in ctx.event_scores.values()
             if hasattr(v, "score")
             and v.score is not None
-            and not _is_index_rebalance_score(v)
+            and not _is_non_general_event_score(v)
         ]
         if not scores:
             # 仅有调仓镜像分 / 全部 None：对公告/监管链路视为无可用情感分
@@ -126,6 +130,72 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
         )
 
 
+def compute_financial_event_score(ctx: FactorContext) -> FactorResult:
+    """PF/RA 确定性财务事件合成分；RA 只作为 PF 的有界修正。"""
+    events = ctx.events or []
+    scores = ctx.event_scores or {}
+    by_fp = {_extract_event_fingerprint(event): event for event in events}
+    pf: list[tuple[tuple[str, str, str], float]] = []
+    ra: list[tuple[tuple[str, str, str], float]] = []
+    for fp, score_obj in scores.items():
+        response = _event_get(score_obj, "llm_response", {}) or {}
+        method = response.get("score_method") if isinstance(response, dict) else None
+        event = by_fp.get(fp)
+        if event is None or method not in {
+            "eastmoney_performance_forecast_v1",
+            "eastmoney_report_appointment_v1",
+        }:
+            continue
+        value = _extract_score(score_obj)
+        if value is None:
+            continue
+        extra = _event_get(event, "extra", {}) or {}
+        report_date = str(extra.get("report_date") or "")
+        publish_time = str(_event_get(event, "publish_time") or "")
+        scored_at = str(_event_get(score_obj, "scored_at") or "")
+        if method == "eastmoney_performance_forecast_v1":
+            key = (publish_time, report_date, fp)
+            pf.append((key, value))
+        else:
+            key = (report_date, scored_at, fp)
+            ra.append((key, value))
+    if not pf and not ra:
+        return missing("financial_event_score", "无已冻结 PF/RA 财务事件")
+    pf_item = None
+    if pf:
+        pf_latest = max((item[0][0], item[0][1]) for item in pf)
+        pf_item = min(
+            (item for item in pf if item[0][:2] == pf_latest),
+            key=lambda item: item[0][2],
+        )
+    ra_item = None
+    if ra:
+        ra_latest = max((item[0][0], item[0][1]) for item in ra)
+        ra_item = min(
+            (item for item in ra if item[0][:2] == ra_latest),
+            key=lambda item: item[0][2],
+        )
+    pf_score = pf_item[1] if pf_item else None
+    ra_score = ra_item[1] if ra_item else None
+    value = max(
+        -1.0,
+        min(
+            1.0, (pf_score if pf_score is not None else 0.0) + 0.15 * (ra_score or 0.0)
+        ),
+    )
+    return ok_result(
+        "financial_event_score",
+        value,
+        {
+            "pf_score": pf_score,
+            "ra_score": ra_score,
+            "pf_fingerprint": pf_item[0][2] if pf_item else None,
+            "ra_fingerprint": ra_item[0][2] if ra_item else None,
+            "formula_version": "eastmoney_financial_event_v1",
+        },
+    )
+
+
 def compute_risk_flag(ctx: FactorContext) -> FactorResult:
     """
     风险标记：任一**非调仓**事件触发 risk_flag=True 则标记。
@@ -137,7 +207,7 @@ def compute_risk_flag(ctx: FactorContext) -> FactorResult:
         return missing("risk_flag", "无事件评分数据")
     try:
         relevant = [
-            v for v in ctx.event_scores.values() if not _is_index_rebalance_score(v)
+            v for v in ctx.event_scores.values() if not _is_non_general_event_score(v)
         ]
         if not relevant:
             return missing("risk_flag", "无非调仓事件评分（已排除 index_rebalance）")
@@ -464,6 +534,7 @@ def _text_sentiment_hint(text: str, neutral: float = 0.0) -> float:
 # 因子名称到计算函数的注册映射
 REGISTRY: dict[str, object] = {
     "event_score": compute_event_score,
+    "financial_event_score": compute_financial_event_score,
     "risk_flag": compute_risk_flag,
     "dragon_tiger_strength": compute_dragon_tiger_strength,
     "index_rebalance_score": compute_index_rebalance_score,
