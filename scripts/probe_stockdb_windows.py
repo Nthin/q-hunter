@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
-"""free-stockdb 新能力 Windows 实测脚本（bridge 机器执行）。
+"""free-stockdb 新能力 Windows 实测脚本 v2（bridge 机器执行）。
 
-用途：在 Windows bridge 机器（已解压 stockdb 客户端且 pybao 可 import）上运行，
-验证 q-hunter 接入方案依赖的 6 个关键事实，输出 JSON lines 便于回贴分析。
+v2 修正（基于 2026-08-19 22:02 首轮结果）：
+1. realticks 盘后为空（远程已实测：收盘即清表）→ 盘后自动回退查「收盘窗口」
+   （14:55:00 起），验证当日收盘前数据是否仍可查到；盘中则按 now-3s 查实时帧。
+2. T4 在线 API 首轮全部被「测试期超2000次」/「try again later」横幅挡住 →
+   增加 throttle/banner 识别（此类响应计 ok=false, throttled=true），并对
+   last_tick 做 3 次间隔重试。
+3. T5 表存在性改用 HTTP 单键采样（首轮 keys() 表级枚举是错误用法，
+   T6 已证明 日k 数据存在而 keys("日k") 返回 0）。
 
 运行方式（在 stockdb 客户端目录，即 pybao 的父目录）：
-    python <本脚本路径>
-盘中复测（9:30-11:30 / 13:00-15:00 之间再跑一次，验证实时性）：
-    python <本脚本路径> --intraday
+    python <本脚本路径>          # 盘后/随时
+    python <本脚本路径> --intraday  # 盘中（9:30-11:30 / 13:00-15:00）
 
-前置：stockdb.exe 已启动（本地 127.0.0.1:7899）；版本需 >= v0.3.1-online-more-power。
+输出 JSON lines；结束后写 probe_stockdb_result.json，整体回贴。
 """
 
 import argparse
@@ -24,6 +29,7 @@ except Exception:
     pass
 
 RESULTS = []
+_THROTTLE_MARKS = ("测试期超2000次", "try again later", "cache_decoy", "unsafe path")
 
 
 def emit(tag, **kv):
@@ -33,139 +39,215 @@ def emit(tag, **kv):
     print(json.dumps(row, ensure_ascii=False, default=str), flush=True)
 
 
+def is_throttled(payload) -> bool:
+    try:
+        text = payload if isinstance(payload, str) else str(payload)
+    except Exception:
+        return False
+    return any(mark in text for mark in _THROTTLE_MARKS)
+
+
+def close_window_start() -> str:
+    """盘后/盘前：取最近一个交易日的 14:55:00（周末回退到周五）。"""
+    d = datetime.now()
+    if d.weekday() == 0 and d.hour < 9:  # 周一开盘前 → 上周五
+        d -= timedelta(days=3)
+    elif d.weekday() >= 5:  # 周末
+        d -= timedelta(days=d.weekday() - 4)
+    return d.strftime("%Y%m%d") + "145500"
+
+
+def market_open() -> bool:
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return False
+    hm = now.hour * 100 + now.minute
+    return (930 <= hm <= 1130) or (1300 <= hm <= 1500)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--intraday", action="store_true", help="盘中模式：额外校验 tick 新鲜度"
-    )
+    ap.add_argument("--intraday", action="store_true")
     args = ap.parse_args()
 
-    emit("env", python=sys.version, platform=sys.platform)
+    emit(
+        "env", python=sys.version, platform=sys.platform, v=2, market_open=market_open()
+    )
 
     try:
-        from stock_sdk import init, set_init  # noqa: F401
-        import stock_sdk
+        import requests
     except Exception as exc:
-        emit("env_error", error=f"import stock_sdk 失败: {type(exc).__name__}: {exc}")
+        emit("env_error", error=f"import requests 失败: {exc}")
         return
 
-    now = datetime.now()
+    # ---------------------------------------------------------------
+    # T0 纯 HTTP 探测（不依赖 SDK，模拟 bridge 最终实现路径）
+    # ---------------------------------------------------------------
+    for host, label in (("127.0.0.1", "local"), ("8.138.149.215", "remote")):
+        base = f"http://{host}:7899"
+        # a) realticks：盘中=now-3s 实时帧；盘后=当日收盘窗口
+        try:
+            if market_open():
+                start = datetime.fromtimestamp(time.time() - 3).strftime("%Y%m%d%H%M%S")
+                mode = "live_3s"
+            else:
+                start = close_window_start()
+                mode = "close_window"
+            t0 = time.time()
+            r = requests.get(
+                base + "/",
+                params={
+                    "cmd": "vals",
+                    "t": "realticks",
+                    "k1": "all:",
+                    "k2": f"fwd:{start},N",
+                },
+                timeout=10,
+            )
+            body = r.json() if r.status_code == 200 else None
+            rows = body if isinstance(body, list) else []
+            max_ts = (
+                max((x[0] for x in rows if isinstance(x, list) and x), default=None)
+                if rows
+                else None
+            )
+            emit(
+                f"T0_{label}_realticks",
+                mode=mode,
+                start=start,
+                status=r.status_code,
+                rows=len(rows),
+                latency_s=round(time.time() - t0, 3),
+                latest_tick=max_ts,
+                sample=rows[:2] if rows else [],
+            )
+        except Exception as exc:
+            emit(f"T0_{label}_realticks", error=f"{type(exc).__name__}: {exc}")
+        # b) 引擎基础健康：单键日K
+        try:
+            t0 = time.time()
+            r = requests.get(
+                base + "/",
+                params={"cmd": "get", "t": "日k:600702:20260818"},
+                timeout=10,
+            )
+            emit(
+                f"T0_{label}_dailybar",
+                status=r.status_code,
+                latency_s=round(time.time() - t0, 3),
+                has_data=bool(r.json()) if r.status_code == 200 else False,
+                body_head=r.text[:150],
+            )
+        except Exception as exc:
+            emit(f"T0_{label}_dailybar", error=f"{type(exc).__name__}: {exc}")
 
     # ---------------------------------------------------------------
-    # T1 远程公共服务器 realticks：全市场帧（3 次重复测延迟/行数/新鲜度）
+    # T1 SDK 通道：远程 realticks（盘中有效性 + 延迟）
     # ---------------------------------------------------------------
     try:
+        from stock_sdk import init
+
         rd_online = init("8.138.149.215", 7899, warm=False)
-        for i in range(3):
+        n_rounds = 3 if market_open() else 1
+        for i in range(n_rounds):
+            if market_open():
+                start = datetime.fromtimestamp(time.time() - 3).strftime("%Y%m%d%H%M%S")
+                mode = "live_3s"
+            else:
+                start = close_window_start()
+                mode = "close_window"
             t0 = time.time()
-            start = datetime.fromtimestamp(time.time() - 3).strftime("%Y%m%d%H%M%S")
             rows = rd_online.vals("realticks", "*", f"{start}<N").do()
-            dt = time.time() - t0
-            n = len(rows) if rows else 0
-            max_ts = max((r[0] for r in rows), default=None) if rows else None
+            rows = rows or []
+            max_ts = max(
+                (x[0] for x in rows if isinstance(x, (list, tuple)) and x), default=None
+            )
             lag = None
-            if max_ts:
+            if max_ts and mode == "live_3s":
                 try:
-                    tick_dt = datetime.strptime(str(max_ts)[:14], "%Y%m%d%H%M%S")
-                    lag = (datetime.now() - tick_dt).total_seconds()
+                    lag = (
+                        datetime.now()
+                        - datetime.strptime(str(max_ts)[:14], "%Y%m%d%H%M%S")
+                    ).total_seconds()
                 except ValueError:
                     pass
             emit(
-                "T1_remote_realticks_full",
+                "T1_sdk_remote_realticks",
+                mode=mode,
                 round=i,
-                rows=n,
-                latency_s=round(dt, 3),
+                rows=len(rows),
+                latency_s=round(time.time() - t0, 3),
                 latest_tick=max_ts,
                 lag_s=round(lag, 1) if lag is not None else None,
-                sample=rows[:2] if rows else [],
             )
             time.sleep(1)
     except Exception as exc:
         emit("T1_error", error=f"{type(exc).__name__}: {exc}")
 
     # ---------------------------------------------------------------
-    # T2 本地引擎 realticks：同一表达式连 127.0.0.1:7899
+    # T4 在线 API（12328）：带 throttle 识别 + last_tick 重试
     # ---------------------------------------------------------------
     try:
-        rd_local = init("127.0.0.1", 7899, warm=False)
-        t0 = time.time()
-        start = datetime.fromtimestamp(time.time() - 3).strftime("%Y%m%d%H%M%S")
-        rows = rd_local.vals("realticks", "*", f"{start}<N").do()
-        emit(
-            "T2_local_realticks_full",
-            rows=len(rows) if rows else 0,
-            latency_s=round(time.time() - t0, 3),
-            sample=rows[:2] if rows else [],
-        )
-    except Exception as exc:
-        emit("T2_error", error=f"{type(exc).__name__}: {exc}")
+        from stock_sdk import set_init
 
-    # ---------------------------------------------------------------
-    # T3 单标的 8 小时历史 ticks（评估体量与耗时）
-    # ---------------------------------------------------------------
-    try:
-        t0 = time.time()
-        start = datetime.fromtimestamp(time.time() - 8 * 3600).strftime("%Y%m%d%H%M%S")
-        rows = rd_online.vals("realticks", "688825", f"{start}<N").do()
-        emit(
-            "T3_symbol_8h_ticks",
-            rows=len(rows) if rows else 0,
-            latency_s=round(time.time() - t0, 3),
-            first=rows[0] if rows else None,
-            last=rows[-1] if rows else None,
-        )
-    except Exception as exc:
-        emit("T3_error", error=f"{type(exc).__name__}: {exc}")
-
-    # ---------------------------------------------------------------
-    # T4 在线 API 通道（12328）：五个关键接口
-    # ---------------------------------------------------------------
-    try:
         set_init("8.138.149.215:12328")
         from stock_sdk import (
-            get_last_tick,
             get_billboard_list,
-            get_money_flow,
-            get_index_weights,
             get_fundamentals,
+            get_index_weights,
+            get_last_tick,
+            get_money_flow,
             query,
             valuation,
         )
 
-        def timed(name, fn):
-            t0 = time.time()
-            try:
-                r = fn()
-                ok = True
-                if hasattr(r, "empty"):
-                    preview, n = r.to_dict(orient="records")[:2], len(r)
-                elif isinstance(r, list):
-                    preview, n = r[:2], len(r)
-                else:
-                    preview, n = str(r)[:300], None
-                emit(
-                    name,
-                    ok=ok,
-                    latency_s=round(time.time() - t0, 3),
-                    rows=n,
-                    preview=preview,
-                )
-            except Exception as exc:
-                emit(
-                    name,
-                    ok=False,
-                    latency_s=round(time.time() - t0, 3),
-                    error=f"{type(exc).__name__}: {exc}",
-                )
+        def timed(name, fn, retries=0):
+            for attempt in range(retries + 1):
+                t0 = time.time()
+                try:
+                    r = fn()
+                    throttled = is_throttled(r)
+                    if throttled:
+                        emit(
+                            name,
+                            ok=False,
+                            throttled=True,
+                            attempt=attempt,
+                            latency_s=round(time.time() - t0, 3),
+                            banner=str(r)[:120],
+                        )
+                    else:
+                        if hasattr(r, "empty"):
+                            preview, n = r.to_dict(orient="records")[:2], len(r)
+                        elif isinstance(r, list):
+                            preview, n = r[:2], len(r)
+                        else:
+                            preview, n = str(r)[:300], None
+                        emit(
+                            name,
+                            ok=True,
+                            throttled=False,
+                            attempt=attempt,
+                            latency_s=round(time.time() - t0, 3),
+                            rows=n,
+                            preview=preview,
+                        )
+                        return
+                except Exception as exc:
+                    emit(
+                        name,
+                        ok=False,
+                        throttled=False,
+                        attempt=attempt,
+                        latency_s=round(time.time() - t0, 3),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                if attempt < retries:
+                    time.sleep(3)
 
-        timed("T4a_last_tick", lambda: get_last_tick("000001", count=3))
-        recent_trade_day = "2026-08-18"
-        timed(
-            "T4b_billboard",
-            lambda: get_billboard_list(
-                start_date=recent_trade_day, end_date=recent_trade_day
-            ),
-        )
+        timed("T4a_last_tick", lambda: get_last_tick("000001", count=3), retries=2)
+        day = "2026-08-18"
+        timed("T4b_billboard", lambda: get_billboard_list(start_date=day, end_date=day))
         timed(
             "T4c_money_flow", lambda: get_money_flow(security_list=["600633"], count=2)
         )
@@ -176,65 +258,11 @@ def main():
             "T4e_valuation",
             lambda: get_fundamentals(
                 query(valuation).filter(valuation.code == "600633.XSHG"),
-                date="2026-08-18",
+                date=day,
             ),
         )
     except Exception as exc:
         emit("T4_error", error=f"{type(exc).__name__}: {exc}")
-
-    # ---------------------------------------------------------------
-    # T5 本地引擎表存在性 + HTTP cmd 接口
-    # ---------------------------------------------------------------
-    try:
-        rd_local = init("127.0.0.1", 7899, warm=False)
-        for table in ("日k", "分钟k", "复权", "股票代码", "退市*", "realticks"):
-            t0 = time.time()
-            try:
-                v = (
-                    rd_local.keys(table).do()
-                    if table != "退市*"
-                    else rd_local.vals(table).do()
-                )
-                n = len(v) if v is not None else 0
-                emit(
-                    "T5_table",
-                    table=table,
-                    exists=bool(n),
-                    count=n,
-                    latency_s=round(time.time() - t0, 3),
-                )
-            except Exception as exc:
-                emit(
-                    "T5_table",
-                    table=table,
-                    exists=False,
-                    error=f"{type(exc).__name__}: {exc}",
-                )
-    except Exception as exc:
-        emit("T5_error", error=f"{type(exc).__name__}: {exc}")
-
-    try:
-        import requests
-
-        r = requests.get(
-            "http://127.0.0.1:7899/",
-            params={"cmd": "get", "t": "日k:600702:20260818"},
-            timeout=5,
-        )
-        emit("T6_http_cmd", status=r.status_code, body=r.text[:200])
-        # realticks 的 HTTP URL 形式（rd.url() 自动生成）
-        try:
-            rd_online2 = init("8.138.149.215", 7899, warm=False)
-            start = datetime.fromtimestamp(time.time() - 3).strftime("%Y%m%d%H%M%S")
-            u = rd_online2.vals("realticks", "*", f"{start}<N").url()
-            emit("T6_realticks_http_url", url=u)
-        except Exception as exc:
-            emit("T6_realticks_http_url_error", error=f"{type(exc).__name__}: {exc}")
-    except Exception as exc:
-        emit("T6_error", error=f"{type(exc).__name__}: {exc}")
-
-    if args.intraday:
-        emit("note", text="盘中模式：T1 的 lag_s 应 < 10s；若 > 60s 则实时性不达标")
 
     with open("probe_stockdb_result.json", "w", encoding="utf-8") as f:
         json.dump(RESULTS, f, ensure_ascii=False, indent=1, default=str)
