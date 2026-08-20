@@ -1,0 +1,121 @@
+[
+ {
+  "tag": "env",
+  "ts": "09:22:54",
+  "python": "3.13.14 (main, Jun 11 2026, 04:04:46) [MSC v.1944 64 bit (AMD64)]",
+  "platform": "win32",
+  "v": 2,
+  "market_open": false
+ },
+ {
+  "tag": "T0_local_realticks",
+  "ts": "09:22:55",
+  "mode": "close_window",
+  "start": "20260820145500",
+  "status": 200,
+  "rows": 0,
+  "latency_s": 0.007,
+  "latest_tick": null,
+  "sample": []
+ },
+ {
+  "tag": "T0_local_dailybar",
+  "ts": "09:22:55",
+  "status": 200,
+  "latency_s": 0.026,
+  "has_data": true,
+  "body_head": "{\"date\":20260818,\"code\":\"600702\",\"name\":\"舍得酒业\",\"open\":36,\"high\":36.539999999999999,\"low\":35.68,\"close\":36.030000000000001,\"pre_close\":36.2000000000000"
+ },
+ {
+  "tag": "T0_remote_realticks",
+  "ts": "09:22:55",
+  "mode": "close_window",
+  "start": "20260820145500",
+  "status": 200,
+  "rows": 0,
+  "latency_s": 0.084,
+  "latest_tick": null,
+  "sample": []
+ },
+ {
+  "tag": "T0_remote_dailybar",
+  "ts": "09:22:55",
+  "status": 200,
+  "latency_s": 0.101,
+  "has_data": true,
+  "body_head": "{\"date\":20260818,\"code\":\"600702\",\"name\":\"舍得酒业\",\"open\":36,\"high\":36.539999999999999,\"low\":35.68,\"close\":36.030000000000001,\"pre_close\":36.2000000000000"
+ },
+ {
+  "tag": "T1_sdk_remote_realticks",
+  "ts": "09:22:56",
+  "mode": "close_window",
+  "round": 0,
+  "rows": 0,
+  "latency_s": 0.076,
+  "latest_tick": null,
+  "lag_s": null
+ },
+ {
+  "tag": "T4a_last_tick",
+  "ts": "09:22:57",
+  "ok": false,
+  "throttled": true,
+  "attempt": 0,
+  "latency_s": 0.101,
+  "banner": "测试期超2000次，正式版将移除次数"
+ },
+ {
+  "tag": "T4a_last_tick",
+  "ts": "09:23:00",
+  "ok": false,
+  "throttled": true,
+  "attempt": 1,
+  "latency_s": 0.095,
+  "banner": "测试期超2000次，正式版将移除次数"
+ },
+ {
+  "tag": "T4a_last_tick",
+  "ts": "09:23:03",
+  "ok": false,
+  "throttled": true,
+  "attempt": 2,
+  "latency_s": 0.094,
+  "banner": "测试期超2000次，正式版将移除次数"
+ },
+ {
+  "tag": "T4b_billboard",
+  "ts": "09:23:03",
+  "ok": false,
+  "throttled": true,
+  "attempt": 0,
+  "latency_s": 0.094,
+  "banner": "测试期超2000次，正式版将移除次数"
+ },
+ {
+  "tag": "T4c_money_flow",
+  "ts": "09:23:03",
+  "ok": false,
+  "throttled": true,
+  "attempt": 0,
+  "latency_s": 0.085,
+  "banner": "try again later"
+ },
+ {
+  "tag": "T4d_index_weights",
+  "ts": "09:23:04",
+  "ok": false,
+  "throttled": true,
+  "attempt": 0,
+  "latency_s": 1.107,
+  "banner": "测试期超2000次，正式版将移除次数"
+ },
+ {
+  "tag": "T4e_valuation",
+  "ts": "09:23:04",
+  "ok": false,
+  "throttled": true,
+  "attempt": 0,
+  "latency_s": 0.09,
+  "banner": "测试期超2000次，正式版将移除次数"
+ }
+]
