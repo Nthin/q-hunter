@@ -777,22 +777,9 @@ class DailyRunService(BasePaperSubService):
         perf.incr("daily_bars_cached", len(daily_bars_cache))
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
-        # plan §5.5：money_flow_main 由本地镜像一次批量读取，不逐 symbol 查询
-        day_money_flow_batch: dict[str, Any] | None = None
-        try:
-            from app.services.data.stockdb_mcp_mirror_store import (
-                load_money_flow_batch,
-                to_date,
-            )
-
-            with perf.step("preload.money_flow_batch"):
-                day_money_flow_batch = load_money_flow_batch(
-                    trade_date_upper=to_date(trade_date) or date_type.today(),
-                    symbols=runtime_candidates,
-                )
-        except Exception:
-            logger.debug("money_flow 镜像批量读取失败，回退单票 loader", exc_info=True)
-            day_money_flow_batch = None
+        # money_flow 镜像退役后由东财/AkShare 主链写入 money_flow_daily，
+        # 截面因子直接读主链表，无需批量加载。
+        day_money_flow_batch = None
         with perf.step("preload.cross_section_factors"):
             cross_section_factors = (
                 self._service.candidates.build_cross_section_factors(

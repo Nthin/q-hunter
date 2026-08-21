@@ -656,12 +656,7 @@ class TickDataCoordinator:
         except (TypeError, ValueError):
             seconds = 0.0
         if seconds <= 0:
-            try:
-                from app.core.config import settings
-
-                seconds = float(settings.stockdb_mcp_circuit_cooldown_seconds)
-            except Exception:  # noqa: BLE001
-                seconds = 1800.0
+            seconds = 1800.0
         message = (
             info.get("upstream_error")
             or info.get("last_error_message")

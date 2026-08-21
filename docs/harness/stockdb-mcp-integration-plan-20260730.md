@@ -1,3 +1,9 @@
+---
+title: "stockdb-mcp-integration-plan-20260730.md"
+---
+
+<!-- 已于 2026-08-20 退役：StockDB 公共 MCP 全链路已下线，不再接入 q-hunter 主链。保留正文供历史追溯。 -->
+
 # StockDB 在线 MCP 数据源落地方案（2026-07-30）
 
 > 状态：**历史方案**。2026-07-31 镜像链路落地；2026-08-02 index_rebalance 与受控盘中 tick；2026-08-03 均衡生产调整；**2026-08-04 现网 policy_denied 故障修正（§13）**。

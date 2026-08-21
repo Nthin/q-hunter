@@ -926,16 +926,10 @@ def _collect_non_escalatable_missing_avoid_codes(
 def _with_money_flow_loader(
     extra: dict[str, Any], symbol: str, trade_date: str | None = None
 ) -> dict[str, Any]:
-    """为 money_flow_main 注入镜像只读 loader（消费方绝不直连 MCP）。
+    """为 money_flow_main 注入只读 loader（影子服务退役后直接读 money_flow_daily 表）。
 
-    main_money_flow ENABLED 后（plan §5.1）loader **始终注入**，不再以在线 MCP
-    开关作为前置：表存在性与新鲜度由 ``load_money_flow_latest`` 内部判定（陈旧
-    → MISSING_DATA），关闭 ``stockdb_mcp_enabled`` 只停镜像写入、不影响已落地
-    镜像的只读消费。日级批次已注入 ``extra["money_flow"]`` 时不重复注入。
-    ``trade_date`` 作为查询上界，历史补跑不读未来镜像行。
-    惰性闭包：loader 仅当策略真正调用时才查库（无消费方不产生 DB 读）；
-    与 ``_with_tick_data_loader`` 的 need_tick 门控形态不同，但同为惰性，
-    二者并存非缺陷（九轮评审 P2-⑥）。
+    主链消费方通过东财/AkShare 写入 money_flow_daily，此 loader 按 trade_date
+    取最新单条，按 ``data_asof_date`` 新鲜度降级（陈旧 → MISSING_DATA）。
     """
     if "money_flow" in extra or "money_flow_loader" in extra:
         return extra

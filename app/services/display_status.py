@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.services.bridge_adapter import BridgeAdapter
-from app.services.data.stockdb_mcp_shadow_service import StockDBMcpShadowService
 from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
 from app.services.paper_trading_scheduler import get_paper_trading_scheduler
 
@@ -314,119 +313,58 @@ def _latest_datetime(values: Iterable[Any]) -> str | None:
     return max(valid).isoformat(timespec="seconds") if valid else None
 
 
-def build_mcp_statuses(
+def build_tick_coordinator_status(
     observed_at: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
+    """tick 协调器组件状态（StockDB MCP 退役后直接读本进程诊断）。
+
+    无在线调用；无正向证据时按 #2219 口径返回 unknown，不得凭历史
+    成功记录判 ok。
+    """
     observed = observed_at or now_cst()
     try:
-        payload = StockDBMcpShadowService().run_observe(
-            include_probe=False,
-            include_billboard_diff=False,
-            include_valuation_diff=False,
-        )
+        from app.services.data.tick_data_coordinator import get_tick_data_coordinator
+
+        coordinator = get_tick_data_coordinator()
+        tick = coordinator.runtime_snapshot()
     except Exception as exc:
-        unknown = status_item(
-            "unknown",
-            observed_at=observed,
-            reason_code="stockdb_mcp_observe_failed",
-            error=str(exc),
-        )
-        return {"online_mcp": unknown, "tick_coordinator": dict(unknown)}
+        return {
+            "tick_coordinator": status_item(
+                "unknown",
+                observed_at=observed,
+                reason_code="tick_coordinator_no_evidence",
+                error=str(exc),
+            )
+        }
 
-    runtime = payload.get("runtime") or {}
-    domains = runtime.get("domains") or {}
-    scheduler_summary = (
-        (payload.get("mirror_scheduler") or {}).get("state") or {}
-    ).get("last_summary") or {}
-    source_at = _latest_datetime(
-        [
-            *(
-                item.get("last_success_at")
-                for item in domains.values()
-                if isinstance(item, dict)
-            ),
-            scheduler_summary.get("finished_at"),
-            payload.get("generated_at"),
-        ]
-    )
-    upstream_status = str(payload.get("upstream_status") or "unknown")
-    fallback_evidence = payload.get("main_chain_fallback") or {}
-    fallback_protected = upstream_status == "blocked" and bool(
-        fallback_evidence.get("protected")
-    )
-    verdict = payload.get("verdict") or {}
-    blockers = verdict.get("blockers") or []
-    risks = verdict.get("risks") or []
-    upstream_error = None
-    for item in domains.values():
-        if isinstance(item, dict) and item.get("last_error_message"):
-            upstream_error = str(item.get("last_error_message"))
-            break
-    online_mcp = status_item(
-        upstream_status,
-        observed_at=observed,
-        source_at=source_at,
-        reason_code=f"stockdb_mcp_{upstream_status}",
-        error=upstream_error,
-        data={
-            "upstream_status": upstream_status,
-            "enabled": (payload.get("config") or {}).get("stockdb_mcp_enabled"),
-            "dimension_switches": (payload.get("config") or {}).get(
-                "dimension_switches"
-            ),
-            "blockers": blockers,
-            "risks": risks,
-            "budgets": runtime.get("budgets"),
-            "domains": domains,
-            "mirror_coverage": payload.get("mirror_coverage"),
-            "mirror_scheduler": payload.get("mirror_scheduler"),
-            "main_chain_fallback": fallback_evidence,
-            "main_chain_fallback_protected": fallback_protected,
-        },
-    )
-    # 组件状态原样保留；unknown/degraded 属上游观察，blocked 仅在兜底证据不足时
-    # 升级主链风险。页面仍可在系统接入详情看到无证据/403 原始事实。
-    online_mcp["primary_risk"] = upstream_status == "blocked" and not fallback_protected
-
-    tick = runtime.get("tick_coordinator")
-    load_guard = runtime.get("load_guard") or {}
-    if not isinstance(tick, dict) or not tick:
-        tick_coordinator = status_item(
-            "unknown",
-            observed_at=observed,
-            reason_code="tick_coordinator_no_evidence",
-            error="当前进程没有 tick coordinator 正向证据",
-            data={"load_guard": load_guard},
-        )
+    cooldown_reason = tick.get("source_cooldown_reason")
+    cooldown_remaining = float(tick.get("source_cooldown_remaining_seconds") or 0)
+    tick_disabled = bool(tick.get("disabled_by_load_guard"))
+    if cooldown_reason and cooldown_remaining > 0:
+        tick_status = "blocked"
+        tick_reason = f"tick_source_{cooldown_reason}"
+    elif tick_disabled:
+        tick_status = "degraded"
+        tick_reason = "tick_load_guard_disabled"
+    elif tick.get("last_upstream_error_type"):
+        tick_status = "degraded"
+        tick_reason = "tick_recent_upstream_error"
+    elif tick.get("day_key"):
+        tick_status = "ok"
+        tick_reason = "tick_coordinator_active"
     else:
-        cooldown_reason = tick.get("source_cooldown_reason")
-        cooldown_remaining = float(tick.get("source_cooldown_remaining_seconds") or 0)
-        tick_disabled = bool(load_guard.get("tick_data_disabled"))
-        if cooldown_reason and cooldown_remaining > 0:
-            tick_status = "blocked"
-            tick_reason = f"tick_source_{cooldown_reason}"
-        elif tick_disabled:
-            tick_status = "degraded"
-            tick_reason = "tick_load_guard_disabled"
-        elif tick.get("last_upstream_error_type"):
-            tick_status = "degraded"
-            tick_reason = "tick_recent_upstream_error"
-        elif tick.get("day_key"):
-            tick_status = "ok"
-            tick_reason = "tick_coordinator_active"
-        else:
-            tick_status = "unknown"
-            tick_reason = "tick_coordinator_no_evidence"
-        tick_coordinator = status_item(
+        tick_status = "unknown"
+        tick_reason = "tick_coordinator_no_evidence"
+    return {
+        "tick_coordinator": status_item(
             tick_status,
             observed_at=observed,
-            source_at=tick.get("last_upstream_failure_at") or source_at,
+            source_at=tick.get("last_upstream_failure_at") or observed,
             reason_code=tick_reason,
             error=tick.get("last_upstream_error_message"),
-            data={**tick, "load_guard": load_guard},
+            data=tick,
         )
-
-    return {"online_mcp": online_mcp, "tick_coordinator": tick_coordinator}
+    }
 
 
 def build_dashboard_status(db: Session) -> dict[str, Any]:
@@ -461,7 +399,7 @@ def build_dashboard_status(db: Session) -> dict[str, Any]:
         "database": database,
         **build_bridge_statuses(observed),
         "scheduler": build_scheduler_status(observed),
-        **build_mcp_statuses(observed),
+        **build_tick_coordinator_status(observed),
     }
     primary_components = [
         item for item in components.values() if item.get("primary_risk", True)

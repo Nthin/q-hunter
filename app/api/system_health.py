@@ -31,14 +31,12 @@ from app.db.models import DecisionSnapshot, EventScoreSnapshot, PaperTradingSess
 from app.services.data.northbound_chain_health import (
     get_northbound_chain_health_tracker,
 )
-from app.services.data.stockdb_mcp_shadow_service import StockDBMcpShadowService
 from app.services.data.stockdb_shadow_service import StockDBShadowService
 from app.services.display_status import build_dashboard_status
 
 
 router = APIRouter(prefix="/system", tags=["system-health"])
 _STOCKDB_OBSERVE_LOCK = threading.Lock()
-_STOCKDB_MCP_OBSERVE_LOCK = threading.Lock()
 
 
 @router.get("/dashboard-status")
@@ -426,114 +424,3 @@ def get_stockdb_upgrade_observe(
         )
     finally:
         _STOCKDB_OBSERVE_LOCK.release()
-
-
-@router.get("/stockdb-mcp-observe")
-def get_stockdb_mcp_observe(
-    include_probe: bool = Query(
-        False,
-        description=(
-            "是否跑 Phase 0 候选工具探测（12 次在线 MCP 调用，占用当日预算）；"
-            "默认关闭，须显式开启"
-        ),
-    ),
-    include_billboard_diff: bool = Query(
-        True, description="是否与 AkShare 龙虎榜比对（读本地镜像 + AkShare 缓存）"
-    ),
-    include_valuation_diff: bool = Query(
-        True, description="是否统计 daily_basic_snapshots 按 source 的估值覆盖"
-    ),
-    trade_date: str | None = Query(
-        default=None, description="目标交易日（YYYY-MM-DD）；默认最近已收盘交易日"
-    ),
-    include_st_check: bool = Query(
-        False,
-        description="是否抽查 ST 状态（单票串行在线调用，与名称过滤结论并列返回）",
-    ),
-    include_industry_diag: bool = Query(
-        False, description="是否做行业三套分类单票诊断（在线调用）"
-    ),
-) -> dict[str, Any]:
-    """StockDB 在线 MCP 接入观察端点：配置、镜像覆盖/新鲜度、旧源 diff、验收 verdict。
-
-    默认只读本地镜像；``include_probe`` / ``include_st_check`` / ``include_industry_diag``
-    才会真正调用在线 MCP，且盘中时段一律拒绝（plan §4.6）。
-    """
-    from app.services.stockdb_mcp_mirror_service import in_trading_window
-
-    wants_online = include_probe or include_st_check or include_industry_diag
-    if wants_online and in_trading_window():
-        raise HTTPException(
-            status_code=409, detail="盘中时段禁止发起 StockDB MCP 在线调用"
-        )
-    if not _STOCKDB_MCP_OBSERVE_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="StockDB MCP 观察任务正在运行")
-    try:
-        service = StockDBMcpShadowService()
-        return service.run_observe(
-            include_probe=include_probe,
-            include_billboard_diff=include_billboard_diff,
-            include_valuation_diff=include_valuation_diff,
-            include_st_check=include_st_check,
-            include_industry_diag=include_industry_diag,
-            trade_date=trade_date,
-        )
-    finally:
-        _STOCKDB_MCP_OBSERVE_LOCK.release()
-
-
-@router.post("/stockdb-mcp-mirror-run")
-def post_stockdb_mcp_mirror_run(
-    trade_date: str | None = Query(
-        default=None, description="目标交易日（YYYY-MM-DD）；默认最近已收盘交易日"
-    ),
-) -> Any:
-    """手动触发盘后 MCP 镜像批任务（宽窗调度之外的补跑入口）。
-
-    ``stockdb_mcp_enabled=false`` 时直接返回 skipped，不产生任何在线调用；
-    盘中时段拒绝执行；与夜间调度共享运行锁，不会并发跑两份镜像。
-    批任务逐票串行（800 标的 × ≥0.5s 起）远超 HTTP 客户端超时，
-    故在后台线程执行并返回 202，进度经 ``GET /system/stockdb-mcp-observe`` 查询。
-    """
-    from app.services.stockdb_mcp_mirror_service import (
-        MIRROR_RUN_LOCK,
-        StockDBMcpMirrorService,
-        _update_mirror_state,
-        in_trading_window,
-    )
-
-    if settings.stockdb_mcp_enabled and in_trading_window():
-        raise HTTPException(
-            status_code=409, detail="盘中时段禁止触发 StockDB MCP 镜像批任务"
-        )
-    if not settings.stockdb_mcp_enabled:
-        # 关开关时 run_daily_mirror 立即返回 skipped，无在线调用，保持同步
-        return StockDBMcpMirrorService().run_daily_mirror(trade_date)
-    if not MIRROR_RUN_LOCK.acquire(blocking=False):
-        raise HTTPException(status_code=409, detail="StockDB MCP 镜像任务正在运行")
-
-    def _run_in_background() -> None:
-        try:
-            summary = StockDBMcpMirrorService().run_daily_mirror(trade_date)
-            _update_mirror_state(status="idle", trigger="manual", last_summary=summary)
-        except Exception as exc:
-            _update_mirror_state(
-                status="idle",
-                trigger="manual",
-                last_error=f"{type(exc).__name__}: {exc}",
-            )
-        finally:
-            MIRROR_RUN_LOCK.release()
-
-    _update_mirror_state(status="running", trigger="manual")
-    threading.Thread(
-        target=_run_in_background, name="stockdb-mcp-mirror-manual", daemon=True
-    ).start()
-    return JSONResponse(
-        status_code=202,
-        content={
-            "status": "accepted",
-            "trade_date": trade_date,
-            "detail": "镜像批任务已在后台启动；进度见 GET /api/system/stockdb-mcp-observe（scheduler_state.mirror）",
-        },
-    )

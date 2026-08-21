@@ -360,52 +360,6 @@ def init_db() -> None:
                 "ON account_realization_orders (account_id, trade_date)"
             )
         )
-        # StockDB MCP 任务 checkpoint（stockdb-balanced-production-adjustment-plan §7.3）。
-        # 注意：create_all 先于本段执行，新库表结构以 ORM 定义（含 server_default）
-        # 为准；此处显式 DDL 仅保证现网老库补齐结构，两侧必须同口径（九轮评审：
-        # 双 DDL 漂移会让 IF NOT EXISTS 掩盖 ORM 缺 server_default 的列）
-        conn.execute(
-            text(
-                """
-                CREATE TABLE IF NOT EXISTS stockdb_mcp_task_checkpoints (
-                    id SERIAL PRIMARY KEY,
-                    dimension VARCHAR(32) NOT NULL,
-                    scope_key VARCHAR(128) NOT NULL,
-                    data_date DATE NOT NULL,
-                    status VARCHAR(32) NOT NULL DEFAULT 'pending',
-                    attempt_count INTEGER NOT NULL DEFAULT 0,
-                    rows_written INTEGER NOT NULL DEFAULT 0,
-                    last_error_type VARCHAR(64) NULL,
-                    last_error_message TEXT NULL,
-                    last_attempt_at TIMESTAMPTZ NULL,
-                    completed_at TIMESTAMPTZ NULL,
-                    next_retry_at TIMESTAMPTZ NULL,
-                    payload_meta JSONB NOT NULL DEFAULT '{}'::jsonb,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                )
-                """
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_stockdb_mcp_task_ckpt "
-                "ON stockdb_mcp_task_checkpoints (dimension, scope_key, data_date)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_smtc_dimension_status "
-                "ON stockdb_mcp_task_checkpoints (dimension, status)"
-            )
-        )
-        conn.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_smtc_next_retry_at "
-                "ON stockdb_mcp_task_checkpoints (next_retry_at)"
-            )
-        )
-
     _migrate_billboard_row_identity()
 
 

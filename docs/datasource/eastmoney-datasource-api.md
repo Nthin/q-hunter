@@ -1,3 +1,9 @@
+---
+title: "eastmoney-datasource-api.md"
+---
+
+<!-- 已于 2026-08-20 退役：StockDB 公共 MCP 全链路已下线，不再接入 q-hunter 主链。保留正文供历史追溯。 -->
+
 # 东方财富非官方 API 实测文档（qh 环境）
 
 > 更新时间：2026-08-19

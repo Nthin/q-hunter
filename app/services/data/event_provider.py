@@ -1118,7 +1118,7 @@ class EventDataProvider:
             raw_text=raw_text,
             publish_time=eff_str or None,
             extra={
-                "source": str(row.get("source") or "stockdb_mcp"),
+                "source": str(row.get("source") or "stockdb_mcp_index"),
                 "index_code": index_code,
                 "action": action,
                 "prev_date": row.get("prev_date"),

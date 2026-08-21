@@ -1,3 +1,9 @@
+---
+title: "eastmoney-fallback-integration-plan-20260812.md"
+---
+
+<!-- 已于 2026-08-20 退役：StockDB 公共 MCP 全链路已下线，不再接入 q-hunter 主链。保留正文供历史追溯。 -->
+
 # 东方财富直连兜底接入方案（资金流 / 逐笔 / 龙虎榜席位）
 
 日期：2026-08-12  

@@ -65,7 +65,7 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         field_key="security_instruments.listed_date",
         source=(
             "gm_provider.get_stock_list -> security_instruments / stock_list cache；"
-            "空洞由 stockdb_mcp get_all_securities.start_date 只补空不覆盖"
+            "空洞由退役的 stockdb_mcp get_all_securities.start_date 只补空不覆盖（2026-08-20 退役）"
         ),
         update_frequency="daily",
         freshness_requirement="24h",
@@ -357,7 +357,7 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     "daily_basic.ps_ttm": FieldDataContract(
         field_key="daily_basic.ps_ttm",
         source=(
-            "xueqiu_screener / stockdb_mcp get_fundamentals(valuation).ps_ratio "
+            "xueqiu_screener / 退役的 stockdb_mcp get_fundamentals(valuation).ps_ratio "
             "-> daily_basic_snapshots"
         ),
         update_frequency="daily",
@@ -389,7 +389,8 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "money_flow_daily.net_amount_main": FieldDataContract(
         field_key="money_flow_daily.net_amount_main",
-        source="stockdb_mcp get_money_flow -> money_flow_daily；缺口由 Eastmoney fflow/daykline 补齐（source=stockdb_mcp/eastmoney_fflow）",
+        # 退役（2026-08-20）
+        # source 行更新：stockdb_mcp get_money_flow（已退役）→ money_flow_daily；缺口由 Eastmoney fflow/daykline 补齐（source=eastmoney_fflow）,
         update_frequency="daily_after_close",
         freshness_requirement="T-1；data_asof_date 交易日 lag<=2，超阈值按 MISSING_DATA",
         coverage_scope="候选池个股主力净额；money_flow_main 因子低频确认信号",
@@ -402,6 +403,8 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         ),
     ),
     "tick_data.stockdb_mcp": FieldDataContract(
+        # 退役（2026-08-20）：stockdb_mcp tick 已下线
+        
         field_key="tick_data.stockdb_mcp",
         source="StockDB MCP get_ticks -> ITickProvider -> TickDataCoordinator",
         update_frequency="intraday_on_demand",
@@ -428,6 +431,8 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         ),
     ),
     "billboard_daily.stockdb_mcp": FieldDataContract(
+        # 退役（2026-08-20）：stockdb_mcp billboard 写入已下线
+        
         field_key="billboard_daily.stockdb_mcp",
         source="stockdb_mcp get_billboard_list -> billboard_daily；MCP 0 行时由 Eastmoney datacenter-web 席位镜像补齐（source=eastmoney_billboard）",
         update_frequency="daily_after_close",
@@ -438,6 +443,8 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         description="金额单位为元；Eastmoney 同时写 ALL 汇总行与 buy/sell 席位行，AkShare 仍为消费主源",
     ),
     "index_weight_snapshots.stockdb_mcp": FieldDataContract(
+        # 退役（2026-08-20）：stockdb_mcp 索引权重写入已下线
+        
         field_key="index_weight_snapshots.stockdb_mcp",
         source="stockdb_mcp get_index_weights -> index_weight_snapshots",
         update_frequency="monthly",
@@ -448,6 +455,8 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
         description="指数权重镜像；无消费方硬过滤依赖",
     ),
     "index_constituent_events.stockdb_mcp": FieldDataContract(
+        # 退役（2026-08-20）：stockdb_mcp 索引成分写入已下线
+        
         field_key="index_constituent_events.stockdb_mcp",
         source="stockdb_mcp get_index_stocks(date) 跨期 diff -> index_constituent_events",
         update_frequency="monthly",

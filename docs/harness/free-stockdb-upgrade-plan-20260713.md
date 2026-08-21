@@ -1,3 +1,9 @@
+---
+title: "free-stockdb-upgrade-plan-20260713.md"
+---
+
+<!-- 已于 2026-08-20 退役：StockDB 公共 MCP 全链路已下线，不再接入 q-hunter 主链。保留正文供历史追溯。 -->
+
 # free-stockdb 升级调整落地计划（P0 / P1 / P2）
 
 > 创建时间：2026-07-13  

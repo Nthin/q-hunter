@@ -140,64 +140,12 @@ class Settings(BaseSettings):
     stockdb_shadow_max_days: int = 5
     stockdb_shadow_expected_1m_bars: int = 240
 
-    # ---------- StockDB 在线 MCP（stockdb-balanced-production-adjustment-plan-20260803）----------
-    # 镜像消费模式：仅盘后批任务直连 MCP，消费方只读本地镜像表。
-    # 盘中一律不调用 MCP（非 tick 工具）；tick 是唯一受 TickDataCoordinator
-    # 保护的盘中 MCP 例外（由 stockdb_mcp_tick_enabled 独立控制）。
-    stockdb_mcp_enabled: bool = False
-    stockdb_mcp_base_url: str = "http://8.138.149.215:7898/mcp"
-    stockdb_mcp_timeout: int = 30
-    # 每日调用预算：按 CST 自然日计数的**非 tick 域总闸**（2026-08-03 评审修订，
-    # KD-5 分域：tick 域独立日预算 2880，不与镜像/非 tick 共享；否则活跃交易日
-    # tick 下午撞限、4 个 tick 策略后半场静默 MISSING_DATA）。
-    # money flow ≤1800、其余维度预留 ≥100。
-    stockdb_mcp_daily_budget: int = 5000
-    # tick 域独立日预算（= 12 次/周期 × 240 分钟周期，与 TickDataCoordinator
-    # DEFAULT_MAX_FETCHES_PER_DAY 一致）；独立计数，不蚕食非 tick 总闸。
-    stockdb_mcp_tick_daily_budget: int = 2880
-    # 业务夜镜像预算（19:30–次日 08:30 同一 mirror_session_key 计数，午夜不重置）
-    stockdb_mcp_mirror_session_budget: int = 2000
-    # 单代码串行 + 请求间隔 ≥0.5s；上游抖动时自适应降速，上限 8s
-    stockdb_mcp_min_interval_seconds: float = 0.5
-    stockdb_mcp_max_interval_seconds: float = 8.0
-    # 单次任务内部对 500/超时退避重试次数
-    stockdb_mcp_max_retries: int = 3
-    # 熔断：连续 5 次「逻辑调用」失败（含重试算 1 次）→ 冷却 30 分钟。
-    stockdb_mcp_circuit_failure_threshold: int = 5
-    stockdb_mcp_circuit_cooldown_seconds: int = 1800
-    # 宽窗重试：盘后 19:30 首跑，失败每 30 分钟重试，次日 08:30 截止（plan §4.2）
-    stockdb_mcp_mirror_start_hour: int = 19
-    stockdb_mcp_mirror_start_minute: int = 30
-    stockdb_mcp_mirror_retry_interval_minutes: int = 30
-    stockdb_mcp_mirror_deadline_hour: int = 8
-    stockdb_mcp_mirror_deadline_minute: int = 30
-    # 新鲜度降级阈值（交易日 lag，超阈值按 MISSING_DATA 处理，不用陈旧值冒充新值）
+    # ---------- StockDB 镜像读取（MCP 已于 2026-08-20 退役）----------
+    # 公共服务器（8.138.149.215）实测不可达且风控投喂 mock 数据，在线 MCP
+    # 全链路已退役（docs/datasource/stockdb-mcp-retirement-plan-20260820.md）。
+    # 镜像表自此无写入方，以下仅剩读取侧的新鲜度阈值（超阈值按 MISSING_DATA
+    # 处理，不用陈旧值冒充新值）。
     stockdb_mcp_money_flow_max_lag_days: int = 2
-    stockdb_mcp_valuation_max_lag_days: int = 3
-    # P0 维度子开关（Phase 1 落地项）
-    stockdb_mcp_money_flow_enabled: bool = True
-    stockdb_mcp_listed_date_enabled: bool = True
-    # P1 维度子开关：属 Phase 2「按消费方优先级逐个评估接入」，默认关闭，
-    # 逐项完成 5 日比对验收后再单独开启（plan §4.7「验收通过才写正式表」）。
-    # 注：子开关只控制 provider/mirror 的**在线拉取**，不得用于屏蔽本地镜像读取；
-    # 关闭后仍可读新鲜度窗口内的镜像表。
-    stockdb_mcp_billboard_enabled: bool = False
-    stockdb_mcp_valuation_enabled: bool = False
-    stockdb_mcp_index_enabled: bool = False
-    # 龙虎榜镜像优先开关：连续 5 个交易日完成覆盖/金额/新鲜度/值级比对后才切 true；
-    # 默认 false 时 AkShare 为主源、MCP 镜像为 fallback/shadow。
-    stockdb_mcp_billboard_prefer_mirror: bool = False
-    # tick 独立子开关：默认 true；实际生效仍要求全局 stockdb_mcp_enabled=true。
-    # 关闭镜像时无需连带关闭 tick。
-    stockdb_mcp_tick_enabled: bool = True
-    # 低频抽查/诊断类（ST 辅助校验、行业三套分类），仅观测入口显式请求时调用
-    stockdb_mcp_st_check_enabled: bool = True
-    stockdb_mcp_industry_diag_enabled: bool = True
-    # 指数权重/成分镜像的目标指数（逗号分隔）
-    stockdb_mcp_index_codes: str = "000300,000905"
-    # money_flow 候选池单代码串行拉取上限（plan §5.6：每日最多 1800 个实际消费候选；
-    # 按持仓优先 + 组轮转 + 稳定哈希公平截取，候选超限时 fail-closed，不回落全市场）
-    stockdb_mcp_money_flow_max_symbols: int = 1800
 
     # ---------- Eastmoney 直连兜底（2026-08-12 qh 复测推翻 2026-04-29 全量禁令）----------
     # 禁令的真实对象是 push2his / push2 两组域名（实测 0/100）；push2test /
