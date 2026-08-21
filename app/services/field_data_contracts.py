@@ -389,22 +389,21 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "money_flow_daily.net_amount_main": FieldDataContract(
         field_key="money_flow_daily.net_amount_main",
-        # 退役（2026-08-20）
-        # source 行更新：stockdb_mcp get_money_flow（已退役）→ money_flow_daily；缺口由 Eastmoney fflow/daykline 补齐（source=eastmoney_fflow）,
-        update_frequency="daily_after_close",
+        # 退役（2026-08-20）：stockdb_mcp 在线写入方已下线，镜像表冻结；
+        # 东财 fflow/daykline gap-fill 随镜像调度一并退役，消费方按 lag 阈值 fail-closed。
+        source="money_flow_daily 冻结镜像表（原 stockdb_mcp get_money_flow / Eastmoney fflow gap-fill 写入，均已退役）",
+        update_frequency="已停更（表冻结）",
         freshness_requirement="T-1；data_asof_date 交易日 lag<=2，超阈值按 MISSING_DATA",
         coverage_scope="候选池个股主力净额；money_flow_main 因子低频确认信号",
         missing_behavior="镜像缺失或陈旧时因子返回 MISSING_DATA，不用陈旧值冒充新值",
         hard_filter_ready=False,
         description=(
-            "MCP 为主源，东财 push2test/push2delay 仅作 gap-fill fallback；消费方只读镜像，绝不直连上游。"
-            "单位为万元（聚宽口径），东财 fflow 元值写入前除以 1e4，"
-            "消费方阈值（如 money_flow_confirm_min）必须按万元设定"
+            "历史数据单位为万元（聚源口径）；表冻结后不再有新写入，"
+            "消费方阈值（如 money_flow_confirm_min）仍按万元口径"
         ),
     ),
     "tick_data.stockdb_mcp": FieldDataContract(
         # 退役（2026-08-20）：stockdb_mcp tick 已下线
-        
         field_key="tick_data.stockdb_mcp",
         source="StockDB MCP get_ticks -> ITickProvider -> TickDataCoordinator",
         update_frequency="intraday_on_demand",
@@ -432,7 +431,6 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "billboard_daily.stockdb_mcp": FieldDataContract(
         # 退役（2026-08-20）：stockdb_mcp billboard 写入已下线
-        
         field_key="billboard_daily.stockdb_mcp",
         source="stockdb_mcp get_billboard_list -> billboard_daily；MCP 0 行时由 Eastmoney datacenter-web 席位镜像补齐（source=eastmoney_billboard）",
         update_frequency="daily_after_close",
@@ -444,7 +442,6 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "index_weight_snapshots.stockdb_mcp": FieldDataContract(
         # 退役（2026-08-20）：stockdb_mcp 索引权重写入已下线
-        
         field_key="index_weight_snapshots.stockdb_mcp",
         source="stockdb_mcp get_index_weights -> index_weight_snapshots",
         update_frequency="monthly",
@@ -456,7 +453,6 @@ FIELD_DATA_CONTRACTS: dict[str, FieldDataContract] = {
     ),
     "index_constituent_events.stockdb_mcp": FieldDataContract(
         # 退役（2026-08-20）：stockdb_mcp 索引成分写入已下线
-        
         field_key="index_constituent_events.stockdb_mcp",
         source="stockdb_mcp get_index_stocks(date) 跨期 diff -> index_constituent_events",
         update_frequency="monthly",

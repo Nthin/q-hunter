@@ -354,11 +354,6 @@ docker_images = run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Ta
 # 启动配置通过 API 获取启动时的关键配置快照（替代 docker logs 方式）。
 startup_config = fetch(f"{BASE}/system/startup-config")
 runtime_health = fetch(f"{BASE}/system/runtime-health?days=7", timeout=max(20, TIMEOUT))
-# 只读本地镜像与历史判定；不触发在线 MCP 探测，也不额外调用 AkShare 龙虎榜。
-stockdb_mcp_observe = fetch(
-    f"{BASE}/system/stockdb-mcp-observe?include_billboard_diff=false&include_valuation_diff=true",
-    timeout=max(35, TIMEOUT),
-)
 
 app_health = fetch("http://127.0.0.1:44000/health")
 system_config = fetch(f"{BASE}/system/config")
@@ -677,204 +672,6 @@ if not stockdb_share_batch.get("ok"):
 elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"].get("seconds", 0) and float(stockdb_probe_summary["share_info_batch"].get("seconds") or 0) > 8:
     suggestions.append(f"StockDB share-info/batch 探针耗时 {stockdb_probe_summary['share_info_batch'].get('seconds')} 秒，需观察批量补源性能")
 
-# StockDB 在线 MCP：直接启用后按镜像消费、新鲜度和熔断结果做日常观察。
-stockdb_mcp_data = (
-    stockdb_mcp_observe.get("data")
-    if stockdb_mcp_observe.get("ok") and isinstance(stockdb_mcp_observe.get("data"), dict)
-    else {}
-)
-stockdb_mcp_config = stockdb_mcp_data.get("config") or {}
-stockdb_mcp_switches = stockdb_mcp_config.get("dimension_switches") or {}
-stockdb_mcp_coverage = stockdb_mcp_data.get("mirror_coverage") or {}
-stockdb_mcp_scheduler = stockdb_mcp_data.get("mirror_scheduler") or {}
-stockdb_mcp_state = stockdb_mcp_scheduler.get("state") or {}
-stockdb_mcp_last_summary = stockdb_mcp_state.get("last_summary") or {}
-stockdb_mcp_runtime = stockdb_mcp_data.get("runtime") or {}
-stockdb_mcp_upstream = stockdb_mcp_data.get("upstream_status")
-# 东财资金流 gap-fill 指标来自 money_flow 镜像步骤摘要（plan §4.2/§6）
-_mf_step = (stockdb_mcp_last_summary.get("steps") or {}).get("money_flow") or {}
-mf_gap_fill = {
-    "eastmoney_filled": _mf_step.get("eastmoney_filled"),
-    "eastmoney_failed": _mf_step.get("eastmoney_failed"),
-    "eastmoney_missing": _mf_step.get("eastmoney_missing"),
-    "eastmoney_elapsed_seconds": _mf_step.get("eastmoney_elapsed_seconds"),
-    "empty_anomaly": _mf_step.get("empty_anomaly"),
-    "retryable": _mf_step.get("retryable"),
-    "status": _mf_step.get("status"),
-}
-stockdb_mcp_summary = {
-    "endpoint": {
-        "ok": stockdb_mcp_observe.get("ok"),
-        "status": stockdb_mcp_observe.get("status"),
-        "seconds": stockdb_mcp_observe.get("seconds"),
-        "error": stockdb_mcp_observe.get("error"),
-    },
-    "config": stockdb_mcp_config,
-    "upstream_status": stockdb_mcp_upstream,
-    "runtime": stockdb_mcp_runtime,
-    "mirror_coverage": stockdb_mcp_coverage,
-    "mirror_scheduler": stockdb_mcp_scheduler,
-    "probe_history": stockdb_mcp_data.get("probe_history") or [],
-    "valuation_diff": stockdb_mcp_data.get("valuation_diff"),
-    "verdict": stockdb_mcp_data.get("verdict"),
-}
-if not stockdb_mcp_observe.get("ok"):
-    risks.append("StockDB MCP 观察端点不可用：" + str(stockdb_mcp_observe.get("error") or "unknown"))
-else:
-    if stockdb_mcp_config.get("stockdb_mcp_enabled") is not True:
-        risks.append("StockDB MCP 总开关未启用")
-    disabled_dimensions = [
-        name for name in ("money_flow", "listed_date", "billboard", "valuation", "index", "st_check", "industry_diag")
-        if stockdb_mcp_switches.get(name) is not True
-    ]
-    if disabled_dimensions:
-        risks.append("StockDB MCP 维度开关未全部启用：" + ",".join(disabled_dimensions))
-    # observe 200 ≠ MCP healthy；降级裁决只消费服务端单一证据矩阵，禁止脚本重算。
-    money_flow_mirror = stockdb_mcp_coverage.get("money_flow") or {}
-    money_flow_pool = stockdb_mcp_coverage.get("money_flow_candidate_coverage") or {}
-    fallback_evidence = stockdb_mcp_data.get("main_chain_fallback") or {}
-    fallback_protected = (
-        stockdb_mcp_upstream == "blocked"
-        and fallback_evidence.get("protected") is True
-    )
-    if stockdb_mcp_upstream == "blocked":
-        target = suggestions if fallback_protected else risks
-        target.append(
-            "StockDB 在线 MCP upstream_status=blocked（policy_denied/domain 冷却）；"
-            + (
-                "当前镜像/Eastmoney/tick 正向证据完整，按上游降级观察，不升级为主链风险"
-                if fallback_protected
-                else "observe HTTP 200 不代表 MCP healthy，且兜底消费证据不完整"
-            )
-        )
-    elif stockdb_mcp_upstream == "degraded":
-        suggestions.append(
-            "StockDB 在线 MCP upstream_status=degraded（预算/近期错误/部分 domain）"
-        )
-    elif stockdb_mcp_upstream == "unknown":
-        suggestions.append(
-            "StockDB 在线 MCP upstream_status=unknown：无时效内正向证据"
-            "（新进程冷启动或历史成功已过期）；不得推断为 healthy"
-        )
-    elif stockdb_mcp_upstream is None and stockdb_mcp_config.get("stockdb_mcp_enabled") is True:
-        suggestions.append(
-            "StockDB MCP observe 缺少 upstream_status 字段，版本可能过旧，需确认已部署 §13 观察面"
-        )
-    domains_rt = stockdb_mcp_runtime.get("domains") or {}
-    for dname, dst in domains_rt.items():
-        if not isinstance(dst, dict):
-            continue
-        creason = dst.get("cooldown_reason")
-        crem = float(dst.get("cooldown_remaining_seconds") or 0)
-        if creason == "policy_denied" and crem > 0:
-            target = suggestions if fallback_protected else risks
-            target.append(
-                f"StockDB MCP domain={dname} policy_denied 冷却 remaining={crem:.0f}s"
-            )
-        elif creason in ("circuit_open", "rate_limited") and crem > 0:
-            suggestions.append(
-                f"StockDB MCP domain={dname} {creason} 冷却 remaining={crem:.0f}s"
-            )
-    tick_rt = stockdb_mcp_runtime.get("tick_coordinator") or {}
-    lg_rt = stockdb_mcp_runtime.get("load_guard") or {}
-    tick_cd = tick_rt.get("source_cooldown_reason")
-    tick_rem = float(tick_rt.get("source_cooldown_remaining_seconds") or 0)
-    tick_disabled = bool(lg_rt.get("tick_data_disabled"))
-    if tick_cd and tick_rem > 0 and tick_disabled:
-        risks.append(
-            f"tick 上游冷却({tick_cd}) 与 load guard 同时关闭 tick_data；"
-            "须分层报告，禁止合并为笼统 MISSING_DATA"
-        )
-    elif tick_cd and tick_rem > 0:
-        suggestions.append(
-            f"tick source_cooldown={tick_cd} remaining={tick_rem:.0f}s "
-            f"（outcome={tick_rt.get('outcome_counts')}）"
-        )
-    elif tick_disabled:
-        suggestions.append(
-            f"load guard 禁用 tick_data（state={lg_rt.get('state')}），与 MCP 上游无关"
-        )
-    budgets_rt = stockdb_mcp_runtime.get("budgets") or {}
-    for bname in ("non_tick", "tick", "session"):
-        b = budgets_rt.get(bname) or {}
-        total = b.get("total")
-        rem = b.get("remaining")
-        if total is not None and rem is not None and int(total) > 0 and int(rem) <= 0:
-            risks.append(
-                f"StockDB MCP {bname} 预算耗尽 used={b.get('used')}/{total}"
-            )
-    verdict = stockdb_mcp_data.get("verdict") or {}
-    verdict_blockers = verdict.get("blockers") or []
-    verdict_passes = verdict.get("passes") or []
-    verdict_risks = verdict.get("risks") or []
-    # Phase 0 连续 5 日探测证据不作为现网前置门槛，仅趋势观察
-    phase0_blockers = [
-        str(b)
-        for b in verdict_blockers
-        if isinstance(b, str) and b.startswith("Phase 0")
-    ]
-    real_blockers = [str(b) for b in verdict_blockers if str(b) not in phase0_blockers]
-    if real_blockers:
-        target = suggestions if fallback_protected else risks
-        target.append("StockDB MCP 验收 verdict blockers：" + "；".join(real_blockers))
-    if not verdict_passes and not verdict_blockers:
-        suggestions.append(
-            "StockDB MCP 验收 verdict 为空（passes/blockers 均无），面板可能空白，"
-            "需人工确认 observe 输出是否正常"
-        )
-    for r in verdict_risks:
-        if isinstance(r, str) and r.startswith("Phase 0"):
-            continue  # 趋势观察，不重复刷屏
-        suggestions.append("StockDB MCP verdict risk：" + str(r))
-
-    if stockdb_mcp_scheduler.get("running") is not True:
-        risks.append("StockDB MCP 镜像调度器未运行")
-
-    # last_summary 停止语义：policy/budget 明确风险，其余宽窗可观察
-    hard_stop_steps = []
-    for step_name, step in (stockdb_mcp_last_summary.get("steps") or {}).items():
-        if not isinstance(step, dict):
-            continue
-        stop = step.get("stop_reason")
-        if stop == "policy_denied":
-            target = suggestions if fallback_protected else risks
-            target.append(
-                f"StockDB MCP 镜像步骤 {step_name} policy_denied 停止"
-                f" actual_attempted={step.get('actual_attempted')}"
-                f" pending_count={step.get('pending_count')}"
-            )
-            hard_stop_steps.append(step_name)
-        elif stop in ("budget_exhausted", "mirror_session_budget_exhausted"):
-            risks.append(
-                f"StockDB MCP 镜像步骤 {step_name} 预算耗尽 stop_reason={stop}"
-            )
-            hard_stop_steps.append(step_name)
-    retryable_steps = stockdb_mcp_last_summary.get("retryable_steps") or []
-    soft_retry = [x for x in retryable_steps if str(x) not in hard_stop_steps]
-    if soft_retry and not hard_stop_steps:
-        suggestions.append("StockDB MCP 镜像仍在宽窗重试：" + ",".join(str(x) for x in soft_retry))
-    elif soft_retry and hard_stop_steps:
-        suggestions.append(
-            "StockDB MCP 硬停止后其它步骤仍 retryable："
-            + ",".join(str(x) for x in soft_retry)
-            + "（硬停止步骤已单独报告，勿只写继续观察）"
-        )
-    if stockdb_mcp_state.get("last_error"):
-        suggestions.append("StockDB MCP 最近镜像异常：" + str(stockdb_mcp_state.get("last_error")))
-
-    if not money_flow_mirror.get("rows"):
-        suggestions.append("StockDB MCP money_flow 镜像尚无数据；当前按 MISSING_DATA 降级，不阻断交易主链")
-    elif money_flow_mirror.get("fresh") is not True:
-        suggestions.append(
-            "StockDB MCP money_flow 镜像陈旧："
-            f"latest={money_flow_mirror.get('latest_date')} lag={money_flow_mirror.get('lag_days')}；"
-            "消费方按 MISSING_DATA 降级"
-        )
-    if money_flow_pool.get("coverage") is not None and money_flow_pool.get("pass") is not True:
-        suggestions.append(
-            f"StockDB MCP money_flow 候选池覆盖率 {money_flow_pool.get('coverage')} < 0.90，继续观察宽窗补齐"
-        )
-
     # 东方财富直连兜底护栏（plan §6/§11 + §10 已知限制 5）：
     # 杀闸只认 RemoteDisconnected/ConnectionReset/RST（一级告警→关总闸）；
     # 其余 http_error（SSL "Max retries exceeded"/超时）由 host failover（KD-2）+ 按域熔断吸收，
@@ -899,59 +696,10 @@ else:
             f"东财兜底客户端 http_error={_em_http_error_total}（非 RST，SSL/超时由 host failover + 按域熔断吸收）；"
             "观察 push2test/push2delay 命中率与 breaker 状态，出现 RemoteDisconnected/RST 再关 eastmoney_fallback_enabled 总闸"
         )
-    _mf_filled = int(mf_gap_fill.get("eastmoney_filled") or 0)
-    _mf_failed = int(mf_gap_fill.get("eastmoney_failed") or 0)
-    _mf_missing = int(mf_gap_fill.get("eastmoney_missing") or 0)
-    _mf_elapsed = float(mf_gap_fill.get("eastmoney_elapsed_seconds") or 0.0)
-    _mf_gap_total = _mf_filled + _mf_failed + _mf_missing
-    if _mf_gap_total > 0:
-        _mf_fill_ratio = _mf_filled / _mf_gap_total
-        if _mf_fill_ratio < 0.80:
-            suggestions.append(
-                f"东财资金流 gap-fill 命中 {_mf_filled}/{_mf_gap_total}（{_mf_fill_ratio:.1%}）< 80%；"
-                f"failed={_mf_failed} elapsed={_mf_elapsed:.0f}s，查客户端 snapshot 失败分类"
-            )
-        if _mf_elapsed > 900:
-            suggestions.append(
-                f"东财资金流 gap-fill 耗时 {_mf_elapsed:.0f}s > 900s，建议下调 eastmoney_money_flow_history_days"
-            )
-        if _mf_step.get("empty_anomaly") is True and _mf_step.get("retryable") is not True:
-            risks.append(
-                "资金流 empty_anomaly=true 但 retryable 未保持；"
-                "empty_completed 可能已绕过守卫并终结当晚重试"
-            )
-        elif _mf_step.get("empty_anomaly") is True:
-            suggestions.append(
-                "资金流 empty_anomaly=true，应保持 retryable 并把 empty_completed 回滚为 retryable_failed"
-            )
-
-    listed_missing = stockdb_mcp_coverage.get("listed_date_missing")
-    if isinstance(listed_missing, int) and listed_missing > 0:
-        suggestions.append(f"StockDB MCP listed_date 仍有 {listed_missing} 个空洞")
-    # billboard 镜像：仅当 prefer_mirror=true（镜像为正式主源候选）时才提示 0 行；
-    # 默认 AkShare 主源 + 镜像 shadow 时不参与主链，0 行无动作价值，避免长期噪音。
-    if stockdb_mcp_switches.get("billboard_prefer_mirror") is True:
-        bb_mirror = stockdb_mcp_coverage.get("billboard") or {}
-        if not bb_mirror.get("rows"):
-            suggestions.append("StockDB MCP billboard 镜像尚无数据（prefer_mirror=true 时会影响主链）")
-        elif bb_mirror.get("fresh") is not True:
-            suggestions.append(
-                "StockDB MCP billboard 镜像陈旧："
-                f"latest={bb_mirror.get('latest_date')} lag={bb_mirror.get('lag_days')}"
-            )
-    # index_weights：index_rebalance 已启用，权重镜像是其可选增强，保留提示
-    iw_mirror = stockdb_mcp_coverage.get("index_weights") or {}
-    if not iw_mirror.get("rows"):
-        suggestions.append("StockDB MCP index_weights 镜像尚无数据（index_rebalance 权重分位 bonus 无输入）")
-    elif iw_mirror.get("fresh") is not True:
-        suggestions.append(
-            "StockDB MCP index_weights 镜像陈旧："
-            f"latest={iw_mirror.get('latest_date')} lag={iw_mirror.get('lag_days')}"
-        )
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
-index_event_mirror = stockdb_mcp_coverage.get("index_constituent_events") or {}
+index_event_mirror = {"retired": "stockdb_mcp 镜像已于 2026-08-20 退役，事件表冻结"}
 index_event_db = (
     new_data_db_probe.get("index_events")
     if new_data_db_probe.get("ok") and isinstance(new_data_db_probe.get("index_events"), dict)
@@ -1001,15 +749,6 @@ if not new_data_db_probe.get("ok"):
 invalid_index_actions = int(index_event_db.get("invalid_action_count") or 0)
 if invalid_index_actions > 0:
     risks.append(f"index_constituent_events 存在 {invalid_index_actions} 条非法 action")
-if stockdb_mcp_switches.get("index") is True:
-    if not index_event_mirror.get("rows"):
-        suggestions.append("index_constituent_events 镜像尚无事件，index_rebalance 将保持 NOT_TRIGGERED")
-    elif index_event_mirror.get("fresh") is not True:
-        suggestions.append(
-            "index_constituent_events 镜像陈旧："
-            f"latest={index_event_mirror.get('latest_date')} lag={index_event_mirror.get('lag_days')}"
-        )
-
 if selected_session_is_active:
     if active_trading_window and missing_tick_session_members:
         message = "active session 缺少 tick 策略成员：" + ",".join(missing_tick_session_members)
@@ -1701,11 +1440,9 @@ result = {
         "base_snapshot": base_snapshot,
     },
     "stockdb": stockdb_probe_summary,
-    "stockdb_mcp": stockdb_mcp_summary,
     "new_data_quality": new_data_quality_summary,
     "eastmoney_fallback": {
         "client_snapshot": eastmoney_client_snapshot,
-        "money_flow_gap_fill": mf_gap_fill,
         "note": "snapshot 仅在 active session 完成一个盘中周期后落入 input_manifest；counters.*.http_error 含 RemoteDisconnected 为一级告警",
     },
     "disk": {

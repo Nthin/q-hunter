@@ -2819,14 +2819,6 @@ async function loadSettings() {
 		components.local_stockdb,
 	);
 	renderComponentCard(
-		"hc-stockdb-mcp-badge",
-		"hc-stockdb-mcp-desc",
-		components.online_mcp,
-		components.online_mcp?.data?.blockers?.length
-			? `blockers: ${components.online_mcp.data.blockers.join("；")}`
-			: null,
-	);
-	renderComponentCard(
 		"hc-tick-badge",
 		"hc-tick-desc",
 		components.tick_coordinator,
