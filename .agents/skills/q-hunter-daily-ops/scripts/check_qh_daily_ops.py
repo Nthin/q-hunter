@@ -232,38 +232,34 @@ def summarize_positions(positions_data):
     ]
 
 
-def parse_root_usage(df_output):
-    lines = (df_output or "").splitlines()
-    for line in lines[1:]:
-        if line.split() and line.split()[-1] == "/":
-            parts = line.split()
-            try:
-                return {
-                    "filesystem": parts[0],
-                    "size": parts[1],
-                    "used": parts[2],
-                    "avail": parts[3],
-                    "use_percent": int(parts[4].rstrip("%")),
-                }
-            except Exception:
-                return None
-    return None
+def summarize_position_book(positions):
+    rows = [item for item in positions if isinstance(item, dict)]
 
-
-def parse_build_cache_gb(docker_df_output):
-    for line in (docker_df_output or "").splitlines():
-        if line.startswith("Build Cache"):
-            match = re.search(r"Build Cache\s+\d+\s+\d+\s+([0-9.]+)(GB|MB|kB)", line)
-            if not match:
-                return None
-            value = float(match.group(1))
-            unit = match.group(2)
-            if unit == "GB":
-                return value
-            if unit == "MB":
-                return round(value / 1024, 3)
+    def number(value):
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
             return 0.0
-    return None
+
+    pnl_rows = [(item, number(item.get("unrealized_pnl"))) for item in rows]
+    top_profit = max(pnl_rows, key=lambda pair: pair[1], default=(None, 0.0))
+    top_loss = min(pnl_rows, key=lambda pair: pair[1], default=(None, 0.0))
+    return {
+        "position_count": len(rows),
+        "market_value": round(sum(number(item.get("market_value")) for item in rows), 2),
+        "unrealized_pnl": round(sum(pnl for _, pnl in pnl_rows), 2),
+        "profitable_count": sum(1 for _, pnl in pnl_rows if pnl > 0),
+        "losing_count": sum(1 for _, pnl in pnl_rows if pnl < 0),
+        "flat_count": sum(1 for _, pnl in pnl_rows if pnl == 0),
+        "top_profit": {
+            "symbol": top_profit[0].get("symbol"),
+            "unrealized_pnl": top_profit[1],
+        } if top_profit[0] else None,
+        "top_loss": {
+            "symbol": top_loss[0].get("symbol"),
+            "unrealized_pnl": top_loss[1],
+        } if top_loss[0] else None,
+    }
 
 
 def parse_last_json_line(command_result):
@@ -280,7 +276,7 @@ def parse_last_json_line(command_result):
     return {"ok": False, "error": "command returned no JSON", "output": command_result.get("output")}
 
 
-def query_new_data_quality(session_id):
+def query_strategy_data_quality(session_id):
     probe_code = r'''
 import json
 import sys
@@ -345,13 +341,8 @@ print(json.dumps(result, ensure_ascii=False))
 
 
 docker_ps = run(["docker", "ps", "--format", "{{.Names}}\t{{.Status}}\t{{.Ports}}"])
-df_h = run(["df", "-h", "/"])
-docker_system_df = run(["docker", "system", "df"])
-docker_ps_size = run(["docker", "ps", "-s", "--format", "{{.Names}}\t{{.Status}}\t{{.Size}}"])
-docker_images = run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}"])
 
-# §2.1 运行期治理指标：启动配置与 runtime-health。
-# 启动配置通过 API 获取启动时的关键配置快照（替代 docker logs 方式）。
+# 当前启动配置与 runtime-health。
 startup_config = fetch(f"{BASE}/system/startup-config")
 runtime_health = fetch(f"{BASE}/system/runtime-health?days=7", timeout=max(20, TIMEOUT))
 
@@ -446,7 +437,7 @@ disabled_data_lanes = list(session_input_manifest.get("disabled_data_lanes") or 
 # 仅在 active session 完成一个盘中周期后存在，非盘中为空。
 eastmoney_client_snapshot = session_input_manifest.get("eastmoney_quote_client") or {}
 
-# 日级 worker 耗时观测（daily_perf_probe）：分步耗时 + provider 回源来源分布
+# 日级任务当前状态：分步耗时 + provider 来源分布
 daily_perf = session_input_manifest.get("daily_perf") or {}
 daily_perf_predownload = session_input_manifest.get("daily_perf_predownload") or {}
 
@@ -469,7 +460,7 @@ def _perf_digest(payload):
 
 
 daily_worker_perf = {
-    "probe_note": "耗时来自 session.input_manifest.daily_perf（daily_perf_probe 观测设施）",
+    "source": "session.input_manifest.daily_perf",
     "worker_running": config_data.get("paper_trading_daily_worker_running"),
     "worker_stuck": config_data.get("paper_trading_daily_worker_stuck"),
     "last_started_at": config_data.get("paper_trading_last_daily_worker_started_at"),
@@ -482,10 +473,10 @@ daily_worker_perf = {
     "execute_daily": _perf_digest(daily_perf),
     "predownload": _perf_digest(daily_perf_predownload),
 }
-new_data_db_probe = query_new_data_quality((selected_session or {}).get("id"))
+strategy_data_db_probe = query_strategy_data_quality((selected_session or {}).get("id"))
 strategy_status_rows = (
-    new_data_db_probe.get("strategy_status")
-    if new_data_db_probe.get("ok") and isinstance(new_data_db_probe.get("strategy_status"), list)
+    strategy_data_db_probe.get("strategy_status")
+    if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("strategy_status"), list)
     else []
 )
 strategy_status_summary = {}
@@ -510,9 +501,7 @@ if group_summary and group_summary.get("ok") and isinstance(group_summary.get("d
 
 trade_summary = summarize_trades(session_trades)
 position_summary = summarize_positions(session_positions)
-root_usage = parse_root_usage((df_h.get("output") if df_h.get("ok") else ""))
-build_cache_gb = parse_build_cache_gb((docker_system_df.get("output") if docker_system_df.get("ok") else ""))
-
+position_book_summary = summarize_position_book(position_summary)
 risks = []
 suggestions = []
 bridge_health_data = (bridge_health.get("data") or {}) if bridge_health.get("ok") else {}
@@ -672,44 +661,42 @@ if not stockdb_share_batch.get("ok"):
 elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"].get("seconds", 0) and float(stockdb_probe_summary["share_info_batch"].get("seconds") or 0) > 8:
     suggestions.append(f"StockDB share-info/batch 探针耗时 {stockdb_probe_summary['share_info_batch'].get('seconds')} 秒，需观察批量补源性能")
 
-    # 东方财富直连兜底护栏（plan §6/§11 + §10 已知限制 5）：
-    # 杀闸只认 RemoteDisconnected/ConnectionReset/RST（一级告警→关总闸）；
-    # 其余 http_error（SSL "Max retries exceeded"/超时）由 host failover（KD-2）+ 按域熔断吸收，
-    # 降为 suggestion 观察。当 host_hits 表明失败已被备用 host 全量吸收时仅确认 failover 生效。
-    _em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
-    _em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
-    _em_http_error_total = 0
-    for _d, _c in _em_counters.items():
-        if isinstance(_c, dict):
-            _em_http_error_total += int(_c.get("http_error") or 0)
-    _em_rst_hit = any(
-        _msg and ("RemoteDisconnected" in str(_msg) or "ConnectionReset" in str(_msg) or "RST" in str(_msg))
-        for _msg in _em_last_errors.values()
+# 东方财富直连兜底护栏：杀闸只认 RemoteDisconnected/ConnectionReset/RST；
+# 其余 http_error 由 host failover 与按域熔断吸收，进入观察项。
+_em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
+_em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
+_em_http_error_total = 0
+for _d, _c in _em_counters.items():
+    if isinstance(_c, dict):
+        _em_http_error_total += int(_c.get("http_error") or 0)
+_em_rst_hit = any(
+    _msg and ("RemoteDisconnected" in str(_msg) or "ConnectionReset" in str(_msg) or "RST" in str(_msg))
+    for _msg in _em_last_errors.values()
+)
+if _em_rst_hit:
+    risks.append(
+        "东财兜底客户端 last_errors 命中 RemoteDisconnected/ConnectionReset/RST；"
+        "立刻关 eastmoney_fallback_enabled 总闸"
     )
-    if _em_rst_hit:
-        risks.append(
-            "东财兜底客户端 last_errors 命中 RemoteDisconnected/ConnectionReset/RST；"
-            "push2test/push2delay 行为变化，立刻关 eastmoney_fallback_enabled 总闸"
-        )
-    elif _em_http_error_total > 0:
-        suggestions.append(
-            f"东财兜底客户端 http_error={_em_http_error_total}（非 RST，SSL/超时由 host failover + 按域熔断吸收）；"
-            "观察 push2test/push2delay 命中率与 breaker 状态，出现 RemoteDisconnected/RST 再关 eastmoney_fallback_enabled 总闸"
-        )
+elif _em_http_error_total > 0:
+    suggestions.append(
+        f"东财兜底客户端 http_error={_em_http_error_total}（非 RST，已由 host failover/熔断吸收）；"
+        "观察备用 host 命中率与 breaker 状态"
+    )
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
-index_event_mirror = {"retired": "stockdb_mcp 镜像已于 2026-08-20 退役，事件表冻结"}
 index_event_db = (
-    new_data_db_probe.get("index_events")
-    if new_data_db_probe.get("ok") and isinstance(new_data_db_probe.get("index_events"), dict)
+    strategy_data_db_probe.get("index_events")
+    if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("index_events"), dict)
     else {}
 )
-new_data_quality_summary = {
+data_source_strategy_summary = {
     "session_members": {
         "tick_enabled": tick_enabled_members,
         "tick_missing": missing_tick_session_members,
         "index_rebalance_enabled": index_rebalance_enabled_member,
+        "main_money_flow_enabled": MAIN_MONEY_FLOW_CODE in enabled_member_codes,
     },
     "tick": {
         "coordinator": tick_coordinator_stats,
@@ -723,27 +710,26 @@ new_data_quality_summary = {
         ),
     },
     "index_rebalance": {
-        "mirror": index_event_mirror,
+        "production_update_status": "frozen_no_writer",
         "latest_event_distribution": index_event_db,
         "latest_strategy_status": strategy_status_summary.get(
             INDEX_REBALANCE_STRATEGY_CODE
         ),
     },
     "main_money_flow": {
-        "in_frozen_session": MAIN_MONEY_FLOW_CODE in enabled_member_codes,
+        "production_input_status": "unavailable_fail_closed_expected",
         "latest_strategy_status": strategy_status_summary.get(MAIN_MONEY_FLOW_CODE),
-        "v2_gate": "15:35",
     },
     "db_probe": {
-        "ok": new_data_db_probe.get("ok"),
-        "error": new_data_db_probe.get("error"),
+        "ok": strategy_data_db_probe.get("ok"),
+        "error": strategy_data_db_probe.get("error"),
     },
 }
 
-if not new_data_db_probe.get("ok"):
+if not strategy_data_db_probe.get("ok"):
     suggestions.append(
-        "本轮 tick/index 数据质量只读 DB 探针失败："
-        + str(new_data_db_probe.get("error") or "unknown")
+        "策略数据质量只读 DB 探针失败："
+        + str(strategy_data_db_probe.get("error") or "unknown")
     )
 
 invalid_index_actions = int(index_event_db.get("invalid_action_count") or 0)
@@ -753,9 +739,9 @@ if selected_session_is_active:
     if active_trading_window and missing_tick_session_members:
         message = "active session 缺少 tick 策略成员：" + ",".join(missing_tick_session_members)
         if len(missing_tick_session_members) == len(TICK_STRATEGY_CODES):
-            risks.append(message + "；无法验收本轮 tick 接入")
+            risks.append(message + "；盘中 tick 策略未进入运行链路")
         else:
-            suggestions.append(message + "；只能验收已进入冻结会话的子集")
+            suggestions.append(message + "；仅已启用成员参与当前运行")
     if active_trading_window and tick_enabled_members:
         if not tick_coordinator_stats:
             risks.append("active session 已包含 tick 策略，但 input_manifest 缺 tick_data_coordinator 诊断")
@@ -763,7 +749,7 @@ if selected_session_is_active:
             suggestions.append("本周期 tick_data lane 被负载守卫禁用，4 个 tick 策略已 fail-closed 剔除")
         timeout_count = int(tick_coordinator_stats.get("timeouts") or 0)
         if timeout_count > 0:
-            suggestions.append(f"本周期 StockDB MCP tick 超时 {timeout_count} 次，检查 MISSING_DATA 占比")
+            suggestions.append(f"本周期 tick 远程取数超时 {timeout_count} 次，检查 MISSING_DATA 占比")
         day_fetches = int(tick_coordinator_stats.get("day_remote_fetches") or 0)
         day_limit = int(tick_coordinator_stats.get("max_fetches_per_day") or 0)
         if day_limit > 0 and day_fetches >= day_limit:
@@ -783,11 +769,11 @@ if selected_session_is_active:
         _budget_s = float(tick_coordinator_stats.get("budget_seconds") or 0.0)
         if _budget_s > 0 and abs(_budget_s - 25.0) > 0.01:
             risks.append(
-                f"tick budget_seconds={_budget_s} 不是 25；P1-N4 棘轮可能仍在或 round-3 修复未部署"
+                f"tick budget_seconds={_budget_s} 不是当前固定值 25，远程窗口预算配置异常"
             )
         if tick_coordinator_stats and tick_coordinator_stats.get("cycle_holders") is None:
             suggestions.append(
-                "tick manifest 缺 cycle_holders，round-4 共享周期口径可能未部署"
+                "tick manifest 缺 cycle_holders，无法确认进程级共享周期状态"
             )
         for code in TICK_HUNT_STRATEGY_CODES:
             status = strategy_status_summary.get(code) or {}
@@ -800,24 +786,6 @@ if selected_session_is_active:
                     f"{code} 最新标的 MISSING_DATA 占比 {missing_ratio:.1%}（{total} 个），"
                     "tick 数据质量或轮转覆盖偏低"
                 )
-    if active_trading_window and not index_rebalance_enabled_member:
-        suggestions.append("active session 未启用 index_rebalance，无法观察其真实策略贡献")
-    _mmf_in_session = MAIN_MONEY_FLOW_CODE in enabled_member_codes
-    _mmf_status = strategy_status_summary.get(MAIN_MONEY_FLOW_CODE) or {}
-    _after_v2_gate = now_cst.hour > 15 or (now_cst.hour == 15 and now_cst.minute >= 35)
-    if not _mmf_in_session:
-        suggestions.append(
-            "active session 冻结快照无 main_money_flow，V2 不可观察；"
-            "需显式 POST /api/strategy-groups/backfill-active-session-main-money-flow"
-        )
-    elif not _after_v2_gate:
-        suggestions.append(
-            "V2（main_money_flow 正式日级决策快照）仍等 15:35 日级流程，禁止用盘中快照冒充"
-        )
-    elif int(_mmf_status.get("latest_symbol_count") or 0) == 0:
-        suggestions.append(
-            "15:35 已过但今日决策快照尚无 main_money_flow，V2 未闭环"
-        )
     index_status = strategy_status_summary.get(INDEX_REBALANCE_STRATEGY_CODE) or {}
     index_missing = int((index_status.get("status_counts") or {}).get("missing_data") or 0)
     if index_missing > 0:
@@ -880,32 +848,6 @@ if provider_manifest:
     if severe:
         risks.append("主链路相关 provider 不可用：" + ", ".join(severe))
 
-# 资源：根分区为唯一阻断级信号；build cache / q-hunter 旧 tag 由 deploy_remote 成功路径自洁，仅观察。
-if root_usage and root_usage.get("use_percent", 0) >= 80:
-    risks.append(
-        f"根分区使用率达到 {root_usage['use_percent']}%"
-        "（优先核对 DB 卷/日志/非 q-hunter 镜像与卷，勿默认归因旧应用镜像）"
-    )
-if build_cache_gb is not None and build_cache_gb >= 5:
-    suggestions.append(
-        f"Docker build cache 约 {build_cache_gb}GB（deploy_remote 成功会 builder prune；"
-        f"长期未部署或 prune 失败时再手工清理，不作阻断）"
-    )
-qh_image_tags = []
-if docker_images.get("ok") and docker_images.get("output"):
-    for line in docker_images["output"].splitlines():
-        ref = (line.split("\t", 1)[0] or "").strip()
-        if ref.startswith("q-hunter:"):
-            qh_image_tags.append(ref)
-if len(qh_image_tags) > 2:
-    suggestions.append(
-        f"q-hunter 镜像 tag 数={len(qh_image_tags)}（成功部署应仅保留 current+previous）："
-        + ", ".join(qh_image_tags)
-        + "；可核对 deploy_remote cleanup_images"
-    )
-
-# §2.1 运维自动化护栏判定（2026-05-09）
-
 # 启动配置：通过 API 获取启动时的关键配置快照
 startup_config_data = (startup_config.get("data") or {}) if startup_config.get("ok") else {}
 if not startup_config.get("ok"):
@@ -920,7 +862,7 @@ else:
     if env == "prod" and not llm_enabled:
         risks.append("启动配置自相矛盾：env=prod 且 llm_enabled=False（理论上 _enforce_prod_llm_requirement 会阻断，异常需查）")
 
-# runtime-health：dragon_tiger 触发率 + event llm_ratio 两项恢复曲线
+# 当前策略健康：dragon_tiger 运行质量 + event 评分方法分布
 rh_data = runtime_health.get("data") if runtime_health.get("ok") else None
 if isinstance(rh_data, dict):
     dt_section = rh_data.get("dragon_tiger") or {}
@@ -1009,9 +951,7 @@ elif not runtime_health.get("ok"):
     risks.append("runtime-health API 不可用：" + (runtime_health.get("error") or ""))
 
 # ---------------------------------------------------------------------------
-# 当日龙虎榜 T-1 拉取失败告警（2026-08-12 新增，08-10 事故后）
-# 日级决策拉取 T-1 榜单失败/不可用会在 paper_trading_daily.py 打 warning；
-# 巡检直接从当日容器日志识别，避免只看 runtime_health 事后聚合。
+# 当日龙虎榜 T-1 拉取失败告警：直接读取近 24h 日志，避免只看聚合结果。
 # ---------------------------------------------------------------------------
 dt_log = run(
     [
@@ -1040,8 +980,7 @@ if dt_log.get("ok") and dt_log_lines:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 账户级浮盈落袋（Profit Sweep）
-# 台账不存在时整段为 not_enabled，不产生风险（未启用是合法状态）。
+# 当前账户浮盈落袋与资金不变量
 # ---------------------------------------------------------------------------
 
 
@@ -1083,6 +1022,7 @@ if not sweep_ledger.get("ok"):
     risks.append("profit sweep 台账 API 不可用：" + (sweep_ledger.get("error") or ""))
 elif not isinstance(ledger_data, dict) or not ledger_data.get("exists"):
     sweep_summary["state"] = "not_enabled"
+    risks.append("profit sweep 台账不存在或未启用，与当前生产配置不一致")
 else:
     status = ledger_data.get("status")
     ratio = _dec(ledger_data.get("sweep_ratio"))
@@ -1120,18 +1060,38 @@ else:
             "profit sweep 台账处于 alarm_readonly（背书缺口）：账户现金低于在账锁定额，"
             "结算已停摆，需核对是否有未登记的外部出入金"
         )
+    elif status != "enabled":
+        risks.append(f"profit sweep 台账状态为 {status}，与当前 enabled 配置不一致")
 
-    # —— 每日结算及时性：15:30 起进入结算窗口；15:45 后应已完成当日结算 ——
+    # —— 当前交易日结算及时性：15:30 起进入结算窗口；15:45 后应完成 ——
     today_str = now_cst.date().isoformat()
     current_minutes = now_cst.hour * 60 + now_cst.minute
+    is_current_trade_day = (group_summary_item or {}).get("trade_date") == today_str
     in_settle_window = 15 * 60 + 30 <= current_minutes < 15 * 60 + 45
     after_settle_deadline = current_minutes >= 15 * 60 + 45
-    if status == "enabled" and in_settle_window and last_settled != today_str:
+    settled_today = last_settled == today_str
+    if not is_current_trade_day:
+        settlement_state = "not_due"
+    elif settled_today:
+        settlement_state = "settled"
+    elif current_minutes < 15 * 60 + 30:
+        settlement_state = "waiting_window"
+    elif in_settle_window:
+        settlement_state = "pending_scheduler"
+    else:
+        settlement_state = "overdue"
+    sweep_summary["today_settlement"] = {
+        "trade_date": today_str,
+        "is_trade_day": is_current_trade_day,
+        "state": settlement_state,
+        "last_settled_trade_date": last_settled,
+    }
+    if status == "enabled" and is_current_trade_day and in_settle_window and not settled_today:
         suggestions.append(
-            f"profit sweep 今日 ≥15:30 待调度 settle（当前 {now_cst.strftime('%H:%M')}，"
-            f"last_settled_trade_date={last_settled}）；勿手工抢跑除非排障，15:45 后再复核"
+            f"profit sweep 已进入结算窗口但尚未 settle（当前 {now_cst.strftime('%H:%M')}）；"
+            "15:45 后仍未完成再按异常处理"
         )
-    if status == "enabled" and after_settle_deadline and last_settled != today_str:
+    if status == "enabled" and is_current_trade_day and after_settle_deadline and not settled_today:
         risks.append(
             f"profit sweep 当日（{today_str}）结算未完成，last_settled_trade_date={last_settled}；"
             "先看订单静默与 bridge 查询是否失败，必要时 strict 对账后手工 settle"
@@ -1159,7 +1119,9 @@ else:
             f"应背书额 {backing_required}（locked+reserved）"
         )
 
-    # —— go/no-go 核验：从最近一条 settlement 事件重算 target_swept 与锁定额 ——
+    # —— 从持久事件读回并重算 target_swept 与锁定额 ——
+    if not sweep_events.get("ok"):
+        risks.append("profit sweep 事件 API 不可用，无法读回结算与 sweep 事件核对资金口径")
     events_payload = sweep_events.get("data") if sweep_events.get("ok") else None
     events = (events_payload or {}).get("items") if isinstance(events_payload, dict) else None
     latest_settlement = None
@@ -1250,7 +1212,7 @@ else:
             "非交易时段属正常，交易时段需确认盘中 tick 是否在跑"
         )
 
-    # —— Phase 2 变现：开关、订单与占用不变量 ——
+    # —— 变现执行器、订单与占用不变量 ——
     realization_payload = sweep_realization.get("data") if sweep_realization.get("ok") else None
     if isinstance(realization_payload, dict):
         realization_enabled = bool(realization_payload.get("enabled"))
@@ -1302,11 +1264,10 @@ else:
                 f"{stuck}；会持续破坏订单静默并阻塞结算，先 POST /sweep/realization/reconcile，"
                 "仍不恢复则用 /sweep/realization/force-close（需 note）"
             )
-        if realization_enabled:
-            suggestions.append(
-                "profit sweep Phase 2 变现执行器已启用；需持续核对占用不变量、"
-                "成交-对账窗口内不回买、日终转正金额与真实现金一致"
-            )
+        if not realization_enabled:
+            risks.append("profit sweep 变现执行器未启用，与当前生产配置不一致；禁止巡检自动开启")
+    else:
+        risks.append("profit sweep 变现订单 API 不可用，无法核对占用不变量")
 
     # —— 订单静默（结算前置条件）——
     silence_payload = sweep_silence.get("data") if sweep_silence.get("ok") else None
@@ -1317,6 +1278,8 @@ else:
                 "profit sweep 订单静默判定失败（bridge 查询不可用）：结算/提现按设计保守停摆，"
                 "需先修 bridge"
             )
+    else:
+        risks.append("profit sweep 订单静默 API 不可用，无法确认结算前置条件")
 
     # —— 提现在途提醒 ——
     pending_withdrawal = _dec(ledger_data.get("pending_withdrawal"))
@@ -1333,6 +1296,11 @@ _dw_predownload_thread = daily_worker_perf.get("predownload_thread") or {}
 _dw_predownload_seconds = (_dw_predownload_thread.get("last_profile") or {}).get("predownload_seconds")
 _dw_order_gate = daily_worker_perf.get("order_gate") or {}
 _dw_blocked_seconds = daily_worker_perf.get("sweep_settle_blocked_seconds")
+_dw_profile_trade_date = _dw_scheduler_profile.get("trade_date") or (
+    (daily_worker_perf.get("execute_daily") or {}).get("trade_date")
+)
+_dw_today = now_cst.date().isoformat()
+_dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
 _after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
 
 if daily_worker_perf.get("worker_stuck") is True:
@@ -1340,6 +1308,12 @@ if daily_worker_perf.get("worker_stuck") is True:
         "日级 worker 已被判定 stuck（last_started_at="
         + str(daily_worker_perf.get("last_started_at"))
         + "）；结算已不再被它阻塞，但提现申请闸门仍会被挡"
+    )
+if daily_worker_perf.get("last_error"):
+    risks.append("日级 worker 最近错误：" + str(daily_worker_perf.get("last_error")))
+if (_dw_predownload_thread.get("last_error")):
+    suggestions.append(
+        "分钟线预热最近错误：" + str(_dw_predownload_thread.get("last_error"))
     )
 if isinstance(_dw_execute_seconds, (int, float)) and _dw_execute_seconds > 1800:
     risks.append(
@@ -1371,98 +1345,144 @@ if isinstance(_dw_order_gate.get("stale_reclaimed"), int) and _dw_order_gate["st
         + str(_dw_order_gate["stale_reclaimed"])
         + "：下单段挂死过（>600s），查 bridge 下单是否卡死"
     )
-if _after_daily_window and selected_session_is_active and not daily_worker_perf.get("execute_daily"):
-    suggestions.append(
-        "未采到日级耗时埋点（input_manifest.daily_perf 缺失）：确认已发布包含 "
-        "daily_perf_probe 的版本且 paper_trading_daily_perf_probe_enabled=true；"
-        "本日无法给出分步结论"
+if (
+    _after_daily_window
+    and _dw_is_trade_day
+    and selected_session_is_active
+    and not daily_worker_perf.get("worker_running")
+    and _dw_profile_trade_date != _dw_today
+):
+    risks.append(
+        f"当日日级任务未完成：当前交易日={_dw_today}，最近完成 trade_date={_dw_profile_trade_date}"
     )
+elif (
+    _after_daily_window
+    and _dw_is_trade_day
+    and selected_session_is_active
+    and _dw_profile_trade_date == _dw_today
+    and not daily_worker_perf.get("execute_daily")
+):
+    suggestions.append(
+        "当日日级任务已完成但 session.input_manifest.daily_perf 缺失，"
+        "无法确认本次决策耗时与 provider 来源分布"
+    )
+
+bridge_health_account = (
+    bridge_health_data.get("account")
+    if isinstance(bridge_health_data.get("account"), dict)
+    else {}
+)
+current_account_summary = {
+    "account_id": account_snapshot_data.get("account_id") or bridge_account_id,
+    "total_equity": account_snapshot_data.get("total_equity"),
+    "total_assets": bridge_health_account.get("total_assets"),
+    "available_cash": account_snapshot_data.get("available_cash"),
+    "market_value": account_snapshot_data.get("market_value"),
+    "floating_pnl": account_snapshot_data.get("floating_pnl")
+    if account_snapshot_data.get("floating_pnl") is not None
+    else bridge_health_account.get("floating_pnl"),
+    "frozen_cash": bridge_health_account.get("frozen_cash"),
+    "position_count": account_snapshot_data.get("position_count"),
+}
+selected_session_summary = {
+    "id": (selected_session or {}).get("id"),
+    "is_active": selected_session_is_active,
+    "stale_closed_fallback": bool(selected_session) and not selected_session_is_active,
+    "group_id": (selected_session or {}).get("group_id"),
+    "group_name": (selected_session or {}).get("group_name"),
+    "status": (selected_session or {}).get("status"),
+    "last_intraday_tick_at": session_data.get("last_intraday_tick_at")
+    or (selected_session or {}).get("last_intraday_tick_at"),
+    "position_count": session_data.get("position_count")
+    or (selected_session or {}).get("position_count"),
+    "current_equity": session_data.get("current_equity")
+    or (selected_session or {}).get("current_equity"),
+    "available_cash": session_data.get("available_cash")
+    or (selected_session or {}).get("available_cash"),
+}
+action_status = "blocked" if risks else ("attention" if suggestions else "healthy")
 
 result = {
     "collected_at": now_cst.isoformat(),
-    "bridge": {
-        "docker_ps": docker_ps,
+    "service_connectivity": {
+        "container_status": docker_ps,
         "app_health": app_health,
         "system_config": system_config,
-        "bridge_health": bridge_health,
-        "runtime_phase": runtime_phase,
         "startup_config": startup_config_data if startup_config.get("ok") else None,
-        "bridge_url": bridge_base_url,
-        "bridge_account_id": bridge_account_id,
-        "bridge_bearer_token_configured": bool(bridge_token),
-    },
-    "gm_api_agent": {
-        "health": bridge_agent_health,
-        "session": bridge_session_status,
-        "account_snapshot_probe": {
+        "bridge": {
+            "health": bridge_health,
+            "terminal_health": bridge_terminal_health,
+            "url": bridge_base_url,
+            "account_id": bridge_account_id,
+            "bearer_token_configured": bool(bridge_token),
+        },
+        "gm_api_agent": {
+            "health": bridge_agent_health,
+            "session": bridge_session_status,
+            "command_queue": command_queue_summary,
+        },
+        "account_api": {
             "ok": bridge_account_snapshot.get("ok"),
             "seconds": bridge_account_snapshot.get("seconds"),
-            "summary": {
-                "account_id": account_snapshot_data.get("account_id"),
-                "total_equity": account_snapshot_data.get("total_equity"),
-                "available_cash": account_snapshot_data.get("available_cash"),
-                "market_value": account_snapshot_data.get("market_value"),
-                "position_count": account_snapshot_data.get("position_count"),
-            } if isinstance(account_snapshot_data, dict) else None,
             "error": bridge_account_snapshot.get("error"),
         },
-        "command_queue": command_queue_summary,
     },
-    "paper_trading": {
+    "trading_business": {
+        "runtime_phase": runtime_phase,
         "intraday_runtime": intraday_runtime,
-        "selected_session": {
-            "id": (selected_session or {}).get("id"),
-            "is_active": selected_session_is_active,
-            "stale_closed_fallback": bool(selected_session) and not selected_session_is_active,
-            "group_id": (selected_session or {}).get("group_id"),
-            "group_name": (selected_session or {}).get("group_name"),
-            "status": (selected_session or {}).get("status"),
-            "last_intraday_tick_at": session_data.get("last_intraday_tick_at") or (selected_session or {}).get("last_intraday_tick_at"),
-            "position_count": session_data.get("position_count") or (selected_session or {}).get("position_count"),
-            "current_equity": session_data.get("current_equity") or (selected_session or {}).get("current_equity"),
-            "available_cash": session_data.get("available_cash") or (selected_session or {}).get("available_cash"),
+        "selected_session": selected_session_summary,
+        "orders": trade_summary,
+        "positions": {
+            "summary": position_book_summary,
+            "items": position_summary,
         },
-        "trade_summary": trade_summary,
-        "positions": position_summary,
-        "daily_worker_perf": daily_worker_perf,
+        "candidate_pool": {
+            "group_summary": group_summary_item,
+            "group_preview": (
+                group_preview.get("data")
+                if group_preview and group_preview.get("ok")
+                else group_preview
+            ),
+            "all_groups_probe": candidate_summary_all,
+        },
+        "market_universe": base_snapshot,
     },
-    "strategy_group": {
-        "group_summary": group_summary_item,
-        "group_preview": (group_preview.get("data") if group_preview and group_preview.get("ok") else group_preview),
+    "data_source_quality": {
         "provider_manifest": provider_manifest,
-        "candidate_summary_all_probe": candidate_summary_all,
+        "stockdb": stockdb_probe_summary,
+        "tick": data_source_strategy_summary.get("tick"),
+        "index_rebalance": data_source_strategy_summary.get("index_rebalance"),
+        "main_money_flow": data_source_strategy_summary.get("main_money_flow"),
+        "eastmoney": {
+            "client_snapshot": eastmoney_client_snapshot,
+            "snapshot_scope": "active session 完成盘中周期后写入；非盘中为空不代表故障",
+        },
+        "db_probe": data_source_strategy_summary.get("db_probe"),
     },
-    "p0_governance": {
+    "strategy_health": {
+        "session_members": data_source_strategy_summary.get("session_members"),
+        "latest_strategy_status": strategy_status_summary,
         "runtime_health": runtime_health,
     },
-    "profit_sweep": sweep_summary,
-    "market_universe": {
-        "base_snapshot": base_snapshot,
-    },
-    "stockdb": stockdb_probe_summary,
-    "new_data_quality": new_data_quality_summary,
-    "eastmoney_fallback": {
-        "client_snapshot": eastmoney_client_snapshot,
-        "note": "snapshot 仅在 active session 完成一个盘中周期后落入 input_manifest；counters.*.http_error 含 RemoteDisconnected 为一级告警",
-    },
-    "disk": {
-        "root_usage": root_usage,
-        "df_h": df_h,
-        "docker_system_df": docker_system_df,
-        "docker_ps_size": docker_ps_size,
-        "docker_images": docker_images,
-        "build_cache_gb": build_cache_gb,
-        "qh_image_tags": qh_image_tags,
-        "qh_image_tag_count": len(qh_image_tags),
-        "resource_policy": {
-            "root_usage_risk_threshold_percent": 80,
-            "build_cache_observe_gb": 5,
-            "qh_tag_observe_above": 2,
-            "note": "根分区≥80%进 risks；build cache / q-hunter 旧 tag 仅 suggestions；deploy_remote 成功路径自洁",
+    "profit_and_capital": {
+        "account": current_account_summary,
+        "session": {
+            "session_id": selected_session_summary.get("id"),
+            "is_active": selected_session_summary.get("is_active"),
+            "current_equity": selected_session_summary.get("current_equity"),
+            "available_cash": selected_session_summary.get("available_cash"),
         },
+        "positions": position_book_summary,
+        "profit_sweep": sweep_summary,
     },
-    "risks": risks,
-    "suggestions": suggestions,
+    "operational_health": {
+        "daily_worker": daily_worker_perf,
+    },
+    "actions": {
+        "status": action_status,
+        "must_handle": risks,
+        "observe": suggestions,
+    },
 }
 
 print(json.dumps(result, ensure_ascii=False, indent=2))
