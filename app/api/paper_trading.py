@@ -86,11 +86,6 @@ def _derive_trade_pnl(trade: PaperTrade) -> tuple[float | None, float | None]:
     return derive_trade_pnl_from_snapshot(trade)
 
 
-def _extract_trade_rejection_reason(trade: PaperTrade) -> str | None:
-    extra = trade.extra if isinstance(trade.extra, dict) else {}
-    return extra.get("rejection_reason") or extra.get("submission_error")
-
-
 def _is_market_session(now_cst: datetime) -> bool:
     current = now_cst.timetz().replace(tzinfo=None)
     return (
@@ -726,8 +721,7 @@ def list_trades(
                 update={
                     "gross_pnl": gross_pnl,
                     "net_pnl": net_pnl,
-                    "rejection_reason": outcome.get("rejection_reason")
-                    or _extract_trade_rejection_reason(trade),
+                    "rejection_reason": outcome.get("rejection_reason"),
                     "rejection_category": outcome.get("rejection_category"),
                     "recommended_action": outcome.get("recommended_action"),
                     "ord_rej_reason": normalized_ord_rej_reason,

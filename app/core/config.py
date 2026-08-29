@@ -242,6 +242,16 @@ class Settings(BaseSettings):
     cache_scheduler_hour: int = 16
     cache_scheduler_minute: int = 0
 
+    # ---------- 订单委托消息推送（Bark；面向跟单订阅者，纯旁路） ----------
+    # 委托落库后向 iOS Bark 通道推送通知；发送在守护线程中 fire-and-forget，
+    # 任何失败只记 warning，绝不阻塞下单主链路。device key 在 .env 注入。
+    order_notify_enabled: bool = False
+    order_notify_bark_server_url: str = "https://api.day.app"
+    order_notify_bark_device_key: str | None = None
+    order_notify_timeout_seconds: float = 3.0
+    # Bark App 内的消息分组标签
+    order_notify_group: str = "q-hunter"
+
     # ---------- 决策快照 retention（Phase B-11） ----------
     # 小于等于 0 表示禁用 retention（不删除）。
     # 默认保留 90 天的 DecisionSnapshot，避免长期累积撑爆 timescaledb 单分区。

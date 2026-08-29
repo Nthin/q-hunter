@@ -19,11 +19,13 @@
 from __future__ import annotations
 
 import logging
-from datetime import date as date_type, datetime, timedelta
+from datetime import date as date_type
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.db.models import PaperPosition, PaperTrade, PaperTradingSession
+from app.services.order_notifier import OrderNotice, notify_order_placed
 from app.services.paper_trading_base import (
     SERVICE_LAYER_L1_ATOMIC,
     BasePaperSubService,
@@ -46,6 +48,16 @@ from app.services.paper_trading_helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _session_label(session: PaperTradingSession) -> str | None:
+    """通知正文用的组合名（来自会话冻结快照，不触发额外 DB 查询）。"""
+    snapshot = session.group_snapshot
+    if isinstance(snapshot, dict):
+        name = snapshot.get("name")
+        if name:
+            return str(name)
+    return None
 
 
 class OrderPlacementService(BasePaperSubService):
@@ -269,8 +281,22 @@ class OrderPlacementService(BasePaperSubService):
                     **retry_extra_patch,
                 },
             )
+            # 通知快照必须在 commit 前构建：SessionLocal expire_on_commit=True，
+            # 提交后读 ORM 属性会触发 DB 回源，违背通知旁路"委托线程无 DB"约束。
+            notice = OrderNotice(
+                direction="buy",
+                symbol=symbol,
+                order_status="price_rejected",
+                quantity=quantity,
+                price=price,
+                status_detail=reason,
+                strategy_code=trigger_code,
+                retry_attempt=retry_attempt,
+                session_label=_session_label(session),
+            )
             self.db.add(trade)
             self.db.commit()
+            notify_order_placed(notice)
             return trade
 
         resp = self._service.bridge.place_order(
@@ -351,11 +377,18 @@ class OrderPlacementService(BasePaperSubService):
                 **retry_extra_patch,
             }
 
+        # 通知快照在 commit 前构建（约束见 price_rejected 分支注释）。
+        notice = OrderNotice.from_trade(
+            trade,
+            session_label=_session_label(session),
+            retry_attempt=retry_attempt,
+        )
         self.db.add(trade)
         self.db.commit()
         # 任务 #6 - A：成交 trade 落库后写策略归因明细。失败仅 warning，
         # 不能阻塞主交易链路（attribution service 已自带 try/except）。
         self._service.attribution.upsert_trade_attribution(trade.id)
+        notify_order_placed(notice)
         return trade
 
     # ---- 卖单 ---------------------------------------------------------------
@@ -391,6 +424,8 @@ class OrderPlacementService(BasePaperSubService):
                 trade_date=trade_date,
             )
         if price is None or price <= 0:
+            # 仅告警不推送：该分支不落库，reconciler 会对 None 下一轮重试，
+            # 推送会随盘中重试周期形成重复通知风暴。
             return None
 
         cost_basis_at_fill: float | None = None
@@ -490,8 +525,20 @@ class OrderPlacementService(BasePaperSubService):
                     "recommended_action": recommended_action,
                 },
             )
+            notice = OrderNotice(
+                direction="sell",
+                symbol=symbol,
+                order_status="price_rejected",
+                quantity=quantity,
+                price=price,
+                status_detail=reason,
+                strategy_code=trigger_code,
+                retry_attempt=retry_attempt,
+                session_label=_session_label(session),
+            )
             self.db.add(trade)
             self.db.commit()
+            notify_order_placed(notice)
             return trade
 
         resp = self._service.bridge.place_order(
@@ -569,8 +616,14 @@ class OrderPlacementService(BasePaperSubService):
 
         self._service.reconciler.apply_trade_pnl_if_possible(trade)
 
+        notice = OrderNotice.from_trade(
+            trade,
+            session_label=_session_label(session),
+            retry_attempt=retry_attempt,
+        )
         self.db.add(trade)
         self.db.commit()
         # 任务 #6 - A：成交 trade 落库后写策略归因明细 + PnL 分摊。
         self._service.attribution.upsert_trade_attribution(trade.id)
+        notify_order_placed(notice)
         return trade

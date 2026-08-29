@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
@@ -282,6 +283,41 @@ def classify_trade_submission_result(
     return REJECTION_CATEGORY_NO_ERROR, RECOMMENDED_ACTION_NO_ACTION
 
 
+def _detail_value_to_text(value: Any) -> str:
+    """拒单详情值的确定性字符串化（dict/list 走排序 JSON，其余 str()）。"""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (dict, list)):
+        try:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def extract_rejection_detail_text(extra: Any) -> str | None:
+    """拒单详情唯一口径：非空 rejection_reason → submission_error → raw_error_message。
+
+    供 ``extract_trade_execution_outcome``（工作台 API）与 Bark 推送
+    （``OrderNotice.from_trade``）共用，保证同一 trade 两条出口的详情文本
+    完全一致，禁止调用方自行实现选择/字符串化逻辑（历史教训：数字拒单码
+    与 dict 错误体在 ``str()`` 切片链路上会抛 TypeError 或产生 repr 漂移）。
+
+    "非空"判定：None 缺失；字符串 strip 后为空视为缺失；其余值（含数字
+    拒单码 0）视为存在。
+    """
+    if not isinstance(extra, dict):
+        return None
+    for key in ("rejection_reason", "submission_error", "raw_error_message"):
+        value = extra.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        return _detail_value_to_text(value)
+    return None
+
+
 def extract_trade_execution_outcome(trade: PaperTrade) -> dict[str, str | int | None]:
     extra = trade.extra if isinstance(trade.extra, dict) else {}
     price_rejected = trade.order_status == "price_rejected"
@@ -329,11 +365,7 @@ def extract_trade_execution_outcome(trade: PaperTrade) -> dict[str, str | int | 
             price_rejected=price_rejected,
         )
 
-    rejection_reason = extra.get("rejection_reason")
-    if rejection_reason is None:
-        rejection_reason = extra.get("submission_error") or extra.get(
-            "raw_error_message"
-        )
+    rejection_reason = extract_rejection_detail_text(extra)
 
     ord_rej_reason = extra.get("ord_rej_reason")
     ord_rej_reason_detail = extra.get("ord_rej_reason_detail")
@@ -341,9 +373,7 @@ def extract_trade_execution_outcome(trade: PaperTrade) -> dict[str, str | int | 
     return {
         "rejection_category": rejection_category,
         "recommended_action": recommended_action,
-        "rejection_reason": str(rejection_reason)
-        if rejection_reason is not None
-        else None,
+        "rejection_reason": rejection_reason,
         "ord_rej_reason": str(ord_rej_reason) if ord_rej_reason is not None else None,
         "ord_rej_reason_detail": (
             str(ord_rej_reason_detail) if ord_rej_reason_detail is not None else None
