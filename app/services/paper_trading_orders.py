@@ -50,16 +50,6 @@ from app.services.paper_trading_helpers import (
 logger = logging.getLogger(__name__)
 
 
-def _session_label(session: PaperTradingSession) -> str | None:
-    """通知正文用的组合名（来自会话冻结快照，不触发额外 DB 查询）。"""
-    snapshot = session.group_snapshot
-    if isinstance(snapshot, dict):
-        name = snapshot.get("name")
-        if name:
-            return str(name)
-    return None
-
-
 class OrderPlacementService(BasePaperSubService):
     """下单 sub-service。
 
@@ -281,22 +271,8 @@ class OrderPlacementService(BasePaperSubService):
                     **retry_extra_patch,
                 },
             )
-            # 通知快照必须在 commit 前构建：SessionLocal expire_on_commit=True，
-            # 提交后读 ORM 属性会触发 DB 回源，违背通知旁路"委托线程无 DB"约束。
-            notice = OrderNotice(
-                direction="buy",
-                symbol=symbol,
-                order_status="price_rejected",
-                quantity=quantity,
-                price=price,
-                status_detail=reason,
-                strategy_code=trigger_code,
-                retry_attempt=retry_attempt,
-                session_label=_session_label(session),
-            )
             self.db.add(trade)
             self.db.commit()
-            notify_order_placed(notice)
             return trade
 
         resp = self._service.bridge.place_order(
@@ -377,12 +353,9 @@ class OrderPlacementService(BasePaperSubService):
                 **retry_extra_patch,
             }
 
-        # 通知快照在 commit 前构建（约束见 price_rejected 分支注释）。
-        notice = OrderNotice.from_trade(
-            trade,
-            session_label=_session_label(session),
-            retry_attempt=retry_attempt,
-        )
+        # 通知快照必须在 commit 前构建：SessionLocal expire_on_commit=True，
+        # 提交后读 ORM 属性会触发 DB 回源，违背通知旁路"发送线程无 DB"约束。
+        notice = OrderNotice.from_trade(trade)
         self.db.add(trade)
         self.db.commit()
         # 任务 #6 - A：成交 trade 落库后写策略归因明细。失败仅 warning，
@@ -525,20 +498,8 @@ class OrderPlacementService(BasePaperSubService):
                     "recommended_action": recommended_action,
                 },
             )
-            notice = OrderNotice(
-                direction="sell",
-                symbol=symbol,
-                order_status="price_rejected",
-                quantity=quantity,
-                price=price,
-                status_detail=reason,
-                strategy_code=trigger_code,
-                retry_attempt=retry_attempt,
-                session_label=_session_label(session),
-            )
             self.db.add(trade)
             self.db.commit()
-            notify_order_placed(notice)
             return trade
 
         resp = self._service.bridge.place_order(
@@ -616,11 +577,7 @@ class OrderPlacementService(BasePaperSubService):
 
         self._service.reconciler.apply_trade_pnl_if_possible(trade)
 
-        notice = OrderNotice.from_trade(
-            trade,
-            session_label=_session_label(session),
-            retry_attempt=retry_attempt,
-        )
+        notice = OrderNotice.from_trade(trade)
         self.db.add(trade)
         self.db.commit()
         # 任务 #6 - A：成交 trade 落库后写策略归因明细 + PnL 分摊。

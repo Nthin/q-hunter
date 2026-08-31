@@ -1,16 +1,21 @@
 """订单委托消息推送（Bark）单元测试。
 
+推送定位为实盘操作提醒（非系统监控）：仅"实际执行的可跟随委托"产生推送，
+正文只含行动参数与市场参考，不暴露系统内部口径。
+
 覆盖：
-1. 消息组装（``_compose``）：正常/异常终态标题、正文行、盈亏与重试标记、
-   无股票名称回退、bridge 全部非成交终态（cancelled/expired 等）分类；
-2. 发送（``_deliver``）：Bark /push JSON 契约、明确返回送达结果、
+1. 发送门（fail-closed = 沉默）：可跟随白名单状态才产生推送；拒单/撤单/
+   失效/未知状态零推送且不抛异常；
+2. 消息组装：标题 / 委托行 / 部分成交行（含均价缺失降级）/ 现价与当日
+   涨跌幅行；不得出现策略/组合/状态等系统内部口径；
+3. 行情快照缓存：同一 symbol 仅回源一次，故障返回 None；
+4. 发送（``_deliver``）：Bark /push JSON 契约、明确返回送达结果、
    仅成功时记录 sent 日志；
-3. 名称查询缓存：同一 symbol 只回源一次；
-4. 入口（``notify_order_placed``）：未启用 no-op、未配置 device key no-op、
-   启用后 fire-and-forget 线程发送、线程创建失败不向调用方抛异常；
-5. 下单挂钩集成：``place_buy_order`` 正常/涨跌停拒绝/桥侧已撤终态、
-   ``place_sell_order`` 正常提交均产生对应通知；不落库的 no-price
-   分支不推送（防 reconciler 重试周期通知风暴）。
+5. 入口健壮性：未启用 no-op、未配置 device key no-op、线程创建失败不抛；
+6. 下单挂钩集成：accepted / partially_cancelled 推送且正文含成交数量；
+   券商拒单（数字码）/ bridge unknown_17 / cancelled 静默；
+7. 拒单详情唯一口径：``extract_rejection_detail_text`` 直测 +
+   持久化后 ``list_trades()`` DTO 一致性（API 侧；Bark 快照不承载详情）。
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from app.core.config import settings
 from app.db.models import PaperTrade
 from app.services import order_notifier
 from app.services.order_notifier import OrderNotice, notify_order_placed
-from app.services.paper_trading_helpers import extract_trade_execution_outcome
+from app.services.paper_trading_helpers import extract_rejection_detail_text
 from app.services.paper_trading_orders import OrderPlacementService
 
 
@@ -35,94 +40,18 @@ def _make_notice(**overrides) -> OrderNotice:
         "order_status": "submitted",
         "quantity": 100,
         "price": 1520.0,
-        "strategy_code": "tail_execution_continuation",
-        "session_label": "默认组",
     }
     base.update(overrides)
     return OrderNotice(**base)
 
 
+def _quote(name="贵州茅台", last=1518.20, prev=1500.0):
+    return {"name": name, "last_price": last, "prev_close": prev}
+
+
 # ---------------------------------------------------------------------------
-# 消息组装
+# 发送门（fail-closed = 沉默）
 # ---------------------------------------------------------------------------
-
-
-def test_compose_buy_happy_path():
-    title, body, level = order_notifier._compose(_make_notice(), stock_name="贵州茅台")
-    assert title == "买入 贵州茅台 [600519]"
-    assert "委托价 1520.00 × 100 股" in body
-    assert "策略：尾盘量价延续" in body
-    assert "组合：默认组" in body
-    assert "状态：已提交" in body
-    assert level == "active"
-
-
-def test_compose_anomaly_marks_failure_and_time_sensitive():
-    title, body, level = order_notifier._compose(
-        _make_notice(
-            order_status="rejected",
-            status_detail="资金不足",
-        ),
-        stock_name="贵州茅台",
-    )
-    assert title == "买入失败 贵州茅台 [600519]"
-    assert "状态：券商拒绝" in body
-    assert "备注：资金不足" in body
-    assert level == "timeSensitive"
-
-
-def test_compose_price_rejected_status_label():
-    _, body, level = order_notifier._compose(
-        _make_notice(order_status="price_rejected"), stock_name=None
-    )
-    assert "状态：触发涨跌停限制，无法委托" in body
-    assert level == "timeSensitive"
-
-
-def test_compose_sell_pnl_and_retry_marker():
-    title, body, _ = order_notifier._compose(
-        _make_notice(
-            direction="sell",
-            order_status="submitted",
-            net_pnl=123.456,
-            retry_attempt=2,
-        ),
-        stock_name="贵州茅台",
-    )
-    assert title == "卖出 贵州茅台 [600519]"
-    assert "本笔盈亏 +123.46 元" in body
-    assert "状态：已提交（第 2 次重试）" in body
-
-
-def test_compose_without_stock_name_falls_back_to_symbol():
-    title, _, _ = order_notifier._compose(_make_notice(), stock_name=None)
-    assert title == "买入 [600519]"
-
-
-@pytest.mark.parametrize(
-    ("status", "label"),
-    [
-        ("cancelled", "已撤单"),
-        ("partially_cancelled", "部分撤单"),
-        ("expired", "已过期失效"),
-        ("suspended", "委托挂起"),
-        ("pending_cancel", "撤单处理中"),
-        ("unknown_17", "状态未知（unknown_17）"),
-        ("unknown", "状态未知（unknown）"),
-    ],
-)
-def test_compose_non_whitelisted_statuses_are_anomalies(status, label):
-    """白名单外的一切状态必须 fail-closed：失败标题 + timeSensitive。
-
-    覆盖 bridge 以 accepted 落库的非成交终态（cancelled 系）与未识别状态
-    （``unknown_{code}``，bridge 新增状态码时自动落入），防止跟单者误跟。
-    """
-    title, body, level = order_notifier._compose(
-        _make_notice(order_status=status), stock_name="贵州茅台"
-    )
-    assert title == "买入失败 贵州茅台 [600519]"
-    assert f"状态：{label}" in body
-    assert level == "timeSensitive"
 
 
 @pytest.mark.parametrize(
@@ -135,53 +64,172 @@ def test_compose_non_whitelisted_statuses_are_anomalies(status, label):
         "pending_new",
         "pending_trigger",
         "triggered",
+        "partially_cancelled",
     ],
 )
-def test_compose_whitelisted_statuses_are_normal(status):
-    """仅白名单内的明确有效/在途状态按正常（active、无失败标记）推送。"""
-    title, _body, level = order_notifier._compose(
-        _make_notice(order_status=status), stock_name="贵州茅台"
-    )
+def test_actionable_statuses_are_pushed(monkeypatch, status):
+    """白名单内的明确有效/在途状态产生推送。"""
+    monkeypatch.setattr(settings, "order_notify_enabled", True)
+    monkeypatch.setattr(settings, "order_notify_bark_device_key", "test-key-1")
+
+    def _no_thread(*args, **kwargs):
+        raise AssertionError("可跟随状态应创建发送线程")
+
+    monkeypatch.setattr(order_notifier.threading, "Thread", _no_thread)
+    notify_order_placed(_make_notice(order_status=status))
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        "rejected",
+        "bridge_error",
+        "submission_unknown",
+        "price_rejected",
+        "cancelled",
+        "expired",
+        "suspended",
+        "pending_cancel",
+        "unknown",
+        "unknown_17",
+    ],
+)
+def test_non_actionable_statuses_are_silent(monkeypatch, status):
+    """白名单外一切状态静默跳过：未发生/不确定的动作不提醒跟单者。"""
+    monkeypatch.setattr(settings, "order_notify_enabled", True)
+    monkeypatch.setattr(settings, "order_notify_bark_device_key", "test-key-1")
+
+    def _no_thread(*args, **kwargs):
+        raise AssertionError("非可跟随状态不应创建发送线程")
+
+    monkeypatch.setattr(order_notifier.threading, "Thread", _no_thread)
+    notify_order_placed(_make_notice(order_status=status))  # 不抛即通过
+
+
+# ---------------------------------------------------------------------------
+# 消息组装
+# ---------------------------------------------------------------------------
+
+
+def test_compose_buy_happy_path_with_market_reference():
+    title, body = order_notifier._compose(_make_notice(), quote=_quote())
     assert title == "买入 贵州茅台 [600519]"
-    assert level == "active"
+    assert "委托 1520.00 × 100 股" in body
+    assert "现价 1518.20 · 今日 +1.21%" in body
+    # 系统内部口径不得出现
+    assert "策略" not in body
+    assert "组合" not in body
+    assert "状态" not in body
 
 
-def test_compose_unknown_status_fails_closed():
-    """未知状态不得展示为正常委托（反转旧的黑名单 fail-open 行为）。"""
-    title, body, level = order_notifier._compose(
-        _make_notice(order_status="some_new_status"), stock_name=None
+def test_compose_without_quote_omits_market_line():
+    _, body = order_notifier._compose(_make_notice(), quote=None)
+    assert "委托 1520.00 × 100 股" in body
+    assert "现价" not in body
+    assert "今日" not in body
+
+
+def test_compose_quote_without_prev_close_degrades():
+    _, body = order_notifier._compose(_make_notice(), quote=_quote(prev=None))
+    assert "现价 1518.20" in body
+    assert "今日" not in body
+
+
+def test_compose_sell_title():
+    title, _ = order_notifier._compose(
+        _make_notice(direction="sell"), quote=_quote(name="浦发银行")
     )
-    assert title == "买入失败 [600519]"
-    assert "状态：状态未知（some_new_status）" in body
-    assert level == "timeSensitive"
+    assert title == "卖出 浦发银行 [600519]"
 
 
-def test_compose_fill_with_price_and_quantity():
-    """数量与均价齐全时展示完整成交行。"""
-    _, body, _ = order_notifier._compose(
+def test_compose_partial_fill_with_price():
+    _, body = order_notifier._compose(
         _make_notice(
-            order_status="partially_filled",
+            order_status="partially_cancelled",
             filled_price=10.50,
             filled_quantity=40,
         ),
-        stock_name="贵州茅台",
+        quote=_quote(),
     )
-    assert "委托价 1520.00 × 100 股" in body
+    assert "委托 1520.00 × 100 股" in body
     assert "成交 10.50 × 40 股" in body
 
 
-def test_compose_fill_without_avg_price_keeps_quantity_visible():
+def test_compose_partial_fill_without_avg_price_keeps_quantity_visible():
     """均价缺失不得吞掉成交数量（bridge partially_cancelled 常见形态）。"""
-    _, body, _ = order_notifier._compose(
+    _, body = order_notifier._compose(
         _make_notice(
             order_status="partially_cancelled",
             filled_price=None,
             filled_quantity=40,
         ),
-        stock_name="贵州茅台",
+        quote=_quote(),
     )
-    assert "委托价 1520.00 × 100 股" in body
+    assert "委托 1520.00 × 100 股" in body
     assert "已成交 40 股（成交均价暂缺）" in body
+
+
+def test_compose_symbol_normalized_to_6_digits():
+    title, _ = order_notifier._compose(
+        _make_notice(symbol="SHSE.600000"), quote=_quote(name="浦发银行")
+    )
+    assert title == "买入 浦发银行 [600000]"
+
+
+def test_compose_without_stock_name_falls_back_to_symbol():
+    title, _ = order_notifier._compose(_make_notice(), quote=_quote(name=""))
+    assert title == "买入 [600519]"
+
+
+# ---------------------------------------------------------------------------
+# 行情快照缓存
+# ---------------------------------------------------------------------------
+
+
+def test_lookup_quote_caches_per_symbol(monkeypatch):
+    calls = []
+
+    class _FakeProvider:
+        def batch_get_quote_snapshots(self, symbols):
+            calls.extend(symbols)
+            return {
+                symbols[0]: {
+                    "name": "浦发银行",
+                    "last_price": 10.0,
+                    "prev_close": 9.9,
+                }
+            }
+
+    monkeypatch.setattr(order_notifier, "_get_quote_provider", lambda: _FakeProvider())
+    order_notifier._QUOTE_CACHE.clear()
+
+    first = order_notifier._lookup_quote("600000")
+    assert first["name"] == "浦发银行"
+    assert order_notifier._lookup_quote("SHSE.600000") is first
+    assert order_notifier._lookup_quote("600000.SH") is first
+    assert calls == ["600000"]
+
+
+def test_lookup_quote_failure_returns_none(monkeypatch):
+    class _BrokenProvider:
+        def batch_get_quote_snapshots(self, symbols):
+            raise RuntimeError("upstream down")
+
+    monkeypatch.setattr(
+        order_notifier, "_get_quote_provider", lambda: _BrokenProvider()
+    )
+    order_notifier._QUOTE_CACHE.clear()
+    assert order_notifier._lookup_quote("600000") is None
+
+
+def test_lookup_quote_empty_payload_returns_none(monkeypatch):
+    class _EmptyProvider:
+        def batch_get_quote_snapshots(self, symbols):
+            return {}
+
+    monkeypatch.setattr(order_notifier, "_get_quote_provider", lambda: _EmptyProvider())
+    order_notifier._QUOTE_CACHE.clear()
+    assert order_notifier._lookup_quote("600000") is None
 
 
 # ---------------------------------------------------------------------------
@@ -194,11 +242,10 @@ def test_deliver_posts_bark_push_json(monkeypatch):
 
     class _Resp:
         status_code = 200
+        text = ""
 
         def json(self):
             return {"code": 200, "message": "success"}
-
-        text = ""
 
     def _fake_post(url, json=None, timeout=None):
         captured["url"] = url
@@ -209,13 +256,13 @@ def test_deliver_posts_bark_push_json(monkeypatch):
     monkeypatch.setattr(order_notifier.requests, "post", _fake_post)
     monkeypatch.setattr(settings, "order_notify_bark_device_key", "test-key-1")
 
-    order_notifier._deliver("标题", "正文", "timeSensitive")
+    assert order_notifier._deliver("标题", "正文") is True
 
     assert captured["url"] == "https://api.day.app/push"
     assert captured["json"]["device_key"] == "test-key-1"
     assert captured["json"]["title"] == "标题"
     assert captured["json"]["body"] == "正文"
-    assert captured["json"]["level"] == "timeSensitive"
+    assert captured["json"]["level"] == "active"
     assert captured["json"]["group"] == settings.order_notify_group
 
 
@@ -247,23 +294,23 @@ def test_deliver_returns_explicit_delivery_result(monkeypatch):
         return lambda *args, **kwargs: resp
 
     monkeypatch.setattr(order_notifier.requests, "post", _post_with(_OkResp()))
-    assert order_notifier._deliver("t", "b", "active") is True
+    assert order_notifier._deliver("t", "b") is True
 
     monkeypatch.setattr(order_notifier.requests, "post", _post_with(_HttpErrResp()))
-    assert order_notifier._deliver("t", "b", "active") is False
+    assert order_notifier._deliver("t", "b") is False
 
     monkeypatch.setattr(order_notifier.requests, "post", _post_with(_BizErrResp()))
-    assert order_notifier._deliver("t", "b", "active") is False
+    assert order_notifier._deliver("t", "b") is False
 
 
 def test_deliver_notice_logs_sent_only_on_success(monkeypatch, caplog):
     """发送失败时不得出现 sent 日志，避免运维证据自相矛盾。"""
-    monkeypatch.setattr(order_notifier, "_lookup_stock_name", lambda s: None)
+    monkeypatch.setattr(order_notifier, "_lookup_quote", lambda s: None)
 
-    def _fail_deliver(title, body, level):
+    def _fail_deliver(title, body, level="active"):
         return False
 
-    def _ok_deliver(title, body, level):
+    def _ok_deliver(title, body, level="active"):
         return True
 
     with caplog.at_level("INFO", logger="app.services.order_notifier"):
@@ -279,49 +326,17 @@ def test_deliver_notice_logs_sent_only_on_success(monkeypatch, caplog):
 
 
 def test_deliver_notice_swallows_all_exceptions(monkeypatch):
-    monkeypatch.setattr(order_notifier, "_lookup_stock_name", lambda symbol: None)
+    monkeypatch.setattr(order_notifier, "_lookup_quote", lambda s: None)
     monkeypatch.setattr(
         order_notifier,
         "_compose",
-        lambda notice, stock_name: (_ for _ in ()).throw(RuntimeError("boom")),
+        lambda notice, quote: (_ for _ in ()).throw(RuntimeError("boom")),
     )
     order_notifier._deliver_notice(_make_notice())  # 不抛即通过
 
 
 # ---------------------------------------------------------------------------
-# 名称查询缓存
-# ---------------------------------------------------------------------------
-
-
-def test_lookup_stock_name_caches_per_symbol(monkeypatch):
-    calls = []
-
-    class _FakeProvider:
-        def batch_get_quote_snapshots(self, symbols):
-            calls.extend(symbols)
-            return {symbols[0]: {"name": "浦发银行", "last_price": 10.0}}
-
-    monkeypatch.setattr(order_notifier, "_get_name_provider", lambda: _FakeProvider())
-    order_notifier._NAME_CACHE.clear()
-
-    assert order_notifier._lookup_stock_name("600000") == "浦发银行"
-    assert order_notifier._lookup_stock_name("SHSE.600000") == "浦发银行"
-    assert order_notifier._lookup_stock_name("600000.SH") == "浦发银行"
-    assert calls == ["600000"]
-
-
-def test_lookup_stock_name_failure_returns_none(monkeypatch):
-    class _BrokenProvider:
-        def batch_get_quote_snapshots(self, symbols):
-            raise RuntimeError("upstream down")
-
-    monkeypatch.setattr(order_notifier, "_get_name_provider", lambda: _BrokenProvider())
-    order_notifier._NAME_CACHE.clear()
-    assert order_notifier._lookup_stock_name("600000") is None
-
-
-# ---------------------------------------------------------------------------
-# 入口开关
+# 入口健壮性
 # ---------------------------------------------------------------------------
 
 
@@ -353,9 +368,9 @@ def test_notify_enabled_delivers_in_background_thread(monkeypatch):
 
     monkeypatch.setattr(settings, "order_notify_enabled", True)
     monkeypatch.setattr(settings, "order_notify_bark_device_key", "test-key-1")
-    monkeypatch.setattr(order_notifier, "_lookup_stock_name", lambda s: "贵州茅台")
+    monkeypatch.setattr(order_notifier, "_lookup_quote", lambda s: _quote())
 
-    def _fake_deliver(title, body, level):
+    def _fake_deliver(title, body, level="active"):
         captured.update({"title": title, "body": body, "level": level})
         delivered.set()
         return True
@@ -365,7 +380,6 @@ def test_notify_enabled_delivers_in_background_thread(monkeypatch):
     notify_order_placed(_make_notice())
     assert delivered.wait(timeout=5)
     assert captured["title"] == "买入 贵州茅台 [600519]"
-    assert captured["level"] == "active"
 
 
 def test_notify_thread_spawn_failure_is_swallowed(monkeypatch):
@@ -385,171 +399,46 @@ def test_notify_thread_spawn_failure_is_swallowed(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_from_trade_extracts_snapshot_fields():
+def test_from_trade_maps_action_fields_only():
+    """快照只承载行动参数；extra 中的系统口径（拒单原因等）不进入消息。"""
     trade = MagicMock()
     trade.direction = "sell"
     trade.symbol = "SHSE.600000"
-    trade.order_status = "rejected"
+    trade.order_status = "partially_cancelled"
     trade.quantity = 200
     trade.submitted_price = 10.5
-    trade.filled_quantity = 0
-    trade.filled_price = None
-    trade.trigger_strategy_code = "dragon_tiger"
-    trade.net_pnl = None
-    trade.extra = {"rejection_reason": "持仓不足", "rejection_category": "broker"}
+    trade.filled_quantity = 80
+    trade.filled_price = 10.48
+    trade.extra = {"rejection_reason": 2, "submission_error": {"boom": 1}}
 
-    notice = OrderNotice.from_trade(trade, session_label="测试组", retry_attempt=1)
+    notice = OrderNotice.from_trade(trade)
 
     assert notice.direction == "sell"
     assert notice.symbol == "SHSE.600000"
-    assert notice.order_status == "rejected"
+    assert notice.order_status == "partially_cancelled"
     assert notice.quantity == 200
     assert notice.price == 10.5
-    assert notice.filled_quantity is None
-    assert notice.status_detail == "持仓不足"
-    assert notice.strategy_code == "dragon_tiger"
-    assert notice.session_label == "测试组"
-    assert notice.retry_attempt == 1
+    assert notice.filled_quantity == 80
+    assert notice.filled_price == 10.48
+    assert not hasattr(notice, "status_detail")
+    assert not hasattr(notice, "strategy_code")
+    assert not hasattr(notice, "session_label")
 
 
-def test_from_trade_tolerates_non_dict_extra():
+def test_from_trade_tolerates_zero_fill_and_none_price():
     trade = MagicMock()
     trade.direction = "buy"
     trade.symbol = "600000"
     trade.order_status = "submitted"
     trade.quantity = 100
     trade.submitted_price = 10.5
-    trade.filled_quantity = 100
-    trade.filled_price = 10.51
-    trade.trigger_strategy_code = None
-    trade.net_pnl = None
+    trade.filled_quantity = 0
+    trade.filled_price = None
     trade.extra = None
 
     notice = OrderNotice.from_trade(trade)
-    assert notice.status_detail is None
-    assert notice.filled_quantity == 100
-
-
-def test_from_trade_coerces_numeric_rejection_reason():
-    """gm 数字拒单码（如 2=资金不足）必须确定性转为字符串，不得透传 int。"""
-    trade = MagicMock()
-    trade.direction = "buy"
-    trade.symbol = "600000"
-    trade.order_status = "rejected"
-    trade.quantity = 100
-    trade.submitted_price = 10.5
-    trade.filled_quantity = 0
-    trade.filled_price = None
-    trade.trigger_strategy_code = None
-    trade.net_pnl = None
-    trade.extra = {"rejection_reason": 2}
-
-    notice = OrderNotice.from_trade(trade)
-    assert notice.status_detail == "2"
-
-
-def test_from_trade_coerces_dict_submission_error():
-    """dict 型 submission_error 转 deterministic JSON 字符串。"""
-    trade = MagicMock()
-    trade.direction = "sell"
-    trade.symbol = "600000"
-    trade.order_status = "submission_unknown"
-    trade.quantity = 100
-    trade.submitted_price = 10.5
-    trade.filled_quantity = 0
-    trade.filled_price = None
-    trade.trigger_strategy_code = None
-    trade.net_pnl = None
-    trade.extra = {"submission_error": {"msg": "boom", "error_code": 500}}
-
-    notice = OrderNotice.from_trade(trade)
-    assert notice.status_detail == '{"error_code": 500, "msg": "boom"}'
-
-
-def test_compose_defends_against_non_string_detail():
-    """绕过 from_trade 直构 OrderNotice 时，_compose 仍不得因非字符串 detail 抛异常。"""
-    _, body, level = order_notifier._compose(
-        _make_notice(order_status="rejected", status_detail=2),
-        stock_name="贵州茅台",
-    )
-    assert "备注：2" in body
-    assert level == "timeSensitive"
-
-
-# ---------------------------------------------------------------------------
-# 拒单详情唯一口径：工作台 API 与 Bark 快照必须完全一致
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        # 数字拒单码（gm ord_rej_reason 透传形态）
-        {"rejection_reason": 2},
-        # dict 型 submission_error → 确定性 JSON（非 Python repr）
-        {"submission_error": {"msg": "boom", "error_code": 500}},
-        # 空字符串 rejection_reason 视为缺失，回退 submission_error（统一裁决）
-        {"rejection_reason": "", "submission_error": {"msg": "boom"}},
-        # 仅 raw_error_message（bridge 层原始错误）
-        {"raw_error_message": "timeout"},
-        # list 型错误体（JSON 结构全覆盖）
-        {"submission_error": ["rate", "limit"]},
-    ],
-)
-def test_api_and_bark_share_identical_rejection_detail(extra):
-    """同一 trade 的拒单详情，API 口径与 Bark 快照必须逐字符相同。"""
-    trade = PaperTrade(
-        session_id=1,
-        symbol="SHSE.600000",
-        direction="buy",
-        order_status="rejected",
-        quantity=100,
-        extra=extra,
-    )
-    api_text = extract_trade_execution_outcome(trade)["rejection_reason"]
-    bark_text = OrderNotice.from_trade(trade).status_detail
-    assert api_text == bark_text
-    assert api_text is not None
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"rejection_reason": 2},
-        {"submission_error": {"msg": "boom", "error_code": 500}},
-        {"rejection_reason": "", "submission_error": {"msg": "boom"}},
-        {"raw_error_message": "timeout"},
-        {"submission_error": ["rate", "limit"]},
-    ],
-)
-def test_list_trades_dto_matches_bark_snapshot(in_memory_db, make_session, extra):
-    """持久化后走真实 list_trades()：API DTO 的拒单详情与 Bark 快照逐字符一致。
-
-    锁定 DTO 组装路径（``PaperTradeDTO.model_validate`` + model_copy update）
-    不得存在绕过共享口径的旧回退实现。
-    """
-    from app.api.paper_trading import list_trades
-
-    s = make_session()
-    trade = PaperTrade(
-        session_id=s.id,
-        symbol="SHSE.600000",
-        direction="buy",
-        order_status="rejected",
-        quantity=100,
-        extra=extra,
-    )
-    in_memory_db.add(trade)
-    in_memory_db.commit()
-
-    # 从 DB 重新加载（expire_on_commit 后的真实读取形态）
-    persisted = in_memory_db.query(PaperTrade).filter_by(session_id=s.id).one()
-    bark_text = OrderNotice.from_trade(persisted).status_detail
-
-    response = list_trades(session_id=s.id, strategy_code=None, db=in_memory_db)
-    assert response.total == 1
-    assert response.items[0].rejection_reason == bark_text
-    assert bark_text is not None
+    assert notice.filled_quantity is None
+    assert notice.filled_price is None
 
 
 # ---------------------------------------------------------------------------
@@ -566,26 +455,30 @@ class _StubFacade:
         self.reconciler = MagicMock()
 
 
-def _accepted_bridge_resp():
-    return {
+def _accepted_bridge_resp(**overrides):
+    resp = {
         "submission_status": "accepted",
         "order_status": "submitted",
         "provider_order_id": "GM-1",
         "filled_quantity": 0,
     }
+    resp.update(overrides)
+    return resp
 
 
 @pytest.fixture()
 def notify_capture(monkeypatch):
-    """启用推送并捕获线程内投递的消息，返回 (等待函数, captured dict)。"""
+    """启用推送并捕获线程内投递的消息，返回 (event, captured dict)。"""
     delivered = threading.Event()
     captured = {}
 
     monkeypatch.setattr(settings, "order_notify_enabled", True)
     monkeypatch.setattr(settings, "order_notify_bark_device_key", "test-key-1")
-    monkeypatch.setattr(order_notifier, "_lookup_stock_name", lambda s: "浦发银行")
+    monkeypatch.setattr(
+        order_notifier, "_lookup_quote", lambda s: _quote(name="浦发银行")
+    )
 
-    def _fake_deliver(title, body, level):
+    def _fake_deliver(title, body, level="active"):
         captured.update({"title": title, "body": body, "level": level})
         delivered.set()
         return True
@@ -603,9 +496,6 @@ def test_place_buy_order_notifies_on_accepted(
     facade.bridge.place_order.return_value = _accepted_bridge_resp()
 
     s = make_session()
-    s.group_snapshot = {"name": "跟单测试组"}
-    in_memory_db.commit()
-
     trade = facade.orders.place_buy_order(
         session=s,
         symbol="SHSE.600000",
@@ -619,142 +509,52 @@ def test_place_buy_order_notifies_on_accepted(
 
     assert delivered.wait(timeout=5)
     assert captured["title"] == "买入 浦发银行 [600000]"
-    assert "组合：跟单测试组" in captured["body"]
-    assert captured["level"] == "active"
+    assert "委托 10.50 × 100 股" in captured["body"]
+    assert "策略" not in captured["body"]
+    assert "组合" not in captured["body"]
+    assert "状态" not in captured["body"]
 
 
-def test_place_buy_order_notifies_on_price_rejected(
+def test_place_buy_order_partially_cancelled_without_avg_price_shows_fill(
     in_memory_db, make_session, notify_capture
 ):
+    """bridge accepted + partially_cancelled + 成交 40 股 + 均价暂缺。
+
+    持久化值与 Bark 正文都必须包含实际成交数量——跟单者要据此判断跟多少。
+    """
     delivered, captured = notify_capture
     facade = _StubFacade(in_memory_db)
     facade.orders = OrderPlacementService(facade)
+    facade.bridge.place_order.return_value = _accepted_bridge_resp(
+        order_status="partially_cancelled", filled_quantity=40
+    )
 
     s = make_session()
-    # 涨停价校验：prev_close=10.0 时 price=12.0 超出涨幅限制 → price_rejected
     trade = facade.orders.place_buy_order(
         session=s,
         symbol="SHSE.600000",
         quantity=100,
-        price=12.0,
+        price=10.50,
         trade_date="2026-05-07",
         trigger_code="tail_execution_continuation",
         prev_close=10.0,
     )
     assert trade is not None
-    assert trade.order_status == "price_rejected"
+    assert trade.order_status == "partially_cancelled"
+    assert trade.filled_quantity == 40
+    assert trade.filled_price is None
 
     assert delivered.wait(timeout=5)
-    assert captured["title"] == "买入失败 浦发银行 [600000]"
-    assert captured["level"] == "timeSensitive"
+    assert captured["title"] == "买入 浦发银行 [600000]"
+    assert "委托 10.50 × 100 股" in captured["body"]
+    assert "已成交 40 股（成交均价暂缺）" in captured["body"]
 
 
-def test_place_sell_order_no_price_does_not_notify(
-    in_memory_db, make_session, notify_capture, monkeypatch
+def test_place_buy_order_broker_rejected_is_silent(
+    in_memory_db, make_session, notify_capture
 ):
-    """无价跳过分支不落库且会被 reconciler 周期性重试，必须保持静默防通知风暴。"""
+    """券商拒单（数字拒单码 2=资金不足）不推送：跟单者无需跟随未发生的动作。"""
     delivered, _captured = notify_capture
-    facade = _StubFacade(in_memory_db)
-    facade.orders = OrderPlacementService(facade)
-    monkeypatch.setattr(
-        OrderPlacementService, "get_close_price", lambda self, symbol, td: None
-    )
-    monkeypatch.setattr(
-        OrderPlacementService, "get_sell_fallback_price", lambda self, *a, **k: None
-    )
-
-    s = make_session()
-    result = facade.orders.place_sell_order(
-        session=s,
-        symbol="SHSE.600000",
-        quantity=100,
-        trade_date="2026-05-07",
-        trigger_code="tail_execution_continuation",
-        prev_close=10.0,
-    )
-    assert result is None
-    assert not delivered.wait(timeout=0.5)
-
-
-def test_place_buy_order_notifies_bridge_cancelled_as_failure(
-    in_memory_db, make_session, notify_capture
-):
-    """bridge accepted 但委托已撤（cancelled）必须按失败推送，防跟单者误跟。"""
-    delivered, captured = notify_capture
-    facade = _StubFacade(in_memory_db)
-    facade.orders = OrderPlacementService(facade)
-    facade.bridge.place_order.return_value = {
-        "submission_status": "accepted",
-        "order_status": "cancelled",
-        "provider_order_id": "GM-1",
-        "filled_quantity": 0,
-    }
-
-    s = make_session()
-    trade = facade.orders.place_buy_order(
-        session=s,
-        symbol="SHSE.600000",
-        quantity=100,
-        price=10.50,
-        trade_date="2026-05-07",
-        trigger_code="tail_execution_continuation",
-        prev_close=10.0,
-    )
-    assert trade is not None
-    assert trade.order_status == "cancelled"
-
-    assert delivered.wait(timeout=5)
-    assert captured["title"] == "买入失败 浦发银行 [600000]"
-    assert "状态：已撤单" in captured["body"]
-    assert captured["level"] == "timeSensitive"
-
-
-def test_place_buy_order_notifies_bridge_unknown_status_as_failure(
-    in_memory_db, make_session, notify_capture
-):
-    """bridge accepted 但状态码未识别（unknown_17）必须 fail-closed 按失败推送。
-
-    模拟 bridge 侧新增 GM 状态码（``_GM_ORDER_STATUS_MAP`` 未收录 →
-    ``unknown_{code}``）且以 submission_status=accepted 落库的完整下单链路。
-    """
-    delivered, captured = notify_capture
-    facade = _StubFacade(in_memory_db)
-    facade.orders = OrderPlacementService(facade)
-    facade.bridge.place_order.return_value = {
-        "submission_status": "accepted",
-        "order_status": "unknown_17",
-        "provider_order_id": "GM-1",
-        "filled_quantity": 0,
-    }
-
-    s = make_session()
-    trade = facade.orders.place_buy_order(
-        session=s,
-        symbol="SHSE.600000",
-        quantity=100,
-        price=10.50,
-        trade_date="2026-05-07",
-        trigger_code="tail_execution_continuation",
-        prev_close=10.0,
-    )
-    assert trade is not None
-    assert trade.order_status == "unknown_17"
-
-    assert delivered.wait(timeout=5)
-    assert captured["title"] == "买入失败 浦发银行 [600000]"
-    assert "状态：状态未知（unknown_17）" in captured["body"]
-    assert captured["level"] == "timeSensitive"
-
-
-def test_place_buy_order_notifies_broker_rejected_with_numeric_reason(
-    in_memory_db, make_session, notify_capture
-):
-    """券商拒单（数字拒单码 2=资金不足）必须完整送达，不得因类型错误丢失。
-
-    gm ord_rej_reason 为数字码且 bridge 原样透传时，旧实现会在
-    ``status_detail[:60]`` 处抛 TypeError 被线程吞掉，整条通知消失。
-    """
-    delivered, captured = notify_capture
     facade = _StubFacade(in_memory_db)
     facade.orders = OrderPlacementService(facade)
     facade.bridge.place_order.return_value = {
@@ -781,29 +581,19 @@ def test_place_buy_order_notifies_broker_rejected_with_numeric_reason(
     assert trade.order_status == "rejected"
     assert trade.extra["rejection_reason"] == 2
 
-    assert delivered.wait(timeout=5)
-    assert captured["title"] == "买入失败 浦发银行 [600000]"
-    assert "状态：券商拒绝" in captured["body"]
-    assert "备注：2" in captured["body"]
-    assert captured["level"] == "timeSensitive"
+    assert not delivered.wait(timeout=0.5)
 
 
-def test_place_buy_order_partially_cancelled_without_avg_price_shows_fill(
+def test_place_buy_order_unknown_bridge_status_is_silent(
     in_memory_db, make_session, notify_capture
 ):
-    """bridge accepted + partially_cancelled + 成交 40 股 + 均价暂缺。
-
-    持久化值与 Bark 正文都必须包含实际成交数量——跟单者要据此判断跟多少。
-    """
-    delivered, captured = notify_capture
+    """bridge accepted 但状态码未识别（unknown_17）必须沉默：不诱导跟单。"""
+    delivered, _captured = notify_capture
     facade = _StubFacade(in_memory_db)
     facade.orders = OrderPlacementService(facade)
-    facade.bridge.place_order.return_value = {
-        "submission_status": "accepted",
-        "order_status": "partially_cancelled",
-        "provider_order_id": "GM-1",
-        "filled_quantity": 40,
-    }
+    facade.bridge.place_order.return_value = _accepted_bridge_resp(
+        order_status="unknown_17"
+    )
 
     s = make_session()
     trade = facade.orders.place_buy_order(
@@ -816,16 +606,36 @@ def test_place_buy_order_partially_cancelled_without_avg_price_shows_fill(
         prev_close=10.0,
     )
     assert trade is not None
-    assert trade.order_status == "partially_cancelled"
-    assert trade.filled_quantity == 40
-    assert trade.filled_price is None
+    assert trade.order_status == "unknown_17"
 
-    assert delivered.wait(timeout=5)
-    assert "委托价 10.50 × 100 股" in captured["body"]
-    assert "已成交 40 股（成交均价暂缺）" in captured["body"]
-    assert "状态：部分撤单" in captured["body"]
-    assert captured["title"] == "买入失败 浦发银行 [600000]"
-    assert captured["level"] == "timeSensitive"
+    assert not delivered.wait(timeout=0.5)
+
+
+def test_place_buy_order_cancelled_is_silent(
+    in_memory_db, make_session, notify_capture
+):
+    """bridge 全额撤单（无成交）不推送：没有任何可跟随的动作。"""
+    delivered, _captured = notify_capture
+    facade = _StubFacade(in_memory_db)
+    facade.orders = OrderPlacementService(facade)
+    facade.bridge.place_order.return_value = _accepted_bridge_resp(
+        order_status="cancelled"
+    )
+
+    s = make_session()
+    trade = facade.orders.place_buy_order(
+        session=s,
+        symbol="SHSE.600000",
+        quantity=100,
+        price=10.50,
+        trade_date="2026-05-07",
+        trigger_code="tail_execution_continuation",
+        prev_close=10.0,
+    )
+    assert trade is not None
+    assert trade.order_status == "cancelled"
+
+    assert not delivered.wait(timeout=0.5)
 
 
 def test_place_sell_order_notifies_on_accepted(
@@ -854,5 +664,98 @@ def test_place_sell_order_notifies_on_accepted(
 
     assert delivered.wait(timeout=5)
     assert captured["title"] == "卖出 浦发银行 [600000]"
-    assert "策略：龙虎榜强势跟踪" in captured["body"]
-    assert captured["level"] == "active"
+    assert "委托 10.50 × 100 股" in captured["body"]
+
+
+def test_place_sell_order_no_price_is_silent(
+    in_memory_db, make_session, notify_capture, monkeypatch
+):
+    """无价跳过分支不落库且会被 reconciler 周期性重试，必须保持静默防通知风暴。"""
+    delivered, _captured = notify_capture
+    facade = _StubFacade(in_memory_db)
+    facade.orders = OrderPlacementService(facade)
+    monkeypatch.setattr(
+        OrderPlacementService, "get_close_price", lambda self, symbol, td: None
+    )
+    monkeypatch.setattr(
+        OrderPlacementService, "get_sell_fallback_price", lambda self, *a, **k: None
+    )
+
+    s = make_session()
+    result = facade.orders.place_sell_order(
+        session=s,
+        symbol="SHSE.600000",
+        quantity=100,
+        trade_date="2026-05-07",
+        trigger_code="tail_execution_continuation",
+        prev_close=10.0,
+    )
+    assert result is None
+    assert not delivered.wait(timeout=0.5)
+
+
+# ---------------------------------------------------------------------------
+# 拒单详情唯一口径（API 侧；Bark 快照已不承载详情）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        # 数字拒单码（gm ord_rej_reason 透传形态）
+        ({"rejection_reason": 2}, "2"),
+        # dict 型 submission_error → 确定性 JSON（非 Python repr）
+        (
+            {"submission_error": {"msg": "boom", "error_code": 500}},
+            '{"error_code": 500, "msg": "boom"}',
+        ),
+        # 空字符串 rejection_reason 视为缺失，回退 submission_error
+        (
+            {"rejection_reason": "", "submission_error": {"msg": "boom"}},
+            '{"msg": "boom"}',
+        ),
+        # 仅 raw_error_message（bridge 层原始错误）
+        ({"raw_error_message": "timeout"}, "timeout"),
+        # list 型错误体（JSON 结构全覆盖）
+        ({"submission_error": ["rate", "limit"]}, '["rate", "limit"]'),
+    ],
+)
+def test_extract_rejection_detail_text_shared_semantics(extra, expected):
+    assert extract_rejection_detail_text(extra) == expected
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"rejection_reason": 2},
+        {"submission_error": {"msg": "boom", "error_code": 500}},
+        {"rejection_reason": "", "submission_error": {"msg": "boom"}},
+        {"raw_error_message": "timeout"},
+        {"submission_error": ["rate", "limit"]},
+    ],
+)
+def test_list_trades_dto_uses_shared_rejection_detail(
+    in_memory_db, make_session, extra
+):
+    """持久化后走真实 list_trades()：API DTO 拒单详情来自唯一共享口径。"""
+    from app.api.paper_trading import list_trades
+
+    s = make_session()
+    trade = PaperTrade(
+        session_id=s.id,
+        symbol="SHSE.600000",
+        direction="buy",
+        order_status="rejected",
+        quantity=100,
+        extra=extra,
+    )
+    in_memory_db.add(trade)
+    in_memory_db.commit()
+
+    persisted = in_memory_db.query(PaperTrade).filter_by(session_id=s.id).one()
+    expected = extract_rejection_detail_text(persisted.extra)
+
+    response = list_trades(session_id=s.id, strategy_code=None, db=in_memory_db)
+    assert response.total == 1
+    assert response.items[0].rejection_reason == expected
+    assert expected is not None

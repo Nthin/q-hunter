@@ -63,35 +63,50 @@ idempotency key 等内部口径。
    成交数量（部分成交/部分撤单场景下跟单者要据此判断跟多少数量），
    均价缺失只能降级标注，不能把数量整行吞掉：有均价 →
    `成交 10.50 × 40 股`；仅有数量 → `已成交 40 股（成交均价暂缺）`。
+7. **推送定位 = 实盘操作提醒，非系统监控**（2026-08-29 产品定位修正，
+   取代裁决 2 的"白名单分级推送"语义、裁决 4 的 pending_cancel 文案、
+   裁决 5 中"Bark 快照承载拒单详情"部分）：
+   - 受众是拿真金白银跟单的人，推送必须回答"买/卖什么、什么价、追进去
+     划不划算"，而不是汇报 q-hunter 系统现状；
+   - **发送门反转**：仅"实际执行的可跟随委托"推送——白名单
+     `_ACTIONABLE_STATUSES`（submitted / filled / partially_filled /
+     pending / pending_new / pending_trigger / triggered /
+     partially_cancelled）内才发送；拒单、涨跌停拒绝、bridge 异常、
+     已撤/已失效、状态未知等"未发生的动作"一律**沉默**（对跟单者
+     fail-closed：不诱导执行不存在的动作），系统可见性回落到日志与
+     工作台；
+   - **正文只留决策信息**：委托价×数量、部分成交数量、现价与当日涨跌幅
+     （追高风险参考，腾讯行情与名称查询同源获取，零额外请求）；策略名、
+     组合名、系统状态、本笔盈亏、备注、重试序号等内部口径全部移除；
+   - 消息标题不再有"失败"形态；level 统一 `active`。
 
 ## 消息格式（跟单者视角）
 
-- 标题：`买入 {股票名称} [{6位代码}]` / `卖出 ...`；白名单外状态为
-  `{方向}失败 {名称} [{代码}]`。名称查不到时回退为仅代码；代码统一归一化
-  为 6 位（兼容 `SHSE.600519` / `600519.SH` / `SH600519`）。
+- 标题：`买入 {股票名称} [{6位代码}]` / `卖出 ...`。名称查不到时回退为
+  仅代码；代码统一归一化为 6 位（兼容 `SHSE.600519` / `600519.SH` /
+  `SH600519`）。
 - 正文（按行，缺省行省略）：
 
   ```
-  委托价 1520.00 × 100 股        （无价时：数量 N 股；有成交回报时另起"成交"行）
-  策略：尾盘量价延续              （registry code → 中文名）
-  组合：{group_snapshot.name}
-  本笔盈亏 +123.46 元            （仅卖出且有 net_pnl）
-  状态：已提交（第 2 次重试）     （白名单外未知状态：状态未知（unknown_17））
-  备注：{拒绝/提交错误摘要≤60字}  （仅失败状态且有 detail）
+  委托 1520.00 × 100 股          （q-hunter 的下单参考，跟单者按自有资金定仓位）
+  成交 10.50 × 40 股             （部分成交且有均价）
+  已成交 40 股（成交均价暂缺）    （部分成交但均价缺失；数量不得吞掉）
+  现价 1518.20 · 今日 +0.85%     （行情可得时；追高风险参考）
   ```
 
-- 级别：白名单内 `active`；白名单外 `timeSensitive`。
-- 幂等去重的重复提交（existing trade early-return）不推送；retry 子单每次
-  落库都推送并带重试序号。
+- 不出现：策略、组合、系统状态、盈亏、备注、重试标记。
+- level 统一 `active`；幂等去重的重复提交（existing trade early-return）
+  不推送；retry 子单落库后照常推送（重试序号不展示）。
 
 ## 触发点（全部在 `paper_trading_orders.py`）
 
 | 路径 | 终态 | 推送 |
 |---|---|---|
-| 买单主路径（bridge accepted/rejected/unknown/error） | trade.order_status | ✅ |
-| 买单涨跌停拒绝 | price_rejected | ✅ |
-| 卖单主路径 | trade.order_status | ✅ |
-| 卖单涨跌停拒绝 | price_rejected | ✅ |
+| 买单主路径（bridge 响应） | 可跟随白名单内状态 | ✅ |
+| 买单主路径 | 拒单/异常/撤单/失效/未知 | ❌ 沉默（发送门） |
+| 卖单主路径（bridge 响应） | 可跟随白名单内状态 | ✅ |
+| 卖单主路径 | 拒单/异常/撤单/失效/未知 | ❌ 沉默（发送门） |
+| 买/卖涨跌停拒绝 | price_rejected | ❌ 沉默 |
 | 卖单无价（不落库，reconciler 周期重试） | — | ❌ 静默 |
 | 幂等去重 existing trade | — | ❌ 静默 |
 
@@ -100,10 +115,11 @@ idempotency key 等内部口径。
 - **快照前置**：`OrderNotice`（frozen dataclass 纯值）在 `db.commit()` **前**
   构建——`SessionLocal` 为 `expire_on_commit=True`，提交后读 ORM 属性会回源
   DB；`notify_order_placed` 入口只接触纯值，发送线程不接触 ORM/DB。
-- **fire-and-forget**：入口在守护线程中完成股票名称查询（腾讯行情 provider，
-  进程内缓存 + 自带失败冷却）与 Bark POST（`{server}/push`，JSON
-  `device_key/title/body/level/group`，timeout 3s）；线程创建失败（如线程
-  资源耗尽）同样吞掉，绝不向下单调用方抛异常。
+- **fire-and-forget**：入口在守护线程中完成行情查询（腾讯行情 provider，
+  名称/现价/昨收同源获取，进程内缓存 + 自带失败冷却）与 Bark POST
+  （`{server}/push`，JSON `device_key/title/body/level/group`，
+  timeout 3s）；线程创建失败（如线程资源耗尽）同样吞掉，绝不向下单
+  调用方抛异常。
 - **结果可观测**：`_deliver` 返回明确 bool；仅成功记 `order notify sent`，
   HTTP/业务码失败记 `order notify not delivered`，异常记
   `order notify failed (non-fatal)`——三者互斥，运维证据不冲突。
@@ -127,18 +143,19 @@ ORDER_NOTIFY_GROUP=q-hunter                 # Bark App 内分组标签
 
 `tests/test_order_notifier.py`：
 
-- 消息组装：正常/失败标题、盈亏与重试标记、名称回退、白名单参数化
-  （7 个正常状态）、白名单外参数化（cancelled 系 + pending_cancel +
-  unknown/unknown_17 fail-closed）；
-- 拒单详情唯一口径：数字 / dict / list / 空字符串回退 / 仅 raw_error_message
-  五类形态下，断言 `extract_trade_execution_outcome`（API）与
-  `OrderNotice.from_trade`（Bark）输出逐字符相同；
+- 发送门：可跟随白名单 8 状态参数化（产生推送）、白名单外 10 状态参数化
+  （拒单/撤单/失效/未知等，静默且不抛）；
+- 消息组装：标题/委托行/部分成交两形态/现价与当日涨跌幅行（含缺失降级）、
+  断言策略/组合/状态等内部口径不出现、symbol 归一化、名称回退；
+- 行情缓存：同 symbol 仅回源一次，provider 故障/空数据返回 None；
 - 发送：`/push` JSON 契约、三态返回值、sent 日志仅在成功时出现；
-- 名称缓存：同 symbol 仅回源一次，provider 故障返回 None；
 - 入口：未启用/未配 key no-op、线程创建失败不抛；
-- 下单链路集成（stub facade）：accepted 正常推送、price_rejected、
-  bridge cancelled、bridge accepted+unknown_17 全部按预期分级，no-price
-  分支确认零推送。
+- 下单链路集成（stub facade）：accepted 正常推送、partially_cancelled
+  无均价正文含成交数量；broker_rejected（数字码）、accepted+unknown_17、
+  cancelled、no-price 四类静默；
+- 拒单详情唯一口径：`extract_rejection_detail_text` 直测（数字/dict/list/
+  空串回退/仅 raw_error_message）+ 持久化后 `list_trades()` DTO 一致性
+  （API 侧自洽；Bark 快照已不承载详情）。
 
 ## 后续扩展（未列入本期）
 
