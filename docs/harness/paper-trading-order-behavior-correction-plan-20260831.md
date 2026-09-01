@@ -664,11 +664,11 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | ID | 任务 | 依赖 | 状态 |
 |---|---|---|---|
 | T1 | mutex 配置链、冻结快照与显式 backfill | - | IMPLEMENTED |
-| T2 | 独立信号族计数与 score 审计 | T1 | PARTIAL |
-| T3 | 槽位硬约束与跨周期原子化 | - | PARTIAL |
-| T4 | dispatch outcome 与精确快照链接 | T3 | PARTIAL |
-| T5 | entry thesis 与交易日 time stop | T2、T4 | PARTIAL |
-| T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | PARTIAL |
+| T2 | 独立信号族计数与 score 审计 | T1 | IMPLEMENTED |
+| T3 | 槽位硬约束与跨周期原子化 | - | IMPLEMENTED |
+| T4 | dispatch outcome 与精确快照链接 | T3 | IMPLEMENTED |
+| T5 | entry thesis 与交易日 time stop | T2、T4 | IMPLEMENTED |
+| T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
@@ -689,3 +689,4 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-01 | T7 部署中签名列加宽 | mutex 纳入签名后 `codes_hash+params_hash+mutex_hash` 为 192 字符，超出 `strategy_groups.member_signature VARCHAR(128)`，成员更新 500。列改为 VARCHAR(256) 后重部署再继续 mutex 迁移 |
 | 2026-09-01 | T7 rebuild extra 脏标记 | SQLAlchemy JSON 原地改 `PaperTrade.extra` 未落库，attribution_v2/entry_thesis 覆盖为 0。改为新 dict + `flag_modified` 后重部署并再次 apply |
 | 2026-09-01 | T7 新进程验收 | 镜像 `q-hunter:20260901-163017-14b3645`，网络 `q_hunter_net`，session 5 / group 4。live+frozen ABR=`abr_tick`；归因 apply 784 行 delta=0；08-31 重放 ABR 单族 independent=1 unknown=0；08-07 第 11/12 笔 capacity_blocked。现仓 occupied=11 为历史超限，query_ok=true。未关 session、未改持仓、未动 Profit Sweep |
+| 2026-09-01 | 部署后独立复核 | 通过 qh API 读回：live/frozen 三 ABR mutex=`abr_tick`，`abr_mutex_v1`（16:22:02）与 `attribution_v2`（16:37:33，row_count=784，gross/net delta=0）回执持久化；三 dimension 归因可用（`abr_tick` 族聚合 283 笔）；重建后 trade API 可读回 entry_thesis（真实 09-01 决策：3 原始触发→2 独立族，ABR 双策略合并入选）；backfill/rebuild 端点在镜像内注册（GET 405）；当前 0 笔在途/不确定买单，occupied=11 全为历史持仓。T2~T6 状态由 PARTIAL 更新为 IMPLEMENTED；V5 新决策分类活体确认与 V12 首个自然 OPEN/ADD 读回按 §5.2 于下一交易日继续 |
