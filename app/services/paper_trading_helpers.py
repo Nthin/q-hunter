@@ -795,6 +795,16 @@ def resolve_remaining_position_entry_info(
     - ``trigger_strategy_code`` 可能为 ``None``（历史 trade 未填写 / retry 补单），
       调用方应按 "None 视为未知 → 沿用组级 time_stop_days" 处理。
     """
+    lot = resolve_remaining_position_entry_lot(trades, current_qty)
+    if lot is None:
+        return None
+    return lot[0], lot[1]
+
+
+def resolve_remaining_position_entry_lot(
+    trades: list[Any], current_qty: int
+) -> tuple[datetime, str | None, Any] | None:
+    """FIFO 最早剩余买入批次：``(entry_time, trigger_strategy_code, buy_trade)``。"""
     if current_qty <= 0:
         return None
 
@@ -804,7 +814,7 @@ def resolve_remaining_position_entry_info(
         )
         return (trade_time, _coerce_positive_int(getattr(trade, "id", 0)))
 
-    lots: list[list[Any]] = []  # [qty, entry_time, trigger_code]
+    lots: list[list[Any]] = []  # [qty, entry_time, trigger_code, trade]
     for trade in sorted(trades, key=_sort_key):
         quantity = _filled_trade_quantity(trade)
         if quantity <= 0:
@@ -818,7 +828,7 @@ def resolve_remaining_position_entry_info(
             trigger_code_str = (
                 str(trigger_code).strip() if trigger_code not in (None, "") else None
             )
-            lots.append([quantity, trade_time, trigger_code_str])
+            lots.append([quantity, trade_time, trigger_code_str, trade])
             continue
         if direction != "sell":
             continue
@@ -853,7 +863,7 @@ def resolve_remaining_position_entry_info(
         return None
     entry_time = lots[0][1]
     trigger_code = lots[0][2]
-    return entry_time, trigger_code
+    return entry_time, trigger_code, lots[0][3]
 
 
 def summarize_sellable_quantity(
@@ -1108,4 +1118,440 @@ def compute_buy_quantity(
         "max_by_cash": max_by_cash,
         "capital_hold": hold,
         "effective_portfolio": effective_portfolio,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2026-08-31 委托行为修正：独立信号族 / 占槽 / 派单 outcome / entry thesis
+# ---------------------------------------------------------------------------
+#
+# 背景见 docs/harness/paper-trading-order-behavior-correction-plan-20260831.md。
+# 本段只放 daily / intraday 共享的纯函数与常量，禁止在两处各写一份语义实现。
+
+ENTRY_THESIS_VERSION = 1
+DISPATCH_VERSION = 1
+
+# 派单 outcome 全集：任何最终为 OPEN/ADD 的决策必须以其中之一收口，
+# 禁止 tick/daily finalize 后仍为 pending_dispatch。
+DISPATCH_OUTCOME_ORDERED = "ordered"
+DISPATCH_OUTCOME_SUBMISSION_UNKNOWN = "submission_unknown"
+DISPATCH_OUTCOME_ORDER_REJECTED = "order_rejected"
+DISPATCH_OUTCOME_ALREADY_POSITION = "already_position"
+DISPATCH_OUTCOME_CAPACITY_BLOCKED = "capacity_blocked"
+DISPATCH_OUTCOME_POSITION_SYNC_FAILED = "position_sync_failed"
+DISPATCH_OUTCOME_COOLDOWN = "cooldown"
+DISPATCH_OUTCOME_OPEN_ORDER_EXISTS = "open_order_exists"
+DISPATCH_OUTCOME_WINDOW_BLOCKED = "window_blocked"
+DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED = "load_guard_blocked"
+DISPATCH_OUTCOME_PRICE_INVALID = "price_invalid"
+DISPATCH_OUTCOME_CASH_BLOCKED = "cash_blocked"
+DISPATCH_OUTCOME_POSITION_LIMIT_BLOCKED = "position_limit_blocked"
+DISPATCH_OUTCOME_ORDER_SERVICE_NO_RESULT = "order_service_no_result"
+DISPATCH_OUTCOME_ORDER_GATE_BLOCKED = "order_gate_blocked"
+DISPATCH_OUTCOME_TIME_STOP_EXIT = "time_stop_exit"
+DISPATCH_OUTCOME_IDEMPOTENT_REPLAY = "idempotent_replay"
+DISPATCH_OUTCOME_PENDING_DISPATCH = "pending_dispatch"
+
+DISPATCH_BLOCKED_OUTCOMES = frozenset(
+    {
+        DISPATCH_OUTCOME_ALREADY_POSITION,
+        DISPATCH_OUTCOME_CAPACITY_BLOCKED,
+        DISPATCH_OUTCOME_POSITION_SYNC_FAILED,
+        DISPATCH_OUTCOME_COOLDOWN,
+        DISPATCH_OUTCOME_OPEN_ORDER_EXISTS,
+        DISPATCH_OUTCOME_WINDOW_BLOCKED,
+        DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
+        DISPATCH_OUTCOME_PRICE_INVALID,
+        DISPATCH_OUTCOME_CASH_BLOCKED,
+        DISPATCH_OUTCOME_POSITION_LIMIT_BLOCKED,
+        DISPATCH_OUTCOME_ORDER_SERVICE_NO_RESULT,
+        DISPATCH_OUTCOME_ORDER_GATE_BLOCKED,
+        DISPATCH_OUTCOME_TIME_STOP_EXIT,
+        DISPATCH_OUTCOME_IDEMPOTENT_REPLAY,
+    }
+)
+
+# 派单 outcome 固定 key 集合：不适用字段可为 null，但 key 不得因分支漂移。
+DISPATCH_FIELD_KEYS = (
+    "version",
+    "outcome",
+    "action",
+    "decision_time",
+    "resolved_at",
+    "occupied_before",
+    "occupied_after",
+    "occupied_symbols",
+    "max_positions",
+    "open_or_uncertain_buy_symbols",
+    "trade_id",
+    "order_status",
+    "price",
+    "quantity",
+    "reason_detail",
+)
+
+ENTRY_THESIS_FIELD_KEYS = (
+    "version",
+    "primary_trigger",
+    "raw_trigger_codes",
+    "independent_signal_families",
+    "selected_trigger_by_family",
+    "weighted_contributions",
+    "strategy_horizons",
+    "holding_day_unit",
+    "effective_horizon_days",
+    "effective_horizon_source",
+)
+
+HOLDING_DAY_UNIT_TRADING_DAY = "trading_day"
+
+# 占槽买单状态集合：在 _OPEN_BUY_ORDER_STATUSES 之上额外纳入 bridge_error —— 该
+# 状态代表"提交结果不确定"，订单可能已在 broker 侧形成持仓，必须占槽直到下次
+# strict sync/reconcile 给出确定结论。
+SLOT_OCCUPYING_BUY_STATUSES = _OPEN_BUY_ORDER_STATUSES | {"bridge_error"}
+# filled 不是"未终结订单"，不能进入占槽买单查询（否则历史已成交买单会永久占槽）。
+# 但本批 OPEN 若 bridge 立即返回 filled，必须立刻加入 batch_reserved。
+BATCH_RESERVE_BUY_STATUSES = SLOT_OCCUPYING_BUY_STATUSES | {"filled"}
+
+
+def build_mutex_group_mapping(members: list[Any]) -> dict[str, str]:
+    """从**冻结 members**构建 {strategy_code: mutex_group} 映射。
+
+    只接纳非空字符串；未配置 mutex_group 的成员不出现在映射中（聚合器把未上榜
+    策略视为各自独立的信号族）。
+    """
+    mapping: dict[str, str] = {}
+    for member in members or []:
+        code = str(getattr(member, "strategy_code", "") or "").strip()
+        if not code:
+            continue
+        group = getattr(member, "mutex_group", None)
+        if group is None:
+            continue
+        text = str(group).strip()
+        if not text:
+            continue
+        mapping[code] = text
+    return mapping
+
+
+def build_entry_thesis(
+    *,
+    aggregated_detail: dict[str, Any],
+    hunt_results: list[Any],
+    frozen_mutex_groups: dict[str, str] | None = None,
+    strategy_horizon_provider: Any = None,
+    fallback_time_stop_days: int = 0,
+) -> dict[str, Any]:
+    """由聚合 detail 的 T2 字段构建统一 entry thesis（daily/intraday 共享）。
+
+    - ``primary_trigger``：沿用聚合器 top_hunt_code（加权贡献最高者）；
+    - ``independent_signal_families`` / ``selected_trigger_by_family`` /
+      ``weighted_contributions`` 直接复用聚合器输出（同族已去重）；
+    - ``effective_horizon_days``：primary trigger 的 meta.time_stop_days；
+      缺失时回退冻结组级 ``action_policy.time_stop_days``；
+      不采用最大/加权 horizon（plan §3.5 冻结）。
+    - ``strategy_horizons``：所有 triggered 策略各自的 meta 阈值，仅审计用。
+    """
+    detail = dict(aggregated_detail or {})
+    raw_trigger_codes: list[str] = []
+    status_by_code: dict[str, str] = {}
+    score_by_code: dict[str, float] = {}
+    for item in hunt_results or []:
+        code = str(getattr(item, "strategy_code", "") or "").strip()
+        if not code:
+            continue
+        status = getattr(item, "status", None)
+        status_text = str(getattr(status, "value", status) or "").strip()
+        status_by_code[code] = status_text
+        if status_text == "triggered":
+            raw_trigger_codes.append(code)
+        score = getattr(item, "score", None)
+        try:
+            score_by_code[code] = float(score) if score is not None else 0.0
+        except (TypeError, ValueError):
+            score_by_code[code] = 0.0
+
+    families = [
+        str(item)
+        for item in (detail.get("triggered_signal_families") or [])
+        if str(item)
+    ]
+    selected_by_family = {
+        str(k): str(v)
+        for k, v in (detail.get("selected_trigger_by_family") or {}).items()
+        if k is not None and v is not None
+    }
+    weighted_contributions = {
+        str(k): float(v)
+        for k, v in (detail.get("weighted_contributions") or {}).items()
+        if k is not None
+    }
+    if not families:
+        # 无 mutex 映射 / 老快照：退化为"每个触发策略自身一族"，与聚合器口径一致。
+        families = sorted(set(raw_trigger_codes))
+        selected_by_family = {code: code for code in families}
+        if not weighted_contributions:
+            weighted_contributions = {
+                code: round(score_by_code.get(code, 0.0), 6) for code in families
+            }
+
+    primary_trigger = str(detail.get("top_hunt_code") or "").strip() or None
+
+    strategy_horizons: dict[str, int | None] = {}
+    if strategy_horizon_provider is not None:
+        for code in raw_trigger_codes:
+            try:
+                meta = strategy_horizon_provider(code)
+            except Exception:  # noqa: BLE001 — 审计字段不得阻断下单
+                meta = None
+            days = getattr(meta, "time_stop_days", None) if meta is not None else None
+            try:
+                strategy_horizons[code] = int(days) if days is not None else None
+            except (TypeError, ValueError):
+                strategy_horizons[code] = None
+
+    effective_days: int | None = None
+    effective_source: str | None = None
+    if primary_trigger:
+        primary_days = strategy_horizons.get(primary_trigger)
+        if primary_days is not None and int(primary_days) > 0:
+            effective_days = int(primary_days)
+            effective_source = "primary_trigger"
+    if effective_days is None:
+        try:
+            fallback = int(fallback_time_stop_days or 0)
+        except (TypeError, ValueError):
+            fallback = 0
+        if fallback > 0:
+            effective_days = fallback
+            effective_source = "primary_trigger"
+
+    return {
+        "version": ENTRY_THESIS_VERSION,
+        "primary_trigger": primary_trigger,
+        "raw_trigger_codes": raw_trigger_codes,
+        "independent_signal_families": families,
+        "selected_trigger_by_family": selected_by_family,
+        "weighted_contributions": weighted_contributions,
+        "strategy_horizons": strategy_horizons,
+        "holding_day_unit": HOLDING_DAY_UNIT_TRADING_DAY,
+        "effective_horizon_days": effective_days,
+        "effective_horizon_source": effective_source,
+    }
+
+
+def build_dispatch_payload(
+    *,
+    outcome: str,
+    action: str,
+    decision_time: str | None = None,
+    occupied_before: int | None = None,
+    occupied_after: int | None = None,
+    occupied_symbols: list[str] | None = None,
+    max_positions: int | None = None,
+    open_or_uncertain_buy_symbols: list[str] | None = None,
+    trade_id: int | None = None,
+    order_status: str | None = None,
+    price: float | None = None,
+    quantity: int | None = None,
+    reason_detail: str | None = None,
+    resolved_at: str | None = None,
+) -> dict[str, Any]:
+    """构造 ``DecisionSnapshot.extra.dispatch`` 固定 key 载荷。"""
+    if resolved_at is None:
+        resolved_at = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
+            timespec="seconds"
+        )
+    return {
+        "version": DISPATCH_VERSION,
+        "outcome": outcome,
+        "action": action,
+        "decision_time": decision_time,
+        "resolved_at": resolved_at,
+        "occupied_before": occupied_before,
+        "occupied_after": occupied_after,
+        "occupied_symbols": sorted(set(occupied_symbols or [])),
+        "max_positions": max_positions,
+        "open_or_uncertain_buy_symbols": sorted(
+            set(open_or_uncertain_buy_symbols or [])
+        ),
+        "trade_id": trade_id,
+        "order_status": order_status,
+        "price": price,
+        "quantity": quantity,
+        "reason_detail": reason_detail,
+    }
+
+
+def resolve_slot_occupying_buy_statuses() -> set[str]:
+    """占槽买单状态集合（含 bridge_error 等提交不确定态）。"""
+    return set(SLOT_OCCUPYING_BUY_STATUSES)
+
+
+def is_slot_occupying_buy_status(status: str | None) -> bool:
+    """买单状态是否占持仓槽位。
+
+    零成交且确定终态（rejected / price_rejected / cancelled / expired）不占槽。
+    """
+    text = _to_normalized_text(status)
+    if not text:
+        return False
+    return text in SLOT_OCCUPYING_BUY_STATUSES
+
+
+def occupying_buy_symbols_from_broker_orders(items: list[Any] | None) -> set[str]:
+    """从 broker ``query_orders_strict`` 结果提取占槽买单 symbol。"""
+    from app.services.paper_trading_accounting import _normalize_symbol
+
+    occupying: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        side = str(item.get("order_side") or item.get("side") or "").strip().upper()
+        if side not in {"BUY", "B", "1"}:
+            continue
+        status = str(item.get("order_status") or "").strip().lower()
+        if not is_slot_occupying_buy_status(status):
+            continue
+        symbol = _normalize_symbol(item.get("symbol"))
+        if symbol:
+            occupying.add(symbol)
+    return occupying
+
+
+SIGNAL_AUDIT_COUNTER_KEYS = (
+    "signal_ensemble.raw_triggered",
+    "signal_ensemble.independent_triggered",
+    "signal_ensemble.mutex_suppressed",
+    "score_audit.unknown_triggered",
+)
+
+LOCAL_POSITION_PROJECTED_QTY_KEY = "local_position_projected_qty"
+
+
+def record_signal_audit_counters(incr: Any, detail: dict[str, Any] | None) -> None:
+    payload = detail or {}
+    incr(
+        "signal_ensemble.raw_triggered",
+        int(payload.get("raw_triggered_hunt_count") or 0),
+    )
+    incr(
+        "signal_ensemble.independent_triggered",
+        int(payload.get("independent_triggered_hunt_count") or 0),
+    )
+    incr(
+        "signal_ensemble.mutex_suppressed",
+        len(payload.get("mutex_suppressed_trigger_codes") or []),
+    )
+    incr(
+        "score_audit.unknown_triggered",
+        int(payload.get("score_method_unknown_count") or 0),
+    )
+
+
+def should_reserve_batch_slot(status: str | None) -> bool:
+    """本批 OPEN 落库后是否立即加入 ``batch_reserved``。
+
+    含 ``filled``：立即成交已形成持仓，但本地 PaperPosition 要等下次
+    strict sync 才可见，必须在本批内占槽。
+    """
+    text = _to_normalized_text(status)
+    if not text:
+        return False
+    return text in BATCH_RESERVE_BUY_STATUSES
+
+
+def attach_pending_entry_fields(
+    extra: dict[str, Any] | None,
+    *,
+    action: str,
+    decision_time: datetime | None,
+    entry_thesis: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """评估阶段给 OPEN/ADD 快照写入 pending_dispatch 与 entry_thesis。"""
+    merged = dict(extra or {})
+    if entry_thesis:
+        existing_thesis = merged.get("entry_thesis")
+        if isinstance(existing_thesis, dict):
+            merged["entry_thesis"] = {**existing_thesis, **entry_thesis}
+        else:
+            merged["entry_thesis"] = dict(entry_thesis)
+    decision_time_iso = None
+    if decision_time is not None:
+        decision_time_iso = (
+            decision_time.isoformat()
+            if hasattr(decision_time, "isoformat")
+            else str(decision_time)
+        )
+    merged["dispatch"] = build_dispatch_payload(
+        outcome=DISPATCH_OUTCOME_PENDING_DISPATCH,
+        action=action,
+        decision_time=decision_time_iso,
+        reason_detail="评估完成，等待派单收口",
+    )
+    return merged
+
+
+def count_holding_trading_days(
+    calendar: set[str] | list[str],
+    buy_date: str,
+    trade_date: str,
+) -> int:
+    """统计 ``(buy_date, trade_date]`` 内交易日数量。
+
+    周五买入、周一检查等于 1。buy_date == trade_date 时为 0。
+    """
+    start = str(buy_date)[:10]
+    end = str(trade_date)[:10]
+    return sum(1 for day in calendar if start < str(day)[:10] <= end)
+
+
+def persist_time_stop_exit_detail(
+    service: "PaperTradingService",
+    session_id: int,
+    trade: Any,
+    symbol: str,
+    trade_date: str,
+    detail: dict[str, Any],
+) -> None:
+    """把 time-stop 审计写到卖单 extra 与决策快照 extra.time_stop。"""
+    extra = trade.extra if isinstance(getattr(trade, "extra", None), dict) else {}
+    trade.extra = {**extra, "time_stop": dict(detail)}
+    try:
+        service.db.commit()
+    except Exception:
+        service.db.rollback()
+        logger.debug("time_stop trade extra 写入失败", exc_info=True)
+        return
+    try:
+        service.snapshot.merge_decision_snapshot_extra(
+            session_id,
+            symbol,
+            None,
+            {"time_stop": dict(detail)},
+            trade_date=trade_date,
+        )
+    except Exception:
+        logger.debug("time_stop 决策快照写入失败", exc_info=True)
+
+
+def inspect_trade_calendar_result(result: Any) -> dict[str, Any]:
+    """把 provider 交易日历结果规范为 time-stop fail-closed 所需字段。"""
+    query_info = getattr(result, "query_info", None) or {}
+    available = bool(getattr(result, "available", False))
+    coverage_complete = bool(query_info.get("coverage_complete"))
+    dates = {str(item)[:10] for item in (getattr(result, "data", None) or []) if item}
+    source = str(query_info.get("calendar_source") or query_info.get("source") or "")
+    status = getattr(getattr(result, "status", None), "value", None) or (
+        "ok" if available and coverage_complete else "unavailable"
+    )
+    return {
+        "available": available,
+        "coverage_complete": coverage_complete and available,
+        "dates": dates,
+        "source": source,
+        "status": str(status),
+        "actual_min_date": query_info.get("actual_min_date"),
+        "actual_max_date": query_info.get("actual_max_date"),
     }

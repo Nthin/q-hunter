@@ -66,6 +66,16 @@ def init_db() -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE strategy_group_members ADD COLUMN IF NOT EXISTS mutex_group VARCHAR(64) NULL"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE strategy_groups ALTER COLUMN member_signature TYPE VARCHAR(256)"
+            )
+        )
+        conn.execute(
+            text(
                 "SELECT create_hypertable('paper_daily_snapshots', 'time', if_not_exists => TRUE)"
             )
         )

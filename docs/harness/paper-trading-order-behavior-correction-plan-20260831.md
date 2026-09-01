@@ -1,0 +1,691 @@
+# 模拟盘委托行为结构修正实施计划（2026-08-31）
+
+> 状态：**T7 DEPLOYED ON QH**  
+> 权威分析：`docs/trade-history/委托数据深度分析报告-20260831.md`  
+> 实施方式：**一次完成 P0 结构修正，部署到 qh 新进程后立即验收；不设置 5/10/20 个交易日观察期。**  
+> 后续策略调参、分数 sizing、尾盘容量和 repricing 只在上线后用新数据分析，不阻塞本次代码交付。
+
+## 0. 编码 Agent 硬约束
+
+1. 本文已冻结本轮裁决。代码事实与本文冲突时，先在本文记录冲突并向用户报告，**不得自行改设计**。
+2. 只实施本文 T1~T7；禁止顺手调整策略阈值、权重、持仓数、单票上限或下单价格。
+3. 不新增测试文件、探针脚本、功能开关或额外方案文档。验收使用现有 API、数据库持久状态、真实历史流水和 qh 新进程。
+4. 不关闭或重建当前模拟盘 session，不重置基准权益，不修改持仓，不自动开关 Profit Sweep。
+5. 涉及活跃 session 冻结快照的配置变更必须走本文规定的显式、幂等迁移；禁止启动时静默修改。
+6. 所有 JSON 更新必须在原值上 merge，禁止覆盖已有 `DecisionSnapshot.extra`、`PaperTrade.extra` 或 `session.input_manifest`。
+7. 完成状态以**新进程真实调用 + 持久状态读回**为准；静态检查、源码阅读和函数调用序列不能单独作为完成证据。
+
+---
+
+## 1. 结论与本轮边界
+
+本轮只修复已经由真实流水和当前代码共同证明的结构问题：
+
+1. `max_positions` 没有计入其它标的未终结/状态不确定买单，导致 12/21 个日快照超过上限 10。
+2. 三个 ABR tick hunt 来自同一信息族，却可以重复满足最小触发数。
+3. 三个常见 ABR `score_method` 被归为 `unknown`，现有混合口径审计在主路径静默失效。
+4. OPEN/ADD 决策可能没有订单，也没有持久化 skip reason；tail 已真实触发但外部无法判断派单失败点。
+5. `time_stop_days` 使用自然日而非交易日，且下单时没有冻结完整 entry thesis。
+6. 正式 `/strategy-attribution` 因状态判断和卖出归因实现问题全部落入 `unattributed`。
+
+本轮**不做**以下行为调整：
+
+- 不把 `impact_sweep_recovery` 阈值改成 0.68，不把权重改成 0.6，也不停用该策略；
+- 不把 `max_positions` 从 10 改为 6~8，不把 `max_position_pct` 提高到 18%；
+- 不启用固定 40%/60%/80%/100% 分数 sizing；
+- 不新增 tail 预留槽位/现金，不降低 tail 阈值；
+- 不启用 60~120 秒追价或 0.3% 滑点；
+- 不把持仓周期改为多策略最大值或加权值；
+- 不回写或删除历史委托、成交、日快照和决策快照事实。
+
+这些项目在本次上线后直接使用新产生的可审计数据分析，不设预上线观察期。
+
+---
+
+## 2. 任务背景与证据基线
+
+### 2.1 权威数据口径
+
+- 委托状态、成交价格和成交数量：券商导出 CSV，以 `clOrdId` 为主键；
+- 策略、评分和决策上下文：App `PaperTrade`、`DecisionSnapshot`、session 冻结快照；
+- 当前实现：`app/` 现行代码；
+- 本轮报告生产状态采集：2026-08-31 22:30~22:36，活跃 session 为报告中的 session 5；实施时必须重新发现当前活跃 session，不得盲写 5。
+
+### 2.2 已证明的异常
+
+| 事实 | 真实数据 |
+|---|---:|
+| 券商已成交委托 | 416（买 213、卖 203） |
+| 1 个交易日闭合批次 | 189/203，93.1% |
+| 超过 `max_positions=10` 的日快照 | 12/21 |
+| 08-07 跨 tick 买入 | 09:35 成交 7 笔，09:36 再成交 5 笔，最终 12 只 |
+| tail 触发 | 6 个交易日 20 次，13 次最终 OPEN，关联订单 0 |
+| 08-13 后 impact 买入资金占比 | 75.83% |
+| 正式归因 | ¥10,045.81 全部 `unattributed` |
+| 常见 score 审计缺口 | `abr_rule_0_1` 等被归为 `unknown`，混合路径仍显示 `score_method_mixed=false` |
+
+### 2.3 当前代码故障链
+
+1. daily 和 intraday 的 `active_positions` 只统计 `local_positions`。
+2. `open_buy_trade_map` 只防止同 symbol 重复，不让其它 symbol 的在途订单占槽。
+3. 下一 tick 在成交同步前再次看到空槽，继续发出不同 symbol 的 OPEN。
+4. `aggregate_signals()` 已支持 `mutex_groups`，但 `strategy_runtime.evaluate_symbol_strategies()` 没有传入。
+5. `StrategyGroupMember.mutex_group` 已存在于模型和一份管理快照中，但 DTO、成员写接口、运行冻结快照和物化成员链不完整。
+6. 决策快照在派单前落库；后续多个 `continue`/`break` 分支只打日志，不更新快照结果。
+7. `PaperTradeAttribution._compute_buy_weights()` 按 `status == "ok"` 过滤，但策略快照实际使用 `triggered`。
+8. 卖出归因取“最近一笔历史买单”，不是按实际卖出数量消费 FIFO 剩余 lot。
+9. `detect_time_stop_exits()` 直接计算自然日差。
+
+---
+
+## 3. 冻结的业务语义
+
+### 3.1 持仓槽位
+
+```text
+occupied_symbols =
+    broker/本地已持仓且 quantity > 0 的 symbol
+    ∪ 未终结买单 symbol
+    ∪ submission_unknown / bridge_error 等提交状态不确定买单 symbol
+```
+
+硬约束：
+
+- `len(occupied_symbols) <= max_positions`；
+- OPEN 新 symbol 消耗一个槽位；
+- ADD 已持仓 symbol 不增加槽位，但必须阻止同 symbol 的在途/不确定买单重复提交；
+- `rejected`、`price_rejected`、`cancelled`、`expired` 且无成交量的订单不占槽；
+- broker 持仓查询失败与“成功但空持仓”必须区分；查询失败时禁止新 OPEN/ADD，不能把失败解释为空仓；
+- 每笔 OPEN 前在数据库事务内锁定 `PaperTradingSession` 行，重新读取持仓和占槽订单，锁保持到本地 `PaperTrade` 落库；不能只在 tick 开始计算一次。
+- 行锁内重载不得丢弃 strict 刷新得到的 broker 占槽买单快照；occupied 必须包含 `strict_broker_buy_symbols ∪ 最新本地 slots ∪ 持仓 ∪ batch_reserved`。
+- `entry_slot` 是状态 gauge：无 OPEN/ADD 的 tick/日终仍须 **strict** 读取持仓与占槽买单。任一查询失败必须覆盖写入 `query_ok=false`、`failed_stage`、`failed_at`，并把 `occupied`/`positions`/`open_or_uncertain_buy_symbols` 置为 null；禁止写成空集合，也禁止沿用上一拍健康值。
+
+### 3.2 独立信号族
+
+本轮复用已有 `StrategyGroupMember.mutex_group`，不新增第二个 `signal_family` 字段。
+
+以下三个策略统一配置为 `mutex_group="abr_tick"`：
+
+- `impact_sweep_recovery`
+- `liquidity_crash_recovery`
+- `intraday_execution_follow`
+
+聚合规则：
+
+- 同一 mutex group 只保留加权贡献 `score × weight` 最高的一个 triggered 策略；
+- 无 mutex group 的策略各自视为一个独立族；
+- `min_triggered_hunts_for_open/add` 配置键为兼容现状保留，但判断对象改为**独立族数**；
+- 原 `triggered_hunt_count` 保留原始触发策略数口径，新增 `independent_triggered_hunt_count`，禁止静默改旧字段含义；
+- 同时持久化原始触发代码、独立族、各族入选策略和被互斥淘汰策略。
+
+### 3.3 评分审计
+
+以下方法固定归类为 `rule_based`：
+
+- `abr_rule_0_1`
+- `abr_follow_rule_0_1`
+- `abr_amp_rule_0_1`
+
+新增审计字段：
+
+```text
+score_method_unknown_codes
+score_method_unknown_count
+score_method_audit_ok
+```
+
+规则：
+
+- 任一 triggered hunt 为 unknown 时 `score_method_audit_ok=false`；
+- `score_method_mixed` 继续表示多个已知 class 混合；
+- unknown 不得再被静默忽略，必须进入决策快照和运行计数；
+- 本轮只修审计分类，不改变任何策略分数公式。
+
+### 3.4 派单结果
+
+每个最终为 OPEN/ADD 的决策必须以以下一种结果收口：
+
+```text
+ordered
+submission_unknown
+order_rejected
+already_position
+capacity_blocked
+position_sync_failed
+cooldown
+open_order_exists
+window_blocked
+load_guard_blocked
+price_invalid
+cash_blocked
+position_limit_blocked
+order_service_no_result
+order_gate_blocked
+time_stop_exit
+idempotent_replay
+```
+
+`idempotent_replay`：幂等键命中已有买单。不得计 `ordered`、不得扣本批现金、不得再向 broker 下单；必须 blocked 收口。不得复用 `open_order_exists`（已成交买单不是在途单）。
+
+禁止 tick 结束后仍为 `pending_dispatch`。
+
+`DecisionSnapshot.extra.dispatch` 固定包含：
+
+```text
+version
+outcome
+action
+decision_time
+resolved_at
+occupied_before
+occupied_after
+occupied_symbols
+max_positions
+open_or_uncertain_buy_symbols
+trade_id
+order_status
+price
+quantity
+reason_detail
+```
+
+不适用字段可为 null，但 key 不能因分支不同而任意漂移。
+
+### 3.5 Entry thesis 与持有期
+
+OPEN/ADD 时在 `DecisionSnapshot.extra.entry_thesis` 和 `PaperTrade.extra.entry_thesis` 同步冻结：
+
+```text
+version
+primary_trigger
+raw_trigger_codes
+independent_signal_families
+selected_trigger_by_family
+weighted_contributions
+strategy_horizons
+holding_day_unit = "trading_day"
+effective_horizon_days
+effective_horizon_source = "primary_trigger"
+```
+
+- `effective_horizon_days` 仍按 primary trigger 的 `StrategyMeta.time_stop_days`，缺失时回退冻结组级 `action_policy.time_stop_days`；
+- 不采用最大 horizon 或加权 horizon；
+- 交易日持有天数统计区间为 `(buy_date, trade_date]`，周五买入、周一检查等于 1；
+- 交易日历必须 `available` 且 `coverage_complete=true`；否则本轮 time stop fail-closed：不生成退出，并持久化 `calendar_unavailable/coverage_incomplete`，禁止回退自然日或仅跳周末。
+
+### 3.6 策略归因
+
+归因必须区分三种维度：
+
+1. `strategy_contribution`：独立族入选策略按 `score × weight` 归一；
+2. `signal_family`：按 mutex group 聚合；无 mutex 的策略以自身 code 作为 family；
+3. `entry_route`：按 entry thesis 的 primary trigger 归属。
+
+规则：
+
+- buy 只消费 `status="triggered"` 的入选独立策略；
+- 每个可归因 buy 的 contribution 权重和必须为 1；
+- sell 按实际成交数量消费 FIFO buy lots，再按消费数量混合各 lot 的贡献权重；
+- 不允许用“最近一笔 buy”冒充 FIFO；
+- `unattributed` 仅允许出现在确实没有可匹配决策/触发信号的记录，并持久化原因；
+- 每个有 PnL 的 sell，归因后的 gross/net share 合计必须与该 sell 的 gross/net PnL 对齐。
+
+---
+
+## 4. 实施任务与依赖顺序
+
+### T1 · mutex 配置链与冻结快照接线
+
+**改动文件**
+
+- `app/schemas/strategy.py`
+- `app/services/strategy_group_service.py`
+- `app/services/strategy_runtime.py`
+- `app/services/paper_trading_candidates.py`
+- `app/services/paper_trading_lifecycle.py`
+- `app/api/strategy_groups.py`
+
+**实现要求**
+
+1. 在 `StrategyGroupMemberDTO`、`MemberInput`、`MemberAddPayload`、`MemberUpdatePayload` 增加 `mutex_group`。
+2. `add_member()`、`update_member()` 必须写入该字段；group detail API 必须读回。
+3. `strategy_runtime.build_group_snapshot()` 的 members 写入 `mutex_group`。
+4. `materialize_frozen_members()` 恢复 `mutex_group`。
+5. 成员签名至少纳入 `strategy_code + params_override + mutex_group`，避免 mutex 修改后签名不变。
+6. `evaluate_symbol_strategies()` 新增 `mutex_groups` 参数并原样传给 `aggregate_signals()`。
+7. daily/intraday 从**冻结 members**构建映射，不得运行时读取 live group 绕过冻结语义。
+8. 新增显式幂等接口：
+   `POST /api/strategy-groups/{group_id}/backfill-active-session-mutex-groups`。
+   - 请求必须显式提供 `session_id`；
+   - 只把 live member 的 `mutex_group` 复制到同 code 的 session `group_snapshot.members`；
+   - 校验 session 属于该 group，且状态为 active/paused；
+   - 不刷新 weight、params、action_policy 等其它字段；
+   - 返回 before/after，并在 `session.input_manifest.migrations.abr_mutex_v1` 持久化回执；
+   - 不允许启动时自动调用。
+
+**完成不变量**
+
+```text
+live group 三个 ABR member mutex_group == "abr_tick"
+active session frozen members 同样读回 "abr_tick"
+runtime 只使用 frozen mapping
+```
+
+---
+
+### T2 · 独立信号族计数与 score 审计
+
+**改动文件**
+
+- `app/domain/strategies/signal_aggregator.py`
+- `app/services/strategy_runtime.py`
+- `app/services/paper_trading_daily.py`
+- `app/services/paper_trading_intraday.py`
+
+**实现要求**
+
+1. 在 mutex 去重前保存原始 triggered 结果。
+2. 同族选择排序固定为：`score × weight`、`score`、`strategy_code`，保证结果确定性。
+3. OPEN/ADD 门槛使用 `independent_triggered_hunt_count`。
+4. 保留 `triggered_hunt_count` 为 raw count，并新增：
+   - `independent_triggered_hunt_count`
+   - `triggered_signal_families`
+   - `selected_trigger_by_family`
+   - `mutex_suppressed_trigger_codes`
+   - `weighted_contributions`
+5. reason 文案明确“原始触发数”和“独立族数”，禁止继续写成含混的“两个策略共振”。
+6. 补齐三个 ABR score method 分类，并输出 unknown 审计字段。
+7. daily 和 intraday 必须走同一 `evaluate_symbol_strategies → aggregate_signals` 实现，禁止另写一份族计数。
+
+**完成不变量**
+
+```text
+仅三个 ABR 同时触发：raw=3，independent=1
+min_triggered_hunts_for_open=2 时：不能仅凭 ABR 同族得到 OPEN
+ABR + 一个非 ABR 独立族：independent=2，可按原阈值继续裁决
+三个 ABR score_method class 均为 rule_based
+```
+
+---
+
+### T3 · OPEN/ADD 槽位硬约束与跨周期原子化
+
+**改动文件**
+
+- `app/services/paper_trading_reconciler.py`
+- `app/services/paper_trading_daily.py`
+- `app/services/paper_trading_intraday.py`
+- `app/services/paper_trading_helpers.py`
+- `app/services/paper_trading_order_gate.py`（仅在复用现有门所需时修改）
+
+**实现要求**
+
+1. 在 reconciler 增加唯一的“占槽买单”查询，状态集合包含现有 open buy statuses，并额外包含 `bridge_error`。
+2. 保留 `get_open_buy_trade_map()` 的既有用途；新槽位逻辑不得把“查询失败”返回为空 map。
+3. daily/intraday 的完整 entry batch 必须持有同一账户 entry gate；该模式必须返回是否真正 acquired，拿不到门时全部 OPEN/ADD 收口为 `order_gate_blocked`，禁止沿用现有 fail-open 语义继续买入。
+4. gate 获取成功后只做一次 strict broker 持仓/订单刷新并提交本地投影；刷新函数若内部 commit，不得放在行锁之后调用。刷新失败时本批全部记录 `position_sync_failed`。
+5. strict 刷新成功后初始化本批 `batch_occupied_symbols`。每笔 OPEN/ADD 前：
+   - 获取 `PaperTradingSession` 行级锁 `FOR UPDATE`；
+    - 在锁内重新加载本地持仓和占槽买单，并与 `batch_occupied_symbols` 以及 strict 刷新冻结的 `strict_broker_buy_symbols` 取并集；禁止用纯本地查询覆盖丢弃 orphan broker 买单；
+   - 重新计算 distinct `occupied_symbols`；
+   - 在同一事务内决定阻断或调用 `place_buy_order()`；
+   - 所有阻断、异常和复用既有订单分支必须显式 commit/rollback 释放行锁。
+6. OPEN 若 `occupied >= max_positions`，记录 `capacity_blocked`；不得 `break` 后让剩余决策无 outcome。
+7. ADD 不消耗新槽，但必须在同一 gate/行锁下检查 `open_order_exists`。
+8. `submission_unknown`、`bridge_error`、open、partially_filled、filled 等已形成持仓或仍不确定的 OPEN，必须立即加入 `batch_occupied_symbols`；直到下一次 strict sync/reconcile 得到确定不占槽结果。
+9. intraday 的卖出+买入执行段接入现有账户下单门，与 daily/Profit Sweep 保持同一锁顺序；数据库行锁与 batch reservation 是第二层保护，不能依赖 fail-open 的进程门。
+10. accepted/rejected/unknown 任一返回只要创建了 `PaperTrade`，都必须进入后续快照链接和 outcome 收口。
+
+**完成不变量**
+
+```text
+每次 OPEN：occupied_before < max_positions
+进入 open/filled/uncertain 占槽状态的 OPEN：occupied_after = occupied_before + 1
+零成交且确定终态的 OPEN：occupied_after = occupied_before
+capacity_blocked：occupied_before = occupied_after = max_positions
+任一时点 distinct occupied_symbols <= max_positions
+```
+
+---
+
+### T4 · 派单 outcome、精确快照链接与静默失败清零
+
+**改动文件**
+
+- `app/services/paper_trading_snapshot.py`
+- `app/services/paper_trading_daily.py`
+- `app/services/paper_trading_intraday.py`
+- `app/services/paper_trading_orders.py`
+- `app/services/decision_snapshot_helper.py`
+- `app/schemas/paper_trading.py`
+- `app/api/paper_trading.py`
+
+**实现要求**
+
+1. `link_decision_snapshot_to_trade()` 增加精确 `decision_time` 参数；新路径按 `(session, symbol, decision_time)` 精确链接，旧的同日回退只供历史兼容。
+2. daily 的 15:00 决策和 intraday 分钟决策都把自身 `decision_time` 随信号传到派单层。
+3. 评估阶段：
+   - OPEN/ADD 可派发时先写 `pending_dispatch`；
+   - 不在策略/组窗口写 `window_blocked`；
+   - load guard 禁止新开仓写 `load_guard_blocked`。
+4. 派单阶段对每个分支更新 `extra.dispatch`；任何 `continue`/`break` 前都必须先收口。
+5. `place_buy_order()` 返回非空 trade 时，无论 accepted、rejected、price_rejected、unknown，均精确链接决策快照。
+6. tick/daily finalize 前断言本轮 actionable snapshot 不存在 `pending_dispatch`；若存在，写 error 并将其收口为 `order_service_no_result`，不能只留日志。
+7. `PaperTradeDTO` 或其 `decision_snapshot.detail` 必须能直接读回 `dispatch` 与 `entry_thesis`；优先复用现有 detail，避免把整个 `PaperTrade.extra` 无筛选暴露。
+8. 不新增第二套派单判定器；outcome 必须由实际下单主路径写入。
+
+**完成不变量**
+
+```text
+final_action in {open, add}
+=> linked_trade_id is not null OR extra.dispatch.outcome 为明确阻断原因
+pending_dispatch 在 finalize 后为 0
+```
+
+---
+
+### T5 · 交易日 time stop 与 entry thesis 冻结
+
+**改动文件**
+
+- `app/services/paper_trading_daily.py`
+- `app/services/paper_trading_intraday.py`
+- `app/services/paper_trading_helpers.py`
+- `app/services/paper_trading_orders.py`
+- `app/schemas/paper_trading.py`
+
+**实现要求**
+
+1. 在聚合完成时由 T2 字段构建统一 entry thesis；daily/intraday 复用同一 helper。
+2. `place_buy_order()` 接收 entry thesis，并 merge 到 `PaperTrade.extra`；retry 继承 root/parent thesis，不重新解释当前信号。
+3. `detect_time_stop_exits()` 先找 FIFO 最早剩余 buy lot，再读取该 lot 冻结的 `effective_horizon_days`；历史无 thesis 时回退现有 primary trigger meta，再回退冻结组级值。
+4. 每次检测只查询一次覆盖最早 entry 到 trade_date 的交易日历，不能逐 symbol 拉取。
+5. 仅接受 `available + coverage_complete`；失败时不退出，并在 daily perf / intraday manifest 写：
+   - `time_stop_calendar_status`
+   - `time_stop_calendar_source`
+   - `time_stop_calendar_coverage_complete`
+   - `time_stop_skipped_calendar_unavailable`
+6. holding days 使用 `(buy_date, trade_date]` 内交易日数量。
+7. time stop 卖单的决策 detail 必须读回：entry buy trade、primary trigger、effective horizon、holding trading days、calendar source。
+
+**完成不变量**
+
+```text
+周五买入、周一检查：holding_trading_days = 1
+calendar 不可用：不得退化为自然日退出
+现有 primary trigger horizon 语义保持，不引入 max/weighted horizon
+```
+
+---
+
+### T6 · 正式归因修复与历史幂等重建
+
+**改动文件**
+
+- `app/services/paper_trading_attribution.py`
+- `app/services/paper_trading_helpers.py`
+- `app/services/paper_trading_orders.py`
+- `app/services/paper_trading_reconciler.py`
+- `app/db/models.py`（仅修正文档/契约说明；本方案不要求新增列）
+- `app/schemas/paper_trading.py`
+- `app/api/paper_trading.py`
+
+**实现要求**
+
+1. buy 快照状态判断从错误的 `ok` 修正为 `triggered`。
+2. buy contribution 只使用 T2 选出的独立策略，权重按 `score × member weight` 归一。
+3. 若历史快照没有 T2 字段，使用 session 冻结 mutex mapping 对原始 `hunt_signals` 进行同口径确定性重算。
+4. sell 归因按真实成交数量 FIFO 消费 buy lots：
+   - 先回放该 symbol 之前所有 filled/partially_filled buy/sell；
+   - 定位本 sell 实际消费的 buy lot 与数量；
+   - 按消费数量混合 lot contribution；
+   - 禁止使用“最近一笔 buy”简化。
+5. `apply_trade_pnl_attribution()` 在 sell PnL 已知后必须重新计算 FIFO 权重，再写 gross/net share；不能沿用下单时的零成交临时权重。
+6. 在 `PaperTrade.extra.attribution_v2` 持久化归因状态、unattributed reason 和 FIFO entry allocations。
+7. 历史 rebuild 需从已链接/可确定匹配的 DecisionSnapshot 派生并补写 `PaperTrade.extra.entry_thesis`；无法确定匹配时只记录 unattributed reason，禁止猜测。不得改写历史信号、动作、订单或成交字段。
+8. 扩展现有 attribution API，使用可选 `dimension`：
+   - `strategy_contribution`（默认，兼容现有调用）
+   - `signal_family`
+   - `entry_route`
+9. 响应增加 coverage 与守恒摘要：
+   - `attributed_trade_count`
+   - `unattributed_trade_count`
+   - `unattributed_reasons`
+   - `gross_pnl_source_total / attributed_total / delta`
+   - `net_pnl_source_total / attributed_total / delta`
+10. 新增显式幂等接口：
+   `POST /api/paper-trading/sessions/{session_id}/strategy-attribution/rebuild`。
+   - 先支持 dry-run 守恒计算；
+   - apply 时按交易时间顺序重建该 session 的 attribution rows；
+   - 不修改订单/成交/持仓/PnL 原值；
+   - 在 `session.input_manifest.migrations.attribution_v2` 写回版本、时间、行数和守恒结果；
+   - 任一 sell 权重和或 PnL 守恒失败时整体 rollback。
+11. 新订单在精确链接 DecisionSnapshot 后再次幂等 upsert attribution，避免 order service 内过早归因造成永久 unattributed。
+
+**完成不变量**
+
+```text
+有 linked snapshot 且存在 triggered hunt 的 buy 不得 unattributed
+每个 attributed trade 的 weight sum = 1
+每个 sell 的 gross/net attribution delta 在浮点容差内为 0
+/sessions/{id}/strategy-attribution 不再全部 unattributed
+```
+
+---
+
+### T7 · 生产配置迁移、部署与立即验收
+
+#### 7.1 变更前副作用确认与备份
+
+在修改 live group 或 session 前读回并保存：
+
+- 当前 active session id、group id、status；
+- `strategy_group_members` 三个 ABR member 的完整行；
+- session `group_snapshot`、`strategy_fingerprints`、`input_manifest`；
+- 当前 `paper_trade_attribution` 行数和按 session 导出；
+- 当前 session 全部 `PaperTrade.extra`（至少 `entry_thesis` / `attribution_v2` / `time_stop`）；
+- 当前 positions、未终结/不确定 buy orders、`max_positions`；
+- Profit Sweep ledger/status，只读确认，不修改。
+
+历史先例约束：
+
+- live group 更新不会自动进入 active session 冻结快照；此前 `main_money_flow` 已出现“live 已启用但 active session 不生效”，最终改为显式 backfill。故本轮禁止只改 live member 后宣称 mutex 生效。
+- `deploy_remote.sh` 可回滚镜像和 `.env`，但不能自动恢复数据库 JSON/归因重建；上述数据必须单独保留回滚材料。
+
+#### 7.2 代码部署
+
+- 变更前执行 `git diff --check` 和修改文件的 Python 编译检查；不新增或运行测试文件；
+- 使用项目既有 `deploy_remote.sh` 路径部署；本地不构建镜像；
+- 确认新容器加入 `q_hunter_net`；
+- `/health` 成功后记录新镜像/进程启动时间；
+- 所有迁移与验收调用必须发生在该启动时间之后；旧日志不能替代新进程响应。
+
+#### 7.3 新进程配置与数据迁移顺序
+
+1. 通过新进程成员更新 API，把三个 ABR live member 的 `mutex_group` 设置为 `abr_tick`。
+2. 读回 group detail，确认三者一致且其余成员未变。
+3. 调用 T1 显式 active-session backfill。
+4. 重新读回 session `group_snapshot.members` 和 migration receipt。
+5. attribution rebuild 先 dry-run；守恒通过后 apply。
+6. 读回三种 dimension 和 migration receipt。
+
+禁止直接 close/create session；否则会重置统计边界并把改造前后资金/持仓语义混在一起。
+
+---
+
+## 5. 验收矩阵
+
+### 5.1 即时发布门禁（不等待观察期）
+
+| ID | 验收项 | 方法 | 通过条件 |
+|---|---|---|---|
+| V1 | 新进程 | qh `/health` + 容器启动时间 | 响应来自新镜像、新进程 |
+| V2 | live mutex | group detail API | 三个 ABR 均为 `abr_tick` |
+| V3 | frozen mutex | session API/DB | active session 三个 ABR 均为 `abr_tick`，migration receipt 存在 |
+| V4 | 独立族 | 用 08-31 真实持久 DecisionSnapshot 重放聚合 | ABR raw≥2 时 independent=1；ABR 单族不能满足 min=2 |
+| V5 | score 审计 | 用同一真实快照重算 | 三个 ABR class=rule_based；unknown count=0；混合 known class 时 mixed=true |
+| V6 | 槽位原子约束 | 用 08-07 真实委托时序重放实际 slot gate | 第 11、12 个不同 symbol 被 capacity_blocked；occupied 最大值=10 |
+| V7 | 当前槽位 | 新进程读取真实 positions + 未终结/不确定 buys | distinct occupied≤max；查询失败不得返回健康空集合 |
+| V8 | 交易日周期 | 使用真实交易日历与历史周五→周一 buy lot | holding trading days=1，calendar source/coverage 可读回 |
+| V9 | attribution dry-run | rebuild dry-run | 所有 sell 权重和=1；gross/net delta 在容差内为 0 |
+| V10 | attribution apply | rebuild apply 后 API/DB 读回 | 不再全部 unattributed；三种 dimension 可复算；receipt 持久化 |
+| V11 | entry thesis | 历史 rebuild 后 trade API 读回 | 可确定匹配记录的 primary、families、horizon、unit 完整；不可确定记录有明确原因 |
+| V12 | 静默失败守恒 | 新进程运行计数/快照查询 | actionable = linked trade + explicit blocked；pending_dispatch=0 |
+
+V4/V5/V6 必须使用报告对应的真实持久数据，不允许用同类结果聚堆或手造单一 happy path。
+
+### 5.2 首个自然 OPEN/ADD 的上线后分析
+
+本项**不作为部署前等待条件，也不设置 N 日观察期**。系统保持上线；出现首个自然 OPEN/ADD 后立即读回一次：
+
+- 决策 raw/independent family；
+- `extra.dispatch.outcome`；
+- occupied before/after；
+- linked trade/order status；
+- entry thesis；
+- attribution rows。
+
+若该自然事件出现“OPEN/ADD 无 linked trade 且无 outcome”，属于 P0 静默失败，立即回滚/修复；不能归类为普通观察项。
+
+### 5.3 失败即阻断
+
+以下任一项失败，不得宣称 P0 完成：
+
+1. live mutex 已改但 active frozen snapshot 未生效；
+2. ABR 同族仍能单独满足 min trigger=2；
+3. 三个 ABR 仍为 `score_method=unknown`；
+4. 08-07 时序重放仍出现 occupied>10；
+5. broker 查询失败被解释为空仓并继续 OPEN；
+6. actionable snapshot finalize 后仍为 `pending_dispatch`；
+7. 日历失败退化为自然日并触发退出；
+8. 有 linked+triggered buy 仍落入 unattributed；
+9. sell FIFO 归因权重和或 PnL 合计不守恒；
+10. 归因重建、mutex 迁移没有持久 receipt；
+11. 新进程未实际调用，只提供本地结果或旧日志。
+
+---
+
+## 6. 插桩与持久状态
+
+复用现有 `DecisionSnapshot.extra`、`PaperTrade.extra`、daily perf 和 intraday manifest，不新增数据库表。
+
+必须增加的计数：
+
+```text
+entry_dispatch.actionable
+entry_dispatch.ordered
+entry_dispatch.submission_unknown
+entry_dispatch.blocked.<reason>
+entry_dispatch.pending_after_finalize
+entry_slot.positions
+entry_slot.open_or_uncertain_buy_symbols
+entry_slot.occupied
+entry_slot.max_positions
+entry_slot.query_ok
+entry_slot.query_failed
+signal_ensemble.raw_triggered
+signal_ensemble.independent_triggered
+signal_ensemble.mutex_suppressed
+score_audit.unknown_triggered
+attribution_v2.attributed
+attribution_v2.unattributed
+attribution_v2.pnl_reconciliation_error
+time_stop.calendar_unavailable
+time_stop.coverage_incomplete
+```
+
+守恒关系：
+
+```text
+entry_dispatch.actionable
+= ordered
++ submission_unknown
++ Σ blocked.<reason>
+
+entry_slot.occupied
+= |position_symbols ∪ open_or_uncertain_buy_symbols|
+
+raw_triggered
+= independent_triggered + mutex_suppressed
+```
+
+正常 HOLD/NOT_TRIGGERED 不刷 warning。以下情况必须 warning/error：
+
+- actionable 未收口；
+- occupied 超上限；
+- broker query failure；
+- score unknown 出现在 triggered 主链；
+- attribution 不守恒；
+- time stop 日历覆盖不足。
+
+---
+
+## 7. 风险与回滚
+
+| 变更 | 预期副作用 | 回滚方式 |
+|---|---|---|
+| ABR mutex | ABR 单族开仓减少，可能增加现金 | 恢复 live member 与 session snapshot 的原 mutex 值 |
+| slot hard gate | 买入数量只会减少，不会增加；查询失败时停止买入 | 回滚镜像；不建议绕过硬约束长期运行 |
+| trading-day time stop | 周末/节假日不再推进 horizon，持仓可能比旧自然日实现更久 | 回滚镜像；entry thesis JSON 向后兼容，可保留 |
+| dispatch/entry metadata | JSON 体积增加 | 回滚镜像；新 key 被旧代码忽略 |
+| attribution rebuild | 图表和 API 数值重算，不影响账户/订单 | 从变更前导出恢复 `paper_trade_attribution`；PaperTrade extra 可保留或按备份恢复 |
+| intraday order gate 接入 | 与 daily/Profit Sweep 争用时可能延迟本 tick | 回滚镜像；不得通过关闭 Profit Sweep 规避 |
+
+回滚顺序：
+
+1. 停止继续调用 migration/rebuild；
+2. 使用 `deploy_remote.sh` 自动/手动恢复上一镜像与 `.env`；
+3. 恢复三个 live member 的 mutex；
+4. 恢复 active session `group_snapshot/input_manifest` 备份；
+5. 如 attribution API 与旧镜像语义冲突，恢复该 session 的 attribution 导出；
+6. 新进程启动后重新读回 health、session、positions、未终结订单和 sweep status。
+
+禁止通过关闭盘中交易或关闭 Profit Sweep 作为回滚替代。
+
+---
+
+## 8. 完成后的上线分析，不属于本轮编码
+
+P0 上线后直接积累新数据，不预设观察期。后续分析只回答以下问题，不自动改参数：
+
+1. ABR 同族去重后，`impact_sweep_recovery` 的资金/槽位占比是否仍异常；
+2. tail 的自然 OPEN 被阻断时，主因是 capacity、cooldown、window、cash 还是 open order；
+3. 分数与扣除真实费用后的收益是否单调；
+4. 是否需要 tail 预留槽位/现金；
+5. 是否有证据支持调整 impact 阈值/权重、分数 sizing 或 repricing；
+6. 交易日 horizon 修正后，持有期、换手和净收益如何变化。
+
+这些分析不得反向阻塞本次 P0 上线，也不得在无数据时提前写死参数。
+
+---
+
+## 9. 任务状态表
+
+| ID | 任务 | 依赖 | 状态 |
+|---|---|---|---|
+| T1 | mutex 配置链、冻结快照与显式 backfill | - | IMPLEMENTED |
+| T2 | 独立信号族计数与 score 审计 | T1 | PARTIAL |
+| T3 | 槽位硬约束与跨周期原子化 | - | PARTIAL |
+| T4 | dispatch outcome 与精确快照链接 | T3 | PARTIAL |
+| T5 | entry thesis 与交易日 time stop | T2、T4 | PARTIAL |
+| T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | PARTIAL |
+| T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
+
+实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
+
+## 10. 变更记录
+
+| 日期 | 变更 | 结果 |
+|---|---|---|
+| 2026-08-31 | 新建本实施计划 | 冻结 P0 一次性落地范围、任务顺序、数据契约、即时验收与回滚方式；无长期观察期 |
+| 2026-09-01 | T1~T6 编码落地 | mutex 配置链/独立族审计/槽位硬门/dispatch 收口/交易日 time stop/归因 FIFO+rebuild 已写入代码；T7 部署与新进程验收未做 |
+| 2026-09-01 | 复评 P0/P1 修复 | broker 失败不再解释为空仓；filled 立即占本批槽；buy retry 进入账户门并检查容量；快照写入失败逐条回退且 finalize 补写；rebuild 单事务提交；mutex 入选键统一；entry_route 按 FIFO buy thesis；time-stop 盘中写回；拒单不再扣本批现金。T7 仍 TODO |
+| 2026-09-01 | 第二轮复评修复 | buy retry 使用 EntrySlotGate 行锁+批次预留，strict 刷新失败则禁止买单重试；占槽集合并入 broker `query_orders_strict`；精确 `decision_time` 链接禁止同日回退，先写 dispatch 再建链；finalize 收口非 dict dispatch；历史 thesis 走 `build_entry_thesis` 保留全部 triggered；avoid/无触发分支补 score 审计字段；运行计数写入 daily perf / intraday manifest；同周期 time-stop 压制 ADD 并收口 `time_stop_exit`；`signal_family/entry_route` 按同一 KPI 桶计算。T2–T6 标 PARTIAL，T7 仍 TODO |
+| 2026-09-01 | 第三轮复评修复 | `place_buy_order(commit=False)` 与行锁同一事务；filled 投影到本地持仓；ordered-unlinked 持久改写并计数；intraday 审计计数改到 tick finalize；time_stop_exit 计入 DispatchCounters；历史 thesis 贡献表含全部 triggered；删除零调用 remap 死实现。T7 仍 TODO |
+| 2026-09-01 | 第四轮复评修复 | retry child 在同一事务补归因；持仓投影按 trade.extra 差额幂等，幂等重放不投影；删除 TypeError commit 回退；通知改到行锁 commit 成功后；ordered_unlinked 回冲 ordered 并写入 daily perf；tick finalize 先归零再写审计/dispatch/slot；行锁内只重载数据库。T7 仍 TODO |
+| 2026-09-01 | 第五轮复评修复 | 冻结 `strict_broker_buy_symbols`，锁内与本地 slots 取并集；HOLD tick 读取真实 entry_slot，失败不写健康空集合；新增 blocked outcome `idempotent_replay`；daily 补 `entry_slot.positions` 计数。T7 仍 TODO |
+| 2026-09-01 | 第六轮复评修复 | `snapshot_entry_slot_state` 对持仓和订单都走 strict；失败覆盖写 `query_ok=false` 而不保留旧健康值；daily finalize 在 HOLD 主路径写入 slot 计数。T7 仍 TODO |
+| 2026-09-01 | 第七轮复评修复 | 异常 tick 归零 `signal_ensemble.*`/`score_audit.*` 并写入空 `entry_dispatch`，避免上一成功 tick 的审计数据挂到当前完成时间。T7 仍 TODO |
+| 2026-09-01 | T7 部署中签名列加宽 | mutex 纳入签名后 `codes_hash+params_hash+mutex_hash` 为 192 字符，超出 `strategy_groups.member_signature VARCHAR(128)`，成员更新 500。列改为 VARCHAR(256) 后重部署再继续 mutex 迁移 |
+| 2026-09-01 | T7 rebuild extra 脏标记 | SQLAlchemy JSON 原地改 `PaperTrade.extra` 未落库，attribution_v2/entry_thesis 覆盖为 0。改为新 dict + `flag_modified` 后重部署并再次 apply |
+| 2026-09-01 | T7 新进程验收 | 镜像 `q-hunter:20260901-163017-14b3645`，网络 `q_hunter_net`，session 5 / group 4。live+frozen ABR=`abr_tick`；归因 apply 784 行 delta=0；08-31 重放 ABR 单族 independent=1 unknown=0；08-07 第 11/12 笔 capacity_blocked。现仓 occupied=11 为历史超限，query_ok=true。未关 session、未改持仓、未动 Profit Sweep |

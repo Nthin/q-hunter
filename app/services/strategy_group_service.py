@@ -303,6 +303,13 @@ def _build_member_signature_from_inputs(members: list[Any]) -> str:
         for m in sorted_members
     }
 
+    # 独立信号族（mutex_group）纳入签名：仅改 mutex 也必须让签名变化，
+    # 否则冻结快照 / 候选快照无法区分"改过族配置"与"完全没动"。
+    mutex_payload = {
+        m.strategy_code: _normalize_mutex_group(getattr(m, "mutex_group", None))
+        for m in sorted_members
+    }
+
     codes_hash = hashlib.sha256("|".join(sorted_codes).encode("utf-8")).hexdigest()
     params_hash = hashlib.sha256(
         json.dumps(
@@ -312,7 +319,15 @@ def _build_member_signature_from_inputs(members: list[Any]) -> str:
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
-    return f"{codes_hash}{params_hash}"
+    mutex_hash = hashlib.sha256(
+        json.dumps(
+            mutex_payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return f"{codes_hash}{params_hash}{mutex_hash}"
 
 
 def _validate_strategy_enabled(code: str) -> None:
@@ -328,6 +343,14 @@ def _normalize_params_override(value: dict | None) -> dict:
     if not value:
         return {}
     return dict(value)
+
+
+def _normalize_mutex_group(value: Any) -> str | None:
+    """规范化 mutex_group：空白串视为未配置（None）。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _normalize_json_config(value: BaseModel | dict[str, Any] | None) -> dict[str, Any]:
@@ -531,9 +554,7 @@ def _validate_action_policy(
         raw_policy = policy["missing_data_policy"]
         if raw_policy is not None:
             if not isinstance(raw_policy, str):
-                raise ValueError(
-                    "action_policy.missing_data_policy 必须为字符串"
-                )
+                raise ValueError("action_policy.missing_data_policy 必须为字符串")
             if raw_policy not in _SUPPORTED_MISSING_DATA_POLICIES:
                 raise ValueError(
                     "action_policy.missing_data_policy 仅支持: "
@@ -661,7 +682,9 @@ class StrategyGroupService:
             return None
         calendar_start = (end_dt - timedelta(days=12)).isoformat()
         try:
-            result = self.provider.bars.get_trade_calendar(calendar_start, trade_date[:10])
+            result = self.provider.bars.get_trade_calendar(
+                calendar_start, trade_date[:10]
+            )
         except Exception:
             result = None
         if result is not None and result.available and result.data:
@@ -763,14 +786,10 @@ class StrategyGroupService:
             ).strip()
             if listed_cutoff:
                 listing_status = "ready"
-                listing_reason = (
-                    f"已按交易日口径执行上市天数过滤（cutoff_trade_date={listed_cutoff}）。"
-                )
+                listing_reason = f"已按交易日口径执行上市天数过滤（cutoff_trade_date={listed_cutoff}）。"
             else:
                 listing_status = "degraded"
-                listing_reason = (
-                    "交易日历或 listed_date 覆盖不足，已按字段契约降级跳过上市天数过滤。"
-                )
+                listing_reason = "交易日历或 listed_date 覆盖不足，已按字段契约降级跳过上市天数过滤。"
             filters.append(
                 {
                     "filter_key": "exclude_new_listing_days_lt",
@@ -792,9 +811,7 @@ class StrategyGroupService:
             except (TypeError, ValueError):
                 min_mc_value = 0.0
             mc_status = (
-                "ready"
-                if coverage_summary.get("status") == "ready"
-                else "degraded"
+                "ready" if coverage_summary.get("status") == "ready" else "degraded"
             )
             scope_total = coverage_summary.get("candidate_total")
             covered_count = coverage_summary.get("derived_count")
@@ -811,10 +828,12 @@ class StrategyGroupService:
                     )
                 ]
                 if covered_count is not None and scope_total is not None:
-                    reason_parts.append(
-                        f"市值派生覆盖 {covered_count}/{scope_total}"
-                    )
-                if scope_total and covered_count is not None and covered_count < scope_total:
+                    reason_parts.append(f"市值派生覆盖 {covered_count}/{scope_total}")
+                if (
+                    scope_total
+                    and covered_count is not None
+                    and covered_count < scope_total
+                ):
                     if strict_mode:
                         reason_parts.append(
                             "；严格模式下未派生出市值的标的会被剔除，口径不会被动放宽。"
@@ -1145,6 +1164,7 @@ class StrategyGroupService:
                 role=member_input.role,
                 notes=member_input.notes,
                 display_order=member_input.display_order,
+                mutex_group=_normalize_mutex_group(member_input.mutex_group),
                 enabled=member_input.enabled,
             )
             self.db.add(member)
@@ -1332,6 +1352,7 @@ class StrategyGroupService:
             role=payload.role,
             notes=payload.notes,
             display_order=payload.display_order,
+            mutex_group=_normalize_mutex_group(payload.mutex_group),
             enabled=payload.enabled,
         )
         self.db.add(member)
@@ -1370,7 +1391,7 @@ class StrategyGroupService:
     ) -> StrategyGroupMember:
         """
         更新成员属性。
-        仅允许更新 weight / enabled / role / notes / display_order。
+        仅允许更新 weight / enabled / role / notes / display_order / mutex_group。
         """
         member = (
             self.db.query(StrategyGroupMember)
@@ -1389,6 +1410,10 @@ class StrategyGroupService:
                 strategy_code,
                 update_fields["params_override"],
             )
+        if "mutex_group" in update_fields:
+            update_fields["mutex_group"] = _normalize_mutex_group(
+                update_fields["mutex_group"]
+            )
         for field_name, value in update_fields.items():
             setattr(member, field_name, value)
 
@@ -1397,3 +1422,81 @@ class StrategyGroupService:
         self.db.commit()
         self.db.refresh(member)
         return member
+
+    def backfill_active_session_mutex_groups(
+        self, group_id: int, session_id: int
+    ) -> dict[str, Any]:
+        """把 live member 的 mutex_group 复制到指定 active/paused session 冻结快照。
+
+        只改同 code 成员的 mutex_group，不刷新 weight / params / action_policy。
+        必须由管理端点显式调用，禁止启动时自动执行。
+        """
+        group = self.get_group(group_id)
+        if group is None:
+            raise ValueError(f"策略组 {group_id} 不存在")
+        session = self.db.get(PaperTradingSession, session_id)
+        if session is None:
+            raise ValueError(f"模拟交易会话 {session_id} 不存在")
+        if session.group_id != group_id:
+            raise ValueError(
+                f"会话 {session_id} 属于策略组 {session.group_id}，不是 {group_id}"
+            )
+        if session.status not in ("active", "paused"):
+            raise ValueError(
+                f"会话 {session_id} 当前状态为 {session.status}，仅 active/paused 可回填"
+            )
+
+        live_members = self.get_members(group_id)
+        live_mutex = {
+            m.strategy_code: _normalize_mutex_group(m.mutex_group) for m in live_members
+        }
+        snapshot = dict(session.group_snapshot or {})
+        members = list(snapshot.get("members") or [])
+        before: dict[str, str | None] = {}
+        after: dict[str, str | None] = {}
+        changed = False
+        updated_members: list[dict[str, Any]] = []
+        for item in members:
+            if not isinstance(item, dict):
+                updated_members.append(item)
+                continue
+            code = str(item.get("strategy_code") or "")
+            before[code] = item.get("mutex_group")
+            if code in live_mutex:
+                new_value = live_mutex[code]
+                if item.get("mutex_group") != new_value:
+                    item = dict(item)
+                    item["mutex_group"] = new_value
+                    changed = True
+            after[code] = item.get("mutex_group")
+            updated_members.append(item)
+
+        if changed:
+            snapshot["members"] = updated_members
+            session.group_snapshot = snapshot
+        manifest = dict(session.input_manifest or {})
+        migrations = dict(manifest.get("migrations") or {})
+        receipt = {
+            "version": "abr_mutex_v1",
+            "applied_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(
+                timespec="seconds"
+            ),
+            "session_id": session_id,
+            "group_id": group_id,
+            "changed": changed,
+            "before": before,
+            "after": after,
+        }
+        migrations["abr_mutex_v1"] = receipt
+        manifest["migrations"] = migrations
+        session.input_manifest = manifest
+        self.db.commit()
+        self.db.refresh(session)
+        return {
+            "session_id": session_id,
+            "group_id": group_id,
+            "changed": changed,
+            "before": before,
+            "after": after,
+            "receipt": receipt,
+        }

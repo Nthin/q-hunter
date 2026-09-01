@@ -173,8 +173,36 @@ class DecisionSnapshotService(BasePaperSubService):
         session_id: int,
         trade: PaperTrade,
         trade_date: str,
-    ) -> None:
-        """将新生成交易记录回填到同标的当日决策快照 linked_trade_id。"""
+        decision_time: datetime | None = None,
+        *,
+        commit: bool = True,
+    ) -> bool:
+        """将新生成交易记录回填到决策快照 linked_trade_id。
+
+        2026-08-31 委托行为修正 T4：新路径必须按 ``(session, symbol,
+        decision_time)`` **精确**链接。传入 ``decision_time`` 时禁止回退到同日
+        其它分钟快照，避免错链。仅 ``decision_time is None`` 才走历史同日回退。
+        返回是否成功写入 ``linked_trade_id``。
+        """
+        if decision_time is not None:
+            decision = (
+                self.db.query(DecisionSnapshot)
+                .filter(
+                    DecisionSnapshot.context_type == "paper_trading",
+                    DecisionSnapshot.context_id == session_id,
+                    DecisionSnapshot.symbol == trade.symbol,
+                    DecisionSnapshot.decision_time == decision_time,
+                )
+                .order_by(DecisionSnapshot.id.desc())
+                .first()
+            )
+            if decision is None:
+                return False
+            decision.linked_trade_id = trade.id
+            if commit:
+                self.db.commit()
+            return True
+
         day_start = trade_datetime_cst(trade_date, 0, 0, 0)
         day_end = day_start + timedelta(days=1)
         decision = (
@@ -190,9 +218,76 @@ class DecisionSnapshotService(BasePaperSubService):
             .order_by(DecisionSnapshot.decision_time.desc())
             .first()
         )
-        if decision is not None:
-            decision.linked_trade_id = trade.id
+        if decision is None:
+            return False
+        decision.linked_trade_id = trade.id
+        if commit:
             self.db.commit()
+        return True
+
+    def merge_decision_snapshot_extra(
+        self,
+        session_id: int,
+        symbol: str,
+        decision_time: datetime | None,
+        patch: dict[str, Any],
+        *,
+        trade_date: str | None = None,
+        create_if_missing: bool = False,
+        final_action: str | None = None,
+        commit: bool = True,
+        linked_trade_id: int | None = None,
+    ) -> bool:
+        """在原值上 merge 顶层级 key 到 ``DecisionSnapshot.extra``。
+
+        - 命中多行时取最新（id 最大）的一行，避免盘中同 symbol 多时点快照互相污染；
+        - 每个 key 在已有 dict 上做**浅 merge**（禁止覆盖已有 extra），
+          嵌套非 dict 值直接替换；
+        - 返回是否命中并写入。
+        """
+        if not patch:
+            return False
+        query = self.db.query(DecisionSnapshot).filter(
+            DecisionSnapshot.context_type == "paper_trading",
+            DecisionSnapshot.context_id == session_id,
+            DecisionSnapshot.symbol == symbol,
+        )
+        if decision_time is not None:
+            query = query.filter(DecisionSnapshot.decision_time == decision_time)
+        elif trade_date:
+            day_start = trade_datetime_cst(trade_date, 0, 0, 0)
+            day_end = day_start + timedelta(days=1)
+            query = query.filter(
+                DecisionSnapshot.decision_time >= day_start,
+                DecisionSnapshot.decision_time < day_end,
+            )
+        decision = query.order_by(DecisionSnapshot.id.desc()).first()
+        if decision is None:
+            if not create_if_missing or decision_time is None:
+                return False
+            decision = DecisionSnapshot(
+                context_type="paper_trading",
+                context_id=session_id,
+                symbol=symbol,
+                decision_time=decision_time,
+                final_action=final_action,
+                extra={},
+            )
+            self.db.add(decision)
+        current = decision.extra if isinstance(decision.extra, dict) else {}
+        merged = dict(current)
+        for key, value in patch.items():
+            old = merged.get(key)
+            if isinstance(old, dict) and isinstance(value, dict):
+                merged[key] = {**old, **value}
+            else:
+                merged[key] = value
+        decision.extra = merged
+        if linked_trade_id is not None:
+            decision.linked_trade_id = linked_trade_id
+        if commit:
+            self.db.commit()
+        return True
 
     def purge_expired_decision_snapshots(
         self,

@@ -50,6 +50,28 @@ from app.services.paper_trading_helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _build_entry_thesis_extra_patch(
+    entry_thesis: dict[str, Any] | None,
+    parent_trade: PaperTrade | None,
+) -> dict[str, Any]:
+    """构造 ``PaperTrade.extra.entry_thesis`` patch（2026-08-31 委托行为修正 T5）。
+
+    - 新单：直接使用传入的 thesis；
+    - retry（``parent_trade`` 非空）：继承 parent 已冻结的 thesis，不重新解释
+      当前信号；parent 无 thesis 时才退回传入值。
+    """
+    if parent_trade is not None:
+        parent_extra = (
+            parent_trade.extra if isinstance(parent_trade.extra, dict) else {}
+        )
+        inherited = parent_extra.get("entry_thesis")
+        if isinstance(inherited, dict) and inherited:
+            return {"entry_thesis": dict(inherited)}
+    if isinstance(entry_thesis, dict) and entry_thesis:
+        return {"entry_thesis": dict(entry_thesis)}
+    return {}
+
+
 class OrderPlacementService(BasePaperSubService):
     """下单 sub-service。
 
@@ -64,7 +86,9 @@ class OrderPlacementService(BasePaperSubService):
     # ---- 价格 helper --------------------------------------------------------
 
     def get_close_price(self, symbol: str, trade_date: str) -> float | None:
-        result = self._service.provider.bars.get_daily_bars(symbol, trade_date, trade_date)
+        result = self._service.provider.bars.get_daily_bars(
+            symbol, trade_date, trade_date
+        )
         if not result.available or result.data is None:
             return None
         df = result.data
@@ -211,14 +235,24 @@ class OrderPlacementService(BasePaperSubService):
         *,
         retry_attempt: int = 0,
         parent_trade: PaperTrade | None = None,
+        entry_thesis: dict[str, Any] | None = None,
+        commit: bool = True,
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。
 
         retry 模式（``retry_attempt > 0`` 且 ``parent_trade`` 不为空）下：
         - idempotency_key 走 ``parent.idempotency_key + _retry{N}``，绕过原 key 防重；
         - extra 中追加 retry 元数据（attempt / parent / root / last_attempt_at / trigger）。
+
+        ``entry_thesis``（2026-08-31 委托行为修正 T5）：新单直接冻结完整入场
+        thesis 到 ``PaperTrade.extra.entry_thesis``；retry 继承 root/parent 已冻结的
+        thesis，不重新解释当前信号（避免重报时信号已漂移导致口径不一致）。
         """
-        if retry_attempt > 0 and parent_trade is not None and parent_trade.idempotency_key:
+        if (
+            retry_attempt > 0
+            and parent_trade is not None
+            and parent_trade.idempotency_key
+        ):
             idempotency_key = make_retry_idempotency_key(
                 parent_trade.idempotency_key, retry_attempt
             )
@@ -235,10 +269,12 @@ class OrderPlacementService(BasePaperSubService):
             .first()
         )
         if existing_trade is not None:
+            setattr(existing_trade, "_idempotent_replay", True)
             return existing_trade
         retry_extra_patch = self._build_retry_extra_patch(
             parent_trade, retry_attempt, _utc_now()
         )
+        thesis_patch = _build_entry_thesis_extra_patch(entry_thesis, parent_trade)
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -269,10 +305,11 @@ class OrderPlacementService(BasePaperSubService):
                     "rejection_category": rejection_category,
                     "recommended_action": recommended_action,
                     **retry_extra_patch,
+                    **thesis_patch,
                 },
             )
             self.db.add(trade)
-            self.db.commit()
+            self._finalize_buy_trade(trade, commit=commit)
             return trade
 
         resp = self._service.bridge.place_order(
@@ -304,6 +341,7 @@ class OrderPlacementService(BasePaperSubService):
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
                 **retry_extra_patch,
+                **thesis_patch,
             },
         )
 
@@ -328,6 +366,7 @@ class OrderPlacementService(BasePaperSubService):
                     or resp.get("ord_rej_reason")
                 ),
                 **retry_extra_patch,
+                **thesis_patch,
             }
         elif submission == "unknown":
             trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
@@ -340,6 +379,7 @@ class OrderPlacementService(BasePaperSubService):
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
                 **retry_extra_patch,
+                **thesis_patch,
             }
         else:
             trade.order_status = "bridge_error"
@@ -351,18 +391,24 @@ class OrderPlacementService(BasePaperSubService):
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
                 **retry_extra_patch,
+                **thesis_patch,
             }
 
         # 通知快照必须在 commit 前构建：SessionLocal expire_on_commit=True，
         # 提交后读 ORM 属性会触发 DB 回源，违背通知旁路"发送线程无 DB"约束。
-        notice = OrderNotice.from_trade(trade)
         self.db.add(trade)
-        self.db.commit()
-        # 任务 #6 - A：成交 trade 落库后写策略归因明细。失败仅 warning，
-        # 不能阻塞主交易链路（attribution service 已自带 try/except）。
-        self._service.attribution.upsert_trade_attribution(trade.id)
-        notify_order_placed(notice)
+        self._finalize_buy_trade(trade, commit=commit)
         return trade
+
+    def _finalize_buy_trade(self, trade: PaperTrade, *, commit: bool) -> None:
+        """flush 拿 id；默认 commit。``commit=False`` 供行锁调用方在同一事务收尾。"""
+        notice = OrderNotice.from_trade(trade)
+        if commit:
+            self.db.commit()
+            self._service.attribution.upsert_trade_attribution(trade.id)
+            notify_order_placed(notice)
+            return
+        self.db.flush()
 
     # ---- 卖单 ---------------------------------------------------------------
 

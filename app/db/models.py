@@ -93,7 +93,7 @@ class StrategyGroup(Base):
         JSON, nullable=False, default=dict
     )
     member_signature: Mapped[str | None] = mapped_column(
-        String(128), nullable=True, index=True
+        String(256), nullable=True, index=True
     )
 
     created_at: Mapped[datetime] = mapped_column(
@@ -405,9 +405,11 @@ class PaperTradeAttribution(Base):
     """模拟交易 trade 级策略归因明细（任务 #6 - A：score-weighted）。
 
     每条 trade 在落库后由 AttributionService 写入若干条本表记录：
-    - 当 trade 关联的 DecisionSnapshot.hunt_signals 中有 ≥1 个 status='ok' 且
-      score>0 的策略：按 score 占比加权，每个策略一行；权重之和 = 1。
-    - 否则单行 strategy_code='unattributed' weight=1.0。
+    - buy：只消费 hunt_signals 中 status='triggered' 的**独立信号族入选策略**，
+      按 score × member weight 归一，权重之和 = 1。
+    - sell：按实际成交数量 FIFO 消费 buy lots，再按消费数量混合各 lot 贡献。
+    - 否则单行 strategy_code='unattributed' weight=1.0，并在 trade.extra.attribution_v2
+      持久化原因。
     成交 PnL 已知后，由 OrderReconcilerService 触发回填
     `gross_pnl_share` / `net_pnl_share = pnl * weight`。
 

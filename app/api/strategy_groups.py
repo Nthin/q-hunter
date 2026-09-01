@@ -324,6 +324,27 @@ def add_member(
     return _enrich_member_dto(StrategyGroupMemberDTO.model_validate(member))
 
 
+@router.post("/{group_id}/backfill-active-session-mutex-groups")
+def backfill_active_session_mutex_groups_api(
+    group_id: int,
+    session_id: int = Query(..., description="必须显式指定要回填的 session_id"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """把 live member 的 mutex_group 复制到指定 active/paused session 冻结快照。
+
+    不在进程启动时自动执行。只改 mutex_group，不刷新 weight / params /
+    action_policy。回执写入 session.input_manifest.migrations.abr_mutex_v1。
+    """
+    svc = StrategyGroupService(db)
+    try:
+        return svc.backfill_active_session_mutex_groups(group_id, session_id)
+    except ValueError as exc:
+        detail = str(exc)
+        if "不存在" in detail:
+            raise HTTPException(status_code=404, detail=detail) from exc
+        raise HTTPException(status_code=400, detail=detail) from exc
+
+
 @router.put(
     "/{group_id}/members/{strategy_code}",
     response_model=StrategyGroupMemberDTO,

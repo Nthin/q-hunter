@@ -39,15 +39,36 @@ from app.services.paper_trading_base import (
     BasePaperSubService,
 )
 from app.services.paper_trading_candidates import build_selection_filter_hash
+from app.services.paper_trading_entry_dispatch import (
+    DispatchContext,
+    DispatchCounters,
+    EntryDecision,
+    EntrySlotGate,
+    close_add_signals_for_time_stop,
+    execute_entry_dispatch,
+    finalize_pending_dispatches,
+    record_entry_slot_counters,
+    snapshot_entry_slot_state,
+)
 from app.services.paper_trading_helpers import (
+    DISPATCH_OUTCOME_COOLDOWN,
+    DISPATCH_OUTCOME_TIME_STOP_EXIT,
+    DISPATCH_OUTCOME_WINDOW_BLOCKED,
     _counts_as_effective_order,
     _get_execution_guard,
     _is_open_buy_order_status,
     _utc_now,
     _coerce_initial_size_fraction,
     analyze_sellable_quantity_from_trade_log,
+    attach_pending_entry_fields,
+    build_entry_thesis,
+    build_mutex_group_mapping,
     compute_buy_quantity,
+    count_holding_trading_days,
     estimate_sellable_quantity_from_trade_log,
+    inspect_trade_calendar_result,
+    persist_time_stop_exit_detail,
+    record_signal_audit_counters,
 )
 from app.services.paper_trading_order_gate import get_order_execution_gate
 from app.services.strategy_runtime import (
@@ -165,6 +186,34 @@ class DailyRunService(BasePaperSubService):
             if probe is not None:
                 self._record_daily_perf(session_id, "daily_perf_predownload", probe)
 
+    def _persist_time_stop_calendar(
+        self,
+        session: PaperTradingSession,
+        calendar: dict[str, Any],
+        *,
+        source: str,
+    ) -> None:
+        """把 time-stop 交易日历可用性写入 session.input_manifest（fail-closed 审计）。"""
+        try:
+            manifest = dict(session.input_manifest or {})
+            skip_reason = str(calendar.get("skip_reason") or "")
+            payload = {
+                "time_stop_calendar_status": calendar.get("status"),
+                "time_stop_calendar_source": calendar.get("source") or source,
+                "time_stop_calendar_coverage_complete": bool(
+                    calendar.get("coverage_complete")
+                ),
+                "time_stop_skipped_calendar_unavailable": skip_reason
+                in {"calendar_unavailable", "coverage_incomplete"}
+                or bool(calendar.get("skipped")),
+            }
+            manifest.update(payload)
+            session.input_manifest = manifest
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            logger.debug("time_stop calendar 审计写入失败", exc_info=True)
+
     def _record_daily_perf(
         self, session_id: int, manifest_key: str, probe: Any
     ) -> None:
@@ -247,6 +296,7 @@ class DailyRunService(BasePaperSubService):
             strategies, weights, params_overrides = self._step_load_strategies(
                 members, group_id=session.group_id
             )
+            mutex_groups = build_mutex_group_mapping(members)
 
         # 先同步 bridge 真相源，再加载本地投影用于后续计算
         with perf.step("sync_positions_pre"):
@@ -287,6 +337,7 @@ class DailyRunService(BasePaperSubService):
                 strategies=strategies,
                 params_overrides=params_overrides,
                 weights=weights,
+                mutex_groups=mutex_groups,
                 local_positions=local_positions,
                 market_ctx=market_ctx,
             )
@@ -312,6 +363,18 @@ class DailyRunService(BasePaperSubService):
                 local_positions=local_positions,
                 exit_signals=signals["exit_signals"],
             )
+            time_stop_add_blocked = 0
+            if time_stop_holding_days:
+                signals["add_signals"], time_stop_add_blocked = (
+                    close_add_signals_for_time_stop(
+                        self._service,
+                        session,
+                        trade_date,
+                        signals["add_signals"],
+                        set(time_stop_holding_days),
+                    )
+                )
+            signals["time_stop_add_blocked"] = time_stop_add_blocked
 
         # 4-5. 下单段：与账户级 profit sweep 结算互斥（见 paper_trading_order_gate）。
         # 卖出与买入必须同处一个临界区：买入循环开始时只读一次 capital_hold，且不能
@@ -344,11 +407,19 @@ class DailyRunService(BasePaperSubService):
                     local_positions=local_positions,
                     open_signals=signals["open_signals"],
                     add_signals=signals["add_signals"],
+                    time_stop_add_blocked=int(
+                        signals.get("time_stop_add_blocked") or 0
+                    ),
                 )
 
         # 6-7. 收尾：同步 bridge / 对账 / 写日快照 / 更新 last_daily_executed_at
         with perf.step("finalize"):
-            snapshot_data = self._step_finalize(session, session_id, trade_date)
+            snapshot_data = self._step_finalize(
+                session,
+                session_id,
+                trade_date,
+                max_positions=int(getattr(group, "max_positions", 0) or 0),
+            )
 
         return {
             "trades_count": exit_count + open_count,
@@ -829,6 +900,7 @@ class DailyRunService(BasePaperSubService):
         strategies: dict[str, Any],
         params_overrides: dict[str, dict[str, Any]],
         weights: dict[str, float],
+        mutex_groups: dict[str, str],
         local_positions: dict[str, PaperPosition],
         market_ctx: dict[str, Any],
     ) -> dict[str, Any]:
@@ -849,8 +921,8 @@ class DailyRunService(BasePaperSubService):
         need_minute = market_ctx["need_minute"]
         market_events_ok = market_ctx.get("market_events_ok", False)
 
-        open_signals: list[tuple[str, float, str]] = []
-        add_signals: list[tuple[str, float, str]] = []
+        open_signals: list[EntryDecision] = []
+        add_signals: list[EntryDecision] = []
         reduce_signals: set[str] = set()
         exit_signals: set[str] = set()
 
@@ -933,6 +1005,7 @@ class DailyRunService(BasePaperSubService):
                             and local_positions[symbol].quantity > 0
                         ),
                         logger=logger,
+                        mutex_groups=mutex_groups,
                     )
             except Exception:
                 logger.error(
@@ -991,7 +1064,7 @@ class DailyRunService(BasePaperSubService):
             snap.final_action = aggregated.verdict.value
             snap.final_score = aggregated.hunt_score
             snap.reason_summary = aggregated.reason_summary
-            snap.extra = aggregated.detail
+            extra = dict(aggregated.detail or {})
 
             # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
             _factor_snapshot: dict[str, Any] = {}
@@ -1006,17 +1079,40 @@ class DailyRunService(BasePaperSubService):
                     except Exception:
                         pass
             if _factor_snapshot:
-                snap.extra = {**aggregated.detail, "factor_snapshot": _factor_snapshot}
+                extra["factor_snapshot"] = _factor_snapshot
 
             trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
-
-            if aggregated.verdict == ActionVerdict.OPEN:
-                open_signals.append(
-                    (symbol, aggregated.hunt_score or 0.0, trigger_code)
+            entry_thesis: dict[str, Any] = {}
+            if aggregated.verdict in (ActionVerdict.OPEN, ActionVerdict.ADD):
+                entry_thesis = build_entry_thesis(
+                    aggregated_detail=aggregated.detail or {},
+                    hunt_results=hunt_results,
+                    frozen_mutex_groups=mutex_groups,
+                    strategy_horizon_provider=self._service.registry.get_meta,
+                    fallback_time_stop_days=int(
+                        (group.action_policy or {}).get("time_stop_days", 0) or 0
+                    ),
                 )
-
-            if aggregated.verdict == ActionVerdict.ADD:
-                add_signals.append((symbol, aggregated.hunt_score or 0.0, trigger_code))
+                extra = attach_pending_entry_fields(
+                    extra,
+                    action=aggregated.verdict.value,
+                    decision_time=decision_time,
+                    entry_thesis=entry_thesis,
+                )
+                decision = EntryDecision(
+                    symbol=symbol,
+                    action=aggregated.verdict.value,
+                    score=aggregated.hunt_score or 0.0,
+                    trigger_code=trigger_code,
+                    entry_thesis=entry_thesis,
+                    decision_time=decision_time,
+                )
+                if aggregated.verdict == ActionVerdict.OPEN:
+                    open_signals.append(decision)
+                else:
+                    add_signals.append(decision)
+            snap.extra = extra
+            record_signal_audit_counters(perf.incr, extra)
 
             if symbol in local_positions and aggregated.verdict == ActionVerdict.EXIT:
                 exit_signals.add(symbol)
@@ -1066,6 +1162,15 @@ class DailyRunService(BasePaperSubService):
                 if sym not in exit_signals:
                     exit_signals.add(sym)
                 time_stop_holding_days[sym] = holding_days
+            report = getattr(self, "_last_time_stop_report", None) or {}
+            calendar = report.get("calendar") or {}
+            self._persist_time_stop_calendar(session, calendar, source="daily")
+            if calendar.get("skipped"):
+                reason = str(calendar.get("skip_reason") or "")
+                if reason == "calendar_unavailable":
+                    perf.incr("time_stop.calendar_unavailable")
+                elif reason == "coverage_incomplete":
+                    perf.incr("time_stop.coverage_incomplete")
         return time_stop_holding_days
 
     def _step_execute_exits_and_reduces(
@@ -1138,6 +1243,19 @@ class DailyRunService(BasePaperSubService):
                 prev_close=prev_close,
                 slot_label=trigger,
             )
+            if trade is not None and symbol in time_stop_holding_days:
+                report = getattr(self, "_last_time_stop_report", None) or {}
+                detail = (report.get("details") or {}).get(symbol) or {
+                    "holding_trading_days": time_stop_holding_days[symbol],
+                }
+                persist_time_stop_exit_detail(
+                    self._service,
+                    session.id,
+                    trade,
+                    symbol,
+                    trade_date,
+                    detail,
+                )
             if trade is not None and _counts_as_effective_order(trade):
                 broker_position["sellable_quantity"] = max(
                     0,
@@ -1199,16 +1317,21 @@ class DailyRunService(BasePaperSubService):
         group: Any,
         trade_date: str,
         local_positions: dict[str, PaperPosition],
-        open_signals: list[tuple[str, float, str]],
-        add_signals: list[tuple[str, float, str]],
+        open_signals: list[EntryDecision],
+        add_signals: list[EntryDecision],
+        time_stop_add_blocked: int = 0,
     ) -> int:
-        # 5. 执行买入/加仓（按分数排序）
-        add_signals.sort(key=lambda x: x[1], reverse=True)
-        open_signals.sort(key=lambda x: x[1], reverse=True)
-        open_count = 0
+        add_signals.sort(key=lambda item: item.score, reverse=True)
+        open_signals.sort(key=lambda item: item.score, reverse=True)
+        decisions = list(add_signals) + list(open_signals)
+        pre_blocked = (
+            {DISPATCH_OUTCOME_TIME_STOP_EXIT: int(time_stop_add_blocked)}
+            if time_stop_add_blocked
+            else None
+        )
+        if not decisions and not pre_blocked:
+            return 0
 
-        # 获取可用资金（从 bridge 或本地）
-        # 硬约束 1：先读 bridge 现金快照，再读台账 capital_hold
         bridge_snap = self._service.bridge.get_account_snapshot()
         available_cash = session.current_cash
         if bridge_snap is not None:
@@ -1216,16 +1339,12 @@ class DailyRunService(BasePaperSubService):
         from app.services.paper_trading_sweep import read_account_capital_hold
 
         capital_hold = read_account_capital_hold(self._service.db)
-        active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
-        open_buy_trade_map = self._service.reconciler.get_open_buy_trade_map(session.id)
-        # Phase B-15（差距报告 2.5 "分批入场"止血）：从 action_policy 读取
-        # initial_size_fraction，默认 1.0（保持历史行为）；仅在首次 OPEN 时生效，
-        # ADD 仍按 max_position_pct 上限补足到满仓。
         initial_size_fraction = _coerce_initial_size_fraction(
             (group.action_policy or {}).get("initial_size_fraction")
         )
 
         def _calc_buy_qty(symbol: str, price: float) -> int:
+            nonlocal available_cash
             portfolio_value = available_cash + sum(
                 (p.market_value or p.quantity * (p.avg_cost or 0))
                 for p in local_positions.values()
@@ -1251,96 +1370,71 @@ class DailyRunService(BasePaperSubService):
             )
             return int(result["qty"])
 
-        for symbol, _hunt_score, trigger_code in add_signals:
-            if symbol not in local_positions or local_positions[symbol].quantity <= 0:
-                continue
-            if open_buy_trade_map.get(symbol):
-                continue
+        def _pre_check(decision: EntryDecision) -> str | None:
             if self._service.candidates.is_symbol_in_entry_cooldown(
-                session.id, symbol, trade_date, group
+                session.id, decision.symbol, trade_date, group
             ):
-                continue
-            price = self._service.orders.get_close_price(symbol, trade_date)
-            if price is None or price <= 0:
-                continue
-            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
-            qty = _calc_buy_qty(symbol, price)
-            if qty <= 0:
-                continue
+                return DISPATCH_OUTCOME_COOLDOWN
+            return None
 
-            trade = self._service.orders.place_buy_order(
-                session=session,
-                symbol=symbol,
-                quantity=qty,
-                price=price,
-                trade_date=trade_date,
-                trigger_code=trigger_code,
-                prev_close=prev_close,
-                slot_label=trigger_code,
-            )
-            if trade is not None and _counts_as_effective_order(trade):
-                open_count += 1
-                available_cash -= qty * price
-                if _is_open_buy_order_status(trade.order_status):
-                    open_buy_trade_map.setdefault(symbol, []).append(trade)
-                self._service.snapshot.link_decision_snapshot_to_trade(
-                    session.id, trade, trade_date
-                )
+        def _on_ordered(_symbol: str, qty: int, price: float) -> None:
+            nonlocal available_cash
+            available_cash -= qty * price
 
-        for symbol, _hunt_score, trigger_code in open_signals:
-            if symbol in local_positions and local_positions[symbol].quantity > 0:
-                continue
-
-            if open_buy_trade_map.get(symbol):
-                continue
-
-            if self._service.candidates.is_symbol_in_entry_cooldown(
-                session.id, symbol, trade_date, group
-            ):
-                continue
-
-            if active_positions >= group.max_positions:
-                break
-
-            price = self._service.orders.get_close_price(symbol, trade_date)
-            if price is None or price <= 0:
-                continue
-
-            prev_close = self._service.orders.get_prev_close(symbol, trade_date)
-            qty = _calc_buy_qty(symbol, price)
-            if qty <= 0:
-                continue
-
-            trade = self._service.orders.place_buy_order(
-                session=session,
-                symbol=symbol,
-                quantity=qty,
-                price=price,
-                trade_date=trade_date,
-                trigger_code=trigger_code,
-                prev_close=prev_close,
-                slot_label=trigger_code,
-            )
-            if trade is not None and _counts_as_effective_order(trade):
-                open_count += 1
-                available_cash -= qty * price  # 粗估扣减
-                active_positions += 1
-                if _is_open_buy_order_status(trade.order_status):
-                    open_buy_trade_map.setdefault(symbol, []).append(trade)
-                self._service.snapshot.link_decision_snapshot_to_trade(
-                    session.id, trade, trade_date
-                )
-        return open_count
+        gate = EntrySlotGate(
+            self._service,
+            session.id,
+            max_positions=int(group.max_positions),
+            holder=f"daily-entry:session={session.id}",
+        )
+        counters = DispatchCounters()
+        ctx = DispatchContext(
+            service=self._service,
+            session=session,
+            trade_date=trade_date,
+            gate=gate,
+            counters=counters,
+            slot_label="daily_close",
+            quantity_resolver=_calc_buy_qty,
+            pre_check=_pre_check,
+            on_ordered=_on_ordered,
+            price_resolver=lambda d: self._service.orders.get_close_price(
+                d.symbol, trade_date
+            ),
+            prev_close_resolver=lambda d: self._service.orders.get_prev_close(
+                d.symbol, trade_date
+            ),
+        )
+        execute_entry_dispatch(ctx, decisions, pre_blocked=pre_blocked)
+        finalize_pending_dispatches(ctx, decisions)
+        perf.incr("entry_dispatch.actionable", counters.actionable)
+        perf.incr("entry_dispatch.ordered", counters.ordered)
+        perf.incr("entry_dispatch.submission_unknown", counters.submission_unknown)
+        perf.incr(
+            "entry_dispatch.pending_after_finalize",
+            counters.pending_after_finalize,
+        )
+        perf.incr("entry_dispatch.ordered_unlinked", counters.ordered_unlinked)
+        for reason, count in counters.blocked.items():
+            perf.incr(f"entry_dispatch.blocked.{reason}", count)
+        return counters.ordered + counters.submission_unknown
 
     def _step_finalize(
         self,
         session: PaperTradingSession,
         session_id: int,
         trade_date: str,
+        max_positions: int = 0,
     ) -> dict[str, Any]:
-        # 6. 同步 bridge 账户状态
-        self._service.reconciler.sync_positions(session_id)
+        # 6. 同步 bridge 账户状态：持仓与占槽买单都走 strict，HOLD 日也写 slot gauge。
+        slot = snapshot_entry_slot_state(
+            self._service, session_id, int(max_positions or 0)
+        )
         self._service.reconciler.reconcile_orders(session_id)
+        manifest = dict(session.input_manifest or {})
+        manifest["entry_slot"] = slot
+        session.input_manifest = manifest
+        record_entry_slot_counters(perf.incr, slot)
 
         # 7. 保存 PaperDailySnapshot
         snapshot_data = self._service.snapshot.create_daily_snapshot(
@@ -1410,37 +1504,116 @@ class DailyRunService(BasePaperSubService):
             trades_by_symbol.setdefault(trade.symbol, []).append(trade)
 
         result: dict[str, int] = {}
+        details: dict[str, dict[str, Any]] = {}
         cst = ZoneInfo("Asia/Shanghai")
         from app.services.paper_trading_helpers import (
-            resolve_remaining_position_entry_info,
+            resolve_remaining_position_entry_lot,
         )
 
+        lots_by_symbol: dict[str, tuple[Any, ...]] = {}
+        earliest_buy: date_type | None = None
         for symbol in symbols:
             position = local_positions.get(symbol)
             if position is None or position.quantity <= 0:
                 continue
-            info = resolve_remaining_position_entry_info(
+            lot = resolve_remaining_position_entry_lot(
                 trades_by_symbol.get(symbol, []), int(position.quantity or 0)
             )
-            if info is None:
+            if lot is None:
                 continue
-            entry_time, trigger_code = info
-            # Phase B-15：按策略级 meta.time_stop_days 覆盖；缺失则沿用组级。
-            strategy_stop_days = 0
-            if trigger_code:
-                meta = registry.get_meta(trigger_code)
+            lots_by_symbol[symbol] = lot
+            buy_date = lot[0].astimezone(cst).date()
+            if earliest_buy is None or buy_date < earliest_buy:
+                earliest_buy = buy_date
+
+        calendar_info: dict[str, Any] = {
+            "available": False,
+            "coverage_complete": False,
+            "source": "",
+            "status": "unavailable",
+            "skipped": False,
+            "skip_reason": None,
+        }
+        calendar_dates: set[str] = set()
+        if earliest_buy is not None:
+            try:
+                cal_result = self._service.provider.bars.get_trade_calendar(
+                    earliest_buy.isoformat(), trade_date
+                )
+            except Exception as exc:  # noqa: BLE001 — fail-closed 不退出
+                cal_result = None
+                calendar_info["skip_reason"] = f"{type(exc).__name__}: {exc}"
+            if cal_result is not None:
+                calendar_info.update(inspect_trade_calendar_result(cal_result))
+                calendar_dates = set(calendar_info.pop("dates", set()) or set())
+        usable = bool(
+            calendar_info.get("available") and calendar_info.get("coverage_complete")
+        )
+        if not usable:
+            calendar_info["skipped"] = True
+            if not calendar_info.get("skip_reason"):
+                if not calendar_info.get("available"):
+                    calendar_info["skip_reason"] = "calendar_unavailable"
+                else:
+                    calendar_info["skip_reason"] = "coverage_incomplete"
+            self._last_time_stop_report = {
+                "calendar": calendar_info,
+                "details": details,
+            }
+            return result
+
+        for symbol, lot in lots_by_symbol.items():
+            entry_time, trigger_code, buy_trade = lot
+            extra = (
+                buy_trade.extra
+                if isinstance(getattr(buy_trade, "extra", None), dict)
+                else {}
+            )
+            thesis = extra.get("entry_thesis") if isinstance(extra, dict) else None
+            effective_stop_days = 0
+            horizon_source = "group_policy"
+            if isinstance(thesis, dict):
+                try:
+                    thesis_days = int(thesis.get("effective_horizon_days") or 0)
+                except (TypeError, ValueError):
+                    thesis_days = 0
+                if thesis_days > 0:
+                    effective_stop_days = thesis_days
+                    horizon_source = str(
+                        thesis.get("effective_horizon_source") or "primary_trigger"
+                    )
+                    trigger_code = thesis.get("primary_trigger") or trigger_code
+            if effective_stop_days <= 0 and trigger_code:
+                meta = registry.get_meta(str(trigger_code))
                 if meta is not None:
                     strategy_stop_days = int(getattr(meta, "time_stop_days", 0) or 0)
-            effective_stop_days = (
-                strategy_stop_days if strategy_stop_days > 0 else time_stop_days
-            )
+                    if strategy_stop_days > 0:
+                        effective_stop_days = strategy_stop_days
+                        horizon_source = "primary_trigger"
             if effective_stop_days <= 0:
-                # 组级 0 且策略级 0：明示不做 time_stop，跳过。
+                effective_stop_days = int(time_stop_days or 0)
+                horizon_source = "group_policy"
+            if effective_stop_days <= 0:
                 continue
             buy_date = entry_time.astimezone(cst).date()
-            holding_days = max(0, (td - buy_date).days)
+            holding_days = count_holding_trading_days(
+                calendar_dates, buy_date.isoformat(), trade_date
+            )
+            details[symbol] = {
+                "entry_buy_trade_id": getattr(buy_trade, "id", None),
+                "primary_trigger": trigger_code,
+                "effective_horizon_days": effective_stop_days,
+                "effective_horizon_source": horizon_source,
+                "holding_trading_days": holding_days,
+                "calendar_source": calendar_info.get("source"),
+                "buy_date": buy_date.isoformat(),
+            }
             if holding_days >= effective_stop_days:
                 result[symbol] = holding_days
+        self._last_time_stop_report = {
+            "calendar": calendar_info,
+            "details": details,
+        }
         return result
 
     # ---- GM symbol 转换 -----------------------------------------------------

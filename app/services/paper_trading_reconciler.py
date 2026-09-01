@@ -67,6 +67,9 @@ from app.services.paper_trading_helpers import (
     _is_retry_backoff_satisfied,
     _is_submission_uncertain_trade,
     _parse_optional_datetime,
+    SLOT_OCCUPYING_BUY_STATUSES,
+    occupying_buy_symbols_from_broker_orders,
+    should_reserve_batch_slot,
     _resolve_retry_attempt_count,
     _resolve_retry_root_trade_id,
     _resolve_retry_trigger_reason,
@@ -109,6 +112,58 @@ class OrderReconcilerService(BasePaperSubService):
         if symbol is not None:
             query = query.filter(PaperTrade.symbol == symbol)
         return query.order_by(PaperTrade.created_at.asc()).all()
+
+    def get_slot_occupying_buy_symbols(self, session_id: int) -> set[str]:
+        """占持仓槽位的买单 symbol 集合（2026-08-31 委托行为修正 T3）。
+
+        在 ``_OPEN_BUY_ORDER_STATUSES`` 之上额外纳入 ``bridge_error``：该状态代表
+        提交结果不确定，订单可能已在 broker 侧形成持仓，必须占槽直到下一次
+        strict sync/reconcile 给出确定结论。
+
+        注意：本方法不区分"查询失败"与"成功但为空"——调用方必须使用
+        :meth:`load_slot_occupying_buy_symbols_strict` 获取带成功标志的结果，
+        不得把查询失败解释为空集合后继续开仓。
+        """
+        rows = (
+            self.db.query(PaperTrade.symbol)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.direction == "buy",
+                PaperTrade.order_status.in_(sorted(SLOT_OCCUPYING_BUY_STATUSES)),
+            )
+            .distinct()
+            .all()
+        )
+        return {str(symbol) for (symbol,) in rows if symbol}
+
+    def load_slot_occupying_buy_symbols_strict(
+        self, session_id: int
+    ) -> tuple[bool, set[str], set[str]]:
+        """strict 版占槽查询：返回 ``(ok, local_symbols, broker_symbols)``。
+
+        ``ok=False`` 表示查询失败，集合视为未知而非空；调用方必须
+        fail-closed（禁止新 OPEN/ADD）。
+        """
+        try:
+            local_symbols = self.get_slot_occupying_buy_symbols(session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "占槽买单本地查询失败 | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return False, set(), set()
+        query_result = self._service.bridge.query_orders_strict()
+        if not query_result.success:
+            logger.error(
+                "占槽买单 broker 订单刷新失败，禁止解释为空集合 | session=%s err=%s",
+                session_id,
+                query_result.error,
+            )
+            return False, set(), set()
+        broker_symbols = occupying_buy_symbols_from_broker_orders(query_result.items)
+        return True, set(local_symbols), set(broker_symbols)
 
     def get_open_buy_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
         trade_map: dict[str, list[PaperTrade]] = {}
@@ -174,10 +229,24 @@ class OrderReconcilerService(BasePaperSubService):
 
     # ---- 持仓同步 -----------------------------------------------------------
 
-    def sync_positions(self, session_id: int) -> list[dict[str, Any]]:
-        """从 bridge 同步持仓状态到本地 PaperPosition。"""
+    def sync_positions(
+        self,
+        session_id: int,
+        *,
+        account_snapshot: Any = ...,
+    ) -> list[dict[str, Any]]:
+        """从 bridge 同步持仓状态到本地 PaperPosition。
+
+        ``get_account_snapshot()`` 失败返回 ``None`` 时**不改持仓、返回空列表**。
+        这与"成功但空仓"无法从返回值区分，调用方若需要 fail-closed 必须走
+        :meth:`sync_positions_strict`。
+        """
         session = self._service.lifecycle.get_session(session_id)
-        bridge_snap = self._service.bridge.get_account_snapshot()
+        bridge_snap = (
+            self._service.bridge.get_account_snapshot()
+            if account_snapshot is ...
+            else account_snapshot
+        )
 
         result = []
 
@@ -268,6 +337,42 @@ class OrderReconcilerService(BasePaperSubService):
         self.db.commit()
         self.db.refresh(session)
         return result
+
+    def sync_positions_strict(
+        self, session_id: int
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """strict 版持仓同步：返回 ``(ok, positions)``（2026-08-31 委托行为修正 T3）。
+
+        broker 查询失败与"成功但空持仓"必须区分：``ok=False`` 时 positions 视为
+        未知，调用方必须 fail-closed（禁止新 OPEN/ADD），不得把失败解释为空仓。
+        ``get_account_snapshot()`` 返回 ``None`` 视为查询失败，即使未抛异常。
+        """
+        try:
+            snapshot = self._service.bridge.get_account_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "strict 持仓同步失败 | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return False, []
+        if not isinstance(snapshot, dict):
+            logger.error(
+                "strict 持仓同步失败：broker 账户快照不可用，禁止解释为空仓 | session=%s",
+                session_id,
+            )
+            return False, []
+        try:
+            return True, self.sync_positions(session_id, account_snapshot=snapshot)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "strict 持仓同步应用失败 | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return False, []
 
     # ---- 订单对账 -----------------------------------------------------------
 
@@ -667,6 +772,9 @@ class OrderReconcilerService(BasePaperSubService):
         *,
         now: datetime | None = None,
         bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
+        max_positions: int | None = None,
+        slot_gate: Any = None,
+        skip_buys: bool = False,
     ) -> list[dict[str, Any]]:
         """扫描会话内可重试的拒单 / 未确认 trade，按指数退避节奏触发新一轮重试。
 
@@ -739,6 +847,12 @@ class OrderReconcilerService(BasePaperSubService):
 
             if not _is_retry_backoff_satisfied(trade, now, next_attempt):
                 continue
+            if skip_buys and (trade.direction or "").lower() == "buy":
+                logger.error(
+                    "retry buy skipped: slot gate/strict refresh unavailable | trade_id=%s",
+                    trade.id,
+                )
+                continue
 
             root_id = _resolve_retry_root_trade_id(trade)
             if root_id is None or root_id <= 0:
@@ -756,6 +870,8 @@ class OrderReconcilerService(BasePaperSubService):
                     next_attempt,
                     trade_date,
                     bridge_positions_by_symbol=bridge_positions_by_symbol,
+                    max_positions=max_positions,
+                    slot_gate=slot_gate,
                 )
             except Exception:
                 logger.warning(
@@ -799,6 +915,8 @@ class OrderReconcilerService(BasePaperSubService):
         trade_date: str,
         *,
         bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
+        max_positions: int | None = None,
+        slot_gate: Any = None,
     ) -> PaperTrade | None:
         """根据 trade 方向调用 :class:`OrderPlacementService`，并把失败的父 trade 透传。
 
@@ -823,17 +941,67 @@ class OrderReconcilerService(BasePaperSubService):
             price = trade.submitted_price
             if price is None or price <= 0:
                 return None
-            return self._service.orders.place_buy_order(
-                session=session,
-                symbol=symbol,
-                quantity=quantity,
-                price=float(price),
-                trade_date=trade_date,
-                trigger_code=trigger_code,
-                prev_close=prev_close,
-                retry_attempt=attempt,
-                parent_trade=trade,
-            )
+            if slot_gate is None:
+                logger.error(
+                    "retry buy skipped: missing slot gate | trade_id=%s symbol=%s",
+                    trade.id,
+                    symbol,
+                )
+                return None
+            with slot_gate.row_lock() as locked:
+                if not locked or not slot_gate.sync_ok:
+                    logger.error(
+                        "retry buy skipped: row lock/reload failed | trade_id=%s symbol=%s",
+                        trade.id,
+                        symbol,
+                    )
+                    return None
+                occupied = slot_gate.state.occupied
+                limit = int(slot_gate.state.max_positions or max_positions or 0)
+                if symbol not in occupied and limit > 0 and len(occupied) >= limit:
+                    logger.warning(
+                        "retry buy skipped by capacity: trade_id=%s symbol=%s occupied=%s max=%s",
+                        trade.id,
+                        symbol,
+                        len(occupied),
+                        limit,
+                    )
+                    return None
+                child = self._service.orders.place_buy_order(
+                    session=session,
+                    symbol=symbol,
+                    quantity=quantity,
+                    price=float(price),
+                    trade_date=trade_date,
+                    trigger_code=trigger_code,
+                    prev_close=prev_close,
+                    retry_attempt=attempt,
+                    parent_trade=trade,
+                    commit=False,
+                )
+                if child is None:
+                    return None
+                slot_gate.queue_order_notice(child)
+                try:
+                    self._service.attribution.upsert_trade_attribution(
+                        child.id, commit=False
+                    )
+                except Exception:  # noqa: BLE001 — 归因不得阻断重试落库
+                    logger.debug(
+                        "retry attribution upsert failed: trade_id=%s",
+                        getattr(child, "id", None),
+                        exc_info=True,
+                    )
+                if should_reserve_batch_slot(getattr(child, "order_status", None)):
+                    slot_gate.reserve(symbol)
+                    from app.services.paper_trading_entry_dispatch import (
+                        _project_filled_buy_into_local_position,
+                    )
+
+                    _project_filled_buy_into_local_position(
+                        self._service, trade.session_id, child
+                    )
+                return child
         if trade.direction == "sell":
             broker_position = (bridge_positions_by_symbol or {}).get(symbol)
             if broker_position is None:

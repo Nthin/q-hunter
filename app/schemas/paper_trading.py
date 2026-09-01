@@ -284,12 +284,28 @@ class StrategyAttributionDailyRowDTO(BaseModel):
     trade_count: int = 0
 
 
+class StrategyAttributionCoverageDTO(BaseModel):
+    attributed_trade_count: int = 0
+    unattributed_trade_count: int = 0
+    unattributed_reasons: dict[str, int] = Field(default_factory=dict)
+    gross_pnl_source_total: float = 0.0
+    gross_pnl_attributed_total: float = 0.0
+    gross_pnl_delta: float = 0.0
+    net_pnl_source_total: float = 0.0
+    net_pnl_attributed_total: float = 0.0
+    net_pnl_delta: float = 0.0
+
+
 class StrategyAttributionResponseDTO(BaseModel):
     """`/sessions/{id}/strategy-attribution` 响应。"""
 
     session_id: int
     attribution_method: str = "score_weighted"
+    dimension: str = "strategy_contribution"
     rows: list[StrategyAttributionKpiDTO] = Field(default_factory=list)
+    coverage: StrategyAttributionCoverageDTO = Field(
+        default_factory=StrategyAttributionCoverageDTO
+    )
 
 
 class StrategyAttributionDailyResponseDTO(BaseModel):

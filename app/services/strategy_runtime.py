@@ -1032,6 +1032,9 @@ def evaluate_symbol_strategies(
     # 默认 False：仅盘中路径在确认 tick_data lane 可用时显式打开；
     # daily / 其它调用方禁止无护栏逐票 MCP。
     allow_tick_fetch: bool = False,
+    # 独立信号族映射 {strategy_code: mutex_group}。同一族只保留加权贡献最高的
+    # 一个 triggered 策略，避免同一信息源重复满足最小触发数门槛。
+    mutex_groups: Mapping[str, str] | None = None,
 ) -> StrategyEvaluationOutcome:
     extra = _with_money_flow_loader(dict(extra_context or {}), symbol, trade_date)
     # 仅当本批策略声明 tick_data 依赖时注入 loader，避免无消费方时误触发 MCP。
@@ -1118,6 +1121,7 @@ def evaluate_symbol_strategies(
         has_position=has_position,
         hard_exit_avoid_codes=hard_exit_avoid_codes,
         non_escalatable_missing_avoid_codes=non_escalatable_missing,
+        mutex_groups=dict(mutex_groups) if mutex_groups else None,
     )
     return StrategyEvaluationOutcome(
         factor_cache=factor_cache,
@@ -1156,6 +1160,7 @@ def build_group_snapshot(
                 "role": member.role,
                 "notes": member.notes,
                 "display_order": member.display_order,
+                "mutex_group": getattr(member, "mutex_group", None),
                 "enabled": member.enabled,
             }
             for member in members
@@ -1174,6 +1179,7 @@ def build_group_snapshot(
                 "status": meta.status,
                 "default_params": meta.default_params,
                 "params_override": getattr(member, "params_override", {}) or {},
+                "mutex_group": getattr(member, "mutex_group", None),
                 "factor_dependencies": meta.factor_dependencies,
             },
             sort_keys=True,

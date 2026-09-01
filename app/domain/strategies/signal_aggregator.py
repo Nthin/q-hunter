@@ -126,6 +126,12 @@ _SCORE_METHOD_CLASS_MAP: dict[str, str] = {
     # Phase c（差距报告 §2.1 c）：event LLM 链路审计。
     # `llm` 本身就是"规则驱动 [0,1] 评分"的最佳形态（LLM 产出经 event_provider 归一化）。
     "llm": SCORE_METHOD_CLASS_RULE_BASED,
+    # 2026-08-31 委托行为修正 T2：三个 tick ABR 规则评分此前未登记，
+    # 主链路最常见的 score_method 全部落 unknown，导致 score_method_mixed
+    # 在混合口径下仍显示 False（审计静默失效）。三者均为 [0,1] 规则公式产出。
+    "abr_rule_0_1": SCORE_METHOD_CLASS_RULE_BASED,
+    "abr_follow_rule_0_1": SCORE_METHOD_CLASS_RULE_BASED,
+    "abr_amp_rule_0_1": SCORE_METHOD_CLASS_RULE_BASED,
     # 以下三类都代表 LLM 路径退化到关键词粗分，归入 legacy_fallback 让诊断字段
     # `score_method_legacy_fallback_ratio` 能直接反映 event 链路健康度：
     "llm_disabled_keyword": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
@@ -188,13 +194,118 @@ def _collect_score_method_diagnostics(
             class_counts.get(SCORE_METHOD_CLASS_LEGACY_FALLBACK, 0) / total_triggered
         )
 
+    # 2026-08-31 委托行为修正 T2：unknown 不得再被静默忽略。
+    # 已知类目混合继续用 score_method_mixed 表示；unknown 单独暴露计数、
+    # 代码清单与 audit_ok 旗标，供决策快照 / 运行计数直接读回。
+    unknown_codes = sorted(
+        code for code, cls in classes.items() if cls == SCORE_METHOD_CLASS_UNKNOWN
+    )
+
     return {
         "score_methods": methods,
         "score_method_classes": classes,
         "score_method_class_counts": class_counts,
         "score_method_mixed": mixed,
         "score_method_legacy_fallback_ratio": round(legacy_ratio, 4),
+        "score_method_unknown_codes": unknown_codes,
+        "score_method_unknown_count": len(unknown_codes),
+        "score_method_audit_ok": len(unknown_codes) == 0,
     }
+
+
+# ---------------------------------------------------------------------------
+# 独立信号族（2026-08-31 委托行为修正 T2）
+# ---------------------------------------------------------------------------
+#
+# 背景：三个 tick ABR 策略（impact_sweep_recovery / liquidity_crash_recovery /
+# intraday_execution_follow）消费同一份 abr 与高度重合的 VWAP 条件，形式上可以
+# 同时把 triggered_hunt_count 抬到 >= 2，绕过 min_triggered_hunts_for_open 的
+# "多信号共振"意图。
+#
+# 口径：
+# - ``raw_triggered_hunt_count``：去重前真实触发的 hunt 数（保留旧口径）；
+# - ``independent_triggered_hunt_count``：独立信号族数，用于 OPEN/ADD 门槛；
+# - ``triggered_signal_families``：入选策略所属族（无 mutex 的策略以自身 code
+#   作为族名），排序后输出；
+# - ``selected_trigger_by_family``：{族名: 入选 strategy_code}；
+# - ``mutex_suppressed_trigger_codes``：被同族更高加权贡献淘汰的触发策略；
+# - ``weighted_contributions``：{code: score × weight}。
+#
+# 守恒：raw = independent + len(mutex_suppressed)。
+
+
+def mutex_winner_sort_key(
+    code: str,
+    score: float | None,
+    weight: float,
+) -> tuple[float, float, str]:
+    """同一 mutex 族内入选排序键：``score × weight``、``score``、``strategy_code``。
+
+    与 ``max(...)`` 联用时，并列贡献取 score 更高者，再并列取 code 字典序更大者。
+    归因重算必须使用同一函数，禁止另一套"贡献相等时取较小 code"。
+    """
+    return ((score or 0.0) * float(weight), score if score is not None else -1.0, code)
+
+
+def _resolve_family_ensemble(  # noqa: PLR0912 — 审计字段较多，显式展开易读
+    triggered_hunts: list[StrategyResult],
+    mutex_groups: dict[str, str] | None,
+    weights: dict[str, float],
+    ensemble: dict[str, Any],
+) -> None:
+    """就地计算 ensemble 中的独立信号族字段（无 mutex 时退化为 raw count）。"""
+    contributions: dict[str, float] = {}
+    for result in triggered_hunts:
+        contributions[result.strategy_code] = (result.score or 0.0) * weights.get(
+            result.strategy_code, 1.0
+        )
+    ensemble["weighted_contributions"] = {
+        code: round(value, 6) for code, value in contributions.items()
+    }
+
+    groups = {k: v for k, v in (mutex_groups or {}).items() if v}
+    if not groups:
+        ensemble["independent_triggered_hunt_count"] = len(triggered_hunts)
+        ensemble["triggered_signal_families"] = sorted(
+            {r.strategy_code for r in triggered_hunts}
+        )
+        ensemble["selected_trigger_by_family"] = {
+            r.strategy_code: r.strategy_code for r in triggered_hunts
+        }
+        ensemble["mutex_suppressed_trigger_codes"] = []
+        return
+
+    by_group: dict[str, list[StrategyResult]] = {}
+    standalone: list[StrategyResult] = []
+    for result in triggered_hunts:
+        group = groups.get(result.strategy_code)
+        if not group:
+            standalone.append(result)
+            continue
+        by_group.setdefault(group, []).append(result)
+
+    selected_by_family: dict[str, str] = {}
+    suppressed: list[str] = []
+    for group, items in by_group.items():
+        winner = max(
+            items,
+            key=lambda r: mutex_winner_sort_key(
+                r.strategy_code,
+                r.score,
+                weights.get(r.strategy_code, 1.0),
+            ),
+        )
+        selected_by_family[group] = winner.strategy_code
+        suppressed.extend(
+            r.strategy_code for r in items if r.strategy_code != winner.strategy_code
+        )
+    for result in standalone:
+        selected_by_family[result.strategy_code] = result.strategy_code
+
+    ensemble["independent_triggered_hunt_count"] = len(selected_by_family)
+    ensemble["triggered_signal_families"] = sorted(selected_by_family)
+    ensemble["selected_trigger_by_family"] = dict(sorted(selected_by_family.items()))
+    ensemble["mutex_suppressed_trigger_codes"] = sorted(suppressed)
 
 
 # ---------------------------------------------------------------------------
@@ -325,28 +436,33 @@ def aggregate_signals(
         frozenset(hard_exit_avoid_codes) if hard_exit_avoid_codes else frozenset()
     )
 
-    if mutex_groups:
+    # ------------------------------------------------------------------
+    # Step 0: 独立信号族去重（2026-08-31 委托行为修正 T2）
+    # ------------------------------------------------------------------
+    # 同一 mutex_group 只保留加权贡献（score × weight）最高的一个结果；
+    # 排序键固定为 (score × weight, score, strategy_code)，保证结果确定性，
+    # 不受 dict 遍历顺序 / 策略注册顺序影响。
+    raw_triggered_codes: list[str] = [
+        r.strategy_code
+        for r in hunt_results
+        if r.status == StrategyResultStatus.TRIGGERED
+    ]
+    ensemble: dict[str, Any] = {
+        "raw_triggered_hunt_count": len(raw_triggered_codes),
+        "independent_triggered_hunt_count": len(raw_triggered_codes),
+        "triggered_signal_families": [],
+        "selected_trigger_by_family": {},
+        "mutex_suppressed_trigger_codes": [],
+        "weighted_contributions": {},
+        "mutex_groups": dict(mutex_groups) if mutex_groups else {},
+    }
 
-        def _deduplicate_by_mutex(
-            results: list[StrategyResult],
-        ) -> list[StrategyResult]:
-            grouped: dict[str, list[StrategyResult]] = {}
-            passthrough: list[StrategyResult] = []
-            for result in results:
-                mutex_group = mutex_groups.get(result.strategy_code)
-                if not mutex_group:
-                    passthrough.append(result)
-                    continue
-                grouped.setdefault(mutex_group, []).append(result)
-
-            selected = [
-                max(group_items, key=lambda r: r.score if r.score is not None else -1.0)
-                for group_items in grouped.values()
-            ]
-            return passthrough + selected
-
-        hunt_results = _deduplicate_by_mutex(hunt_results)
-        avoid_results = _deduplicate_by_mutex(avoid_results)
+    raw_triggered_hunts = [
+        r
+        for r in hunt_results
+        if r.status == StrategyResultStatus.TRIGGERED and r.score is not None
+    ]
+    _resolve_family_ensemble(raw_triggered_hunts, mutex_groups, _weights, ensemble)
 
     open_threshold = float(_action_policy.get("open_threshold", threshold))
     add_threshold_raw = _action_policy.get("add_threshold")
@@ -485,6 +601,15 @@ def aggregate_signals(
                     "reduce_threshold": reduce_threshold_raw,
                     "exit_threshold": exit_threshold_raw,
                 },
+                # T2：key 不因分支漂移（avoid 短路时独立族恒为 0）。
+                **ensemble,
+                **_collect_score_method_diagnostics(
+                    [
+                        r
+                        for r in hunt_results
+                        if r.status == StrategyResultStatus.TRIGGERED
+                    ]
+                ),
             },
         )
 
@@ -501,6 +626,14 @@ def aggregate_signals(
         for r in hunt_results
         if r.status == StrategyResultStatus.TRIGGERED and r.score is not None
     ]
+    selected_codes = {
+        str(code)
+        for code in (ensemble.get("selected_trigger_by_family") or {}).values()
+        if code
+    }
+    scoring_hunts = [
+        r for r in triggered_hunts if r.strategy_code in selected_codes
+    ] or triggered_hunts
 
     available_hunts = [
         r
@@ -523,7 +656,7 @@ def aggregate_signals(
         _weights.get(r.strategy_code, 1.0) for r in available_hunts
     )
     triggered_hunt_weight = sum(
-        _weights.get(r.strategy_code, 1.0) for r in triggered_hunts
+        _weights.get(r.strategy_code, 1.0) for r in scoring_hunts
     )
 
     if weight_mode == "absolute_contribution":
@@ -577,12 +710,15 @@ def aggregate_signals(
                     "reduce_threshold": reduce_threshold_raw,
                     "exit_threshold": exit_threshold_raw,
                 },
+                # T2：key 不因分支漂移（无触发时独立族恒为 0）。
+                **ensemble,
+                **_collect_score_method_diagnostics(triggered_hunts),
             },
         )
 
     # 加权累计得分（triggered_hunts 中 score 已过滤为非 None）
     weighted_sum = sum(
-        (r.score or 0.0) * _weights.get(r.strategy_code, 1.0) for r in triggered_hunts
+        (r.score or 0.0) * _weights.get(r.strategy_code, 1.0) for r in scoring_hunts
     )
     raw_norm_score = weighted_sum / total_weight
 
@@ -602,14 +738,17 @@ def aggregate_signals(
     norm_score = raw_norm_score * (1.0 - missing_hunt_weight_ratio)
 
     top_hunt = max(
-        triggered_hunts,
+        scoring_hunts,
         key=lambda r: (r.score or 0.0) * _weights.get(r.strategy_code, 1.0),
     )
 
-    triggered_count = len(triggered_hunts)
-    # 达到开仓阈值但 triggered 数不足时，认为是单 hunt 噪声突破，动作降级为 HOLD。
-    open_ensemble_ok = triggered_count >= min_triggered_hunts_for_open
-    add_ensemble_ok = triggered_count >= min_triggered_hunts_for_add
+    triggered_count = int(
+        ensemble.get("raw_triggered_hunt_count") or len(triggered_hunts)
+    )
+    independent_count = int(ensemble["independent_triggered_hunt_count"])
+    # 达到开仓阈值但独立族数不足时，认为是同一信息源的形式共振，动作降级为 HOLD。
+    open_ensemble_ok = independent_count >= min_triggered_hunts_for_open
+    add_ensemble_ok = independent_count >= min_triggered_hunts_for_add
     open_ensemble_blocked = False
     add_ensemble_blocked = False
 
@@ -623,13 +762,14 @@ def aggregate_signals(
                     f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
                 )
             else:
-                # 分数够，但触发数不足 min_triggered_hunts_for_add → 降级 HOLD。
+                # 分数够，但独立信号族数不足 min_triggered_hunts_for_add → 降级 HOLD。
                 add_ensemble_blocked = True
                 verdict = ActionVerdict.HOLD
                 reason = (
                     f"hunt 加权得分 {norm_score:.4f} >= 加仓阈值 {add_threshold}，"
-                    f"但仅 {triggered_count} 个 hunt 触发，未达到最小触发数门槛 "
-                    f"{min_triggered_hunts_for_add}（min_triggered_hunts_for_add），降级 HOLD；"
+                    f"但原始触发 {triggered_count} 个 hunt 只对应 {independent_count} 个独立信号族，"
+                    f"未达到最小独立信号族门槛 "
+                    f"{min_triggered_hunts_for_add}（min_triggered_hunts_for_add 按独立族判定），降级 HOLD；"
                     f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
                 )
         elif 0 <= exit_threshold and norm_score <= exit_threshold:
@@ -659,15 +799,17 @@ def aggregate_signals(
                     f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
                 )
             else:
-                # 分数够，但触发数不足 min_triggered_hunts_for_open → 降级 HOLD。
+                # 分数够，但独立信号族数不足 min_triggered_hunts_for_open → 降级 HOLD。
                 # 这是 docs/common/Q-Hunter项目vs文档差距与可优化点分析报告.md 2.3
-                # 的"单 hunt 触发陷阱"核心止血点。
+                # 的"单 hunt 触发陷阱"核心止血点；同一信息族（如三个 ABR tick
+                # 策略）不得重复满足共振门槛。
                 open_ensemble_blocked = True
                 verdict = ActionVerdict.HOLD
                 reason = (
                     f"hunt 加权得分 {norm_score:.4f} >= 开仓阈值 {open_threshold}，"
-                    f"但仅 {triggered_count} 个 hunt 触发，未达到最小触发数门槛 "
-                    f"{min_triggered_hunts_for_open}（min_triggered_hunts_for_open），降级 HOLD；"
+                    f"但原始触发 {triggered_count} 个 hunt 只对应 {independent_count} 个独立信号族，"
+                    f"未达到最小独立信号族门槛 "
+                    f"{min_triggered_hunts_for_open}（min_triggered_hunts_for_open 按独立族判定），降级 HOLD；"
                     f"触发策略: {', '.join(r.strategy_code for r in triggered_hunts)}"
                 )
         else:
@@ -721,6 +863,10 @@ def aggregate_signals(
             "min_triggered_hunts_for_add": min_triggered_hunts_for_add,
             "open_ensemble_blocked": open_ensemble_blocked,
             "add_ensemble_blocked": add_ensemble_blocked,
+            # 2026-08-31 委托行为修正 T2：独立信号族口径。
+            # raw_triggered_hunt_count = independent_triggered_hunt_count
+            #                          + len(mutex_suppressed_trigger_codes)
+            **ensemble,
             # Phase B-16（差距报告 3.5）：triggered hunt 评分口径审计字段。
             # score_method_mixed=True 表示本次加权把不同尺度（percentile vs rule_based
             # vs legacy_fallback）的分数直接相加，下游决策快照 / 归因层可据此打标签。

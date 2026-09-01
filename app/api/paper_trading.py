@@ -36,6 +36,7 @@ from app.schemas.paper_trading import (
     PaperTradingSessionDTO,
     PaperTradingSessionDetailDTO,
     PaperTradingSessionListResponse,
+    StrategyAttributionCoverageDTO,
     StrategyAttributionDailyResponseDTO,
     StrategyAttributionDailyRowDTO,
     StrategyAttributionKpiDTO,
@@ -322,7 +323,9 @@ def get_paper_trading_runtime_overview(
             _session_dto_with_group_name(row, db).model_dump(mode="json")
             for row in rows
         ]
-        active_items = [item for item in session_items if item.get("status") == "active"]
+        active_items = [
+            item for item in session_items if item.get("status") == "active"
+        ]
         latest_source = max(
             (
                 item.get("last_intraday_tick_at")
@@ -342,7 +345,10 @@ def get_paper_trading_runtime_overview(
                 item
                 for item in active_items
                 if item.get("last_intraday_tick_at") is None
-                or (age_seconds(item.get("last_intraday_tick_at"), observed_at=observed) or 0)
+                or (
+                    age_seconds(item.get("last_intraday_tick_at"), observed_at=observed)
+                    or 0
+                )
                 > stale_after
             ]
         sessions_status = "degraded" if stale_active else "ok"
@@ -591,18 +597,49 @@ def reconcile_orders(
 )
 def get_session_strategy_attribution(
     session_id: int,
+    dimension: str = Query(
+        "strategy_contribution",
+        description="strategy_contribution | signal_family | entry_route",
+    ),
     db: Session = Depends(get_db),
 ) -> StrategyAttributionResponseDTO:
     """返回该 session 下每个 strategy_code 的归因 KPI 排名。"""
     if db.get(PaperTradingSession, session_id) is None:
         raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
+    if dimension not in {
+        "strategy_contribution",
+        "signal_family",
+        "entry_route",
+    }:
+        raise HTTPException(status_code=400, detail=f"不支持的 dimension: {dimension}")
     svc = PaperTradingService(db)
-    rows = svc.attribution.compute_session_attribution(session_id)
+    rows = svc.attribution.compute_session_attribution(session_id, dimension=dimension)
+    coverage = svc.attribution.summarize_attribution_coverage(session_id)
     return StrategyAttributionResponseDTO(
         session_id=session_id,
         attribution_method="score_weighted",
+        dimension=dimension,
         rows=[StrategyAttributionKpiDTO(**row) for row in rows],
+        coverage=StrategyAttributionCoverageDTO(**coverage),
     )
+
+
+@router.post(
+    "/sessions/{session_id}/strategy-attribution/rebuild",
+)
+def rebuild_session_strategy_attribution(
+    session_id: int,
+    dry_run: bool = Query(True),
+    db: Session = Depends(get_db),
+) -> dict:
+    """幂等重建该 session 的策略归因。先 dry-run 守恒，通过后 apply。"""
+    if db.get(PaperTradingSession, session_id) is None:
+        raise HTTPException(status_code=404, detail=f"会话 {session_id} 不存在")
+    svc = PaperTradingService(db)
+    result = svc.attribution.rebuild_session_attribution(session_id, dry_run=dry_run)
+    if not result.get("ok"):
+        raise HTTPException(status_code=409, detail=result)
+    return result
 
 
 @router.get(
@@ -1127,19 +1164,27 @@ def get_sweep_status(db: Session = Depends(get_db)) -> dict:
     )
     enable_at = parse_datetime((enable_event or {}).get("created_at"))
     not_enable_day = bool(enable_at and enable_at.date() != observed.date())
-    backing_ok = available_cash is not None and float(available_cash) >= backing_required
+    backing_ok = (
+        available_cash is not None and float(available_cash) >= backing_required
+    )
     phase2_checks = [
         {
             "key": "ledger_enabled",
-            "status": "ok" if ledger_model and ledger_model.status == "enabled" else "blocked",
+            "status": "ok"
+            if ledger_model and ledger_model.status == "enabled"
+            else "blocked",
             "label": "台账 status=enabled",
-            "reason_code": "ledger_enabled" if ledger_model and ledger_model.status == "enabled" else "ledger_not_enabled",
+            "reason_code": "ledger_enabled"
+            if ledger_model and ledger_model.status == "enabled"
+            else "ledger_not_enabled",
         },
         {
             "key": "settlement_evidence",
             "status": "ok" if settlement_evidence else "blocked",
             "label": "至少一次日终 settle 证据",
-            "reason_code": "settlement_evidence_found" if settlement_evidence else "settlement_evidence_missing",
+            "reason_code": "settlement_evidence_found"
+            if settlement_evidence
+            else "settlement_evidence_missing",
         },
         {
             "key": "withdrawal_state_machine",
@@ -1153,7 +1198,11 @@ def get_sweep_status(db: Session = Depends(get_db)) -> dict:
         },
         {
             "key": "backing_path",
-            "status": "ok" if backing_ok else "unknown" if available_cash is None else "blocked",
+            "status": "ok"
+            if backing_ok
+            else "unknown"
+            if available_cash is None
+            else "blocked",
             "label": "现金背书路径可证",
             "reason_code": "backing_sufficient"
             if backing_ok
@@ -1183,7 +1232,11 @@ def get_sweep_status(db: Session = Depends(get_db)) -> dict:
         },
         {
             "key": "not_enable_day",
-            "status": "ok" if not_enable_day else "unknown" if enable_at is None else "blocked",
+            "status": "ok"
+            if not_enable_day
+            else "unknown"
+            if enable_at is None
+            else "blocked",
             "label": "与 Phase 1 启用非同日",
             "reason_code": "phase1_enabled_prior_day"
             if not_enable_day

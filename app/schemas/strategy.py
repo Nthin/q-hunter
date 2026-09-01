@@ -24,6 +24,8 @@ class StrategyGroupMemberDTO(BaseModel):
     role: str | None = None
     notes: str | None = None
     display_order: int
+    # 独立信号族：同一 mutex_group 内只允许一个策略计入共振
+    mutex_group: str | None = None
     enabled: bool
     created_at: datetime
     updated_at: datetime
@@ -258,6 +260,7 @@ class MemberInput(BaseModel):
     role: str | None = None
     notes: str | None = None
     display_order: int = 0
+    mutex_group: str | None = None
     enabled: bool = True
 
 
@@ -313,6 +316,7 @@ class MemberAddPayload(BaseModel):
     role: str | None = None
     notes: str | None = None
     display_order: int = 0
+    mutex_group: str | None = None
     enabled: bool = True
 
 
@@ -325,6 +329,7 @@ class MemberUpdatePayload(BaseModel):
     role: str | None = None
     notes: str | None = None
     display_order: int | None = None
+    mutex_group: str | None = None
 
 
 class StrategyGroupDetailDTO(StrategyGroupDTO):

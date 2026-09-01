@@ -68,13 +68,35 @@ from app.services.intraday_load_guard import (
     IntradayLoadMetrics,
     IntradayLoadState,
 )
+from app.services.paper_trading_entry_dispatch import (
+    DispatchContext,
+    DispatchCounters,
+    EntryDecision,
+    EntrySlotGate,
+    close_add_signals_for_time_stop,
+    execute_entry_dispatch,
+    finalize_pending_dispatches,
+    snapshot_entry_slot_state,
+)
 from app.services.paper_trading_helpers import (
+    DISPATCH_OUTCOME_COOLDOWN,
+    DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
+    DISPATCH_OUTCOME_PENDING_DISPATCH,
+    DISPATCH_OUTCOME_TIME_STOP_EXIT,
+    DISPATCH_OUTCOME_WINDOW_BLOCKED,
+    SIGNAL_AUDIT_COUNTER_KEYS,
     _coerce_initial_size_fraction,
     _counts_as_effective_order,
     _is_open_buy_order_status,
     _is_open_sell_order_status,
     _utc_now,
+    attach_pending_entry_fields,
+    build_dispatch_payload,
+    build_entry_thesis,
+    build_mutex_group_mapping,
     compute_buy_quantity,
+    persist_time_stop_exit_detail,
+    record_signal_audit_counters,
 )
 from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
@@ -379,6 +401,24 @@ def _record_intraday_exception_tick(
         manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
         manifest["last_intraday_tick_error"] = str(exc)
         manifest["last_intraday_tick_error_type"] = type(exc).__name__
+        max_positions = 0
+        try:
+            group = service.db.get(StrategyGroup, session.group_id)
+            max_positions = int(getattr(group, "max_positions", 0) or 0)
+        except Exception:
+            logger.debug("exception tick 读取 max_positions 失败", exc_info=True)
+        for key in SIGNAL_AUDIT_COUNTER_KEYS:
+            manifest[key] = 0
+        manifest["entry_dispatch"] = DispatchCounters().as_dict()
+        manifest["entry_slot"] = {
+            "query_ok": False,
+            "failed_stage": "exception",
+            "failed_at": now_cst.isoformat(),
+            "occupied": None,
+            "max_positions": max_positions,
+            "open_or_uncertain_buy_symbols": None,
+            "positions": None,
+        }
         manifest.update(guard.to_manifest_patch())
         session.input_manifest = manifest
         session.last_intraday_tick_at = tick_at
@@ -417,6 +457,7 @@ class _IntradayTickState:
     strategies: dict[str, Any] = field(default_factory=dict)
     weights: dict[str, float] = field(default_factory=dict)
     params_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    mutex_groups: dict[str, str] = field(default_factory=dict)
     entry_start: time_type | None = None
     entry_end: time_type | None = None
     exit_start: time_type | None = None
@@ -465,8 +506,8 @@ class _IntradayTickState:
     need_minute: bool = False
 
     # --- _step_evaluate_intraday_symbols 产出 ---
-    open_signals: list[tuple[str, float, str, Any]] = field(default_factory=list)
-    add_signals: list[tuple[str, float, str, Any]] = field(default_factory=list)
+    open_signals: list[Any] = field(default_factory=list)
+    add_signals: list[Any] = field(default_factory=list)
     reduce_signals: list[tuple[str, Any]] = field(default_factory=list)
     exit_signals: list[tuple[str, Any]] = field(default_factory=list)
     evaluated_count: int = 0
@@ -478,6 +519,11 @@ class _IntradayTickState:
     pending_decision_rows: list[dict[str, Any]] = field(default_factory=list)
     decision_rows_written: int = 0
     decision_rows_deduped: int = 0
+    decision_snapshot_flush_failed: bool = False
+    audit_counters: dict[str, int] = field(default_factory=dict)
+    time_stop_add_blocked: int = 0
+    entry_dispatch_counters: dict[str, Any] = field(default_factory=dict)
+    entry_slot_snapshot: dict[str, Any] = field(default_factory=dict)
 
     # --- 跨 step 通用 flag ---
     provider_timeout_detected: bool = False
@@ -563,11 +609,29 @@ def _execute_intraday_impl(
     # Step 6: time_stop_days 超时止损补丁
     time_stop_holding_days = _step_apply_intraday_time_stop(state)
 
-    # Step 7: 卖出执行（exit + reduce）
-    _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
+    # Step 7-8: 卖出 + 买入必须持有同一账户下单门（与 daily / Profit Sweep 同序）
+    from app.services.paper_trading_order_gate import get_order_execution_gate
+    from app.services.paper_trading_sweep import resolve_account_id
 
-    # Step 8: 买入执行（add + open）
-    _step_execute_intraday_opens_and_adds(state)
+    order_gate = get_order_execution_gate(resolve_account_id())
+    with order_gate.try_hold_for_orders(
+        f"intraday:session={session_id}"
+    ) as order_gate_acquired:
+        if order_gate_acquired:
+            _step_retry_rejected_orders(state)
+            _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
+        state.time_stop_add_blocked = 0
+        if time_stop_holding_days:
+            state.add_signals, state.time_stop_add_blocked = (
+                close_add_signals_for_time_stop(
+                    state.service,
+                    state.session,
+                    state.trade_date,
+                    state.add_signals,
+                    set(time_stop_holding_days),
+                )
+            )
+        _step_execute_intraday_opens_and_adds(state)
 
     # Step 9: finalize（sync / reconcile / complete_tick / manifest / 返回 dict）
     return _step_finalize_intraday_tick(state)
@@ -618,6 +682,7 @@ def _step_resolve_tick_context(state: _IntradayTickState) -> dict[str, Any] | No
         (session.group_snapshot or {}).get("members", []),
     )
     strategies, weights, params_overrides = _load_intraday_strategies(service, members)
+    mutex_groups = build_mutex_group_mapping(members)
     if not strategies:
         return {
             "trade_date": trade_date,
@@ -651,6 +716,7 @@ def _step_resolve_tick_context(state: _IntradayTickState) -> dict[str, Any] | No
     state.strategies = strategies
     state.weights = weights
     state.params_overrides = params_overrides
+    state.mutex_groups = mutex_groups
     state.entry_start = entry_start
     state.entry_end = entry_end
     state.exit_start = exit_start
@@ -666,10 +732,9 @@ def _step_resolve_tick_context(state: _IntradayTickState) -> dict[str, Any] | No
 
 
 def _step_initial_reconcile(state: _IntradayTickState) -> None:
-    """同步 bridge 订单 / 持仓，并对 T 日拒单触发自动重试。"""
+    """同步 bridge 订单 / 持仓。拒单重试改在账户下单门内执行。"""
     service = state.service
     session_id = state.session_id
-    trade_date = state.trade_date
 
     state.gateway = service._get_realtime_market_provider()
     service.reconciler.reconcile_orders(session_id)
@@ -679,14 +744,36 @@ def _step_initial_reconcile(state: _IntradayTickState) -> None:
         for item in synced_positions
         if item.get("symbol")
     }
-    # 拒单自动重试。必须在 reconcile_orders + sync_positions
-    # 之后调用，确保候选 trade 状态已最新（broker 反查与持仓同步均已完成）。
-    # 失败仅 warning，不阻塞主 tick 链路。
+    # 拒单自动重试改到账户下单门内（T3-9）；此处只同步持仓投影。
+    state.local_positions = service.reconciler.load_local_positions(session_id)
+    state.load_guard = _get_intraday_load_guard(state.session.id)
+
+
+def _step_retry_rejected_orders(state: _IntradayTickState) -> None:
+    """在账户下单门内重试拒单；买单走 EntrySlotGate 行锁与批次预留。"""
+    service = state.service
+    session_id = state.session_id
+    slot_gate = EntrySlotGate(
+        service,
+        session_id,
+        max_positions=int(getattr(state.group, "max_positions", 0) or 0),
+        holder=f"intraday-retry:session={session_id}",
+    )
+    slot_gate.acquired = True
+    skip_buys = not slot_gate.strict_refresh()
+    if skip_buys:
+        logger.error(
+            "retry buy fail-closed: strict 持仓/订单刷新失败 | session=%s",
+            session_id,
+        )
     try:
         retry_results = service.reconciler.retry_rejected_orders(
             session_id,
-            trade_date=trade_date,
+            trade_date=state.trade_date,
             bridge_positions_by_symbol=state.bridge_positions_by_symbol,
+            max_positions=int(getattr(state.group, "max_positions", 0) or 0),
+            slot_gate=None if skip_buys else slot_gate,
+            skip_buys=skip_buys,
         )
         if retry_results:
             logger.info(
@@ -695,14 +782,20 @@ def _step_initial_reconcile(state: _IntradayTickState) -> None:
                 len(retry_results),
                 retry_results,
             )
+            ok, positions = service.reconciler.sync_positions_strict(session_id)
+            if ok:
+                state.bridge_positions_by_symbol = {
+                    str(item.get("symbol") or ""): item
+                    for item in positions
+                    if item.get("symbol")
+                }
+            state.local_positions = service.reconciler.load_local_positions(session_id)
     except Exception:
         logger.warning(
             "paper intraday rejected-order retry failed: session=%s",
             session_id,
             exc_info=True,
         )
-    state.local_positions = service.reconciler.load_local_positions(session_id)
-    state.load_guard = _get_intraday_load_guard(state.session.id)
 
 
 # ---------------------------------------------------------------------------
@@ -1568,9 +1661,114 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             # （如 tail_execution_continuation 仅在 14:50~14:55 触发）。
             now=now_cst,
             allow_tick_fetch=allow_tick_fetch,
+            mutex_groups=state.mutex_groups,
         )
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
+        trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
+        open_dispatch_allowed = _is_strategy_open_dispatch_allowed(
+            service=service,
+            trigger_code=trigger_code,
+            now_cst=now_cst,
+            in_group_entry_window=state.in_entry_window,
+        )
+        extra_patch: dict[str, Any] = {}
+        entry_thesis: dict[str, Any] = {}
+        if aggregated.verdict in (ActionVerdict.OPEN, ActionVerdict.ADD):
+            entry_thesis = build_entry_thesis(
+                aggregated_detail=aggregated.detail or {},
+                hunt_results=hunt_results,
+                frozen_mutex_groups=state.mutex_groups,
+                strategy_horizon_provider=service.registry.get_meta,
+                fallback_time_stop_days=int(
+                    (group.action_policy or {}).get("time_stop_days", 0) or 0
+                ),
+            )
+            new_entries_ok = load_guard.should_enable_lane(
+                "new_entries",
+                load_decision,
+                _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
+            )
+            if not open_dispatch_allowed:
+                extra_patch = attach_pending_entry_fields(
+                    {},
+                    action=aggregated.verdict.value,
+                    decision_time=state.decision_time,
+                    entry_thesis=entry_thesis,
+                )
+                extra_patch["dispatch"] = build_dispatch_payload(
+                    outcome=DISPATCH_OUTCOME_WINDOW_BLOCKED,
+                    action=aggregated.verdict.value,
+                    decision_time=(
+                        state.decision_time.isoformat()
+                        if state.decision_time is not None
+                        else None
+                    ),
+                    reason_detail="不在策略/组入场窗口",
+                )
+            elif aggregated.verdict == ActionVerdict.OPEN and not new_entries_ok:
+                extra_patch = attach_pending_entry_fields(
+                    {},
+                    action=aggregated.verdict.value,
+                    decision_time=state.decision_time,
+                    entry_thesis=entry_thesis,
+                )
+                extra_patch["dispatch"] = build_dispatch_payload(
+                    outcome=DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
+                    action=aggregated.verdict.value,
+                    decision_time=(
+                        state.decision_time.isoformat()
+                        if state.decision_time is not None
+                        else None
+                    ),
+                    reason_detail="load guard 禁止新开仓",
+                )
+            elif (
+                aggregated.verdict == ActionVerdict.ADD
+                and load_decision.protective_exit_only
+            ):
+                extra_patch = attach_pending_entry_fields(
+                    {},
+                    action=aggregated.verdict.value,
+                    decision_time=state.decision_time,
+                    entry_thesis=entry_thesis,
+                )
+                extra_patch["dispatch"] = build_dispatch_payload(
+                    outcome=DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
+                    action=aggregated.verdict.value,
+                    decision_time=(
+                        state.decision_time.isoformat()
+                        if state.decision_time is not None
+                        else None
+                    ),
+                    reason_detail="load guard protective_exit_only，禁止加仓",
+                )
+            else:
+                extra_patch = attach_pending_entry_fields(
+                    {},
+                    action=aggregated.verdict.value,
+                    decision_time=state.decision_time,
+                    entry_thesis=entry_thesis,
+                )
+                decision = EntryDecision(
+                    symbol=symbol,
+                    action=aggregated.verdict.value,
+                    score=aggregated.hunt_score or 0.0,
+                    trigger_code=trigger_code,
+                    entry_thesis=entry_thesis,
+                    decision_time=state.decision_time,
+                    raw=snapshot,
+                )
+                if aggregated.verdict == ActionVerdict.OPEN:
+                    state.open_signals.append(decision)
+                else:
+                    state.add_signals.append(decision)
+        record_signal_audit_counters(
+            lambda key, n=1: state.audit_counters.__setitem__(
+                key, state.audit_counters.get(key, 0) + n
+            ),
+            aggregated.detail or {},
+        )
         _queue_intraday_decision_snapshot(
             state=state,
             session_id=session.id,
@@ -1578,34 +1776,9 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             decision_time=state.decision_time,
             hunt_results=hunt_results,
             aggregated=aggregated,
+            extra_patch=extra_patch,
         )
         state.evaluated_count += 1
-
-        trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
-        # Phase B-12：策略专属盘中窗口（StrategyMeta.intraday_windows）覆盖 group 级
-        # entry_time_window；典型用例是 tail_execution_continuation 仅在 14:50~14:55
-        # 派发 OPEN/ADD，即使 group entry_time_window 只到 14:50。
-        # EXIT / REDUCE 不受此窗口约束（风险处置不能因窗口被阻塞）。
-        open_dispatch_allowed = _is_strategy_open_dispatch_allowed(
-            service=service,
-            trigger_code=trigger_code,
-            now_cst=now_cst,
-            in_group_entry_window=state.in_entry_window,
-        )
-        if open_dispatch_allowed and aggregated.verdict == ActionVerdict.OPEN:
-            if load_guard.should_enable_lane(
-                "new_entries",
-                load_decision,
-                _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
-            ):
-                state.open_signals.append(
-                    (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
-                )
-        if open_dispatch_allowed and aggregated.verdict == ActionVerdict.ADD:
-            if not load_decision.protective_exit_only:
-                state.add_signals.append(
-                    (symbol, aggregated.hunt_score or 0.0, trigger_code, snapshot)
-                )
         if (
             state.in_exit_window
             and symbol in local_positions
@@ -1654,6 +1827,11 @@ def _step_apply_intraday_time_stop(state: _IntradayTickState) -> dict[str, int]:
     if (time_stop_days > 0 or has_any_strategy_override) and state.in_exit_window:
         time_stop_exits = service.daily.detect_time_stop_exits(
             session_id, local_positions, trade_date, time_stop_days
+        )
+        report = getattr(service.daily, "_last_time_stop_report", None) or {}
+        calendar = report.get("calendar") or {}
+        service.daily._persist_time_stop_calendar(
+            state.session, calendar, source="intraday"
         )
         existing_exit_symbols = {s for s, _ in state.exit_signals}
         for sym, holding_days in time_stop_exits.items():
@@ -1789,6 +1967,19 @@ def _step_execute_intraday_exits_and_reduces(
             price=price,
             slot_label=slot_label,
         )
+        if trade is not None and symbol in time_stop_holding_days:
+            report = getattr(service.daily, "_last_time_stop_report", None) or {}
+            detail = (report.get("details") or {}).get(symbol) or {
+                "holding_trading_days": time_stop_holding_days[symbol],
+            }
+            persist_time_stop_exit_detail(
+                service,
+                session.id,
+                trade,
+                symbol,
+                trade_date,
+                detail,
+            )
         if (
             trade is not None
             and isinstance(trade.extra, dict)
@@ -1905,7 +2096,7 @@ def _step_execute_intraday_exits_and_reduces(
 
 
 def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
-    """派发 ADD / OPEN 买单。需同时满足 in_entry_window + new_entries lane + market_session。"""
+    """派发 ADD / OPEN 买单，经 EntrySlotGate 收口 outcome。"""
     service = state.service
     session = state.session
     session_id = state.session_id
@@ -1913,14 +2104,10 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
     trade_date = state.trade_date
     slot_label = state.slot_label
     gateway = state.gateway
-    load_guard = state.load_guard
-    load_decision = state.load_decision
     local_positions = state.local_positions
     now_cst = state.now_cst
-    interval_seconds = state.interval_seconds
 
     reconciled_orders = service.reconciler.reconcile_orders(session_id)
-    # 硬约束 1：先读 bridge 现金快照，再读台账 capital_hold
     bridge_snap = service.bridge.get_account_snapshot()
     available_cash = session.current_cash
     if bridge_snap is not None:
@@ -1940,18 +2127,24 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
         available_cash,
         capital_hold,
     )
-    active_positions = sum(1 for p in local_positions.values() if p.quantity > 0)
-
-    # Phase B-15（差距报告 2.5）：从 action_policy 读取 initial_size_fraction，
-    # 默认 1.0（一次性满仓 = 历史行为）；仅在首次 OPEN 时生效，ADD 仍按
-    # max_position_pct 补足到满仓。
     initial_size_fraction = _coerce_initial_size_fraction(
         (group.action_policy or {}).get("initial_size_fraction")
     )
+    state.add_signals.sort(key=lambda item: item.score, reverse=True)
+    state.open_signals.sort(key=lambda item: item.score, reverse=True)
+    decisions = list(state.add_signals) + list(state.open_signals)
+    pre_blocked = (
+        {DISPATCH_OUTCOME_TIME_STOP_EXIT: int(state.time_stop_add_blocked or 0)}
+        if state.time_stop_add_blocked
+        else None
+    )
+    if not decisions and not pre_blocked:
+        state.entry_dispatch_counters = DispatchCounters().as_dict()
+        return
 
-    def _calc_intraday_buy_qty(symbol: str, price: float) -> dict[str, Any]:
-        """Phase B-15：统一 intraday ADD / OPEN 的 qty 计算。"""
-        portfolio_value = state.available_cash + sum(
+    def _calc_intraday_buy_qty(symbol: str, price: float) -> int:
+        nonlocal available_cash
+        portfolio_value = available_cash + sum(
             (p.market_value or p.quantity * (p.avg_cost or 0))
             for p in local_positions.values()
             if p.quantity > 0
@@ -1962,10 +2155,10 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
         pos = local_positions.get(symbol)
         if pos is not None and pos.quantity > 0:
             current_position_value = pos.quantity * price
-        return compute_buy_quantity(
+        result = compute_buy_quantity(
             price=price,
             portfolio_value=portfolio_value,
-            available_cash=state.available_cash,
+            available_cash=available_cash,
             max_position_pct=group.max_position_pct,
             reserved_cash=reserved_cash,
             current_position_value=current_position_value,
@@ -1973,143 +2166,81 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             lot_size=_LOT_SIZE,
             capital_hold=capital_hold,
         )
+        return int(result["qty"])
 
-    new_entries_enabled = load_guard.should_enable_lane(
-        "new_entries",
-        load_decision,
-        _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
+    def _pre_check(decision: EntryDecision) -> str | None:
+        if not _is_now_in_market_session(datetime.now(_CST)):
+            return DISPATCH_OUTCOME_WINDOW_BLOCKED
+        if service.candidates.is_symbol_in_entry_cooldown(
+            session.id, decision.symbol, trade_date, group
+        ):
+            return DISPATCH_OUTCOME_COOLDOWN
+        return None
+
+    def _price_resolver(decision: EntryDecision) -> float | None:
+        snapshot = decision.raw
+        priced = gateway.get_snapshot(decision.symbol, include_bridge=True) or snapshot
+        if priced is None:
+            return None
+        return priced.best_ask_price or priced.last_price
+
+    def _prev_close_resolver(decision: EntryDecision) -> float | None:
+        snapshot = decision.raw
+        priced = snapshot
+        if priced is not None and getattr(priced, "prev_close", None):
+            return priced.prev_close
+        return service.orders.get_prev_close(decision.symbol, trade_date)
+
+    def _on_ordered(_symbol: str, qty: int, price: float) -> None:
+        nonlocal available_cash
+        available_cash -= qty * price
+        state.available_cash = available_cash
+        state.open_count += 1
+
+    gate = EntrySlotGate(
+        service,
+        session.id,
+        max_positions=int(group.max_positions),
+        holder=f"intraday-entry:session={session.id}",
     )
-    if not (
-        state.in_entry_window
-        and new_entries_enabled
-        and _is_now_in_market_session(datetime.now(_CST))
-    ):
-        return
-
-    state.add_signals.sort(key=lambda item: item[1], reverse=True)
-    state.open_signals.sort(key=lambda item: item[1], reverse=True)
-    for symbol, _score, trigger_code, snapshot in state.add_signals:
-        if symbol not in local_positions or local_positions[symbol].quantity <= 0:
-            continue
-        if service.candidates.is_symbol_in_entry_cooldown(
-            session.id, symbol, trade_date, group
-        ):
-            continue
-        existing_open_buys = open_buy_trade_map.get(symbol, [])
-        if existing_open_buys:
-            logger.info(
-                "paper intraday skip add: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
-                session.id,
-                now_cst.isoformat(),
-                symbol,
-                len(existing_open_buys),
-            )
-            continue
-        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        price = priced_snapshot.best_ask_price or priced_snapshot.last_price
-        if price is None or price <= 0:
-            continue
-        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-            symbol, trade_date
-        )
-        qty_calc = _calc_intraday_buy_qty(symbol, price)
-        qty = int(qty_calc["qty"])
-        max_by_pct = int(qty_calc["max_by_pct"])
-        max_by_cash = int(qty_calc["max_by_cash"])
-        if qty <= 0:
-            logger.info(
-                "paper intraday skip add: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
-                session.id,
-                now_cst.isoformat(),
-                symbol,
-                price,
-                state.available_cash,
-                max_by_pct,
-                max_by_cash,
-                qty,
-            )
-            continue
-        trade = service.orders.place_buy_order(
-            session=session,
-            symbol=symbol,
-            quantity=qty,
-            price=price,
-            trade_date=trade_date,
-            trigger_code=trigger_code,
-            prev_close=prev_close,
-            slot_label=slot_label,
-        )
-        if trade is not None and _counts_as_effective_order(trade):
-            state.open_count += 1
-            state.available_cash -= qty * price
-            if _is_open_buy_order_status(trade.order_status):
-                open_buy_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(
-                session.id, trade, trade_date
-            )
-
-    for symbol, _score, trigger_code, snapshot in state.open_signals:
-        if symbol in local_positions and local_positions[symbol].quantity > 0:
-            continue
-        if service.candidates.is_symbol_in_entry_cooldown(
-            session.id, symbol, trade_date, group
-        ):
-            continue
-        if active_positions >= group.max_positions:
-            break
-        existing_open_buys = open_buy_trade_map.get(symbol, [])
-        if existing_open_buys:
-            logger.info(
-                "paper intraday skip open: session=%s tick=%s symbol=%s reason=open_buy_exists open_buy_count=%s",
-                session.id,
-                now_cst.isoformat(),
-                symbol,
-                len(existing_open_buys),
-            )
-            continue
-        priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
-        price = priced_snapshot.best_ask_price or priced_snapshot.last_price
-        if price is None or price <= 0:
-            continue
-        prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
-            symbol, trade_date
-        )
-        qty_calc = _calc_intraday_buy_qty(symbol, price)
-        qty = int(qty_calc["qty"])
-        max_by_pct = int(qty_calc["max_by_pct"])
-        max_by_cash = int(qty_calc["max_by_cash"])
-        if qty <= 0:
-            logger.info(
-                "paper intraday skip open: session=%s tick=%s symbol=%s reason=qty_non_positive price=%.4f available_cash=%.2f max_by_pct=%s max_by_cash=%s qty=%s",
-                session.id,
-                now_cst.isoformat(),
-                symbol,
-                price,
-                state.available_cash,
-                max_by_pct,
-                max_by_cash,
-                qty,
-            )
-            continue
-        trade = service.orders.place_buy_order(
-            session=session,
-            symbol=symbol,
-            quantity=qty,
-            price=price,
-            trade_date=trade_date,
-            trigger_code=trigger_code,
-            prev_close=prev_close,
-            slot_label=slot_label,
-        )
-        if trade is not None and _counts_as_effective_order(trade):
-            state.open_count += 1
-            state.available_cash -= qty * price
-            active_positions += 1
-            if _is_open_buy_order_status(trade.order_status):
-                open_buy_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(
-                session.id, trade, trade_date
-            )
+    counters = DispatchCounters()
+    ctx = DispatchContext(
+        service=service,
+        session=session,
+        trade_date=trade_date,
+        gate=gate,
+        counters=counters,
+        slot_label=slot_label,
+        quantity_resolver=_calc_intraday_buy_qty,
+        pre_check=_pre_check,
+        on_ordered=_on_ordered,
+        price_resolver=_price_resolver,
+        prev_close_resolver=_prev_close_resolver,
+    )
+    execute_entry_dispatch(ctx, decisions, pre_blocked=pre_blocked)
+    finalize_pending_dispatches(ctx, decisions)
+    state.open_count = counters.ordered + counters.submission_unknown
+    state.entry_dispatch_counters = counters.as_dict()
+    state.entry_slot_snapshot = {
+        "occupied": len(gate.state.occupied),
+        "max_positions": int(group.max_positions),
+        "open_or_uncertain_buy_symbols": sorted(
+            gate.state.open_or_uncertain_buy_symbols
+        ),
+        "positions": sorted(gate.state.position_symbols),
+    }
+    manifest = dict(session.input_manifest or {})
+    manifest["entry_dispatch"] = state.entry_dispatch_counters
+    manifest["entry_slot"] = {
+        "occupied": len(gate.state.occupied),
+        "max_positions": int(group.max_positions),
+        "open_or_uncertain_buy_symbols": sorted(
+            gate.state.open_or_uncertain_buy_symbols
+        ),
+        "positions": sorted(gate.state.position_symbols),
+    }
+    session.input_manifest = manifest
+    service.db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -2139,8 +2270,15 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     except Exception:
         logger.debug("tick_data_coordinator.end_cycle 失败", exc_info=True)
 
-    synced_positions = service.reconciler.sync_positions(session_id)
+    live_slot = snapshot_entry_slot_state(
+        service,
+        session_id,
+        int(getattr(group, "max_positions", 0) or 0),
+    )
     service.reconciler.reconcile_orders(session_id)
+    synced_positions = (
+        live_slot.get("positions") or [] if live_slot.get("query_ok") else []
+    )
     tick_at = _utc_now()
     session.last_intraday_tick_at = tick_at
     cycle_duration_seconds = _time_mod.monotonic() - state.cycle_monotonic_start
@@ -2227,6 +2365,14 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["candidate_count_after_budget"] = len(state.candidates)
     manifest["runtime_overload_pruned"] = False
     manifest.update(load_guard.to_manifest_patch())
+    for key in SIGNAL_AUDIT_COUNTER_KEYS:
+        manifest[key] = 0
+    for key, value in (state.audit_counters or {}).items():
+        manifest[key] = int(value)
+    manifest["entry_dispatch"] = dict(
+        state.entry_dispatch_counters or DispatchCounters().as_dict()
+    )
+    manifest["entry_slot"] = live_slot
     session.input_manifest = manifest
     service.db.commit()
 
@@ -2585,6 +2731,7 @@ def _queue_intraday_decision_snapshot(
     decision_time: datetime,
     hunt_results: list[Any],
     aggregated: Any,
+    extra_patch: dict[str, Any] | None = None,
 ) -> None:
     """P2：决策快照先入队，差异去重后由 `_flush_intraday_decision_snapshots`
     批量落库，替代逐标的 SELECT+upsert。
@@ -2626,6 +2773,7 @@ def _queue_intraday_decision_snapshot(
         "extra": {
             **(aggregated.detail or {}),
             "dragon_tiger_runtime": dict(state.dragon_tiger_runtime),
+            **(extra_patch or {}),
         },
     }
     actionable = aggregated.verdict in (
@@ -2666,12 +2814,40 @@ def _flush_intraday_decision_snapshots(state: _IntradayTickState) -> None:
 
     Postgres/TimescaleDB 走单条 `INSERT ... ON CONFLICT DO UPDATE`；其他方言
     （如测试环境 SQLite）回退逐行 ORM upsert，语义与旧实现一致。
-    失败仅 warning，不阻断盘中主链路（快照为可观测性数据，非交易状态）。
+    批量失败时逐条回退写入；仍失败记 error 并标记 flush_failed，禁止把
+    pending 队列清空伪装成健康。
     """
     rows = state.pending_decision_rows
     if not rows:
         return
     service = state.service
+
+    def _upsert_one(row: dict[str, Any]) -> None:
+        snap = (
+            service.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == row["context_type"],
+                DecisionSnapshot.context_id == row["context_id"],
+                DecisionSnapshot.symbol == row["symbol"],
+                DecisionSnapshot.decision_time == row["decision_time"],
+            )
+            .first()
+        )
+        if snap is None:
+            snap = DecisionSnapshot(
+                context_type=row["context_type"],
+                context_id=row["context_id"],
+                symbol=row["symbol"],
+                decision_time=row["decision_time"],
+            )
+            service.db.add(snap)
+        snap.hunt_signals = row["hunt_signals"]
+        snap.avoid_hits = row["avoid_hits"]
+        snap.final_action = row["final_action"]
+        snap.final_score = row["final_score"]
+        snap.reason_summary = row["reason_summary"]
+        snap.extra = row["extra"]
+
     try:
         if service.db.get_bind().dialect.name == "postgresql":
             from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -2696,37 +2872,36 @@ def _flush_intraday_decision_snapshots(state: _IntradayTickState) -> None:
             service.db.execute(stmt)
         else:
             for row in rows:
-                snap = (
-                    service.db.query(DecisionSnapshot)
-                    .filter(
-                        DecisionSnapshot.context_type == row["context_type"],
-                        DecisionSnapshot.context_id == row["context_id"],
-                        DecisionSnapshot.symbol == row["symbol"],
-                        DecisionSnapshot.decision_time == row["decision_time"],
-                    )
-                    .first()
-                )
-                if snap is None:
-                    snap = DecisionSnapshot(
-                        context_type=row["context_type"],
-                        context_id=row["context_id"],
-                        symbol=row["symbol"],
-                        decision_time=row["decision_time"],
-                    )
-                    service.db.add(snap)
-                snap.hunt_signals = row["hunt_signals"]
-                snap.avoid_hits = row["avoid_hits"]
-                snap.final_action = row["final_action"]
-                snap.final_score = row["final_score"]
-                snap.reason_summary = row["reason_summary"]
-                snap.extra = row["extra"]
+                _upsert_one(row)
+        service.db.commit()
         state.decision_rows_written = len(rows)
     except Exception:
         service.db.rollback()
-        # 回滚后清掉本轮指纹，下一 tick 重试写入
+        logger.error(
+            "盘中决策快照批量落库失败，改为逐条回退 | rows=%d", len(rows), exc_info=True
+        )
+        written = 0
+        failed = 0
         for row in rows:
-            _decision_write_fingerprints.pop((row["context_id"], row["symbol"]), None)
-        logger.warning("盘中决策快照批量落库失败 | rows=%d", len(rows), exc_info=True)
+            try:
+                _upsert_one(row)
+                service.db.commit()
+                written += 1
+            except Exception:
+                service.db.rollback()
+                failed += 1
+                _decision_write_fingerprints.pop(
+                    (row["context_id"], row["symbol"]), None
+                )
+                logger.error(
+                    "盘中决策快照单条写入失败 | symbol=%s decision_time=%s",
+                    row.get("symbol"),
+                    row.get("decision_time"),
+                    exc_info=True,
+                )
+        state.decision_rows_written = written
+        if failed:
+            state.decision_snapshot_flush_failed = True
     finally:
         state.pending_decision_rows = []
 

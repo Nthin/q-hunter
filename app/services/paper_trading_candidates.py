@@ -201,6 +201,7 @@ class CandidatePoolService(BasePaperSubService):
                     role=member.get("role"),
                     notes=member.get("notes"),
                     display_order=int(member.get("display_order", idx * 10)),
+                    mutex_group=member.get("mutex_group"),
                     enabled=bool(member.get("enabled", True)),
                 )
             )
