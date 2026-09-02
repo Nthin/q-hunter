@@ -1,6 +1,6 @@
 # qh App API 速查（2026-09-01 线上实测）
 
-Base URL：`http://192.168.100.2:44000`（下文 `{S}` = 活跃 session id，`{G}` = 模拟盘组 id，当前为 4）
+Base URL：`http://192.168.100.2:44000`（下文 `{S}` = 活跃 session id，`{G}` = 模拟盘组 id，当前为 4）。若本机不在该局域网，先用 `ssh -f -N -L 44000:127.0.0.1:44000 qh`，再访问 `http://127.0.0.1:44000`。
 
 ## 1. 基础
 
@@ -14,17 +14,18 @@ Base URL：`http://192.168.100.2:44000`（下文 `{S}` = 活跃 session id，`{G
 
 | 用途 | 请求 | 说明 |
 |---|---|---|
-| 全量交易 | `GET /api/paper-trading/sessions/{S}/trades` | `{items,total}`，按 created_at 倒序；**无日期过滤参数**，客户端按 `submitted_at`/`created_at` 过滤当日；可选 `?strategy_code=` 经归因表 JOIN 过滤 |
+| 全量交易 | `GET /api/paper-trading/sessions/{S}/trades` | `{items,total}`，按 created_at 倒序；**无日期过滤参数**，客户端按 `submitted_at`/`created_at` 过滤当日；只含 trade，不能证明无 trade 的 blocked/静默失败决策 |
+| 完整决策 | 当前无列表 API | 用 `scripts/export_decision_snapshots.py` 在 `q_hunter_app` 容器内只读导出 `decision_snapshots`，必须包含 `linked_trade_id=NULL` |
 | 持仓 | `GET /api/paper-trading/sessions/{S}/positions` | `{items}` 或数组；数 distinct symbol |
-| 日快照 | `GET /api/paper-trading/sessions/{S}/daily-snapshots` | `{items,total}`；DTO 不含 extra/metrics |
+| 日快照 | `GET /api/paper-trading/sessions/{S}/snapshots` | `{items,total}`；DTO 不含 extra/metrics |
 
 Trade DTO 关键字段：`id, symbol, direction(buy/sell), order_status, submitted_at, filled_at, idempotency_key, gross_pnl, net_pnl, trigger_strategy_code, decision_snapshot`。
 
-`decision_snapshot`（= `DecisionSnapshot.extra`，dict）关键字段：
+`decision_snapshot` 由 `DecisionSnapshot` 构造，其中顶层保存决策主字段、`detail = DecisionSnapshot.extra`：
 
 ```text
-detail.final_action                 # open/add/hold/exit/...
-detail.final_score, detail.reason_summary
+final_action                        # 顶层：open/add/hold/exit/...
+final_score, reason_summary          # 顶层
 detail.raw_triggered_hunt_count     # mutex 去重前原始触发数
 detail.independent_triggered_hunt_count  # 独立信号族数（新代码字段）
 detail.triggered_signal_families    # 如 ["abr_tick","sector_leader_diffusion"]
@@ -72,7 +73,7 @@ rows 每行：`strategy_code, cumulative_gross_pnl, cumulative_net_pnl, trade_co
 ```text
 input_manifest.entry_dispatch        # 最近一次 tick/day finalize 的 DispatchCounters：
                                      #   actionable / ordered / submission_unknown /
-                                     #   blocked.<reason> / pending_after_finalize / ordered_unlinked
+                                     #   blocked{reason: count} / pending_after_finalize / ordered_unlinked
 input_manifest.entry_slot            # 状态 gauge：positions / open_or_uncertain_buy_symbols /
                                      #   occupied / max_positions / query_ok / failed_stage / failed_at
 input_manifest.signal_ensemble.*     # raw_triggered / independent_triggered / mutex_suppressed
