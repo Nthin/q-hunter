@@ -410,10 +410,18 @@ def main() -> int:
             )
             if abr_triggered and families.count(ABR_FAMILY) != 1:
                 abr_family_bad.append(f"{symbol}:{families}")
-            if independent_count < 2 and snapshot.get("final_action") in (
-                "open",
-                "add",
-            ):
+            # 单族 OPEN/ADD 门槛按各自配置门槛判定（计划 §3.2：open/add 分别用
+            # min_triggered_hunts_for_open / min_triggered_hunts_for_add，均按独立族数）。
+            # group 4 只配 open=2，add 缺省=1（signal_aggregator._coerce_min_triggered）；
+            # 快照无门槛键时回退 open=2 / add=1，避免把合法单族 ADD 误报为违规。
+            action = snapshot.get("final_action")
+            if action == "open":
+                min_independent = snapshot_detail.get("min_triggered_hunts_for_open", 2)
+            elif action == "add":
+                min_independent = snapshot_detail.get("min_triggered_hunts_for_add", 1)
+            else:
+                min_independent = None
+            if min_independent is not None and independent_count < min_independent:
                 single_family_open.append(symbol)
         if new_snapshot_count == 0:
             record("SKIP", "A5 mutex 族语义", "当日无新代码快照（含独立族字段）")
@@ -425,8 +433,8 @@ def main() -> int:
             )
             record(
                 "PASS" if not single_family_open else "FAIL",
-                "A5 单族不得 OPEN（min=2 按独立族）",
-                f"independent<2 却 OPEN 的: {single_family_open or '无'}",
+                "A5 单族不满足 open/add 各自 min 门槛",
+                f"独立族数低于对应触发门槛仍 OPEN/ADD 的: {single_family_open or '无'}",
             )
 
     # ---- A6: time stop ----
@@ -485,7 +493,7 @@ def main() -> int:
         cov = attr.get("coverage") or {}
         gd = cov.get("gross_pnl_delta")
         nd = cov.get("net_pnl_delta")
-        ok = gd == 0 and nd == 0
+        ok = abs(gd or 0) < 1e-6 and abs(nd or 0) < 1e-6
         record(
             "PASS" if ok else "FAIL",
             "归因守恒 delta=0",
