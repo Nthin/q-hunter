@@ -123,6 +123,9 @@ _OPEN_BUY_CANCEL_REASON_KEY = "open_buy_cancel_reason"
 _OPEN_BUY_CANCEL_ERROR_KEY = "open_buy_cancel_error"
 _OPEN_BUY_CANCEL_ERROR_CODE_KEY = "open_buy_cancel_error_code"
 _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY = "open_buy_cancel_submission_status"
+_LIMIT_UP_BUY_HOLD_KEY = "limit_up_buy_hold"
+_OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY = "open_buy_cancel_limit_up_hold_at"
+_OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON = "limit_up_buy_hold"
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +492,19 @@ def _get_price_limit_ratio(symbol: str, name: str = "") -> float:
     if code.startswith("688"):
         return _PRICE_LIMIT_RATIOS["star"]
     return _PRICE_LIMIT_RATIOS["main"]
+
+
+def _is_limit_up_buy_price(
+    symbol: str,
+    price: float,
+    prev_close: float | None,
+    name: str = "",
+) -> bool:
+    """判断买入限价是否恰为当日涨停价；前收缺失时不作推断。"""
+    if prev_close is None or prev_close <= 0 or price <= 0:
+        return False
+    upper = round(prev_close * (1 + _get_price_limit_ratio(symbol, name)), 2)
+    return round(price, 2) == upper
 
 
 def _validate_price_limit(

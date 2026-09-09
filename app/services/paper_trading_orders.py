@@ -33,12 +33,14 @@ from app.services.paper_trading_base import (
 from app.services.paper_trading_helpers import (
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     RAW_EXECUTION_EXTRA_KEYS,
+    _LIMIT_UP_BUY_HOLD_KEY,
     RETRY_ATTEMPT_KEY,
     RETRY_LAST_ATTEMPT_AT_KEY,
     RETRY_PARENT_TRADE_ID_KEY,
     RETRY_ROOT_TRADE_ID_KEY,
     RETRY_TRIGGER_REASON_KEY,
     _coerce_positive_int,
+    _is_limit_up_buy_price,
     _resolve_retry_trigger_reason,
     _utc_now,
     _validate_price_limit,
@@ -275,6 +277,11 @@ class OrderPlacementService(BasePaperSubService):
             parent_trade, retry_attempt, _utc_now()
         )
         thesis_patch = _build_entry_thesis_extra_patch(entry_thesis, parent_trade)
+        limit_up_hold_extra = (
+            {_LIMIT_UP_BUY_HOLD_KEY: True}
+            if _is_limit_up_buy_price(symbol, price, prev_close)
+            else {}
+        )
 
         # 涨跌停预校验
         valid, reason = _validate_price_limit(symbol, price, prev_close)
@@ -340,6 +347,7 @@ class OrderPlacementService(BasePaperSubService):
                 **bridge_raw_extra,
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
+                **limit_up_hold_extra,
                 **retry_extra_patch,
                 **thesis_patch,
             },
@@ -378,6 +386,7 @@ class OrderPlacementService(BasePaperSubService):
                 "submission_status": "unknown",
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
+                **limit_up_hold_extra,
                 **retry_extra_patch,
                 **thesis_patch,
             }

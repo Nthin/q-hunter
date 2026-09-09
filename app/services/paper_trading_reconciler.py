@@ -41,11 +41,14 @@ from app.services.paper_trading_helpers import (
     _OPEN_BUY_CANCEL_ERROR_CODE_KEY,
     _OPEN_BUY_CANCEL_ERROR_KEY,
     _OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY,
+    _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY,
+    _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON,
     _OPEN_BUY_CANCEL_MIN_AGE,
     _OPEN_BUY_CANCEL_REASON_KEY,
     _OPEN_BUY_CANCEL_REQUESTED_AT_KEY,
     _OPEN_BUY_CANCEL_RETRY_COOLDOWN,
     _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY,
+    _LIMIT_UP_BUY_HOLD_KEY,
     _OPEN_BUY_ORDER_STATUSES,
     _OPEN_SELL_ORDER_STATUSES,
     _RECONCILABLE_ORDER_STATUSES,
@@ -701,6 +704,18 @@ class OrderReconcilerService(BasePaperSubService):
         old_status = trade.order_status
         old_extra = trade.extra if isinstance(trade.extra, dict) else {}
         extra = old_extra.copy()
+        if extra.get(_LIMIT_UP_BUY_HOLD_KEY) is True:
+            if (
+                extra.get(_OPEN_BUY_CANCEL_REASON_KEY)
+                != _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON
+            ):
+                extra[_OPEN_BUY_CANCEL_REASON_KEY] = (
+                    _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON
+                )
+                extra[_OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY] = now.isoformat()
+                trade.extra = extra
+            return extra != old_extra
+
         last_attempt_at = _parse_optional_datetime(
             extra.get(_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY)
         )

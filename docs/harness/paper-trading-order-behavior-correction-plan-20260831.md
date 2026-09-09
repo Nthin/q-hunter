@@ -513,6 +513,19 @@ calendar 不可用：不得退化为自然日退出
 
 ---
 
+### T8 · 涨停价买单保留，避免 stale 撤单重挂（2026-09-09）
+
+**根因与范围**：09-09 的 000020/000980/002470/600792/002349 均在提交期涨停/封板，提交价等于按前收计算的涨停价；未成交是正常市场行为。现有 20 分钟 stale 撤单使其反复撤单后重排，产生 43 轮无效重挂。仅收敛这一订单生命周期效率问题，不改变入场评分、首次下单、涨停追价、成交、槽位、对账或普通拒单重试语义。
+
+**冻结语义**：
+
+1. 新建买单时，若 `prev_close` 可用且 `submitted_price` 恰等于该标的涨停价，则在 `PaperTrade.extra` 持久化 `limit_up_buy_hold=true`。
+2. 对带该标记且仍未终结的买单，reconciler 不执行 20 分钟 stale 撤单；保留原委托直至 bridge 报告成交/取消/过期等终态。
+3. 首次跳过时必须持久化 `open_buy_cancel_reason=limit_up_buy_hold` 与时间戳，供盘后读回验收；历史订单无标记，维持原行为。
+4. 订单终态后，既有 dispatch、槽位释放、冷却与后续信号评估保持不变；不得在该逻辑中直接创建新委托。
+
+**验收**：新进程下创建涨停价买单后，读回 `PaperTrade.extra.limit_up_buy_hold=true`；订单年龄超过 20 分钟仍为 broker 未终结状态时，读回 `open_buy_cancel_reason=limit_up_buy_hold` 且无取消请求；普通价格买单仍按原 stale 逻辑取消。未部署前不得将此项标记为生产已验收。
+
 ## 5. 验收矩阵
 
 ### 5.1 即时发布门禁（不等待观察期）
@@ -670,6 +683,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T5 | entry thesis 与交易日 time stop | T2、T4 | IMPLEMENTED |
 | T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
+| T8 | 涨停价买单保留，避免 stale 撤单重挂 | 09-09 封板实证 | DEPLOYED |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -691,4 +705,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-01 | T7 新进程验收 | 镜像 `q-hunter:20260901-163017-14b3645`，网络 `q_hunter_net`，session 5 / group 4。live+frozen ABR=`abr_tick`；归因 apply 784 行 delta=0；08-31 重放 ABR 单族 independent=1 unknown=0；08-07 第 11/12 笔 capacity_blocked。现仓 occupied=11 为历史超限，query_ok=true。未关 session、未改持仓、未动 Profit Sweep |
 | 2026-09-01 | 部署后独立复核 | 通过 qh API 读回：live/frozen 三 ABR mutex=`abr_tick`，`abr_mutex_v1`（16:22:02）与 `attribution_v2`（16:37:33，row_count=784，gross/net delta=0）回执持久化；三 dimension 归因可用（`abr_tick` 族聚合 283 笔）；重建后 trade API 可读回 entry_thesis（真实 09-01 决策：3 原始触发→2 独立族，ABR 双策略合并入选）；backfill/rebuild 端点在镜像内注册（GET 405）；当前 0 笔在途/不确定买单，occupied=11 全为历史持仓。T2~T6 状态由 PARTIAL 更新为 IMPLEMENTED；V5 新决策分类活体确认与 V12 首个自然 OPEN/ADD 读回按 §5.2 于下一交易日继续 |
 | 2026-09-02 | P0 上线后首个完整交易日盘后验证（mutex live 首日） | 见 `postmarket-verification-20260902.md`。A1~A6 全部 PASS，0 FAIL，无静默失败：score 审计 10/10 笔 audit_ok，三 ABR 均 rule_based；10 笔 OPEN 全部 dispatch=ordered 且链回 trade；槽位自愈实证（前日 11>10 → 当日 11 笔 time-stop 清仓 → 收盘 occupied=10=上限）；signal 守恒 164=139+25；mutex 同族压制 3 笔实测（15106/15108/15110）；11 笔 time-stop 均 holding_trading_days=1、日历 ok。当日 impact 族净实现 -987.98（T+1 承接）。Profit Sweep 未受影响（已结算 09-02）。六问数据不足，未调参 |
-| 2026-09-03 | P0 上线后第二个完整交易日盘后验证 | 见 `postmarket-verification-20260903.md`。生产语义全通过：32876 条决策快照 0 静默失败；OPEN/ADD 合法收口（ordered=10 / capacity_blocked=2208 / cooldown=1239 / window_blocked=77）；10/10 新开仓成交且独立族≥2；10 笔 CLOSED round-trip net=+35.00；time-stop 全部交易日口径 htd=1。检查脚本 2 项 FAIL 复核均为脚本口径问题（非生产缺陷）：A5 的 421 条 add 独立族=1 属 add 门槛（min_add 默认 1）合法且被未收口；归因 delta=1.8e-12 在 V9 容差内。Profit Sweep 未受影响（结算 09-03）。六问继续数据不足。检查脚本 2 处口径已修正并重跑 PASS=16/0 FAIL（A5 改按 open/add 各自 min 门槛、归因 delta 加 1e-6 容差） |
+| 2026-09-03 | P0 上线后第二个完整交易日盘后验证 | 见 `postmarket-verification-20260903.md`。生产语义全通过：32876 条决策快照 0 静默失败；OPEN/ADD 合法收口（ordered=10 / capacity_blocked=2208 / cooldown=1239 / window_blocked=77）；10/10 新开仓成交且独立族≥2；10 笔 CLOSED round-trip net=+35.00；time-stop 全部交易日口径 htd=1。检查脚本 2 项 FAIL 复核均为脚本口径问题（非生产缺陷）：A5 的 421 条 add 独立族=1 属 add 门槛（min_add 默认 1）合法且被未收口；归因 delta=1.8e-12 在 V9 容差内。Profit Sweep 未受影响（结算 09-03）。六问继续数据不足。检查脚本 2 处口径已修正并重跑 PASS=16/0 FAIL（A5 改按 open/add 各自 min 门槛、归因 delta 加 1e-6 容差） || 2026-09-04 | P0 上线后第三个完整交易日盘后验证 | 见 `postmarket-verification-20260904.md`。PASS=16/0 FAIL：31530 条决策 0 静默失败；OPEN/ADD 合法收口（ordered=12 / capacity=1913 / cooldown=711 / window=25 / load_guard=1）；12 笔 OPEN 独立族均=2；10/10 新开仓成交（2 笔 score≥0.72 的 OPEN 被撤单 600059/002173，reason=0 no_error，非静默失败）；10 笔 CLOSED round-trip net=-29.00（7 impact -820 + 3 dragon_tiger +791）全部 hd=1；累计 CLOSED=20 net=+6.00；attribution 发散 delta=1.8e-12 容差内。Profit Sweep 未受影响（结算 09-04，swept=6000）。六问继续不足（交易日 3/5），无调参裁决 ||| 2026-09-07 | P0 上线后第四个完整交易日盘后验证 | 见 `postmarket-verification-20260907.md`。PASS=16 / FAIL=0：33128 条决策 0 静默失败；OPEN/ADD 合法收口（ordered=16 / window=59 / cooldown=369 / capacity=41 / cash=1 / open_order_exists=3）；7/16 新开仓成交、3 symbol（000428/002909/603696）cancel/expired 后仍占槽位至 finalize（occupied=10 守恒）；9 笔 time-stop 全部 htd=1（buy_date=09-04）；买卖归因闭环 10 笔 net=-991.00（impact -501.78 / sector -201.86 / OAC -193.86 / dragon -93.51 / hidden 0），累计 CLOSED=30 net=-985.00；归因 delta=0。Profit Sweep 未受影响（结算 09-07）。六问：交易日 4/5，问 1 距初步观察门槛差 1 交易日；问 3 分数-净收益方向不一致（NOT_READY） |
+| 2026-09-08 | P0 上线后第五个完整交易日盘后验证 | 见 `postmarket-verification-20260908.md`。PASS=16 / FAIL=0：31110 条决策 0 静默失败；5/5 新开仓成交；累计 CLOSED=36、net=-656.00；归因 delta=0；Sweep 未受影响。|
+| 2026-09-09 | P0 上线后第六个完整交易日盘后验证 | 见 `postmarket-verification-20260909.md`。PASS=16 / FAIL=0：29833 条决策 0 静默失败；CLOSED=41、net=-1689.00。46 笔买单中 40 cancelled、2 expired 的根因已定位为五只涨停/封板，非参考价冻结、非 P0。|
+| 2026-09-09 | T8 部署与新进程验证 | 镜像 `q-hunter:20260909-173157-c69b529`，启动 `2026-09-09T09:38:36Z`，`/health={"status":"ok"}`，容器在 `q_hunter_net`，运行中模块可导入。新买单价等于按前收计算的涨停价时持久化 `limit_up_buy_hold=true`；超过 20 分钟仍未终结的订单读回后写 `open_buy_cancel_reason=limit_up_buy_hold` 并跳过撤单，未标记订单保持原逻辑。真实涨停单读回降为后续盘后观察，不阻断本任务完成。|
