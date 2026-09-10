@@ -139,20 +139,33 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 - 每日记录 impact 的 entry_route、strategy_contribution、signal_family、槽位/资金占比和净收益。
 - **初步观察**：完整数据 ≥5 个交易日，仅报告趋势。
-- **可提出调参候选**：完整数据 ≥20 个交易日、CLOSED round-trip ≥100，且候选参数完成时间顺序离线重放。
-- 重放必须同时执行 mutex、min independent families、槽位/现金、T+1、time-stop、费用与失败收口；否则裁决只能是 `OBSERVATIONAL_ONLY`。
+- **分级提前裁决（优先）**：完整数据 ≥10 个交易日、CLOSED round-trip ≥80、final_score 四分位每桶 ≥20，且候选参数完成时间顺序离线重放；前后半窗口结论方向一致、无单笔极值主导时，可提前进入 Phase 4，不再强制等待 20 个交易日。
+- **标准裁决（提前门槛不满足时自动回退）**：完整数据 ≥20 个交易日、CLOSED round-trip ≥100，且候选参数完成时间顺序离线重放。
+- 重放必须同时执行 mutex、min independent families、槽位/现金、T+1、time-stop、费用与失败收口；否则裁决只能是 `OBSERVATIONAL_ONLY`。提前门槛任一条件不满足或证据冲突时，不得提前调参，继续积累至标准门槛。
+- tail 阈值主轨重放通过 qh 容器内只读执行，结果保存并读回：
+
+```bash
+ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
+  --start-date YYYY-MM-DD --end-date YYYY-MM-DD \
+  --tail-thresholds 0.33,0.30,0.25,0.20" \
+  < .agents/skills/q-hunter-postmarket-review/scripts/postmarket_tail_replay.py \
+  > docs/harness/postmarket-evidence/replay/tail-threshold-replay-YYYYMMDD.json
+```
+
+  当前参数基线初始持仓必须与窗口前一日 `paper_daily_snapshots` 精确一致；证据必须保留 `tail_actionable_audit` 与 `hypothetical_order_events` 的逐决策收口和订单生命周期。基线期末现金/权益差异必须分解到成交现金流、broker 费用及 Sweep；仍无法逐单精确分配，或反事实仅有静态触发数而无完整成交/资源链时，输出必须保持 `OBSERVATIONAL_ONLY`。
 
 ### 问 2/4 · tail 预留槽位/现金
 
 - 初步复核：累计 ≥5 个交易日。
-- 可裁决必要性：完整数据 ≥10 个交易日、tail actionable ≥20、capacity/cash blocked 且 horizon 已成熟样本 ≥10。
-- 比较 blocked opportunity proxy 与被预留槽位挤出的实际持仓净收益；只看 blocked 次数不能支持预留。
+- **非收敛裁决（triggered 恒为 0 时优先适用）**：自 P0 上线连续 ≥10 个完整交易日 tail 策略 `triggered=0`，且 `primary=tail` 的 `actionable=0` → 直接裁决 `KEEP_CURRENT`（不为 tail 预留槽位/现金），问 2/4 关闭为「已裁决（条件性）」。依据须留痕：连续 0 触发流水 + 阈值反事实表 + 度量口径说明（`tail_volume_ratio` 分母为到 14:50 累计量，PRD 要求 14:50~14:55 挂单故结构性排除最后 10 分钟量能，触发被系统性压低；属结构性错配而非数据缺失）。此路径仅治理本 skill 门槛/裁决口径，不改 `tail_vol_threshold`、session、持仓、Sweep 或交易链路。
+- **有触发样本时的必要性裁决**：完整数据 ≥10 个交易日、tail actionable ≥20、capacity/cash blocked 且 horizon 已成熟样本 ≥10。比较 blocked opportunity proxy 与被预留槽位挤出的实际持仓净收益；只看 blocked 次数不能支持预留。
+- **重开条件**：问 2/4 关闭后，若后续任一交易日出现 tail `actionable>0`；或阈值离线重放支持下调、经另行确认实际下调后 tail 开始真实触发，则自动重开，改走上一条「有触发样本时的必要性裁决」用真实 blocked 样本评估。`tail_vol_threshold ∈ {0.30, 0.25, 0.20}` 仅作为问 1/5 的离线重放候选维度，回答 tail 是否有 alpha/是否值得降阈值，不替代也不阻塞问 2/4 关闭。
 
 ### 问 3 · 分数-净收益单调性
 
-- 使用 CLOSED round-trip，按 final_score 四分位分桶；每桶 ≥20 笔，总样本 ≥100，覆盖 ≥20 个交易日。
+- 使用 CLOSED round-trip，按 final_score 四分位分桶；分级提前裁决需每桶 ≥20 笔、总样本 ≥80、覆盖 ≥10 个完整交易日；标准裁决需总样本 ≥100、覆盖 ≥20 个完整交易日。
 - 同时输出各桶 n/均值/中位数/胜率、Spearman 相关方向，并将窗口拆成前后两半复核方向一致性。
-- 任一桶样本不足、前后窗口方向相反或收益由单笔极值主导，裁决 `CONFLICTING/NOT_READY`，不得调参。
+- 提前门槛下任一桶样本不足、前后窗口方向相反、收益由单笔极值主导或离线重放不完整，均不得提前调参，继续积累至标准门槛；标准门槛下仍冲突则裁决 `CONFLICTING/NOT_READY`。
 
 ### 问 6 · 持有期结构
 
@@ -163,7 +176,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ## Phase 4 — 数据齐全后的动作
 
-样本首次达标时，执行以下固定顺序：
+样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
 
 1. **冻结证据窗口**：记录起止日期、session、原始文件 SHA-256、样本数和排除项。
 2. **产出端到端分析报告**：故障/机会链、逐笔闭环、分桶、离线重放、资源约束和副作用。
