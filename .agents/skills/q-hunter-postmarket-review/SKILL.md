@@ -10,10 +10,10 @@ agent_created: true
 
 q-hunter 模拟盘于 2026-09-01 部署 P0 结构修正（计划：`docs/harness/paper-trading-order-behavior-correction-plan-20260831.md`，镜像 `q-hunter:20260901-163017-14b3645`，提交 `a7e54ee`）。本 Skill 在每个交易日收盘后（15:00 后，建议 15:30+）执行：
 
-1. **Phase 1 — P0 活体验证**：验证 score 审计、OPEN/ADD 收口、槽位、mutex、运行计数与交易日 time-stop；
-2. **Phase 2 — 每日完整证据采集**：保存所有决策（包括无 trade 的 blocked/hold）、交易、归因、资源快照与 Sweep 状态；
-3. **Phase 3 — 样本成熟度与 §8 六问**：逐笔闭环 entry→exit 净收益，判断参数效果、收益单调性和 tail 预留必要性；
-4. **Phase 4 — 报告与裁决**：每日报告；样本达标后输出明确裁决与候选优化 Plan，不自动实施。
+1. **Phase 1 — 结构回归守卫**：验证 score 审计、OPEN/ADD 收口、槽位、mutex、运行计数与交易日 time-stop；
+2. **Phase 2 — 每日完整证据与观测状态**：保存所有决策（包括无 trade 的 blocked/hold）、交易、归因、资源快照、Sweep、风险状态、费用状态、entry funnel 与 generation；
+3. **Phase 3 — 样本成熟度与 §8 六问**：逐笔闭环 entry→exit 的**全生命周期实际费用净收益**，按行为代际判断参数效果、收益单调性和 tail 预留必要性；
+4. **Phase 4 — 报告与裁决**：结构、数据质量、风险、经济结果及成熟度分开报告；样本达标后输出明确裁决与候选优化 Plan，不自动实施。
 
 ## 硬约束
 
@@ -56,15 +56,24 @@ ssh qh "docker exec -i q_hunter_app python - --date YYYY-MM-DD --session-id {S}"
 ```
 
 4. 幂等规则：同 date/session 再执行时先计算 SHA-256；相同则不重复写；不同则保留 `revision-N` 并在报告列出变化原因，禁止静默覆盖历史证据。
-5. 运行检查脚本；必须传入完整决策文件：
+5. 从全部原始证据完整重建累计索引并读回；禁止仅凭哈希或追加调用成功声称计数正确：
+
+```bash
+python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
+  --evidence-root docs/harness/postmarket-evidence/raw \
+  --output docs/harness/postmarket-evidence/index.json
+```
+
+6. 运行检查脚本；必须传入完整决策文件和重建后的索引：
 
 ```bash
 python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
   --date YYYY-MM-DD --base-url "$BASE" --session-id {S} \
-  --decisions-json docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json
+  --decisions-json docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json \
+  --index-json docs/harness/postmarket-evidence/index.json
 ```
 
-若完整决策导出失败，P0 已成交路径仍可检查，但 A2、tail 样本和当日累计一律标记 `INCOMPLETE_SOURCE`，不得给出无静默失败结论。
+若完整决策导出失败，P0 已成交路径仍可检查，但 A2、A9、A10、tail 样本和当日累计一律标记 `INCOMPLETE_SOURCE`，不得给出无静默失败结论；索引未重建或一致性失败时，A11 与同质样本裁决不得 PASS。
 
 ## Phase 1 — P0 活体验证
 
@@ -89,7 +98,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### A5 · mutex 独立族
 
 - 多 ABR 同时触发时必须 raw>independent、suppressed 非空，families 中 `abr_tick` 恰好出现一次。
-- independent<2 的 OPEN/ADD 直接 FAIL。
+- OPEN/ADD 分别按快照中的 `min_triggered_hunts_for_open` / `min_triggered_hunts_for_add` 判定；当前默认 OPEN=2、ADD=1，缺字段才回退该默认值。
 
 ### A6 · 交易日 time stop
 
@@ -97,7 +106,39 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 - 日历健康状态接受 `ok` 或 `available`，同时要求 coverage=true、skipped=false。
 - 日历不可用时必须 skipped=true 且 time-stop 卖单=0，证明 fail-closed；否则 FAIL。
 
-任一 FAIL：先复核字段口径；确认后停止 Phase 2/3，按计划 §5.3 上报并给出 trade/decision id、字段快照与回滚选项。
+### A7 · 风险执行状态
+
+- 读取 `input_manifest.risk_state`，核对账户来源、baseline/current equity、预算、触发状态和声明的执行接线。
+- `risk_budget_enforcement=not_verified` 是 WARN：配置非空不证明执行器读取。
+- 预算触发只报告暂停路径与持仓保护缺口，不自动暂停、平仓或改变配置。
+
+### A8 · 费用与真实净收益
+
+- 按真实成交增量检查 `execution_fees.status`：`actual`、`estimated`、`confirmed_zero`、`missing`、`not_applicable` 必须可区分。
+- 只有明确 `realized_fee_coverage=full_lifecycle` 且实际费用完整的 CLOSED lot 才能使用 net PnL；单边卖出佣金或估算费用不构成净收益证据。
+- 缺费用阻断真实净收益调参裁决，但不阻断费用无关的结构验证和取证。
+
+### A9 · 全局 entry funnel
+
+- 读取目标日持久化 `input_manifest.entry_funnel.latest`，并用完整 DecisionSnapshot 独立重算 `OPEN/ADD × outcome`、决策次数与去重机会数。
+- 不以重复 ADD/cooldown 的决策次数代替独立开仓机会；异常比例只 WARN，阈值须另行批准。
+
+### A10 · 行为配置代际
+
+- session 与每条 actionable 决策必须读回 `config_generation`（SHA-256、原值配置、行为版本、生效时间）。
+- generation 缺失为数据 FAIL；同日多代际或跨代持仓不得混入同质样本，只按 generation 分层并保留旧代未平仓 lot。
+
+### A11 · 索引一致性
+
+- 只接受 `rebuild_postmarket_index.py` 重建的 schema v2 索引：lot 明细数、eligible CLOSED、分桶合计和原始文件哈希必须读回一致。
+- 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
+
+### E1 · 经济结果
+
+- 单独报告 baseline/current equity、已实现/浮动结果、提现口径、费用状态和 generation；未配置经济阈值时输出 `NOT_EVALUABLE`，不得用结构 PASS 掩盖。
+- `FAIL`/`WARN` 都不是自动停盘、平仓、改参数或部署授权。
+
+结构 FAIL 阻断调参放行，但**不得停止 Phase 2 的只读取证与故障归档**；风险、数据、经济和成熟度状态分别输出。
 
 ## Phase 2 — 每日累计证据
 

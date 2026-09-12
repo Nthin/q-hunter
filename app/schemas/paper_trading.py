@@ -43,6 +43,7 @@ class PaperTradingSessionDTO(BaseModel):
     position_count: int = 0
     total_return: float | None = None
     max_drawdown: float | None = None
+    equity_metrics: dict = Field(default_factory=dict)
     started_at: datetime | None = None
     last_daily_executed_at: datetime | None = None
     last_intraday_tick_at: datetime | None = None
@@ -79,6 +80,10 @@ class PaperTradeDTO(BaseModel):
     filled_price: float | None = None
     filled_quantity: int = 0
     commission: float | None = None
+    execution_fees: dict = Field(default_factory=dict)
+    realized_fee_coverage: str | None = None
+    realized_pnl_fee_total: float | None = None
+    config_generation: dict = Field(default_factory=dict)
     gross_pnl: float | None = None
     net_pnl: float | None = None
     trigger_strategy_code: str | None = None

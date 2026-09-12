@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import Any
 
 
@@ -189,3 +190,148 @@ def normalize_bridge_account_snapshot(
         "position_count": len(positions),
         "positions": positions,
     }
+
+
+# 执行费用契约：只接受 bridge/券商明确提供的字段，不从成交价或 PnL 反推费用。
+FEE_STATUS_ACTUAL = "actual"
+FEE_STATUS_ESTIMATED = "estimated"
+FEE_STATUS_CONFIRMED_ZERO = "confirmed_zero"
+FEE_STATUS_MISSING = "missing"
+FEE_STATUS_NOT_APPLICABLE = "not_applicable"
+_FEE_FIELDS = {
+    "commission": ("commission", "commission_fee"),
+    "stamp_duty": ("stamp_duty", "stamp_duty_fee"),
+    "transfer_fee": ("transfer_fee", "transfer_fee_amount"),
+    "other_fee": ("other_fee", "other_fee_amount"),
+    "total_fee": ("total_fee", "total_fees", "transaction_fee"),
+}
+
+
+def _first_fee_value(
+    containers: list[dict[str, Any]], names: tuple[str, ...]
+) -> float | None:
+    for container in containers:
+        for name in names:
+            if name not in container:
+                continue
+            value = _coerce_float(container.get(name))
+            if value is not None and isfinite(value):
+                return value
+    return None
+
+
+def normalize_execution_fees(
+    payload: Any,
+    *,
+    filled_quantity: int | float | None = None,
+    source: str = "bridge",
+) -> dict[str, Any]:
+    """归一化券商费用；缺字段时明确返回 missing，而不是假定费用为 0。"""
+    if filled_quantity is not None and _coerce_int(filled_quantity) <= 0:
+        return {
+            "schema_version": 1,
+            "status": FEE_STATUS_NOT_APPLICABLE,
+            "source": source,
+            "commission": None,
+            "stamp_duty": None,
+            "transfer_fee": None,
+            "other_fee": None,
+            "total_fee": None,
+        }
+
+    raw = payload if isinstance(payload, dict) else {}
+    containers: list[dict[str, Any]] = []
+    for key in ("execution_fees", "fee_breakdown", "fees"):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            containers.append(value)
+    containers.append(raw)
+    raw_order = raw.get("raw_order")
+    if isinstance(raw_order, dict):
+        containers.append(raw_order)
+    reports = raw.get("execution_reports")
+    if isinstance(reports, list):
+        containers.extend(item for item in reports if isinstance(item, dict))
+
+    values = {
+        field: _first_fee_value(containers, names)
+        for field, names in _FEE_FIELDS.items()
+    }
+    nested_status = None
+    for container in containers:
+        candidate = container.get("status") or container.get("fee_status")
+        if candidate in {
+            FEE_STATUS_ACTUAL,
+            FEE_STATUS_ESTIMATED,
+            FEE_STATUS_CONFIRMED_ZERO,
+            FEE_STATUS_MISSING,
+        }:
+            nested_status = candidate
+            break
+
+    has_explicit_value = any(value is not None for value in values.values())
+    if values["total_fee"] is None:
+        components = [
+            values[field]
+            for field in ("commission", "stamp_duty", "transfer_fee", "other_fee")
+        ]
+        if has_explicit_value and all(value is not None for value in components):
+            values["total_fee"] = sum(components)
+
+    if nested_status is not None:
+        status = nested_status
+    elif not has_explicit_value:
+        status = FEE_STATUS_MISSING
+    else:
+        status = FEE_STATUS_ACTUAL
+    return {
+        "schema_version": 1,
+        "status": status,
+        "source": source,
+        **values,
+    }
+
+
+def merge_execution_fees(
+    existing: Any,
+    incoming: dict[str, Any],
+) -> dict[str, Any]:
+    """查询暂时缺费用时保留此前已确认的实际费用。"""
+    old = existing if isinstance(existing, dict) else {}
+    if incoming.get("status") in {FEE_STATUS_MISSING, FEE_STATUS_NOT_APPLICABLE}:
+        if old.get("status") in {
+            FEE_STATUS_ACTUAL,
+            FEE_STATUS_ESTIMATED,
+            FEE_STATUS_CONFIRMED_ZERO,
+        }:
+            return dict(old)
+    return {**old, **incoming}
+
+
+def get_trade_execution_fees(trade: Any) -> dict[str, Any]:
+    extra = getattr(trade, "extra", None)
+    if not isinstance(extra, dict):
+        return normalize_execution_fees(
+            {}, filled_quantity=1, source="missing_trade_extra"
+        )
+    return normalize_execution_fees(
+        extra.get("execution_fees"),
+        filled_quantity=getattr(trade, "filled_quantity", None),
+        source="paper_trade.extra",
+    )
+
+
+def actual_realized_pnl_fee_total(trade: Any) -> float | None:
+    """返回能覆盖开仓和本次平仓的实际总费用。
+
+    单个 sell 回报里的佣金只覆盖平仓腿，不能据此把 gross PnL 伪装成 net PnL。
+    只有 bridge/券商明确标记全生命周期费用覆盖时才允许计算净收益。
+    """
+    extra = getattr(trade, "extra", None)
+    if not isinstance(extra, dict):
+        return None
+    coverage = str(extra.get("realized_fee_coverage") or "").strip().lower()
+    if coverage != "full_lifecycle":
+        return None
+    value = _coerce_float(extra.get("realized_pnl_fee_total"))
+    return value if value is not None and isfinite(value) and value >= 0 else None

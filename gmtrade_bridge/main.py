@@ -1542,6 +1542,8 @@ def _build_order_query_item(
         "ord_rej_reason": order.get("ord_rej_reason"),
         "ord_rej_reason_detail": order.get("ord_rej_reason_detail"),
         "execution_reports": execution_reports,
+        "realized_fee_coverage": order.get("realized_fee_coverage"),
+        "realized_pnl_fee_total": order.get("realized_pnl_fee_total"),
         "note": _build_order_query_note(order, execution_reports),
         "raw_order": order,
     }
@@ -1600,6 +1602,8 @@ def _build_submit_order_response(
         or order.get("filled_quantity")
         or 0,
         "avg_fill_price": order.get("filled_vwap") or order.get("avg_fill_price"),
+        "realized_fee_coverage": order.get("realized_fee_coverage"),
+        "realized_pnl_fee_total": order.get("realized_pnl_fee_total"),
         "message": message,
     }
     if account is not None:

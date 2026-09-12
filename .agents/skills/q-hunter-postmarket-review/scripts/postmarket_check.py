@@ -20,8 +20,10 @@ import json
 import sys
 import urllib.error
 import urllib.request
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from math import isfinite
+from pathlib import Path
 
 DEFAULT_BASE = "http://192.168.100.2:44000"
 ABR_CODES = (
@@ -125,6 +127,32 @@ def manifest_value(manifest: dict, dotted_key: str):
     return nested.get(leaf) if isinstance(nested, dict) else None
 
 
+def as_finite_number(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if isfinite(result) else None
+
+
+def decision_generation(snapshot: dict) -> dict:
+    detail = snapshot.get("detail") or {}
+    generation = detail.get("config_generation") if isinstance(detail, dict) else None
+    return generation if isinstance(generation, dict) else {}
+
+
+def fee_status(trade: dict) -> str:
+    fees = trade.get("execution_fees")
+    return str(fees.get("status") or "missing") if isinstance(fees, dict) else "missing"
+
+
+def load_index(path: str) -> dict:
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("index 必须是 JSON object")
+    return payload
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="q-hunter 盘后验证")
     parser.add_argument("--date", required=True, help="目标交易日 YYYY-MM-DD（CST）")
@@ -136,6 +164,11 @@ def main() -> int:
         "--decisions-json",
         default=None,
         help="完整 DecisionSnapshot 只读导出文件；缺失时 A2 不得给出全量 PASS",
+    )
+    parser.add_argument(
+        "--index-json",
+        default=None,
+        help="由 rebuild_postmarket_index.py 重建的累计索引；缺失时 A11 不得 PASS",
     )
     args = parser.parse_args()
 
@@ -306,12 +339,18 @@ def main() -> int:
             (ed.get("ordered") or 0) + (ed.get("submission_unknown") or 0) + blocked_sum
         )
         actionable = ed.get("actionable")
-        cons = actionable is None or actionable == calc
-        record(
-            "PASS" if cons else "WARN",
-            "A2 manifest 守恒 actionable=ordered+submission_unknown+Σblocked",
-            f"actionable={actionable} 计算值={calc}（最近一次运行）",
-        )
+        if not isinstance(actionable, int):
+            record(
+                "WARN",
+                "A2 manifest 守恒 actionable=ordered+submission_unknown+Σblocked",
+                f"actionable={actionable} 计算值={calc}；缺失/非整数不得按守恒 PASS",
+            )
+        else:
+            record(
+                "PASS" if actionable == calc else "FAIL",
+                "A2 manifest 守恒 actionable=ordered+submission_unknown+Σblocked",
+                f"actionable={actionable} 计算值={calc}（最近一次运行）",
+            )
         paf = ed.get("pending_after_finalize")
         record(
             "PASS" if paf == 0 else "FAIL",
@@ -338,13 +377,21 @@ def main() -> int:
                 f"query_ok={query_ok} failed_stage={slot.get('failed_stage')}（必须明确读回 true）",
             )
         else:
-            over = occupied is not None and max_pos is not None and occupied > max_pos
-            record(
-                "PASS" if not over else "WARN",
-                "A3 槽位 occupied ≤ max_positions",
-                f"occupied={occupied} max={max_pos} positions={len(pos_syms)} query_ok={query_ok}"
-                + ("（历史超限未消化：卖出成交后应降回）" if over else ""),
-            )
+            occupied_valid = isinstance(occupied, int) and occupied >= 0
+            max_valid = isinstance(max_pos, int) and max_pos > 0
+            over = occupied_valid and max_valid and occupied > max_pos
+            if not occupied_valid or not max_valid:
+                record(
+                    "FAIL",
+                    "A3 槽位 occupied ≤ max_positions",
+                    f"query_ok=true 但 occupied={occupied} max={max_pos} 不可验证",
+                )
+            else:
+                record(
+                    "PASS" if not over else "FAIL",
+                    "A3 槽位 occupied ≤ max_positions",
+                    f"occupied={occupied} max={max_pos} positions={len(pos_syms)} query_ok={query_ok}",
+                )
     else:
         record(
             "WARN",
@@ -353,15 +400,25 @@ def main() -> int:
         )
 
     if slot and slot.get("query_ok") is True:
-        slot_positions = set(slot.get("positions") or [])
-        open_buy_symbols = set(slot.get("open_or_uncertain_buy_symbols") or [])
-        expected_occupied = len(slot_positions | open_buy_symbols)
-        record(
-            "PASS" if slot.get("occupied") == expected_occupied else "FAIL",
-            "A4 entry_slot occupied 集合守恒",
-            f"occupied={slot.get('occupied')} union={expected_occupied} "
-            f"positions={len(slot_positions)} open_or_uncertain={len(open_buy_symbols)}",
-        )
+        raw_positions = slot.get("positions")
+        raw_open_buys = slot.get("open_or_uncertain_buy_symbols")
+        if not isinstance(raw_positions, list) or not isinstance(raw_open_buys, list):
+            record(
+                "FAIL",
+                "A4 entry_slot occupied 集合守恒",
+                f"query_ok=true 但 positions={type(raw_positions).__name__} "
+                f"open_or_uncertain_buy_symbols={type(raw_open_buys).__name__} 不可读回",
+            )
+        else:
+            slot_positions = set(raw_positions)
+            open_buy_symbols = set(raw_open_buys)
+            expected_occupied = len(slot_positions | open_buy_symbols)
+            record(
+                "PASS" if slot.get("occupied") == expected_occupied else "FAIL",
+                "A4 entry_slot occupied 集合守恒",
+                f"occupied={slot.get('occupied')} union={expected_occupied} "
+                f"positions={len(slot_positions)} open_or_uncertain={len(open_buy_symbols)}",
+            )
 
     # ---- A4: §6 守恒 ----
     raw = manifest_value(manifest, "signal_ensemble.raw_triggered")
@@ -484,6 +541,266 @@ def main() -> int:
             f"time_stop_sells={len(time_stop_sells)} 字段异常={time_stop_bad or '无'}",
         )
 
+    # ---- A7: 风险执行状态（观察，不触发任何交易动作）----
+    risk_state = manifest.get("risk_state")
+    if not isinstance(risk_state, dict):
+        record(
+            "WARN",
+            "A7 风险执行状态",
+            "input_manifest 无 risk_state；无法证明预算/风险声明的实际接线与账户口径",
+        )
+    else:
+        risk_status = str(risk_state.get("status") or "unknown")
+        current_equity = as_finite_number(risk_state.get("current_equity"))
+        baseline_equity = as_finite_number(risk_state.get("baseline_equity"))
+        budget = as_finite_number(risk_state.get("max_loss_budget"))
+        source = risk_state.get("account_source")
+        triggered = risk_state.get("triggered")
+        enforcement = risk_state.get("risk_budget_enforcement")
+        risk_ok = (
+            risk_status in {"disabled", "active", "triggered"}
+            and source not in {None, "unavailable"}
+            and current_equity is not None
+            and baseline_equity is not None
+            and budget is not None
+        )
+        record(
+            "PASS" if risk_ok else "WARN",
+            "A7 风险执行状态",
+            f"status={risk_status} source={source} baseline={baseline_equity} "
+            f"equity={current_equity} budget={budget} triggered={triggered} "
+            f"declared_enforcement={enforcement}",
+        )
+        if enforcement == "not_verified":
+            record(
+                "WARN",
+                "A7 risk_budget 声明接线",
+                "检测到声明字段但未验证执行读取；不得把非空配置当作风控已生效",
+            )
+        if triggered is True:
+            record(
+                "WARN",
+                "A7 预算触发后的持仓保护",
+                f"trigger_action={risk_state.get('trigger_action')} "
+                f"open_position_protection={risk_state.get('open_position_protection_after_trigger')}",
+            )
+
+    # ---- A8: 费用与真实净收益 ----
+    filled_trades = [
+        trade
+        for trade in trades
+        if int(as_finite_number(trade.get("filled_quantity")) or 0) > 0
+        and in_cst_date(
+            trade.get("filled_at")
+            or trade.get("updated_at")
+            or trade.get("submitted_at"),
+            args.date,
+        )
+    ]
+    if not filled_trades:
+        record("SKIP", "A8 费用完整性", "当日无可确认成交，费用分母不适用")
+    else:
+        fee_counts = Counter(fee_status(trade) for trade in filled_trades)
+        actual_count = sum(fee_counts[key] for key in ("actual", "confirmed_zero"))
+        record(
+            "PASS" if actual_count == len(filled_trades) else "WARN",
+            "A8 成交费用来源",
+            f"filled={len(filled_trades)} fee_status={dict(fee_counts)}；"
+            "缺失/估算费用阻断真实净收益调参裁决，不阻断结构检查",
+        )
+        closed_sells = [
+            trade
+            for trade in filled_trades
+            if trade.get("direction") == "sell" and trade.get("gross_pnl") is not None
+        ]
+        lifecycle_complete = [
+            trade
+            for trade in closed_sells
+            if fee_status(trade) in {"actual", "confirmed_zero"}
+            and trade.get("realized_fee_coverage") == "full_lifecycle"
+            and as_finite_number(trade.get("net_pnl")) is not None
+        ]
+        record(
+            "PASS" if len(lifecycle_complete) == len(closed_sells) else "WARN",
+            "A8 CLOSED 双边费用与净收益",
+            f"closed_sell={len(closed_sells)} full_lifecycle_fee_and_net={len(lifecycle_complete)}；"
+            "单边卖出佣金不能证明 net PnL",
+        )
+
+    # ---- A9: 当日全局 entry funnel ----
+    funnel = manifest.get("entry_funnel")
+    latest_funnel = funnel.get("latest") if isinstance(funnel, dict) else None
+    if (
+        not isinstance(latest_funnel, dict)
+        or latest_funnel.get("trade_date") != args.date
+    ):
+        record(
+            "WARN",
+            "A9 全局 entry funnel",
+            "manifest 缺少目标交易日的持久化 funnel；不得仅用最近一次 entry_dispatch 代表全天",
+        )
+    elif not full_decision_source:
+        record(
+            "WARN",
+            "A9 全局 entry funnel",
+            "缺少完整 DecisionSnapshot，无法独立重算并读回目标日 funnel",
+        )
+    else:
+        expected: dict[str, Counter] = defaultdict(Counter)
+        unique_opportunities = set()
+        for snapshot in actionable_decisions:
+            action = str(snapshot.get("final_action"))
+            detail_snapshot = snapshot.get("detail") or {}
+            dispatch = (
+                detail_snapshot.get("dispatch")
+                if isinstance(detail_snapshot, dict)
+                else {}
+            )
+            outcome = (
+                dispatch.get("outcome") if isinstance(dispatch, dict) else "missing"
+            )
+            expected[action][outcome] += 1
+            thesis = (
+                detail_snapshot.get("entry_thesis")
+                if isinstance(detail_snapshot, dict)
+                else {}
+            )
+            primary = (
+                (thesis.get("primary_trigger") if isinstance(thesis, dict) else None)
+                or detail_snapshot.get("top_hunt_code")
+                or "unknown"
+            )
+            unique_opportunities.add((snapshot.get("symbol"), action, primary))
+        persisted = latest_funnel.get("by_action_outcome")
+        expected_plain = {key: dict(value) for key, value in expected.items()}
+        funnel_ok = (
+            isinstance(persisted, dict)
+            and persisted == expected_plain
+            and latest_funnel.get("actionable_count") == len(actionable_decisions)
+            and latest_funnel.get("unique_opportunity_count")
+            == len(unique_opportunities)
+        )
+        record(
+            "PASS" if funnel_ok else "FAIL",
+            "A9 全局 entry funnel 读回守恒",
+            f"persisted={persisted} expected={expected_plain} "
+            f"actionable={latest_funnel.get('actionable_count')}/{len(actionable_decisions)} "
+            f"unique_opportunity={latest_funnel.get('unique_opportunity_count')}/{len(unique_opportunities)}",
+        )
+
+    # ---- A10: 行为配置代际 ----
+    manifest_generation = manifest.get("config_generation")
+    manifest_generation_ok = (
+        isinstance(manifest_generation, dict)
+        and isinstance(manifest_generation.get("generation_id"), str)
+        and len(str(manifest_generation.get("fingerprint") or "")) == 64
+        and isinstance(manifest_generation.get("config"), dict)
+    )
+    record(
+        "PASS" if manifest_generation_ok else "FAIL",
+        "A10 session 行为配置代际",
+        f"generation_id={(manifest_generation or {}).get('generation_id') if isinstance(manifest_generation, dict) else None} "
+        f"fingerprint={(manifest_generation or {}).get('fingerprint') if isinstance(manifest_generation, dict) else None}",
+    )
+    if full_decision_source:
+        generations = Counter()
+        unknown = []
+        for snapshot in actionable_decisions:
+            generation = decision_generation(snapshot)
+            generation_id = generation.get("generation_id")
+            if not generation_id:
+                unknown.append(snapshot.get("id"))
+            else:
+                generations[str(generation_id)] += 1
+        record(
+            "FAIL" if unknown else "PASS",
+            "A10 actionable 决策代际可追溯",
+            f"generations={dict(generations)} unknown_decision_ids={unknown or '无'}",
+        )
+        if len(generations) > 1:
+            record(
+                "WARN",
+                "A10 同日多代际",
+                "同日存在多个实际 generation；同质样本裁决必须按 generation 分组，跨代持仓另列",
+            )
+    else:
+        record("WARN", "A10 actionable 决策代际可追溯", "缺少完整决策源")
+
+    # ---- A11: 累计索引一致性 ----
+    if not args.index_json:
+        record(
+            "WARN",
+            "A11 累计索引一致性",
+            "未传 --index-json，无法验证 lot/分桶/哈希读回",
+        )
+    else:
+        try:
+            index = load_index(args.index_json)
+            consistency = index.get("index_consistency") or {}
+            round_trips = index.get("round_trips") or {}
+            lots = index.get("closed_lot_evidence")
+            schema_ok = index.get("schema_version") >= 2
+            counts_ok = (
+                isinstance(lots, list)
+                and len(lots) == round_trips.get("closed_lots")
+                and consistency.get("score_bucket_matches_eligible_closed") is True
+                and consistency.get("score_bucket_eligible_sum")
+                == round_trips.get("eligible_closed_lots")
+            )
+            hashes_ok = isinstance(
+                (index.get("evidence") or {}).get("raw_sha256"), dict
+            )
+            record(
+                "PASS" if schema_ok and counts_ok and hashes_ok else "FAIL",
+                "A11 累计索引一致性",
+                f"schema={index.get('schema_version')} closed={round_trips.get('closed_lots')} "
+                f"eligible={round_trips.get('eligible_closed_lots')} bucket_sum={consistency.get('score_bucket_eligible_sum')} "
+                f"bucket_match={consistency.get('score_bucket_matches_eligible_closed')} hashes={hashes_ok}",
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            record("FAIL", "A11 累计索引一致性", f"读取失败: {exc}")
+
+    # ---- E1: 经济结果（不设置未经批准的止损阈值）----
+    current_equity = as_finite_number(detail.get("current_equity"))
+    baseline_equity = as_finite_number(detail.get("baseline_equity"))
+    total_return = as_finite_number(detail.get("total_return"))
+    max_drawdown = as_finite_number(detail.get("max_drawdown"))
+    equity_metrics = detail.get("equity_metrics") or {}
+    unadjusted_return = as_finite_number(
+        equity_metrics.get("unadjusted_total_return")
+        if isinstance(equity_metrics, dict)
+        else None
+    )
+    unadjusted_drawdown = as_finite_number(
+        equity_metrics.get("unadjusted_max_drawdown")
+        if isinstance(equity_metrics, dict)
+        else None
+    )
+    cash_flow_adjustment = (
+        equity_metrics.get("cash_flow_adjustment")
+        if isinstance(equity_metrics, dict)
+        else None
+    )
+    try:
+        sweep_status = get_json(args.base_url, "/api/paper-trading/sweep/status")
+        ledger = sweep_status.get("ledger") if isinstance(sweep_status, dict) else {}
+        withdrawn_total = as_finite_number(
+            (ledger or {}).get("withdrawn_total") if isinstance(ledger, dict) else None
+        )
+        sweep_note = f"withdrawn_total={withdrawn_total}"
+    except Exception as exc:  # noqa: BLE001 - 经济状态须报告缺口，不能掩盖
+        sweep_note = f"sweep_status_unavailable={exc}"
+    economic_ok = current_equity is not None and baseline_equity is not None
+    record(
+        "PASS" if economic_ok else "WARN",
+        "E1 经济结果可观测性",
+        f"baseline_equity={baseline_equity} current_equity={current_equity} "
+        f"total_return={total_return} max_drawdown={max_drawdown} "
+        f"unadjusted_return={unadjusted_return} unadjusted_drawdown={unadjusted_drawdown} "
+        f"cash_flow_adjustment={cash_flow_adjustment} {sweep_note}；"
+        "未配置经济告警阈值，不以结构 PASS 代替经济健康裁决",
+    )
+
     # ---- 归因守恒 ----
     try:
         attr = get_json(
@@ -491,15 +808,22 @@ def main() -> int:
             f"/api/paper-trading/sessions/{session_id}/strategy-attribution",
         )
         cov = attr.get("coverage") or {}
-        gd = cov.get("gross_pnl_delta")
-        nd = cov.get("net_pnl_delta")
-        ok = abs(gd or 0) < 1e-6 and abs(nd or 0) < 1e-6
-        record(
-            "PASS" if ok else "FAIL",
-            "归因守恒 delta=0",
-            f"gross_delta={gd} net_delta={nd} attributed={cov.get('attributed_trade_count')} "
-            f"unattributed={cov.get('unattributed_trade_count')} reasons={cov.get('unattributed_reasons')}",
-        )
+        gd = as_finite_number(cov.get("gross_pnl_delta"))
+        nd = as_finite_number(cov.get("net_pnl_delta"))
+        if gd is None or nd is None:
+            record(
+                "WARN",
+                "归因守恒 delta=0",
+                f"gross_delta={gd} net_delta={nd}；缺失/非有限值不得按零放行",
+            )
+        else:
+            ok = abs(gd) < 1e-6 and abs(nd) < 1e-6
+            record(
+                "PASS" if ok else "FAIL",
+                "归因守恒 delta=0",
+                f"gross_delta={gd} net_delta={nd} attributed={cov.get('attributed_trade_count')} "
+                f"unattributed={cov.get('unattributed_trade_count')} reasons={cov.get('unattributed_reasons')}",
+            )
     except Exception as exc:  # noqa: BLE001 — 归因端点异常不应中断其余报告
         record("WARN", "归因守恒", f"查询失败: {exc}")
 

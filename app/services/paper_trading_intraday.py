@@ -78,6 +78,11 @@ from app.services.paper_trading_entry_dispatch import (
     finalize_pending_dispatches,
     snapshot_entry_slot_state,
 )
+from app.services.paper_trading_generation import (
+    ensure_session_config_generation,
+    generation_patch,
+)
+from app.services.paper_trading_observability import refresh_session_observability
 from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_COOLDOWN,
     DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
@@ -657,6 +662,7 @@ def _step_resolve_tick_context(state: _IntradayTickState) -> dict[str, Any] | No
     if session.status != "active":
         raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
 
+    ensure_session_config_generation(session)
     live_group = service.db.get(StrategyGroup, session.group_id)
     if live_group is None:
         raise ValueError(f"策略组 {session.group_id} 不存在")
@@ -2374,6 +2380,8 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     )
     manifest["entry_slot"] = live_slot
     session.input_manifest = manifest
+    service.db.flush()
+    refresh_session_observability(service.db, session, trade_date)
     service.db.commit()
 
     return {
@@ -2773,6 +2781,7 @@ def _queue_intraday_decision_snapshot(
         "extra": {
             **(aggregated.detail or {}),
             "dragon_tiger_runtime": dict(state.dragon_tiger_runtime),
+            **generation_patch(state.session),
             **(extra_patch or {}),
         },
     }

@@ -2,6 +2,7 @@
 
 import logging
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -61,7 +62,10 @@ from app.services.paper_trading_scheduler import (
     get_paper_trading_scheduler,
     set_paper_trading_intraday_enabled,
 )
-from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_accounting import (
+    get_trade_execution_fees,
+    normalize_bridge_account_snapshot,
+)
 from app.services.display_status import (
     age_seconds,
     build_bridge_statuses,
@@ -127,8 +131,8 @@ def _session_dto_with_group_name(
 def _build_session_equity_metrics(
     session: PaperTradingSession,
     db: Session,
-) -> dict[str, float | int]:
-    """统一会话权益聚合口径。"""
+) -> dict[str, Any]:
+    """统一会话权益聚合口径，并显式区分未调整权益变化与可裁决收益。"""
     positions = (
         db.query(PaperPosition)
         .filter(
@@ -146,12 +150,51 @@ def _build_session_equity_metrics(
     total_assets = float(
         terminal_account.get("total_assets", available_cash + total_market_value)
     )
+    daily_values = [
+        float(snapshot.portfolio_value)
+        for snapshot in (
+            db.query(PaperDailySnapshot)
+            .filter(PaperDailySnapshot.session_id == session.id)
+            .order_by(PaperDailySnapshot.trade_date.asc())
+            .all()
+        )
+        if snapshot.portfolio_value is not None and snapshot.portfolio_value > 0
+    ]
+    if total_assets > 0 and (not daily_values or daily_values[-1] != total_assets):
+        daily_values.append(total_assets)
+    baseline = float(session.baseline_equity or 0)
+    unadjusted_return = (
+        (total_assets - baseline) / baseline
+        if baseline > 0 and total_assets > 0
+        else None
+    )
+    peak = daily_values[0] if daily_values else None
+    unadjusted_max_drawdown = 0.0
+    if peak is not None:
+        for value in daily_values:
+            peak = max(peak, value)
+            if peak > 0:
+                unadjusted_max_drawdown = max(
+                    unadjusted_max_drawdown, (peak - value) / peak
+                )
+    equity_metrics = {
+        "schema_version": 1,
+        "basis": "daily_snapshots_plus_current_terminal_equity",
+        "cash_flow_adjustment": "not_available",
+        "withdrawals_included": False,
+        "fee_coverage": "see_trade_execution_fees",
+        "unadjusted_total_return": unadjusted_return,
+        "unadjusted_max_drawdown": (unadjusted_max_drawdown if daily_values else None),
+        "equity_points": len(daily_values),
+        "caution": "未纳入 Sweep/其他入出金时，不得把 unadjusted 指标作为经济净收益或真实回撤裁决。",
+    }
     return {
         "market_value": total_market_value,
         "available_cash": available_cash,
         "current_equity": total_assets,
         "floating_pnl": floating_pnl,
         "position_count": len(positions),
+        "equity_metrics": equity_metrics,
     }
 
 
@@ -756,6 +799,23 @@ def list_trades(
         items.append(
             dto.model_copy(
                 update={
+                    "execution_fees": get_trade_execution_fees(trade),
+                    "realized_fee_coverage": (
+                        trade.extra.get("realized_fee_coverage")
+                        if isinstance(trade.extra, dict)
+                        else None
+                    ),
+                    "realized_pnl_fee_total": (
+                        trade.extra.get("realized_pnl_fee_total")
+                        if isinstance(trade.extra, dict)
+                        else None
+                    ),
+                    "config_generation": (
+                        trade.extra.get("config_generation")
+                        if isinstance(trade.extra, dict)
+                        and isinstance(trade.extra.get("config_generation"), dict)
+                        else {}
+                    ),
                     "gross_pnl": gross_pnl,
                     "net_pnl": net_pnl,
                     "rejection_reason": outcome.get("rejection_reason"),

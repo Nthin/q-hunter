@@ -343,11 +343,13 @@ def _write_dispatch(
 ) -> bool:
     """把 dispatch 载荷 merge 进 ``DecisionSnapshot.extra.dispatch``。"""
     try:
+        from app.services.paper_trading_generation import generation_patch
+
         ok = ctx.service.snapshot.merge_decision_snapshot_extra(
             ctx.session.id,
             decision.symbol,
             decision.decision_time,
-            {"dispatch": payload},
+            {"dispatch": payload, **generation_patch(ctx.session)},
             trade_date=fallback_trade_date,
             create_if_missing=True,
             final_action=decision.action,

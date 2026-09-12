@@ -25,7 +25,13 @@ from zoneinfo import ZoneInfo
 
 from app.db.models import PaperPosition, PaperTrade
 from app.services.bridge_adapter import _TERMINAL_STATUSES
-from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_accounting import (
+    FEE_STATUS_ACTUAL,
+    FEE_STATUS_CONFIRMED_ZERO,
+    merge_execution_fees,
+    normalize_bridge_account_snapshot,
+    normalize_execution_fees,
+)
 from app.services.paper_trading_base import (
     SERVICE_LAYER_L1_ATOMIC,
     BasePaperSubService,
@@ -619,7 +625,18 @@ class OrderReconcilerService(BasePaperSubService):
                 "ord_rej_reason_detail": order_info.get("ord_rej_reason_detail"),
                 "order_status": new_status,
                 "raw_error_message": order_info.get("error") or order_info.get("note"),
+                "execution_fees": merge_execution_fees(
+                    extra.get("execution_fees"),
+                    normalize_execution_fees(
+                        order_info,
+                        filled_quantity=filled_qty,
+                        source="bridge_order_query",
+                    ),
+                ),
             }
+            for fee_key in ("realized_fee_coverage", "realized_pnl_fee_total"):
+                if order_info.get(fee_key) is not None:
+                    reconciled_extra[fee_key] = order_info[fee_key]
             if new_status == "rejected":
                 reconciled_extra["submission_status"] = "broker_rejected"
                 reconciled_extra["rejection_reason"] = (
@@ -628,6 +645,19 @@ class OrderReconcilerService(BasePaperSubService):
                     or order_info.get("ord_rej_reason")
                     or order_info.get("note")
                 )
+            fee_snapshot = reconciled_extra["execution_fees"]
+            if (
+                fee_snapshot.get("status")
+                in {
+                    FEE_STATUS_ACTUAL,
+                    FEE_STATUS_CONFIRMED_ZERO,
+                }
+                and fee_snapshot.get("commission") is not None
+            ):
+                commission = float(fee_snapshot["commission"])
+                if trade.commission != commission:
+                    trade.commission = commission
+                    changed = True
             rejection_category, recommended_action = classify_trade_submission_result(
                 reconciled_extra,
                 price_rejected=False,

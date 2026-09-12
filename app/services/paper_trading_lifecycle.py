@@ -30,6 +30,10 @@ from app.services.paper_trading_base import (
     SERVICE_LAYER_L0_FOUNDATION,
     BasePaperSubService,
 )
+from app.services.paper_trading_generation import (
+    build_behavior_config_payload,
+    build_generation,
+)
 from app.services.paper_trading_helpers import _utc_now
 from app.services.strategy_runtime import build_group_snapshot
 
@@ -129,6 +133,22 @@ class LifecycleService(BasePaperSubService):
             current_cash=current_cash,
             started_at=_utc_now(),
         )
+        generation_payload = build_behavior_config_payload(
+            group_snapshot=session.group_snapshot,
+            strategy_fingerprints=session.strategy_fingerprints,
+            action_policy_snapshot=session.action_policy_snapshot,
+            max_loss_budget=session.max_loss_budget,
+            baseline_equity=session.baseline_equity,
+        )
+        manifest = dict(session.input_manifest or {})
+        manifest["config_generation"] = build_generation(
+            payload=generation_payload,
+            sequence=1,
+            effective_from=session.started_at,
+            reason="session_created",
+        )
+        manifest["config_generation_history"] = []
+        session.input_manifest = manifest
         self.db.add(session)
         self.db.commit()
         self.db.refresh(session)

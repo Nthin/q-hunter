@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from app.db.models import PaperTrade
+from app.services.paper_trading_accounting import actual_realized_pnl_fee_total
 
 if TYPE_CHECKING:
     from app.services.paper_trading_service import PaperTradingService
@@ -390,8 +391,11 @@ def derive_trade_pnl_from_snapshot(
     """基于成交时成本快照推导单笔交易 PnL。
 
     规则：
-    - 仅对 sell + filled 且尚未落库 PnL 的交易尝试计算。
+    - 仅对 sell + filled 且尚未落库 gross PnL 的交易尝试计算。
     - 仅使用 trade.extra 中的成本快照，不再查询/依赖当前持仓 avg_cost。
+    - 只有 bridge 明确提供覆盖开仓与本次平仓的全生命周期实际费用时才计算 net PnL；
+      单边卖出佣金不足以覆盖成本侧。费用缺失或覆盖范围不完整时保留 gross、将 net 留空，
+      禁止把 gross 复制成 net。
     - 对历史数据（无快照）返回现有 gross_pnl/net_pnl，不做不可靠补算。
     """
     if (
@@ -400,7 +404,7 @@ def derive_trade_pnl_from_snapshot(
         or not trade.filled_price
     ):
         return trade.gross_pnl, trade.net_pnl
-    if trade.gross_pnl is not None or trade.net_pnl is not None:
+    if trade.gross_pnl is not None and trade.net_pnl is not None:
         return trade.gross_pnl, trade.net_pnl
 
     filled_qty = int(trade.filled_quantity or trade.quantity or 0)
@@ -419,8 +423,11 @@ def derive_trade_pnl_from_snapshot(
     if cost_basis <= 0:
         return trade.gross_pnl, trade.net_pnl
 
-    pnl = round((float(trade.filled_price) - cost_basis) * filled_qty, 2)
-    return pnl, pnl
+    gross_pnl = round((float(trade.filled_price) - cost_basis) * filled_qty, 2)
+    fee_total = actual_realized_pnl_fee_total(trade)
+    if fee_total is None:
+        return gross_pnl, None
+    return gross_pnl, round(gross_pnl - fee_total, 2)
 
 
 # ---------------------------------------------------------------------------

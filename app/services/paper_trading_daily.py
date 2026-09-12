@@ -50,6 +50,11 @@ from app.services.paper_trading_entry_dispatch import (
     record_entry_slot_counters,
     snapshot_entry_slot_state,
 )
+from app.services.paper_trading_generation import (
+    ensure_session_config_generation,
+    generation_patch,
+)
+from app.services.paper_trading_observability import refresh_session_observability
 from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_COOLDOWN,
     DISPATCH_OUTCOME_TIME_STOP_EXIT,
@@ -277,6 +282,7 @@ class DailyRunService(BasePaperSubService):
         session = self._service.lifecycle.get_session(session_id)
         if session.status != "active":
             raise ValueError(f"会话 {session_id} 当前状态为 {session.status}，无法执行")
+        ensure_session_config_generation(session)
 
         max_loss_result = self._step_check_max_loss_budget(session)
         if max_loss_result is not None:
@@ -1064,7 +1070,10 @@ class DailyRunService(BasePaperSubService):
             snap.final_action = aggregated.verdict.value
             snap.final_score = aggregated.hunt_score
             snap.reason_summary = aggregated.reason_summary
-            extra = dict(aggregated.detail or {})
+            extra = {
+                **dict(aggregated.detail or {}),
+                **generation_patch(session),
+            }
 
             # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
             _factor_snapshot: dict[str, Any] = {}
@@ -1447,6 +1456,8 @@ class DailyRunService(BasePaperSubService):
             hour=15, minute=0, tzinfo=ZoneInfo("Asia/Shanghai")
         )
         session.last_daily_executed_at = _trade_dt.astimezone(timezone.utc)
+        self.db.flush()
+        refresh_session_observability(self.db, session, trade_date)
         self.db.commit()
         return snapshot_data
 

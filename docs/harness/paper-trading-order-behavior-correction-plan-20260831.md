@@ -678,6 +678,35 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 
 ---
 
+## 8.1 2026-09-12 盘后适配编码落地边界（本轮）
+
+本轮依据 `docs/common/optimization-review-20260911.md` 与
+`docs/harness/postmarket-skill-adaptation-analysis-20260912.md` 落地**可观测性与数据契约**，不把
+监控缺口误当成生产参数授权：
+
+1. 在 q-hunter 代码中统一生成行为配置 `SHA-256` 指纹和可解释 generation 元数据，写入 session
+   `input_manifest`，并在 DecisionSnapshot / PaperTrade `extra` 中携带实际生效 generation；配置变更、
+   回退或行为版本变化产生新序号，跨代样本不自动合并。
+2. 在 daily/intraday 收尾写入按 `OPEN/ADD × dispatch.outcome` 分口的全局 entry funnel，分别保留
+   决策数、去重机会/标的数、ordered→filled 结果；不得以重复 ADD 计数代替独立开仓机会。
+3. 统一 bridge→PaperTrade 的执行费用契约：实际费用、估算、确认零值和缺失分开持久化；仅有完整
+   实际费用时计算 net PnL，缺费用不得把 gross 复制为 net；历史已落库 PnL 不静默改写。
+4. 在盘后检查器增加 A7 风险状态、A8 费用完整性、A9 全局漏斗、A10 generation、A11 索引一致性和
+   E1 经济结果维度；各项分别标记其对结构检查、数据质量和调参裁决的阻断范围。
+5. 将 active session 的实时收益/回撤计算与费用/提现口径显式化；`risk_budget` 中尚未接线的字段
+   只报告 `not_verified`，不伪造熔断已生效。
+
+本轮**不**开启 `max_loss_budget`，不新增/修改 `risk_control`，不调整 tail/open 阈值、权重、
+冷却、持有期或槽位/现金；不执行历史费用回填、归因重算、数据库迁移、远端部署或生产配置变更。
+原因是当前预算触发会暂停 session 且可能阻断持仓的 exit/time-stop，真实 broker 费用字段和回撤
+现金流口径也尚未确认。上述行为变更须另行更新 Plan、备份并取得明确确认。
+
+本轮验收要求：所有新快照/订单能读回 generation 和 fee 状态；日终 funnel 可幂等重算；费用缺失时
+调参裁决保持 `NOT_READY/OBSERVATIONAL_ONLY`；索引不一致明确 FAIL；仅持久化观测元数据不改变
+已有下单、T+1、time-stop、mutex、槽位和失败收口语义。
+
+---
+
 ## 9. 任务状态表
 
 | ID | 任务 | 依赖 | 状态 |
@@ -690,6 +719,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
 | T8 | 涨停价买单保留，避免 stale 撤单重挂 | 09-09 封板实证 | DEPLOYED |
+| T9 | 盘后观测契约：费用、generation、funnel、风险/E1 与 schema v2 索引 | §8.1 | CODED_PENDING_LIVE_READBACK |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -719,4 +749,5 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-10 | tail 观察门槛裁决口径调整（用户确认） | 采纳「非收敛裁决主线 + 阈值反事实重放挂靠」，否决维持现状：连续 ≥10 个完整交易日 tail `triggered=0` 且 `primary=tail` actionable=0 即 `KEEP_CURRENT`（不预留），条件性关闭问 2/4；后续真实 actionable>0，或离线重放支持并经确认下调阈值后真实触发，则自动重开。`{0.30,0.25,0.20}` 仅挂靠问 1/5 离线重放，不改生产参数且不阻塞关闭。 |
 | 2026-09-10 | 问 1/3/5 分级提前裁决（用户确认） | 提前门槛改为完整数据 ≥10 日、CLOSED≥80、四分位每桶≥20、前后窗口方向一致、无单笔极值主导且全约束离线重放完成；满足时可提前收敛，任一项不足或冲突自动回退原 20 日/CLOSED≥100 标准门槛。按 09-10 的 7 日/CLOSED=44 和 5–6 笔/日节奏，预计还需 6–8 个交易日；不通过修改生产参数制造样本。 |
 | 2026-09-10 | tail 双轨主轨首次全约束重放 | 新增只读入口 `postmarket_tail_replay.py`，按真实订单终态 + 5 分钟 OHLC 保守反事实成交执行 mutex/独立族、退出优先、T+1、time-stop、槽位、现金、冷却、open-order 与费用。0.30 无触发；0.25 actionable=8 全 capacity_blocked；0.20 actionable=19，仅 1 笔成交闭环，扣费净收益 -9.6083。初始持仓及基线期末持仓精确一致；基线现金差 722.1697 元已定位为 broker 交易费用未逐单持久化（108 笔成交、Sweep effective_delta=0、标准费用估算 736.5150 元、残差 -14.3454 元），精确费用仍不可回放，故结果严格保持 OBSERVATIONAL_ONLY；证据含逐决策收口与模拟订单生命周期，SHA-256=`967838e077b0a99e4d23e158ce7600e31df9c1fc4b729ff26443a1a9612023d1`。 |
+| 2026-09-12 | T9 本地编码 | 已写入费用状态/费用缺失净收益保护、session/decision/trade generation、日级 funnel 与风险状态、A7~A11/E1 检查和 `rebuild_postmarket_index.py`。未部署、未重建历史索引、未执行历史费用回填；首个真实新决策/成交/退出和跨代持仓仍须读回验收。 |
 | 2026-09-11 | P0 上线后第八个完整交易日盘后验证 | 见 `postmarket-verification-20260911.md`。PASS=16 / FAIL=0：25641 条决策 0 静默失败；OPEN/ADD 合法收口（ordered=4 / cooldown=594 / window=17，cash_blocked=0）；4 笔新开仓全部成交（primary 全 dragon_tiger）。7 笔 CLOSED（entry 09-09/09-10→sell 09-11，hd=1×6+hd=2×1）net=-3245.00 与归因双口径一致；累计 CLOSED=51、net=-5179.00；000020 time-stop expired 卖单今日重新处置成交，A6 端到端闭环。Sweep 未受影响（结算 09-11 完成）。tail triggered 连续 8 交易日=0（非收敛裁决还差 2 日）；问 1/3 提前门槛约还需 5 交易日（CLOSED 51/80），逐笔口径 Spearman=-0.2406 但前后半窗方向不一致，提前裁决一致性条件不满足；无调参裁决 |

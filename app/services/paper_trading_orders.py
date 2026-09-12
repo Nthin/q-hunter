@@ -26,6 +26,8 @@ from zoneinfo import ZoneInfo
 
 from app.db.models import PaperPosition, PaperTrade, PaperTradingSession
 from app.services.order_notifier import OrderNotice, notify_order_placed
+from app.services.paper_trading_accounting import normalize_execution_fees
+from app.services.paper_trading_generation import get_session_generation
 from app.services.paper_trading_base import (
     SERVICE_LAYER_L1_ATOMIC,
     BasePaperSubService,
@@ -199,6 +201,23 @@ class OrderPlacementService(BasePaperSubService):
         }
 
     @staticmethod
+    def _build_execution_fee_extra(
+        resp: dict[str, Any], *, filled_quantity: int | float | None = None
+    ) -> dict[str, Any]:
+        patch = {
+            "execution_fees": normalize_execution_fees(
+                resp,
+                filled_quantity=filled_quantity,
+                source="bridge_order_response",
+            )
+        }
+        # 只有 broker 明确提供全生命周期费用覆盖时才保留该声明；不由本地推测。
+        for key in ("realized_fee_coverage", "realized_pnl_fee_total"):
+            if resp.get(key) is not None:
+                patch[key] = resp[key]
+        return patch
+
+    @staticmethod
     def _build_retry_extra_patch(
         parent_trade: PaperTrade | None,
         retry_attempt: int,
@@ -311,6 +330,10 @@ class OrderPlacementService(BasePaperSubService):
                     "prev_close": prev_close,
                     "rejection_category": rejection_category,
                     "recommended_action": recommended_action,
+                    "execution_fees": normalize_execution_fees(
+                        {}, filled_quantity=0, source="price_rejected"
+                    ),
+                    "config_generation": get_session_generation(session),
                     **retry_extra_patch,
                     **thesis_patch,
                 },
@@ -333,6 +356,13 @@ class OrderPlacementService(BasePaperSubService):
             resp,
             price_rejected=False,
         )
+        trade_extra = {
+            **bridge_raw_extra,
+            **self._build_execution_fee_extra(
+                resp, filled_quantity=resp.get("filled_quantity")
+            ),
+            "config_generation": get_session_generation(session),
+        }
 
         trade = PaperTrade(
             session_id=session.id,
@@ -344,7 +374,7 @@ class OrderPlacementService(BasePaperSubService):
             trigger_strategy_code=trigger_code,
             submitted_at=_utc_now(),
             extra={
-                **bridge_raw_extra,
+                **trade_extra,
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
                 **limit_up_hold_extra,
@@ -364,7 +394,7 @@ class OrderPlacementService(BasePaperSubService):
             trade.order_status = "rejected"
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.extra = {
-                **bridge_raw_extra,
+                **trade_extra,
                 "submission_status": "broker_rejected",
                 "rejection_category": rejection_category,
                 "recommended_action": recommended_action,
@@ -380,7 +410,7 @@ class OrderPlacementService(BasePaperSubService):
             trade.order_status = ORDER_STATUS_SUBMISSION_UNKNOWN
             trade.bridge_order_id = str(resp.get("provider_order_id", ""))
             trade.extra = {
-                **bridge_raw_extra,
+                **trade_extra,
                 "client_order_id": idempotency_key,
                 "submission_error": resp.get("error"),
                 "submission_status": "unknown",
@@ -393,7 +423,7 @@ class OrderPlacementService(BasePaperSubService):
         else:
             trade.order_status = "bridge_error"
             trade.extra = {
-                **bridge_raw_extra,
+                **trade_extra,
                 "client_order_id": idempotency_key,
                 "submission_error": resp.get("error"),
                 "submission_status": resp.get("submission_status", "rejected"),
@@ -472,7 +502,9 @@ class OrderPlacementService(BasePaperSubService):
         ):
             cost_basis_at_fill = float(position.avg_cost)
 
-        trade_extra: dict[str, Any] = {}
+        trade_extra: dict[str, Any] = {
+            "config_generation": get_session_generation(session),
+        }
         if cost_basis_at_fill is not None:
             trade_extra["cost_basis_at_fill"] = cost_basis_at_fill
 
@@ -547,6 +579,9 @@ class OrderPlacementService(BasePaperSubService):
                 order_status="price_rejected",
                 extra={
                     **trade_extra,
+                    "execution_fees": normalize_execution_fees(
+                        {}, filled_quantity=0, source="price_rejected"
+                    ),
                     "rejection_reason": reason,
                     "prev_close": prev_close,
                     "rejection_category": rejection_category,
@@ -571,7 +606,13 @@ class OrderPlacementService(BasePaperSubService):
             resp,
             price_rejected=False,
         )
-        trade_extra = {**trade_extra, **bridge_raw_extra}
+        trade_extra = {
+            **trade_extra,
+            **bridge_raw_extra,
+            **self._build_execution_fee_extra(
+                resp, filled_quantity=resp.get("filled_quantity")
+            ),
+        }
         trade_extra["rejection_category"] = rejection_category
         trade_extra["recommended_action"] = recommended_action
 
