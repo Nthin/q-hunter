@@ -379,7 +379,8 @@ def get_paper_trading_runtime_overview(
             default=observed.isoformat(),
         )
         stale_active = []
-        if _is_market_session(observed):
+        scheduler_phase = (scheduler.get("data") or {}).get("current_phase")
+        if scheduler_phase == "intraday_active":
             stale_after = max(
                 180,
                 int(settings.paper_trading_intraday_interval_seconds) * 3,

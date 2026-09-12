@@ -698,6 +698,8 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
    E1 经济结果维度；各项分别标记其对结构检查、数据质量和调参裁决的阻断范围。
 5. 将 active session 的实时收益/回撤计算与费用/提现口径显式化；`risk_budget` 中尚未接线的字段
    只报告 `not_verified`，不伪造熔断已生效。
+6. runtime overview 的 active session `tick_stale` 只在 scheduler 已确认 `intraday_active` 的真实交易日
+   判定；不得仅凭钟表时间在周末/休市日将合法未 tick 的 active session 标成 degraded。
 
 本轮**不**开启 `max_loss_budget`，不新增/修改 `risk_control`，不调整 tail/open 阈值、权重、
 冷却、持有期或槽位/现金；不执行历史费用回填或归因重算。经 2026-09-12 用户明确授权，可部署本
