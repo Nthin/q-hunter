@@ -724,7 +724,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
 | T8 | 涨停价买单保留，避免 stale 撤单重挂 | 09-09 封板实证 | DEPLOYED |
-| T9 | 盘后观测契约：费用、generation、funnel、风险/E1、schema v2 索引及历史伪 net 清理 | §8.1 | DEPLOYED_PENDING_RUNTIME |
+| T9 | 盘后观测契约：费用、generation、funnel、风险/E1、schema v2 索引及历史伪 net 清理 | §8.1 | BLOCKED(WINDOWS_BRIDGE_UNREACHABLE; NEXT_NATURAL_TICK_REQUIRED) |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -755,4 +755,5 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-10 | 问 1/3/5 分级提前裁决（用户确认） | 提前门槛改为完整数据 ≥10 日、CLOSED≥80、四分位每桶≥20、前后窗口方向一致、无单笔极值主导且全约束离线重放完成；满足时可提前收敛，任一项不足或冲突自动回退原 20 日/CLOSED≥100 标准门槛。按 09-10 的 7 日/CLOSED=44 和 5–6 笔/日节奏，预计还需 6–8 个交易日；不通过修改生产参数制造样本。 |
 | 2026-09-10 | tail 双轨主轨首次全约束重放 | 新增只读入口 `postmarket_tail_replay.py`，按真实订单终态 + 5 分钟 OHLC 保守反事实成交执行 mutex/独立族、退出优先、T+1、time-stop、槽位、现金、冷却、open-order 与费用。0.30 无触发；0.25 actionable=8 全 capacity_blocked；0.20 actionable=19，仅 1 笔成交闭环，扣费净收益 -9.6083。初始持仓及基线期末持仓精确一致；基线现金差 722.1697 元已定位为 broker 交易费用未逐单持久化（108 笔成交、Sweep effective_delta=0、标准费用估算 736.5150 元、残差 -14.3454 元），精确费用仍不可回放，故结果严格保持 OBSERVATIONAL_ONLY；证据含逐决策收口与模拟订单生命周期，SHA-256=`967838e077b0a99e4d23e158ce7600e31df9c1fc4b729ff26443a1a9612023d1`。 |
 | 2026-09-12 | T9 本地编码 | 已写入费用状态/费用缺失净收益保护、session/decision/trade generation、日级 funnel 与风险状态、A7~A11/E1 检查和 `rebuild_postmarket_index.py`。未部署、未重建历史索引、未执行历史费用回填；首个真实新决策/成交/退出和跨代持仓仍须读回验收。 |
+| 2026-09-12 | T9 部署、历史伪 net 清理与运行时阻断 | 部署镜像 `q-hunter:20260912-121124-86fe375`，新进程 health=ok。首次迁移因 `paper_trades_v2.extra` 是 JSON 而非 JSONB 启动失败，脚本已自动回滚且事务未写入；修正显式 `JSON↔JSONB` 转换并在远端 rollback 事务中验证命中 346 行后重部署。持久读回：346 行历史 `net_pnl` 已清空且 `extra.net_pnl_contract_v2` 保留旧值/失效原因，346 行 gross 保留，违规 net=0，`paper_trade_attribution.net_pnl_share` 非空=0；新进程 trade API 读回 276 个 sell gross 有值、net=0、fee_status=missing。原始证据重建 schema v2 index：closed_lots=265、eligible_closed_lots=0、分桶守恒=true，故历史费用/代际不足明确阻断净收益裁决。阻断：qh→Windows bridge `192.168.100.188:4400` TCP/HTTP 均超时（health 30s，ICMP 无回包），调度交易日历同样超时；当前无自然 tick，session 5 尚无 generation/risk/funnel 新元数据。不得伪造 backfill 或手动触发交易，待 bridge 恢复后的首个自然 tick 读回验收。 |
 | 2026-09-11 | P0 上线后第八个完整交易日盘后验证 | 见 `postmarket-verification-20260911.md`。PASS=16 / FAIL=0：25641 条决策 0 静默失败；OPEN/ADD 合法收口（ordered=4 / cooldown=594 / window=17，cash_blocked=0）；4 笔新开仓全部成交（primary 全 dragon_tiger）。7 笔 CLOSED（entry 09-09/09-10→sell 09-11，hd=1×6+hd=2×1）net=-3245.00 与归因双口径一致；累计 CLOSED=51、net=-5179.00；000020 time-stop expired 卖单今日重新处置成交，A6 端到端闭环。Sweep 未受影响（结算 09-11 完成）。tail triggered 连续 8 交易日=0（非收敛裁决还差 2 日）；问 1/3 提前门槛约还需 5 交易日（CLOSED 51/80），逐笔口径 Spearman=-0.2406 但前后半窗方向不一致，提前裁决一致性条件不满足；无调参裁决 |
