@@ -690,16 +690,21 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 2. 在 daily/intraday 收尾写入按 `OPEN/ADD × dispatch.outcome` 分口的全局 entry funnel，分别保留
    决策数、去重机会/标的数、ordered→filled 结果；不得以重复 ADD 计数代替独立开仓机会。
 3. 统一 bridge→PaperTrade 的执行费用契约：实际费用、估算、确认零值和缺失分开持久化；仅有完整
-   实际费用时计算 net PnL，缺费用不得把 gross 复制为 net；历史已落库 PnL 不静默改写。
+   实际费用时计算 net PnL，缺费用不得把 gross 复制为 net。2026-09-12 实测发现历史 346 行
+   `net_pnl` 与 `gross_pnl` 相同且费用状态均为 missing，属于错误净收益事实：保留 `gross_pnl`，将
+   不具备 `realized_fee_coverage=full_lifecycle` 实际费用证据的历史 `net_pnl` 显式清空；不得以当前
+   session 或估算费用回填，迁移前后行数须读回记录。
 4. 在盘后检查器增加 A7 风险状态、A8 费用完整性、A9 全局漏斗、A10 generation、A11 索引一致性和
    E1 经济结果维度；各项分别标记其对结构检查、数据质量和调参裁决的阻断范围。
 5. 将 active session 的实时收益/回撤计算与费用/提现口径显式化；`risk_budget` 中尚未接线的字段
    只报告 `not_verified`，不伪造熔断已生效。
 
 本轮**不**开启 `max_loss_budget`，不新增/修改 `risk_control`，不调整 tail/open 阈值、权重、
-冷却、持有期或槽位/现金；不执行历史费用回填、归因重算、数据库迁移、远端部署或生产配置变更。
-原因是当前预算触发会暂停 session 且可能阻断持仓的 exit/time-stop，真实 broker 费用字段和回撤
-现金流口径也尚未确认。上述行为变更须另行更新 Plan、备份并取得明确确认。
+冷却、持有期或槽位/现金；不执行历史费用回填或归因重算。经 2026-09-12 用户明确授权，可部署本
+观测契约并执行唯一的历史数据纠正：清空缺失 full-lifecycle 实际费用证据的错误 `net_pnl` 及其
+派生 `net_pnl_share`，保留订单、持仓、gross PnL、归因权重、现金和配置不变。预算触发会暂停 session
+且可能阻断持仓的 exit/time-stop，
+真实 broker 费用字段和回撤现金流口径也尚未确认，以上行为变更仍须另行更新 Plan、备份并取得明确确认。
 
 本轮验收要求：所有新快照/订单能读回 generation 和 fee 状态；日终 funnel 可幂等重算；费用缺失时
 调参裁决保持 `NOT_READY/OBSERVATIONAL_ONLY`；索引不一致明确 FAIL；仅持久化观测元数据不改变
@@ -719,7 +724,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
 | T8 | 涨停价买单保留，避免 stale 撤单重挂 | 09-09 封板实证 | DEPLOYED |
-| T9 | 盘后观测契约：费用、generation、funnel、风险/E1 与 schema v2 索引 | §8.1 | CODED_PENDING_LIVE_READBACK |
+| T9 | 盘后观测契约：费用、generation、funnel、风险/E1、schema v2 索引及历史伪 net 清理 | §8.1 | DEPLOYED_PENDING_RUNTIME |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 

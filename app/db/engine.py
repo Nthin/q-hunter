@@ -370,6 +370,49 @@ def init_db() -> None:
                 "ON account_realization_orders (account_id, trade_date)"
             )
         )
+        # 历史版本将 gross 复制至 net；没有全生命周期实际费用证据时，这个
+        # 数值不能继续作为真实净收益。保留 gross，留下可审计的旧值和失效原因。
+        conn.execute(
+            text(
+                """
+                UPDATE paper_trades_v2
+                SET
+                    net_pnl = NULL,
+                    extra = jsonb_set(
+                        COALESCE(extra::jsonb, '{}'::jsonb),
+                        '{net_pnl_contract_v2}',
+                        jsonb_build_object(
+                            'status', 'invalidated_missing_full_lifecycle_actual_fee',
+                            'legacy_net_pnl', to_jsonb(net_pnl),
+                            'invalidated_at', NOW()
+                        ),
+                        true
+                    )::json,
+                    updated_at = NOW()
+                WHERE net_pnl IS NOT NULL
+                  AND NOT (
+                    LOWER(COALESCE(extra->>'realized_fee_coverage', '')) = 'full_lifecycle'
+                    AND LOWER(COALESCE(extra->'execution_fees'->>'status', ''))
+                        IN ('actual', 'confirmed_zero')
+                  )
+                """
+            )
+        )
+        # 与错误 net_pnl 同源的归因份额也必须失效，保留归因维度、权重和 gross。
+        conn.execute(
+            text(
+                """
+                UPDATE paper_trade_attribution AS attribution
+                SET net_pnl_share = NULL, updated_at = NOW()
+                FROM paper_trades_v2 AS trade
+                WHERE attribution.trade_id = trade.id
+                  AND attribution.net_pnl_share IS NOT NULL
+                  AND trade.net_pnl IS NULL
+                  AND (trade.extra->'net_pnl_contract_v2'->>'status')
+                      = 'invalidated_missing_full_lifecycle_actual_fee'
+                """
+            )
+        )
     _migrate_billboard_row_identity()
 
 

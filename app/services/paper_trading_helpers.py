@@ -396,38 +396,41 @@ def derive_trade_pnl_from_snapshot(
     - 只有 bridge 明确提供覆盖开仓与本次平仓的全生命周期实际费用时才计算 net PnL；
       单边卖出佣金不足以覆盖成本侧。费用缺失或覆盖范围不完整时保留 gross、将 net 留空，
       禁止把 gross 复制成 net。
-    - 对历史数据（无快照）返回现有 gross_pnl/net_pnl，不做不可靠补算。
+    - 对历史数据（无快照）保留现有 gross_pnl；若缺少完整实际费用则掩蔽旧 net_pnl，不做不可靠补算。
     """
+    # 历史上曾把 gross 复制为 net；没有 full-lifecycle 实际费用证据的一律
+    # 不向调用方暴露为真实净收益，即使旧列里遗留了数值。
+    actual_fee_total = actual_realized_pnl_fee_total(trade)
+    persisted_net_pnl = trade.net_pnl if actual_fee_total is not None else None
     if (
         trade.direction != "sell"
         or trade.order_status != "filled"
         or not trade.filled_price
     ):
-        return trade.gross_pnl, trade.net_pnl
-    if trade.gross_pnl is not None and trade.net_pnl is not None:
-        return trade.gross_pnl, trade.net_pnl
+        return trade.gross_pnl, persisted_net_pnl
+    if trade.gross_pnl is not None and persisted_net_pnl is not None:
+        return trade.gross_pnl, persisted_net_pnl
 
     filled_qty = int(trade.filled_quantity or trade.quantity or 0)
     if filled_qty <= 0:
-        return trade.gross_pnl, trade.net_pnl
+        return trade.gross_pnl, persisted_net_pnl
 
     extra = trade.extra if isinstance(trade.extra, dict) else {}
     raw_cost_basis = extra.get("cost_basis_at_fill")
     if raw_cost_basis is None:
-        return trade.gross_pnl, trade.net_pnl
+        return trade.gross_pnl, persisted_net_pnl
 
     try:
         cost_basis = float(raw_cost_basis)
     except (TypeError, ValueError):
-        return trade.gross_pnl, trade.net_pnl
+        return trade.gross_pnl, persisted_net_pnl
     if cost_basis <= 0:
-        return trade.gross_pnl, trade.net_pnl
+        return trade.gross_pnl, persisted_net_pnl
 
     gross_pnl = round((float(trade.filled_price) - cost_basis) * filled_qty, 2)
-    fee_total = actual_realized_pnl_fee_total(trade)
-    if fee_total is None:
+    if actual_fee_total is None:
         return gross_pnl, None
-    return gross_pnl, round(gross_pnl - fee_total, 2)
+    return gross_pnl, round(gross_pnl - actual_fee_total, 2)
 
 
 # ---------------------------------------------------------------------------
