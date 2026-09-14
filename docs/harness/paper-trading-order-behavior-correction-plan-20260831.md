@@ -726,7 +726,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T6 | 策略/信号族/路由归因与历史 rebuild | T1、T2、T4、T5 | IMPLEMENTED |
 | T7 | qh 部署、配置迁移与新进程验收 | T1~T6 | IMPLEMENTED |
 | T8 | 涨停价买单保留，避免 stale 撤单重挂 | 09-09 封板实证 | DEPLOYED |
-| T9 | 盘后观测契约：费用、generation、funnel、风险/E1、schema v2 索引及历史伪 net 清理 | §8.1 | DEPLOYED_PENDING_NEXT_NATURAL_TICK |
+| T9 | 盘后观测契约：费用、generation、funnel、风险/E1、schema v2 索引及历史伪 net 清理 | §8.1 | DEPLOYED_VERIFIED |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -760,3 +760,4 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-12 | T9 部署、历史伪 net 清理与运行时阻断 | 部署镜像 `q-hunter:20260912-121124-86fe375`，新进程 health=ok。首次迁移因 `paper_trades_v2.extra` 是 JSON 而非 JSONB 启动失败，脚本已自动回滚且事务未写入；修正显式 `JSON↔JSONB` 转换并在远端 rollback 事务中验证命中 346 行后重部署。持久读回：346 行历史 `net_pnl` 已清空且 `extra.net_pnl_contract_v2` 保留旧值/失效原因，346 行 gross 保留，违规 net=0，`paper_trade_attribution.net_pnl_share` 非空=0；新进程 trade API 读回 276 个 sell gross 有值、net=0、fee_status=missing。原始证据重建 schema v2 index：closed_lots=265、eligible_closed_lots=0、分桶守恒=true，故历史费用/代际不足明确阻断净收益裁决。qh→Windows bridge `192.168.100.188:4400` 曾 TCP/HTTP 超时（health 30s，ICMP 无回包），后于 13:30 恢复并读回 health=ok/StockDB available。 |
 | 2026-09-12 | 非交易日 stale 误报修正与最终部署 | 实测 09-12 为 scheduler `standby_non_trading_day`，旧 runtime overview 仅按钟表时间把 active session 标为 stale；已改为仅 scheduler phase=`intraday_active` 时判 stale，部署镜像 `q-hunter:20260912-133608-f60323e`。新进程 health=ok，bridge/account/terminal=ok、session status=ok、stale ids=[]。当前 session 5 的 generation/risk/funnel 仍为空，符合未发生自然 tick 的事实；不回填历史，待下一个交易日首个自然 tick 后读回 A7/A9/A10 与新订单费用状态。 |
 | 2026-09-11 | P0 上线后第八个完整交易日盘后验证 | 见 `postmarket-verification-20260911.md`。PASS=16 / FAIL=0：25641 条决策 0 静默失败；OPEN/ADD 合法收口（ordered=4 / cooldown=594 / window=17，cash_blocked=0）；4 笔新开仓全部成交（primary 全 dragon_tiger）。7 笔 CLOSED（entry 09-09/09-10→sell 09-11，hd=1×6+hd=2×1）net=-3245.00 与归因双口径一致；累计 CLOSED=51、net=-5179.00；000020 time-stop expired 卖单今日重新处置成交，A6 端到端闭环。Sweep 未受影响（结算 09-11 完成）。tail triggered 连续 8 交易日=0（非收敛裁决还差 2 日）；问 1/3 提前门槛约还需 5 交易日（CLOSED 51/80），逐笔口径 Spearman=-0.2406 但前后半窗方向不一致，提前裁决一致性条件不满足；无调参裁决 |
+| 2026-09-14 | T9 首个自然 tick 与盘后验收 | 见 `postmarket-verification-20260914.md`。镜像 `q-hunter:20260912-133608-f60323e` 的独立进程在真实交易日持久写入 generation、risk_state、entry_funnel 与订单费用状态；完整 DecisionSnapshot=21,942，检查器以全量源+重建 schema v2 index 重跑为 PASS=22/FAIL=0/WARN=2。642 actionable 全部合法收口，generation unknown=0，funnel 与独立重算一致；当日 12 个真实成交均为 actual 费用。WARN 均为已冻结语义：`max_loss_budget=0` 时 risk_budget 接线为 not_verified；4 个 CLOSED 卖出尚缺买卖两端费用、eligible CLOSED=0，因此 T9 数据契约验收完成，但 Phase 3 净收益/调参裁决继续 NOT_READY，不启用风险预算、不回填费用、不改参数。 |
