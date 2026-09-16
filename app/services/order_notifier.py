@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,9 +98,14 @@ class OrderNotice:
         )
 
 
-# ---- 行情快照查询（名称/现价/昨收；进程内缓存；腾讯 provider 自带失败冷却） ----
+# ---- 行情快照查询（名称/现价/昨收；进程内短 TTL 缓存；腾讯 provider 自带失败冷却） ----
 
 _QUOTE_CACHE: dict[str, dict[str, Any]] = {}
+_QUOTE_CACHE_FETCHED_AT: dict[str, float] = {}
+# 现价/涨跌幅是给跟单者的追高风险参考，缓存过久会展示过期行情误导判断
+# （见 design: order-notify-bark-design-20260829.md 裁决 8）。同一委托批次
+# 内并发推送仍命中同一快照，跨 30 秒必然回源拿最新价。
+_QUOTE_CACHE_TTL_SECONDS: float = 30.0
 _quote_provider: TencentRealtimeProvider | None = None
 _quote_provider_lock = threading.Lock()
 
@@ -128,11 +134,21 @@ def _get_quote_provider() -> TencentRealtimeProvider:
 
 
 def _lookup_quote(symbol: str) -> dict[str, Any] | None:
-    """查行情快照（name / last_price / prev_close）；失败或无数据返回 None。"""
+    """查行情快照（name / last_price / prev_close）；失败或无数据返回 None。
+
+    进程内缓存带 TTL（``_QUOTE_CACHE_TTL_SECONDS``）：TTL 内命中返回同一
+    快照，过期或被清空时回源腾讯行情并更新缓存。
+    """
     code = _normalize_symbol_6(symbol)
-    cached = _QUOTE_CACHE.get(code)
-    if cached:
-        return cached
+    cached_at = _QUOTE_CACHE_FETCHED_AT.get(code)
+    if cached_at is not None:
+        if time.monotonic() - cached_at < _QUOTE_CACHE_TTL_SECONDS:
+            cached = _QUOTE_CACHE.get(code)
+            if cached is not None:
+                return cached
+        # TTL 过期：丢弃陈旧条目，走回源
+        _QUOTE_CACHE.pop(code, None)
+        _QUOTE_CACHE_FETCHED_AT.pop(code, None)
     try:
         payload = _get_quote_provider().batch_get_quote_snapshots([code]).get(code)
     except Exception:
@@ -143,6 +159,7 @@ def _lookup_quote(symbol: str) -> dict[str, Any] | None:
     if not payload:
         return None
     _QUOTE_CACHE[code] = payload
+    _QUOTE_CACHE_FETCHED_AT[code] = time.monotonic()
     return payload
 
 

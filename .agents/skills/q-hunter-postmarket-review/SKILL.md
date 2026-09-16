@@ -64,6 +64,8 @@ python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_inde
   --output docs/harness/postmarket-evidence/index.json
 ```
 
+5.5 **补执行（往日）时必须冻结 manifest**：`entry_funnel.latest` / `signal_ensemble.*` / `entry_dispatch` 等均为「最近一次运行」口径，次日盘中 tick 会将其滚动覆盖。若在次日或之后补做往日验证，必须在采集完 `session.json` 后**立即**基于本地快照运行检查脚本，或让脚本优先读取本地 `session.json`；不得让脚本从实时 API 重读 manifest。否则 `latest.trade_date != --date`，A9 等依赖 `latest` 的检查会落入「缺少目标交易日 funnel」WARN，产生与当日真实状态不符的假象（09-15 补做于 09-16 的实测反例：实时 `latest` 已滚动为 2026-09-16，本地快照复跑则 A9 为 PASS）。此判定逻辑本身正确（防止用滚动后的 `latest` 冒充目标日），**不得因此修改脚本**，只修正采集时点。
+
 6. 运行检查脚本；必须传入完整决策文件和重建后的索引：
 
 ```bash

@@ -8,7 +8,8 @@
    失效/未知状态零推送且不抛异常；
 2. 消息组装：标题 / 委托行 / 部分成交行（含均价缺失降级）/ 现价与当日
    涨跌幅行；不得出现策略/组合/状态等系统内部口径；
-3. 行情快照缓存：同一 symbol 仅回源一次，故障返回 None；
+3. 行情快照缓存：同一 symbol 在 TTL 内仅回源一次、TTL 过期后回源最新行情，
+   故障返回 None；
 4. 发送（``_deliver``）：Bark /push JSON 契约、明确返回送达结果、
    仅成功时记录 sent 日志；
 5. 入口健壮性：未启用 no-op、未配置 device key no-op、线程创建失败不抛；
@@ -21,6 +22,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -202,12 +204,49 @@ def test_lookup_quote_caches_per_symbol(monkeypatch):
 
     monkeypatch.setattr(order_notifier, "_get_quote_provider", lambda: _FakeProvider())
     order_notifier._QUOTE_CACHE.clear()
+    order_notifier._QUOTE_CACHE_FETCHED_AT.clear()
 
     first = order_notifier._lookup_quote("600000")
     assert first["name"] == "浦发银行"
     assert order_notifier._lookup_quote("SHSE.600000") is first
     assert order_notifier._lookup_quote("600000.SH") is first
     assert calls == ["600000"]
+
+
+def test_lookup_quote_refetches_after_ttl_expiry(monkeypatch):
+    """TTL 过期后必须回源拿最新行情，不得继续展示过期快照（裁决 8）。"""
+    state = {"calls": [], "counter": 0}
+
+    class _FakeProvider:
+        def batch_get_quote_snapshots(self, symbols):
+            state["calls"].extend(symbols)
+            state["counter"] += 1
+            return {
+                symbols[0]: {
+                    "name": "浦发银行",
+                    "last_price": 10.0 + state["counter"],
+                    "prev_close": 9.9,
+                }
+            }
+
+    monkeypatch.setattr(order_notifier, "_get_quote_provider", lambda: _FakeProvider())
+    order_notifier._QUOTE_CACHE.clear()
+    order_notifier._QUOTE_CACHE_FETCHED_AT.clear()
+
+    first = order_notifier._lookup_quote("600000")
+    assert first["last_price"] == 11.0
+    # TTL 内命中缓存：同一对象、不新增请求
+    assert order_notifier._lookup_quote("600000") is first
+    assert state["calls"] == ["600000"]
+
+    # 模拟 TTL 过期（把缓存时间戳拨到 TTL 之前）：必须回源拿新数据
+    order_notifier._QUOTE_CACHE_FETCHED_AT["600000"] = (
+        time.monotonic() - order_notifier._QUOTE_CACHE_TTL_SECONDS - 1.0
+    )
+    second = order_notifier._lookup_quote("600000")
+    assert second is not first
+    assert second["last_price"] == 12.0
+    assert state["calls"] == ["600000", "600000"]
 
 
 def test_lookup_quote_failure_returns_none(monkeypatch):
@@ -219,6 +258,7 @@ def test_lookup_quote_failure_returns_none(monkeypatch):
         order_notifier, "_get_quote_provider", lambda: _BrokenProvider()
     )
     order_notifier._QUOTE_CACHE.clear()
+    order_notifier._QUOTE_CACHE_FETCHED_AT.clear()
     assert order_notifier._lookup_quote("600000") is None
 
 
@@ -229,6 +269,7 @@ def test_lookup_quote_empty_payload_returns_none(monkeypatch):
 
     monkeypatch.setattr(order_notifier, "_get_quote_provider", lambda: _EmptyProvider())
     order_notifier._QUOTE_CACHE.clear()
+    order_notifier._QUOTE_CACHE_FETCHED_AT.clear()
     assert order_notifier._lookup_quote("600000") is None
 
 
