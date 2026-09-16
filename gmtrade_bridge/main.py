@@ -20,6 +20,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Header
 from pydantic import BaseModel, Field
 
+from gmtrade_bridge.stockdb_codec import (
+    StockDbCodecError,
+    head_hex as _stockdb_head_hex,
+    loads as _stockdb_loads_msgpack,
+)
+
 app = FastAPI(title="gmtrade HTTP bridge", version="0.1.0")
 logger = logging.getLogger("gmtrade_bridge")
 
@@ -115,6 +121,35 @@ _STOCKDB_HEALTH_LOCK = threading.Lock()
 _STOCKDB_HEALTH_CACHE: dict[str, Any] = {"checked_at": 0.0, "available": False}
 _STOCKDB_FRESHNESS_LOCK = threading.Lock()
 _STOCKDB_FRESHNESS_CACHE: dict[str, Any] = {"checked_at": 0.0, "payload": None}
+# StockDB 默认返回 MessagePack；`json=1` 才返回 JSON（实测 json=true 等效）。
+_STOCKDB_JSON_PARAM = os.getenv("STOCKDB_JSON_PARAM", "json")
+_STOCKDB_JSON_PARAM_VALUE = os.getenv("STOCKDB_JSON_PARAM_VALUE", "1")
+_STOCKDB_NO_PROXY_OPENER: urllib.request.OpenerDirector | None = None
+_STOCKDB_NO_PROXY_OPENER_LOCK = threading.Lock()
+
+
+def _stockdb_opener() -> urllib.request.OpenerDirector:
+    """返回显式禁用代理的 opener，专供 StockDB 回环请求使用。
+
+    事故背景（2026-09-16）：`urllib.request.urlopen` 使用进程级全局 opener，它在
+    首次调用时构建并**永久缓存** `ProxyHandler` 读到的系统代理。bridge 进程启动时
+    系统代理（clash 127.0.0.1:7890）处于开启状态，该代理被固化进 opener；之后代理
+    关闭也不会失效——`proxy_bypass()` 在 `ProxyEnable=0` 时直接返回 0，于是 loopback
+    的 `127.0.0.1:7899` 请求被转发到已停止的代理端口，表现为
+    502/503（connection refused / timed out），而直连探针一切正常。
+
+    StockDB 只监听本机 `127.0.0.1`，任何情况下都不得走代理，因此这里用独立 opener
+    并显式传入空 `ProxyHandler`，使该链路不再受系统代理状态影响。
+    """
+    global _STOCKDB_NO_PROXY_OPENER
+    opener = _STOCKDB_NO_PROXY_OPENER
+    if opener is None:
+        with _STOCKDB_NO_PROXY_OPENER_LOCK:
+            opener = _STOCKDB_NO_PROXY_OPENER
+            if opener is None:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                _STOCKDB_NO_PROXY_OPENER = opener
+    return opener
 
 
 class GmApiAgentRuntimeConfig(BaseModel):
@@ -2048,11 +2083,25 @@ def _stockdb_health_payload(
         available=is_available, trade_day_lag=trade_day_lag
     )
     checked_at_iso = datetime.now(timezone(timedelta(hours=8))).isoformat()
+    # `available` 只代表 TCP 端口可达；2026-09-16 事故中端口通、数据面全挂时它仍为
+    # true。这里把探针结果显式拆成 data_probe_ok，供监控区分「端口通」与「数据可用」。
+    data_probe_ok = bool(probe_results) and all(
+        str(item.get("status")) == "ok" for item in probe_results
+    )
+    data_probe_error_count = sum(
+        1 for item in probe_results if str(item.get("status")) != "ok"
+    )
     detail_payload = {
         **payload,
         "data_asof_date": data_asof_date,
         "trade_day_lag": trade_day_lag,
         "freshness_status": freshness_status,
+        "data_probe_ok": data_probe_ok,
+        "data_probe_error_count": data_probe_error_count,
+        "data_probe_note": (
+            "available 仅代表 127.0.0.1:7899 端口可达；data_probe_ok=false 表示"
+            "端口通但数据查询失败，此时所有 /stockdb/* 数据路由必然失败"
+        ),
         "probe_symbols": [item.get("symbol") for item in probe_results],
         "probe_results": probe_results,
         "checked_at": checked_at_iso,
@@ -2074,35 +2123,112 @@ def _require_stockdb_available() -> None:
         )
 
 
-def _stockdb_get_json(
+def _stockdb_decode_error_detail(
+    raw: bytes, *, content_type: str, stage: str, error: Exception
+) -> str:
+    """构造带现场信息的 502 详情；不打印响应体全文，只留头部十六进制。"""
+    return (
+        f"stockdb {stage} decode failed: {error} "
+        f"(content_type={content_type or 'unknown'}, bytes={len(raw)}, "
+        f"head_hex={_stockdb_head_hex(raw)})"
+    )
+
+
+def _stockdb_parse_json(raw: bytes) -> Any:
+    """按 JSON 解析；任何解码/语法问题都以异常抛出，由调用方选择兜底。"""
+    text = raw.decode("utf-8-sig")
+    return json.loads(text)
+
+
+def _stockdb_parse_msgpack(raw: bytes) -> Any:
+    return _stockdb_loads_msgpack(raw)
+
+
+def _decode_stockdb_payload(raw: bytes, *, content_type: str) -> Any:
+    """按 Content-Type 分派解析，另一种格式兜底重试一次。
+
+    StockDB 实测：默认 `application/x-msgpack`，带 `json=1` 时
+    `application/json; charset=utf-8`。上游历史上改过默认编码，所以这里不依赖
+    单一格式，也不完全信任 Content-Type。
+    """
+    if not raw.strip():
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "stockdb returned empty payload "
+                f"(content_type={content_type or 'unknown'})"
+            ),
+        )
+
+    if "msgpack" in content_type.lower():
+        parsers: tuple[tuple[str, Any], ...] = (
+            ("msgpack", _stockdb_parse_msgpack),
+            ("json", _stockdb_parse_json),
+        )
+    else:
+        parsers = (
+            ("json", _stockdb_parse_json),
+            ("msgpack", _stockdb_parse_msgpack),
+        )
+
+    first_stage, _first_parser = parsers[0]
+    first_error: Exception | None = None
+    last_stage: str | None = None
+    last_error: Exception | None = None
+    for stage, parser in parsers:
+        try:
+            return parser(raw)
+        except (StockDbCodecError, ValueError, UnicodeDecodeError) as exc:
+            if first_error is None:
+                first_error = exc
+            last_stage, last_error = stage, exc
+    detail = _stockdb_decode_error_detail(
+        raw, content_type=content_type, stage=first_stage, error=first_error
+    )
+    if last_stage is not None and (last_stage, last_error) != (first_stage, first_error):
+        detail += f" ; {last_stage} fallback also failed: {last_error}"
+    raise HTTPException(status_code=502, detail=detail)
+
+
+def _stockdb_get_payload(
     params: dict[str, str],
     *,
     require_available: bool = True,
     timeout_seconds: float | None = None,
 ) -> Any:
+    """请求 StockDB 并返回已解析的结构化载荷。
+
+    固定附带 `json=1`：不依赖上游默认编码。返回体仍可能是 MessagePack
+    （参数被忽略或上游改回默认），由 `_decode_stockdb_payload` 兜底。
+    请求走显式禁用代理的 opener——见 `_stockdb_opener()`。
+    """
     if require_available:
         _require_stockdb_available()
-    query = urllib.parse.urlencode(params)
+    query_params = dict(params)
+    query_params.setdefault(_STOCKDB_JSON_PARAM, _STOCKDB_JSON_PARAM_VALUE)
+    query = urllib.parse.urlencode(query_params)
     url = f"http://{_STOCKDB_HOST}:{_STOCKDB_PORT}/?{query}"
     timeout = _STOCKDB_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         with _STOCKDB_REQUEST_LOCK:
-            with urllib.request.urlopen(url, timeout=timeout) as response:
-                raw = response.read().decode("utf-8-sig")
+            request = urllib.request.Request(
+                url,
+                headers={
+                    "Accept": "application/json, application/x-msgpack;q=0.9, */*;q=0.1"
+                },
+            )
+            with _stockdb_opener().open(request, timeout=timeout) as response:
+                raw = response.read()
+                content_type = str(response.headers.get("Content-Type") or "")
     except urllib.error.HTTPError as exc:
         raise HTTPException(
-            status_code=502, detail=f"stockdb http error: {exc.code}"
+            status_code=502, detail=f"stockdb http error: {exc.code} (url={url})"
         ) from exc
     except Exception as exc:
         raise HTTPException(
-            status_code=503, detail=f"stockdb unavailable: {exc}"
+            status_code=503, detail=f"stockdb unavailable: {exc} (url={url})"
         ) from exc
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise HTTPException(
-            status_code=502, detail="stockdb returned non-json payload"
-        ) from exc
+    return _decode_stockdb_payload(raw, content_type=content_type)
 
 
 def _extract_stockdb_rows(payload: Any) -> list[dict[str, Any]]:
@@ -2136,7 +2262,7 @@ def _stockdb_daily_rows(
     require_available: bool = True,
     timeout_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
-    payload = _stockdb_get_json(
+    payload = _stockdb_get_payload(
         {
             "cmd": "vals",
             "t": "日k",
@@ -2157,7 +2283,7 @@ def _stockdb_minute_rows(
     require_available: bool = True,
     timeout_seconds: float | None = None,
 ) -> list[dict[str, Any]]:
-    payload = _stockdb_get_json(
+    payload = _stockdb_get_payload(
         {
             "cmd": "vals",
             "t": "分钟k",
@@ -2298,7 +2424,7 @@ def _stockdb_cross_section_payload(
 ) -> dict[str, Any]:
     """全市场单日截面；字段裁剪在 bridge 侧完成。"""
     started = time.monotonic()
-    payload = _stockdb_get_json(
+    payload = _stockdb_get_payload(
         {
             "cmd": "vals",
             "t": "日k",
@@ -2339,7 +2465,7 @@ def _stockdb_adjust_factors_payload(symbol_6: str) -> dict[str, Any]:
 
     上游 SDK 口径：hfq = raw * cum_current，qfq = raw / (cum_latest / cum_current)。
     """
-    payload = _stockdb_get_json(
+    payload = _stockdb_get_payload(
         {
             "cmd": "get",
             "t": "复权",
@@ -2379,7 +2505,7 @@ def _stockdb_adjust_factors_payload(symbol_6: str) -> dict[str, Any]:
 def _stockdb_boards_payload() -> dict[str, Any]:
     """全量板块镜像（申万一/二/三级 + 概念，含成分列表）。"""
     started = time.monotonic()
-    payload = _stockdb_get_json(
+    payload = _stockdb_get_payload(
         {"cmd": "get", "t": "板块*"},
         timeout_seconds=_STOCKDB_HEAVY_TIMEOUT_SECONDS,
     )

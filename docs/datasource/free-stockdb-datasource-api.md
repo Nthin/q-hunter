@@ -1,9 +1,10 @@
 # free-stockdb / StockDB 本地 API 实测文档（qh + Windows bridge 环境）
 
-> 更新时间：2026-08-13（本地 StockDB + 在线 MCP 分层状态 + Eastmoney tick fallback 生产读回）
+> 更新时间：2026-09-16（新增 §1.7 全量 502/503 事故根因与编码/代理契约；本地链路恢复）
 > 本地链路：qh `q_hunter_app` → Windows `gmtrade_bridge` → `stockdb.exe`；在线链路：qh 容器直连 StockDB MCP。
 > q-hunter 不加载 `stockdb.pyd`，本地库与在线 MCP 使用独立 provider 和护栏。
 > 当前状态：本地 StockDB qh 端到端探针健康；在线 MCP 组件当前可能为 `unknown/degraded` 或返回 `HTTP 403 Request denied by policy`。冷却与可观测性已在 qh 读回生效；组件事实不得伪报 healthy。全局页面把 unknown/degraded 归上游观察，blocked 仅在 `main_chain_fallback.protected=false` 时升级主链风险。
+> **编码契约（2026-09-16 起强制）**：`stockdb.exe` HTTP 接口默认返回 **MessagePack**，bridge 必须显式带 `json=1` 请求 JSON，并对 MessagePack 保留兜底解析；StockDB 回环请求必须走**禁用代理**的独立 opener。详见 §1.7。
 
 ## 1. 实测结论总览
 
@@ -67,12 +68,84 @@
 3. 同期在线 MCP 新进程 `initialize` 返回 HTTP 403，`get_ticks` 连续 3 次 `policy_denied`；该地址、协议、provider 与本地 `stockdb.exe` 完全独立，禁止把在线故障归因于本地升级。
 4. 当前生产裁决保持“本地 StockDB 继续稳定补源 + 在线 MCP 受控降级”：policy_denied 独立 domain 冷却，镜像首拒即停，tick 使用 source cooldown；上游恢复后再通过 qh 受控探针和持久状态读回确认，不切换为本地双写镜像。
 
+### 1.7 2026-09-16 全量 502/503 事故：默认编码变 MessagePack + bridge 代理污染
+
+**现象**：`/stockdb/daily-bars`、`/stockdb/share-info`、`/stockdb/boards` 全部失败，而 `/stockdb/health` 仍返回 `available=true`。失败码在两种形态间摆动：`502 stockdb returned non-json payload` 与 `503 stockdb unavailable: ... WinError 10061 / timed out`。同一时刻在 Windows 上直接请求 `127.0.0.1:7899` 一切正常。
+
+**根因一（数据面，主因）：上游把 HTTP 默认输出从 JSON 改成了 MessagePack。**
+
+```text
+GET /?cmd=vals&t=日k&k1=key:600633&k2=fwd:20260701,20260710
+→ Content-Type: application/x-msgpack   （默认）
+GET /?cmd=vals&t=日k&k1=key:600633&k2=fwd:20260701,20260710&json=1
+→ Content-Type: application/json; charset=utf-8   （同一查询 2561 字节 msgpack → 2892 字节 JSON）
+```
+
+| 探测项 | 实测结论 |
+|---|---|
+| `Accept` 头协商（`application/json` / `*/*` / `text/html`） | **无效**，一律返回 msgpack |
+| `fmt=json` / `format=json` / `out=json` / `output=json` / `enc=json` / `ret=json` / `as_json=1` / `datatype=json` | **无效**，一律返回 msgpack |
+| `json=1` / `json=true` | **有效**，返回 `application/json; charset=utf-8` |
+| `json=0` / `json=false` / `json=yes` / `json=2` | 无效，返回 msgpack |
+| `cmd=help` / `info` / `version` / `json`，路径 `/json` `/docs` `/openapi.json` | HTTP 400（无内省接口） |
+| 参数写法 `cmd=get&t=日k:600633:20260710`（官方 `http_api.py` 写法） | 同样返回 msgpack |
+
+⚠️ 官方示例 `stockdb\调用方式\http\http_api.py` 里 `requests.get(...).json()` 现在会直接抛异常——**该示例已过期**，说明「默认 JSON」是上游历史行为，变更未公告。
+
+**根因二（网络面，放大器）：bridge 进程级全局 opener 固化了系统代理。**
+
+`urllib.request.urlopen` 使用进程级 `_opener`，首次调用时构建并**永久缓存** `ProxyHandler` 读到的系统代理。bridge 进程启动时系统代理（clash `127.0.0.1:7890`）处于开启状态，该代理被固化；此后代理关闭也不会失效——`proxy_bypass()` 在 `ProxyEnable=0` 时直接返回 0（不再看 `ProxyOverride`），于是回环请求 `127.0.0.1:7899` 被转发到已停止的代理端口。
+
+| 证据 | 观测 |
+|---|---|
+| 请求进行中抓 PID 出站连接 | `127.0.0.1:xxxxx → 127.0.0.1:7890 SYN_SENT`（仅 StockDB 请求期间出现，空闲期消失） |
+| 同参数从新进程直连 | 5/5 成功，14–31ms，`Content-Type: application/x-msgpack` |
+| 同参数经 bridge | 5/5 失败，稳定 2.06s（SYN 重传后失败） |
+| 注册表 | `ProxyServer=127.0.0.1:7890`、`ProxyEnable=0`、`ProxyOverride=localhost;127.*;...` |
+
+两种失败码因此可解释：代理在线时请求被代理转发成功、拿回 msgpack → `502 non-json`；代理离线时连不上代理端口 → `503`。
+
+**修复（`gmtrade_bridge/main.py`）**
+
+1. `_stockdb_get_payload()` 固定附带 `json=1`，不再依赖上游默认编码；参数名可用 `STOCKDB_JSON_PARAM` / `STOCKDB_JSON_PARAM_VALUE` 覆盖。
+2. `_decode_stockdb_payload()` 按 `Content-Type` 分派：声明 msgpack 走 MessagePack，否则走 JSON；任一方失败自动用另一种格式重试一次。新增 `gmtrade_bridge/stockdb_codec.py`（纯标准库 MessagePack 解码器）承担兜底。
+3. `_stockdb_opener()` 提供**显式禁用代理**的独立 opener，StockDB 回环请求全部改走它，不再受系统代理状态影响（`ProxyHandler({})` 由 `build_opener` 丢弃后即为直连语义）。
+4. 502/503 详情补齐现场信息：`content_type` / `bytes` / `head_hex` / `url`，避免再次出现「只有一句 non-json payload」无法定位的情况。
+5. `/stockdb/health`（detail）新增 `data_probe_ok`、`data_probe_error_count`、`data_probe_note`。
+
+**告警口径（必须遵守）**：`available` 只代表 `127.0.0.1:7899` TCP 可达，**不得**作为数据可用性判据。数据面健康判据为 `data_probe_ok=true`；`available=true && data_probe_ok=false`（同时 `freshness_status="unknown"`、`data_asof_date=null`）即本次事故形态——端口通、数据面全挂，此时所有 `/stockdb/*` 数据路由必然失败。
+
+**回归测试**：`tests/test_stockdb_bridge_payload.py`（16 例，含真实样本夹具 `tests/fixtures/stockdb_payload_samples.json`，由 `gmtrade_bridge/scripts/capture_stockdb_fixtures.py` 抓取）。其中两例显式复现并锁定代理机制：默认 opener 在代理环境变量指向死端口时对回环 URL 失败，StockDB 专用 opener 成功。
+
+**配套加固（2026-09-16 收尾）**
+
+1. **启动脚本就绪校验**（`gmtrade_bridge/scripts/start_gm_api_bridge.ps1` → `Wait-StockDbQuery`）：原写法用**不带 `json=1`** 的 `Invoke-RestMethod`，只判断「未抛异常」。实测该写法在 msgpack 下会**空转通过**——PowerShell 把二进制体当 `String` 返回且不报错，因此对编码回退毫无甄别力。现改为显式带 `json=1`，并断言返回必须是「非空数组且首行含 `code` 字段」，失败原因写入启动日志。三种情形实测：msgpack（旧写法 `True`、新写法 `False` 且原因 `payload is not a row array (got String)`）、健康数据面 `True`。该函数只影响一行 WARN 日志，**不阻断** bridge 启动。
+2. **qh 横幅判据**（`app/services/display_status.py`）：`local_stockdb` 状态纳入 `data_probe_ok` —— `available=true && data_probe_ok=false` 由原来的 `degraded` 改为 `blocked`（`reason_code=local_stockdb_data_probe_failed`），消除本次事故中「横幅只显示 degraded」的乐观误判。老版本 bridge 不返回该字段（`None`）时按未知处理，不误判。回归测试 `tests/test_display_status_stockdb_probe.py`（6 例）。
+3. **消费侧无需改动**：qh `stockdb_provider.py` 的熔断自愈（仅 `503` 触发冷却，默认 300s；冷却到期放一个半开探针，探针不再 503 即关闭）在 bridge 恢复后自动退出，最长等一个 cooldown，无需人工干预或重启 qh。
+
+**线上读回（2026-09-16 23:0x，bridge 重启后）**
+
+| 路由 | 结果 |
+|---|---|
+| `/stockdb/health` | `available=true`、`data_probe_ok=true`、`data_probe_error_count=0`、`data_asof_date=20260916`、`trade_day_lag=0`、`freshness_status=fresh`、5/5 探针 `ok` |
+| `/stockdb/daily-bars` `600633` `20260701–0710` | HTTP 200，rows=8，0.037s |
+| `/stockdb/share-info` `600633` `20260710` | HTTP 200，`total_share=1268074472`、`pe_ttm=22.67`、`pb=1.31`，0.039s |
+| `/stockdb/minute-bars` `600633` `20260710` | HTTP 200，rows=241，0.090s |
+| `/stockdb/adjust-factors` `600633` | HTTP 200，rows=25，0.069s |
+| `/stockdb/boards` | HTTP 200，rows=1337（`ths=978` / `sw=359`），0.339s |
+| `/stockdb/daily-cross-section` `20260724` | HTTP 200，rows=7516、`mismatched_date_rows=0`、`seconds=0.359`（消息面 2.68MB JSON） |
+
+同时经 `192.168.100.188:4400`（容器实际访问路径）复测 daily-bars / share-info 均 HTTP 200。
+
+**结论**：数据面本身始终是新鲜的（`data_asof_date=20260916`），本次故障 100% 是 bridge 侧「编码假设 + 代理污染」导致，与上游数据可用性无关；不得把该事故归因于 StockDB 数据陈旧或在线 MCP 故障。
+
+**运维注意**：bridge 的全局 opener 是进程级状态，**修复后必须重启 bridge 进程**才能清掉已固化的代理。`gmtrade_bridge/scripts/restart_bridge_uvicorn.cmd` 只重启 bridge（不动 Goldminer3 / stockdb.exe / gm_api_agent），可从计划任务或普通 cmd 调用。排障脚本：`gmtrade_bridge/scripts/probe_stockdb_raw.py`（原始字节/编码）、`probe_stockdb_format_matrix.py`（编码矩阵与 `json=1` 覆盖）。
+
 ---
 
 ## 2. 接口明细
 
 ### 2.1 StockDB 健康检查 `/stockdb/health`
-
 #### 请求地址
 
 ```http
@@ -96,6 +169,8 @@ socket connect 127.0.0.1:7899
   "data_asof_date": "20260710",
   "trade_day_lag": 1,
   "freshness_status": "fresh",
+  "data_probe_ok": true,
+  "data_probe_error_count": 0,
   "probe_symbols": ["600000", "600519", "000001", "601318", "000858"],
   "checked_at": "2026-07-13T10:00:00+08:00",
   "socket_cache_hit": false,
@@ -104,6 +179,17 @@ socket connect 127.0.0.1:7899
 ```
 
 `freshness_status`：`fresh`（lag≤1）/ `acceptable`（lag=2）/ `stale`（lag>2）/ `unknown` / `unavailable`。
+
+`available` vs `data_probe_ok`（2026-09-16 新增）：
+
+| 字段 | 语义 | 判据 |
+|---|---|---|
+| `available` | 仅 TCP 端口可达（0.2s socket 探测，5s TTL 缓存） | `127.0.0.1:7899` 能建立连接 |
+| `data_probe_ok` | 数据面可用（5 个探针票逐票查询成功） | `probe_results[].status == "ok"` 全部成立 |
+| `data_probe_error_count` | 探针失败票数（error/missing 均计入） | 0 为健康 |
+| `freshness_status` | 数据新鲜度；数据面全挂时为 `unknown` | 见 §1.7 告警口径 |
+
+**禁止**用 `available=true` 推断数据可用；`available=true && data_probe_ok=false` 就是「端口通但数据面挂」。
 
 #### qh 实测结论
 
@@ -339,7 +425,7 @@ GET http://127.0.0.1:7899/?cmd=vals&t=日k&k1=fwd:000001,999999&k2=fwd:20260724,
 GET http://<gmtrade_bridge_host>:4400/stockdb/adjust-factors?symbol=600633
 ```
 
-bridge 内部：`cmd=get&t=复权&k1=key:600633&k2=fwd:19900101,29991231`，返回
+bridge 内部：`cmd=get&t=复权&k1=key:600633&k2=fwd:19900101,29991231&json=1`，返回
 `["复权:600633:20260612", {div, give, trans, mult, cum}]` 形态的事件列表。
 
 **口径（与上游 SDK `_apply_fq_in_memory` 一致）**：
@@ -429,9 +515,13 @@ bridge 内部：`cmd=get&t=板块*`（尾部前缀通配）。实测 1337 板块
 
 1. StockDB 部署在 Windows 侧，`start_gm_api_bridge.bat`（必须 CRLF；源文件保持 ASCII，updater 运行时按目录枚举解析）启动时清理旧日更任务并注册每日计划任务 `QHunter StockDB Update 0700`（/st 07:00）与 `QHunter StockDB Update 1600`（/st 16:00）；动作是 `cmd /c ...\start_gm_api_bridge.bat --stockdb-update`，内部热更新直接启动 updater、不停止 `stockdb.exe`。计划任务名禁止冒号等非法字符。`stockdb.exe` 由 logon 保活任务 `QHunter StockDB Service` 维护，启动链仍验活 7899。
 2. `stockdb.exe` 应只监听 Windows 本机 `127.0.0.1:7899`，由 `gmtrade_bridge` 统一鉴权和代理。
-3. StockDB 不可用时，q-hunter 必须保持现有 AkShare/Sina、GM、雪球等链路的原降级行为。
-4. q-hunter 当前通过 `STOCKDB_ENABLED` 总开关控制 StockDB 消费；子开关包括 `STOCKDB_DAILY_FALLBACK_ENABLED`、`STOCKDB_SHARE_INFO_ENABLED`、`STOCKDB_MINUTE_FALLBACK_ENABLED` 等。
-5. StockDB 上线效果需按 `q-hunter-daily-ops` skill 中的 5 个交易日观察标准评估。
+3. **StockDB HTTP 请求必须带 `json=1`，且不得经过任何代理**（`_stockdb_get_payload` + `_stockdb_opener` 已强制）。修改 StockDB 调用代码时不得退回裸 `urllib.request.urlopen`——它使用进程级全局 opener，会被系统代理污染且不可撤销，参见 §1.7。
+4. 本地 StockDB 的启动/升级后若数据查询异常，先用 `gmtrade_bridge/scripts/probe_stockdb_raw.py` 在本机直连复现；**bridge 侧失败而本机直连成功**优先怀疑代理污染或 bridge 残留状态，其次才是上游变更。
+5. 修改 `gmtrade_bridge/main.py` 的 StockDB 链路后必须重启 bridge 进程（全局 opener 与缓存均为进程级状态）。只重启 bridge 用
+   `gmtrade_bridge/scripts/restart_bridge_uvicorn.cmd`（ASCII + CRLF；只拉起 uvicorn，不动其它三个进程；由计划任务调用可脱离交互会话存活）。
+6. StockDB 不可用时，q-hunter 必须保持现有 AkShare/Sina、GM、雪球等链路的原降级行为。
+7. q-hunter 当前通过 `STOCKDB_ENABLED` 总开关控制 StockDB 消费；子开关包括 `STOCKDB_DAILY_FALLBACK_ENABLED`、`STOCKDB_SHARE_INFO_ENABLED`、`STOCKDB_MINUTE_FALLBACK_ENABLED` 等。
+8. StockDB 上线效果需按 `q-hunter-daily-ops` skill 中的 5 个交易日观察标准评估。
 
 ---
 

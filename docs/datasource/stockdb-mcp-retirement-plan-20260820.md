@@ -68,3 +68,24 @@
 - 行为等价性：MCP 拒连期间所有消费方已在走降级路径（E8），关闭开关+删代码不引入新降级。
 - 回滚：git revert + `.env` 恢复（镜像表数据未动）。
 - 残余风险：billboard 横向样本不足（现状已存在，与本次无关）。
+
+## 5. 收尾：残留测试面清理（2026-09-16）
+
+§2 的删除清单只覆盖生产代码，**被测代码的同源测试文件未同步处理**，导致 3 个测试文件自 08-20 起一直 collection error（import 已删模块 ⇒ pytest 直接收集失败）。本次收尾：
+
+| 文件 | 处置 | 依据 |
+|---|---|---|
+| `tests/test_stockdb_mcp_provider.py` | 删除（27 例） | 整文件 import 已删的 `app.services.data.stockdb_mcp_provider` |
+| `tests/test_stockdb_mcp_shadow.py` | 删除（25 例） | 整文件 import 已删的 `data.stockdb_mcp_shadow_service` 与 `stockdb_mcp_mirror_service.in_trading_window` |
+| `tests/test_stockdb_mcp_mirror.py` | 删除（52 例），提取 11 例为 `tests/test_stockdb_mcp_mirror_store.py` | 41 例针对已删写入路径 / `StockDBMcpMirrorService` / `Scheduler`；11 例只覆盖**仍被生产消费**的读取面 |
+
+保留的 11 例覆盖：`normalize_money_flow_row` 归一化、`load_money_flow_latest` 的 lag / 未来数据穿越 / 缺失降级、`trade_day_lag` 回退、`_with_money_flow_loader` 恒注入、`compute_money_flow_main` 因子降级与成功。
+
+**播种方式变更**：原用例用 `store.upsert_money_flow_rows` 造数，该方法已随写入面删除；新文件改为 raw SQL `INSERT INTO money_flow_daily`（注意 `fetched_at` 是 Python 侧 default，绕过 ORM 必须显式赋值）。
+
+**验收**：`pytest --collect-only` 全仓 **0 collection error**（678 examples）；新文件 11 例全绿。仓内剩余 22 例失败集中在 `test_paper_trading_attribution` / `test_paper_trading_retry` / `test_score_normalization` / `test_signal_aggregator` / `test_strategy_time_stop`，与本退役无关，属既有问题（已用 stash 对照确认）。
+
+### 5.1 保留面澄清（易误解）
+- `app/services/data/stockdb_mcp_mirror_store.py` **仍在生产**：模块 docstring 已声明只保留被消费的读取函数；`app/services/strategy_runtime.py:938` 与 `app/services/data/event_provider.py:1177` 仍在 import 它。**不要**因模块名含 `mcp` 而删除。
+- `app/services/stockdb_mcp_group_migration.py`：同 §2.3，纯策略组配置迁移，保留。
+

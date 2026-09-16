@@ -142,6 +142,14 @@ function Wait-Port {
 # ---------------------------------------------------------------------------
 # 等待 StockDB 业务查询校验通过（使用 Invoke-RestMethod，替代已废弃的
 # Invoke-WebRequest -UseBasicParsing）
+#
+# 必须显式带 json=1：StockDB HTTP 接口默认输出 MessagePack
+# （Content-Type: application/x-msgpack，见 docs/datasource/free-stockdb-datasource-api.md §1.7）。
+# 不带 json=1 时 Invoke-RestMethod 会把二进制体当字符串返回且不抛异常，
+# 只判断「没报错」的旧写法会空转通过，对编码回退毫无甄别力。
+# 因此这里额外断言：返回必须是「非空数组且首行含 code 字段」，
+# 编码回退 / 空结果 / 结构变更都会判失败并记录原因。
+# 注意：本函数只影响一行 WARN 日志，不阻断 bridge 启动进程。
 # ---------------------------------------------------------------------------
 function Wait-StockDbQuery {
     param([string]$HostName, [int]$Port, [int]$WaitSeconds)
@@ -151,14 +159,27 @@ function Wait-StockDbQuery {
     $table = [System.Uri]::EscapeDataString([string][char]0x65E5 + 'k')
     $key1  = [System.Uri]::EscapeDataString('key:600633')
     $key2  = [System.Uri]::EscapeDataString("fwd:$startDate,$endDate")
-    $url   = "http://$HostName`:$Port/?cmd=vals&t=$table&k1=$key1&k2=$key2"
+    $url   = "http://$HostName`:$Port/?cmd=vals&t=$table&k1=$key1&k2=$key2&json=1"
+    $lastReason = 'no attempt'
     while ((Get-Date) -lt $deadline) {
         try {
-            $null = Invoke-RestMethod -Uri $url -TimeoutSec 5 -ErrorAction Stop
-            return $true
-        } catch {}
+            $rows = Invoke-RestMethod -Uri $url -TimeoutSec 5 -ErrorAction Stop
+            $list = @($rows)
+            if ($list.Count -eq 0) {
+                $lastReason = 'empty result set'
+            } elseif ($null -eq $list[0]) {
+                $lastReason = 'first row is null'
+            } elseif ($list[0].PSObject.Properties.Name -notcontains 'code') {
+                $lastReason = 'payload is not a row array (got ' + $list[0].GetType().Name + ')'
+            } else {
+                return $true
+            }
+        } catch {
+            $lastReason = $_.Exception.Message
+        }
         Start-Sleep -Seconds 2
     }
+    Write-Log "StockDB daily query probe failed: $lastReason"
     return $false
 }
 
