@@ -26,8 +26,9 @@ from zoneinfo import ZoneInfo
 from app.db.models import PaperPosition, PaperTrade
 from app.services.bridge_adapter import _TERMINAL_STATUSES
 from app.services.paper_trading_accounting import (
-    FEE_STATUS_ACTUAL,
-    FEE_STATUS_CONFIRMED_ZERO,
+    actual_execution_fee_total,
+    actual_realized_pnl_fee_total,
+    get_trade_execution_fees,
     merge_execution_fees,
     normalize_bridge_account_snapshot,
     normalize_execution_fees,
@@ -646,18 +647,11 @@ class OrderReconcilerService(BasePaperSubService):
                     or order_info.get("note")
                 )
             fee_snapshot = reconciled_extra["execution_fees"]
-            if (
-                fee_snapshot.get("status")
-                in {
-                    FEE_STATUS_ACTUAL,
-                    FEE_STATUS_CONFIRMED_ZERO,
-                }
-                and fee_snapshot.get("commission") is not None
-            ):
-                commission = float(fee_snapshot["commission"])
-                if trade.commission != commission:
-                    trade.commission = commission
-                    changed = True
+            order_fee_total = actual_execution_fee_total(fee_snapshot)
+            if order_fee_total is not None and trade.commission != order_fee_total:
+                # commission 是历史兼容列；实际保存掘金“已成手续费”总额。
+                trade.commission = order_fee_total
+                changed = True
             rejection_category, recommended_action = classify_trade_submission_result(
                 reconciled_extra,
                 price_rejected=False,
@@ -700,7 +694,78 @@ class OrderReconcilerService(BasePaperSubService):
 
     # ---- 单笔交易 PnL 回填（被 orders / reconciler 共用） -------------------
 
+    def _apply_realized_fee_coverage_if_possible(self, trade: PaperTrade) -> bool:
+        """以归因链同一 FIFO 配对合并买卖两端实际手续费。"""
+        if (
+            trade.id is None
+            or _to_normalized_text(trade.direction) != "sell"
+            or _to_normalized_text(trade.order_status) != "filled"
+        ):
+            return False
+        # bridge 若明确给出全生命周期费用，优先保留，不用本地结果覆盖。
+        extra = trade.extra if isinstance(trade.extra, dict) else {}
+        detail = extra.get("realized_fee_detail")
+        if actual_realized_pnl_fee_total(trade) is not None and not (
+            isinstance(detail, dict)
+            and detail.get("source") == "local_fifo_execution_fees"
+        ):
+            return False
+
+        sell_fee = actual_execution_fee_total(get_trade_execution_fees(trade))
+        sell_qty = int(trade.filled_quantity or trade.quantity or 0)
+        if sell_fee is None or sell_qty <= 0:
+            return False
+        allocations = self._service.attribution.fifo_sell_allocations(trade)
+        if sum(int(item.get("quantity") or 0) for item in allocations) != sell_qty:
+            return False
+
+        buy_fee_total = 0.0
+        fee_allocations: list[dict[str, Any]] = []
+        for allocation in allocations:
+            buy = self.db.get(PaperTrade, allocation.get("buy_trade_id"))
+            consumed = int(allocation.get("quantity") or 0)
+            buy_qty = int(
+                (buy.filled_quantity or buy.quantity or 0) if buy is not None else 0
+            )
+            if buy is None or consumed <= 0 or buy_qty <= 0:
+                return False
+            buy_order_fee = actual_execution_fee_total(get_trade_execution_fees(buy))
+            if buy_order_fee is None:
+                return False
+            allocated_fee = buy_order_fee * consumed / buy_qty
+            buy_fee_total += allocated_fee
+            fee_allocations.append(
+                {
+                    "buy_trade_id": buy.id,
+                    "quantity": consumed,
+                    "buy_filled_quantity": buy_qty,
+                    "buy_order_fee_total": round(buy_order_fee, 6),
+                    "allocated_fee": round(allocated_fee, 6),
+                }
+            )
+
+        realized_fee_total = round(buy_fee_total + sell_fee, 6)
+        realized_fee_detail = {
+            "schema_version": 1,
+            "source": "local_fifo_execution_fees",
+            "sell_order_fee_total": round(sell_fee, 6),
+            "buy_fee_total": round(buy_fee_total, 6),
+            "fifo_entry_allocations": fee_allocations,
+            "covered_quantity": sell_qty,
+        }
+        patch = {
+            **extra,
+            "realized_fee_coverage": "full_lifecycle",
+            "realized_pnl_fee_total": realized_fee_total,
+            "realized_fee_detail": realized_fee_detail,
+        }
+        if patch == extra:
+            return False
+        trade.extra = patch
+        return True
+
     def apply_trade_pnl_if_possible(self, trade: PaperTrade) -> None:
+        self._apply_realized_fee_coverage_if_possible(trade)
         gross_pnl, net_pnl = derive_trade_pnl_from_snapshot(trade)
         trade.gross_pnl = gross_pnl
         trade.net_pnl = net_pnl

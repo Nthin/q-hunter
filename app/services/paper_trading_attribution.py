@@ -733,15 +733,13 @@ class AttributionService(BasePaperSubService):
                 decision.extra = {**dec_extra, "entry_thesis": dict(thesis)}
                 flag_modified(decision, "extra")
 
-    def _fifo_sell_weights(
-        self, trade: PaperTrade
-    ) -> tuple[dict[str, float], list[dict[str, Any]]]:
-        """按实际成交数量 FIFO 消费 buy lots，混合 lot 贡献权重。"""
+    def fifo_sell_allocations(self, trade: PaperTrade) -> list[dict[str, Any]]:
+        """按归因链同一 FIFO 口径返回本次卖单实际消费的买入 lot。"""
         sell_qty = _filled_trade_quantity(trade)
         if sell_qty <= 0:
             sell_qty = int(getattr(trade, "quantity", 0) or 0)
         if sell_qty <= 0:
-            return {}, []
+            return []
         rows = (
             self.db.query(PaperTrade)
             .filter(
@@ -796,6 +794,13 @@ class AttributionService(BasePaperSubService):
                     lots.pop(0)
                 else:
                     lots[0][0] = lot_qty
+        return allocations
+
+    def _fifo_sell_weights(
+        self, trade: PaperTrade
+    ) -> tuple[dict[str, float], list[dict[str, Any]]]:
+        """按实际成交数量 FIFO 消费 buy lots，混合 lot 贡献权重。"""
+        allocations = self.fifo_sell_allocations(trade)
         if not allocations:
             return {}, []
         mixed: dict[str, float] = defaultdict(float)

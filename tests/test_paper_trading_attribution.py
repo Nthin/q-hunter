@@ -20,11 +20,16 @@ from app.db.models import (
     PaperTrade,
     PaperTradeAttribution,
 )
+from app.services.paper_trading_accounting import (
+    actual_execution_fee_total,
+    normalize_execution_fees,
+)
 from app.services.paper_trading_attribution import (
     ATTRIBUTION_METHOD_SCORE_WEIGHTED,
     AttributionService,
     UNATTRIBUTED_STRATEGY_CODE,
 )
+from app.services.paper_trading_reconciler import OrderReconcilerService
 
 
 class _StubRegistry:
@@ -80,9 +85,7 @@ def test_score_weighted_weights_basic(
     assert all(r.attribution_method == ATTRIBUTION_METHOD_SCORE_WEIGHTED for r in rows)
 
 
-def test_no_signals_falls_back_to_unattributed(
-    in_memory_db, make_session, make_trade
-):
+def test_no_signals_falls_back_to_unattributed(in_memory_db, make_session, make_trade):
     s = make_session()
     trade = make_trade(session=s, direction="buy")
     # 不创建 DecisionSnapshot
@@ -608,3 +611,159 @@ def test_trades_filter_by_strategy_code_with_distinct(
     b_trade_ids = sorted(t.id for t in b_trades)
     # t1（A+B 中 B）+ t3（B only） = 2 笔
     assert b_trade_ids == sorted([t1.id, t3.id])
+
+
+# ---------------------------------------------------------------------------
+# 7. 真实手续费与 full-lifecycle PnL
+# ---------------------------------------------------------------------------
+
+
+def test_filled_commission_wins_over_zero_execution_report_commission():
+    fees = normalize_execution_fees(
+        {
+            "raw_order": {"filled_commission": 9.8833},
+            "execution_reports": [{"commission": 0.0}],
+        },
+        filled_quantity=200,
+        source="bridge_order_query",
+    )
+
+    assert fees["status"] == "actual"
+    assert fees["commission"] is None
+    assert fees["total_fee"] == pytest.approx(9.8833)
+    assert actual_execution_fee_total(fees) == pytest.approx(9.8833)
+
+    zero_report_only = normalize_execution_fees(
+        {"execution_reports": [{"commission": 0.0}]},
+        filled_quantity=200,
+        source="bridge_order_query",
+    )
+    assert zero_report_only["status"] == "missing"
+    assert actual_execution_fee_total(zero_report_only) is None
+
+
+def test_sell_net_pnl_combines_fifo_allocated_buy_and_sell_fees(
+    in_memory_db, make_session, make_trade
+):
+    session = make_session()
+    buy = make_trade(
+        session=session,
+        symbol="SHSE.600000",
+        direction="buy",
+        quantity=1000,
+        filled_quantity=1000,
+        filled_price=10.0,
+        filled_at=datetime(2026, 1, 5, 9, 30, tzinfo=timezone.utc),
+    )
+    buy.extra = {
+        "execution_fees": {
+            "schema_version": 1,
+            "status": "actual",
+            "source": "bridge_order_query",
+            "total_fee": 5.0,
+        }
+    }
+    first_sell = make_trade(
+        session=session,
+        symbol="SHSE.600000",
+        direction="sell",
+        quantity=400,
+        filled_quantity=400,
+        filled_price=11.0,
+        filled_at=datetime(2026, 1, 6, 9, 30, tzinfo=timezone.utc),
+    )
+    first_sell.extra = {
+        "cost_basis_at_fill": 10.0,
+        "execution_fees": {
+            "schema_version": 1,
+            "status": "actual",
+            "source": "bridge_order_query",
+            "total_fee": 4.0,
+        },
+    }
+    second_sell = make_trade(
+        session=session,
+        symbol="SHSE.600000",
+        direction="sell",
+        quantity=600,
+        filled_quantity=600,
+        filled_price=12.0,
+        filled_at=datetime(2026, 1, 7, 9, 30, tzinfo=timezone.utc),
+    )
+    second_sell.extra = {
+        "cost_basis_at_fill": 10.0,
+        "execution_fees": {
+            "schema_version": 1,
+            "status": "actual",
+            "source": "bridge_order_query",
+            "total_fee": 6.0,
+        },
+    }
+    in_memory_db.commit()
+
+    facade = _StubFacade(in_memory_db)
+    facade.attribution = AttributionService(facade)
+    reconciler = OrderReconcilerService(facade)
+    reconciler.apply_trade_pnl_if_possible(first_sell)
+    reconciler.apply_trade_pnl_if_possible(second_sell)
+
+    assert first_sell.extra["realized_fee_coverage"] == "full_lifecycle"
+    assert first_sell.extra["realized_pnl_fee_total"] == pytest.approx(6.0)
+    assert first_sell.gross_pnl == pytest.approx(400.0)
+    assert first_sell.net_pnl == pytest.approx(394.0)
+    assert first_sell.extra["realized_fee_detail"]["fifo_entry_allocations"] == [
+        {
+            "buy_trade_id": buy.id,
+            "quantity": 400,
+            "buy_filled_quantity": 1000,
+            "buy_order_fee_total": 5.0,
+            "allocated_fee": 2.0,
+        }
+    ]
+
+    assert second_sell.extra["realized_fee_coverage"] == "full_lifecycle"
+    assert second_sell.extra["realized_pnl_fee_total"] == pytest.approx(9.0)
+    assert second_sell.gross_pnl == pytest.approx(1200.0)
+    assert second_sell.net_pnl == pytest.approx(1191.0)
+
+
+def test_sell_net_pnl_stays_null_when_buy_fee_is_missing(
+    in_memory_db, make_session, make_trade
+):
+    session = make_session()
+    make_trade(
+        session=session,
+        symbol="SHSE.600001",
+        direction="buy",
+        quantity=100,
+        filled_quantity=100,
+        filled_price=10.0,
+        filled_at=datetime(2026, 1, 5, 9, 30, tzinfo=timezone.utc),
+    )
+    sell = make_trade(
+        session=session,
+        symbol="SHSE.600001",
+        direction="sell",
+        quantity=100,
+        filled_quantity=100,
+        filled_price=11.0,
+        filled_at=datetime(2026, 1, 6, 9, 30, tzinfo=timezone.utc),
+    )
+    sell.extra = {
+        "cost_basis_at_fill": 10.0,
+        "execution_fees": {
+            "schema_version": 1,
+            "status": "actual",
+            "source": "bridge_order_query",
+            "total_fee": 5.0,
+        },
+    }
+    in_memory_db.commit()
+
+    facade = _StubFacade(in_memory_db)
+    facade.attribution = AttributionService(facade)
+    OrderReconcilerService(facade).apply_trade_pnl_if_possible(sell)
+
+    assert sell.gross_pnl == pytest.approx(100.0)
+    assert sell.net_pnl is None
+    assert "realized_fee_coverage" not in sell.extra

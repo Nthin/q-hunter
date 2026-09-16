@@ -203,7 +203,15 @@ _FEE_FIELDS = {
     "stamp_duty": ("stamp_duty", "stamp_duty_fee"),
     "transfer_fee": ("transfer_fee", "transfer_fee_amount"),
     "other_fee": ("other_fee", "other_fee_amount"),
-    "total_fee": ("total_fee", "total_fees", "transaction_fee"),
+    # 掘金 Order.filled_commission 的官方语义是“已成手续费”，即该委托
+    # 已成交部分的累计总手续费；不是仅佣金分项。必须优先落 total_fee，
+    # 避免被 execution_reports[].commission=0 误判为零费用。
+    "total_fee": (
+        "total_fee",
+        "total_fees",
+        "filled_commission",
+        "transaction_fee",
+    ),
 }
 
 
@@ -249,9 +257,8 @@ def normalize_execution_fees(
     raw_order = raw.get("raw_order")
     if isinstance(raw_order, dict):
         containers.append(raw_order)
-    reports = raw.get("execution_reports")
-    if isinstance(reports, list):
-        containers.extend(item for item in reports if isinstance(item, dict))
+    # 掘金 execution_reports[].commission 实测恒为 0，而订单
+    # raw_order.filled_commission 与终端手续费一致；成交回报不作为费用来源。
 
     values = {
         field: _first_fee_value(containers, names)
@@ -278,12 +285,18 @@ def normalize_execution_fees(
         if has_explicit_value and all(value is not None for value in components):
             values["total_fee"] = sum(components)
 
-    if nested_status is not None:
-        status = nested_status
-    elif not has_explicit_value:
+    if nested_status == FEE_STATUS_CONFIRMED_ZERO:
+        status = FEE_STATUS_CONFIRMED_ZERO
+    elif values["total_fee"] is None:
+        # 单个 commission（尤其 execution report 的 0）不能证明订单总费用；
+        # 必须有累计总额或完整分项，否则保持 missing，禁止静默按零。
         status = FEE_STATUS_MISSING
-    else:
+    elif nested_status is not None:
+        status = nested_status
+    elif has_explicit_value:
         status = FEE_STATUS_ACTUAL
+    else:
+        status = FEE_STATUS_MISSING
     return {
         "schema_version": 1,
         "status": status,
@@ -319,6 +332,18 @@ def get_trade_execution_fees(trade: Any) -> dict[str, Any]:
         filled_quantity=getattr(trade, "filled_quantity", None),
         source="paper_trade.extra",
     )
+
+
+def actual_execution_fee_total(fees: Any) -> float | None:
+    """返回单笔委托已确认的累计总手续费；估算或缺失费用不采信。"""
+    raw = fees if isinstance(fees, dict) else {}
+    status = str(raw.get("status") or "").strip().lower()
+    if status == FEE_STATUS_CONFIRMED_ZERO:
+        return 0.0
+    if status != FEE_STATUS_ACTUAL:
+        return None
+    value = _coerce_float(raw.get("total_fee"))
+    return value if value is not None and isfinite(value) and value >= 0 else None
 
 
 def actual_realized_pnl_fee_total(trade: Any) -> float | None:

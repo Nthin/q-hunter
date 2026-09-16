@@ -671,10 +671,13 @@ class OrderPlacementService(BasePaperSubService):
                 "recommended_action": recommended_action,
             }
 
+        # 立即成交时也必须先 flush 取得 trade.id，才能按与归因一致的 FIFO
+        # 配对读取买单费用；pending 订单仍由后续 reconciler 补齐。
+        self.db.add(trade)
+        self.db.flush()
         self._service.reconciler.apply_trade_pnl_if_possible(trade)
 
         notice = OrderNotice.from_trade(trade)
-        self.db.add(trade)
         self.db.commit()
         # 任务 #6 - A：成交 trade 落库后写策略归因明细 + PnL 分摊。
         self._service.attribution.upsert_trade_attribution(trade.id)

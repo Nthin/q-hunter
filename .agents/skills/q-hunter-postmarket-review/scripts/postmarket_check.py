@@ -746,6 +746,15 @@ def main() -> int:
                 and consistency.get("score_bucket_matches_eligible_closed") is True
                 and consistency.get("score_bucket_eligible_sum")
                 == round_trips.get("eligible_closed_lots")
+                and (
+                    index.get("schema_version") < 3
+                    or (
+                        consistency.get("score_quartile_matches_eligible_closed")
+                        is True
+                        and consistency.get("score_quartile_eligible_sum")
+                        == round_trips.get("eligible_closed_lots")
+                    )
+                )
             )
             hashes_ok = isinstance(
                 (index.get("evidence") or {}).get("raw_sha256"), dict
@@ -755,7 +764,9 @@ def main() -> int:
                 "A11 累计索引一致性",
                 f"schema={index.get('schema_version')} closed={round_trips.get('closed_lots')} "
                 f"eligible={round_trips.get('eligible_closed_lots')} bucket_sum={consistency.get('score_bucket_eligible_sum')} "
-                f"bucket_match={consistency.get('score_bucket_matches_eligible_closed')} hashes={hashes_ok}",
+                f"bucket_match={consistency.get('score_bucket_matches_eligible_closed')} "
+                f"quartile_sum={consistency.get('score_quartile_eligible_sum')} "
+                f"quartile_match={consistency.get('score_quartile_matches_eligible_closed')} hashes={hashes_ok}",
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             record("FAIL", "A11 累计索引一致性", f"读取失败: {exc}")

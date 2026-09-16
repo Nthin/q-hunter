@@ -18,8 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 2
-ANALYSIS_VERSION = "postmarket_lot_fifo_v2_fee_generation"
+SCHEMA_VERSION = 3
+ANALYSIS_VERSION = "postmarket_lot_fifo_v3_fee_recovery_overlay"
 _DIR_PATTERN = re.compile(r"^(?P<date>\d{8})-session-(?P<session>\d+)$")
 
 
@@ -108,6 +108,65 @@ def _fee_state(trade: dict[str, Any]) -> str:
     return str(fees.get("status") or "missing")
 
 
+def _load_fee_recovery_overrides(
+    paths: list[Path],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    overrides: dict[str, dict[str, Any]] = {}
+    sources: list[dict[str, Any]] = []
+    for path in paths:
+        payload = _read_json(path)
+        lots = payload.get("lots")
+        if not isinstance(lots, list):
+            raise ValueError(f"费用恢复证据缺少 lots: {path}")
+        source_files = payload.get("source_files")
+        if isinstance(source_files, dict):
+            for key, expected_hash in source_files.items():
+                if not key.endswith("_sha256"):
+                    continue
+                source_path = source_files.get(key.removesuffix("_sha256"))
+                if not source_path or not Path(str(source_path)).is_file():
+                    raise ValueError(f"费用恢复源文件不存在: {source_path}")
+                actual_hash = _sha256(Path(str(source_path)))
+                if actual_hash != str(expected_hash):
+                    raise ValueError(f"费用恢复源文件哈希不一致: {source_path}")
+        accepted = 0
+        seen_in_file: set[str] = set()
+        for raw in lots:
+            if not isinstance(raw, dict) or not raw.get("fee_complete_combined"):
+                continue
+            lot_key = str(raw.get("lot_key") or "").strip()
+            net_pnl = _number(raw.get("net_pnl_combined"))
+            if not lot_key or net_pnl is None:
+                raise ValueError(f"费用恢复 lot 不完整: {path} lot_key={lot_key!r}")
+            if lot_key in seen_in_file:
+                raise ValueError(f"费用恢复文件内 lot_key 重复: {lot_key}")
+            seen_in_file.add(lot_key)
+            if lot_key in overrides and overrides[lot_key] != raw:
+                raise ValueError(f"费用恢复 lot_key 冲突: {lot_key}")
+            overrides[lot_key] = raw
+            accepted += 1
+        summary = payload.get("summary")
+        declared_complete = (
+            int(summary.get("combined_complete_lots") or 0)
+            if isinstance(summary, dict)
+            else 0
+        )
+        if declared_complete and declared_complete != accepted:
+            raise ValueError(
+                f"费用恢复完整 lot 计数不一致: {path} "
+                f"declared={declared_complete} accepted={accepted}"
+            )
+        sources.append(
+            {
+                "path": str(path),
+                "sha256": _sha256(path),
+                "complete_lots": accepted,
+                "declared_source_hashes_verified": isinstance(source_files, dict),
+            }
+        )
+    return overrides, sources
+
+
 def _load_evidence(
     root: Path,
 ) -> tuple[
@@ -190,7 +249,9 @@ def _entry_metadata(decisions: list[dict[str, Any]]) -> dict[int, dict[str, Any]
 
 
 def _fifo_lots(
-    trades: list[dict[str, Any]], entries: dict[int, dict[str, Any]]
+    trades: list[dict[str, Any]],
+    entries: dict[int, dict[str, Any]],
+    fee_recovery_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     lots: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     closed: list[dict[str, Any]] = []
@@ -233,6 +294,7 @@ def _fifo_lots(
                 and trade_generation.get("generation_id")
                 else "generation_unknown"
             )
+            lot_key = f"{buy.get('id')}:{trade.get('id')}:{consumed}"
             fee_status = _fee_state(trade)
             net_pnl = _number(trade.get("net_pnl"))
             fee_complete = (
@@ -240,9 +302,27 @@ def _fifo_lots(
                 and str(trade.get("realized_fee_coverage") or "") == "full_lifecycle"
                 and net_pnl is not None
             )
+            fee_source = "production_full_lifecycle" if fee_complete else "missing"
+            realized_fee_total = _number(trade.get("realized_pnl_fee_total"))
+            override = (fee_recovery_overrides or {}).get(lot_key)
+            if override is not None:
+                if (
+                    int(override.get("buy_trade_id") or 0) != int(buy.get("id") or 0)
+                    or int(override.get("sell_trade_id") or 0)
+                    != int(trade.get("id") or 0)
+                    or int(override.get("quantity") or 0) != consumed
+                    or str(override.get("symbol") or "") != symbol
+                ):
+                    raise ValueError(f"费用恢复 lot 与原始交易不一致: {lot_key}")
+                net_pnl = _number(override.get("net_pnl_combined"))
+                realized_fee_total = _number(override.get("total_fee_combined"))
+                fee_complete = net_pnl is not None and realized_fee_total is not None
+                if fee_complete:
+                    fee_status = "actual"
+                    fee_source = "historical_fee_recovery"
             closed.append(
                 {
-                    "lot_key": f"{buy.get('id')}:{trade.get('id')}:{consumed}",
+                    "lot_key": lot_key,
                     "session_id": session_id,
                     "symbol": symbol,
                     "quantity": consumed,
@@ -259,12 +339,19 @@ def _fifo_lots(
                         "same"
                         if entry_generation != "generation_unknown"
                         and entry_generation == exit_generation
-                        else "unknown"
+                        else (
+                            "cross"
+                            if entry_generation != "generation_unknown"
+                            and exit_generation != "generation_unknown"
+                            else "unknown"
+                        )
                     ),
                     "gross_pnl": _number(trade.get("gross_pnl")),
                     "net_pnl": net_pnl if fee_complete else None,
                     "fee_status": fee_status,
                     "fee_complete": fee_complete,
+                    "fee_source": fee_source,
+                    "realized_pnl_fee_total": realized_fee_total,
                 }
             )
             lot["remaining"] -= consumed
@@ -277,16 +364,20 @@ def _fifo_lots(
     return closed, open_count
 
 
-def _build_index(root: Path) -> dict[str, Any]:
+def _build_index(
+    root: Path, fee_recovery_paths: list[Path] | None = None
+) -> dict[str, Any]:
     sessions, decisions, trades, evidence = _load_evidence(root)
+    fee_overrides, fee_sources = _load_fee_recovery_overrides(fee_recovery_paths or [])
     entries = _entry_metadata(decisions)
-    closed_lots, open_lots = _fifo_lots(trades, entries)
+    closed_lots, open_lots = _fifo_lots(trades, entries, fee_overrides)
     usable = [
         lot
         for lot in closed_lots
-        if lot["fee_complete"]
-        and lot["generation_relation"] == "same"
-        and lot["entry_score"] is not None
+        if lot["fee_complete"] and lot["entry_score"] is not None
+    ]
+    same_generation_usable = [
+        lot for lot in usable if lot["generation_relation"] == "same"
     ]
     buckets: dict[str, dict[str, Any]] = {}
     for lot in usable:
@@ -295,6 +386,45 @@ def _build_index(root: Path) -> dict[str, Any]:
         bucket["n"] += 1
         bucket["net_pnl"] += float(lot["net_pnl"] or 0.0)
         bucket["lot_keys"].append(lot["lot_key"])
+
+    quartiles: dict[str, dict[str, Any]] = {
+        key: {
+            "n": 0,
+            "score_min": None,
+            "score_max": None,
+            "net_pnl": 0.0,
+            "lot_keys": [],
+        }
+        for key in ("Q1", "Q2", "Q3", "Q4")
+    }
+    ranked_lots = sorted(
+        usable,
+        key=lambda lot: (
+            float(lot["entry_score"]),
+            str(lot.get("entry_time") or ""),
+            str(lot["lot_key"]),
+        ),
+    )
+    for index, lot in enumerate(ranked_lots):
+        quartile_number = min(3, index * 4 // len(ranked_lots)) + 1
+        bucket = quartiles[f"Q{quartile_number}"]
+        score = float(lot["entry_score"])
+        bucket["n"] += 1
+        bucket["score_min"] = (
+            score if bucket["score_min"] is None else min(bucket["score_min"], score)
+        )
+        bucket["score_max"] = (
+            score if bucket["score_max"] is None else max(bucket["score_max"], score)
+        )
+        bucket["net_pnl"] += float(lot["net_pnl"] or 0.0)
+        bucket["lot_keys"].append(lot["lot_key"])
+    for bucket in quartiles.values():
+        bucket["net_pnl"] = round(float(bucket["net_pnl"]), 6)
+        bucket["avg_net_pnl"] = (
+            round(float(bucket["net_pnl"]) / int(bucket["n"]), 6)
+            if bucket["n"]
+            else None
+        )
     all_generations = Counter()
     actionable = Counter()
     funnel = Counter()
@@ -317,6 +447,7 @@ def _build_index(root: Path) -> dict[str, Any]:
         "analysis_version": ANALYSIS_VERSION,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "evidence": evidence,
+        "fee_recovery_overlays": fee_sources,
         "source_counts": {
             "sessions": len(sessions),
             "decisions": len(decisions),
@@ -336,7 +467,21 @@ def _build_index(root: Path) -> dict[str, Any]:
         "round_trips": {
             "open_lots": open_lots,
             "closed_lots": len(closed_lots),
+            "fee_complete_scored_closed_lots": sum(
+                lot["fee_complete"] and lot["entry_score"] is not None
+                for lot in closed_lots
+            ),
             "eligible_closed_lots": len(usable),
+            "same_generation_eligible_closed_lots": len(same_generation_usable),
+            "generation_unknown_eligible_closed_lots": sum(
+                lot["generation_relation"] == "unknown" for lot in usable
+            ),
+            "cross_generation_eligible_closed_lots": sum(
+                lot["generation_relation"] == "cross" for lot in usable
+            ),
+            "fee_source_counts": dict(
+                sorted(Counter(lot["fee_source"] for lot in closed_lots).items())
+            ),
             "fee_incomplete_closed_lots": sum(
                 not lot["fee_complete"] for lot in closed_lots
             ),
@@ -348,12 +493,20 @@ def _build_index(root: Path) -> dict[str, Any]:
             ),
         },
         "score_buckets_by_entry_date": buckets,
+        "score_quartiles": quartiles,
         "closed_lot_evidence": closed_lots,
         "index_consistency": {
             "closed_lots_total": len(closed_lots),
             "eligible_closed_lots_total": len(usable),
             "score_bucket_eligible_sum": closed_by_bucket,
             "score_bucket_matches_eligible_closed": closed_by_bucket == len(usable),
+            "score_quartile_eligible_sum": sum(
+                int(bucket["n"]) for bucket in quartiles.values()
+            ),
+            "score_quartile_matches_eligible_closed": sum(
+                int(bucket["n"]) for bucket in quartiles.values()
+            )
+            == len(usable),
             "raw_complete_days": sum(
                 1 for day in evidence["days"].values() if day["complete"]
             ),
@@ -377,11 +530,21 @@ def main() -> int:
         default="docs/harness/postmarket-evidence/index.json",
         help="输出 index.json 路径（原子替换）",
     )
+    parser.add_argument(
+        "--fee-recovery-json",
+        action="append",
+        default=[],
+        help="经逐笔核验的历史费用恢复 JSON；可重复传入",
+    )
     args = parser.parse_args()
     evidence_root = Path(args.evidence_root)
     if not evidence_root.is_dir():
         parser.error(f"evidence root 不存在或不是目录: {evidence_root}")
-    result = _build_index(evidence_root)
+    fee_recovery_paths = [Path(item) for item in args.fee_recovery_json]
+    for path in fee_recovery_paths:
+        if not path.is_file():
+            parser.error(f"费用恢复证据不存在: {path}")
+    result = _build_index(evidence_root, fee_recovery_paths)
     if not result["evidence"]["days"]:
         parser.error(f"未发现 YYYYMMDD-session-N 原始证据目录: {evidence_root}")
     output = Path(args.output)
@@ -399,6 +562,9 @@ def main() -> int:
                 "output": str(output),
                 "schema_version": result["schema_version"],
                 "closed_lots": result["round_trips"]["closed_lots"],
+                "fee_complete_scored_closed_lots": result["round_trips"][
+                    "fee_complete_scored_closed_lots"
+                ],
                 "eligible_closed_lots": result["round_trips"]["eligible_closed_lots"],
                 "score_bucket_matches": result["index_consistency"][
                     "score_bucket_matches_eligible_closed"

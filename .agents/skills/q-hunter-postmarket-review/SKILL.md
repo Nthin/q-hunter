@@ -61,6 +61,7 @@ ssh qh "docker exec -i q_hunter_app python - --date YYYY-MM-DD --session-id {S}"
 ```bash
 python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
   --evidence-root docs/harness/postmarket-evidence/raw \
+  --fee-recovery-json docs/harness/postmarket-evidence/raw/20260916-session-5/fee-recovery-with-terminal-export-audit.json \
   --output docs/harness/postmarket-evidence/index.json
 ```
 
@@ -117,7 +118,8 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### A8 · 费用与真实净收益
 
 - 按真实成交增量检查 `execution_fees.status`：`actual`、`estimated`、`confirmed_zero`、`missing`、`not_applicable` 必须可区分。
-- 只有明确 `realized_fee_coverage=full_lifecycle` 且实际费用完整的 CLOSED lot 才能使用 net PnL；单边卖出佣金或估算费用不构成净收益证据。
+- 只有明确 `realized_fee_coverage=full_lifecycle` 且实际费用完整的 CLOSED lot 才能使用 net PnL；单边卖出佣金或估算费用不构成净收益证据。例外仅限通过 `--fee-recovery-json` 显式传入且逐笔核验过的历史恢复层；不得从 gross 或账户汇总反推费用。
+- 2026-09-16 历史恢复层固定补齐 58 个有 score 的 CLOSED lot，后续每日必须验证其 SHA-256、58/58 完整和 overlay 冲突数为 0；新成交必须来自生产 `full_lifecycle`，不得继续追加人工估算。
 - 缺费用阻断真实净收益调参裁决，但不阻断费用无关的结构验证和取证。
 
 ### A9 · 全局 entry funnel
@@ -132,7 +134,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### A11 · 索引一致性
 
-- 只接受 `rebuild_postmarket_index.py` 重建的 schema v2 索引：lot 明细数、eligible CLOSED、分桶合计和原始文件哈希必须读回一致。
+- 只接受 `rebuild_postmarket_index.py` 重建的 schema v3 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致。
 - 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
 
 ### E1 · 经济结果
@@ -172,9 +174,9 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### 2.4 累计索引与每日成熟度
 
-`index.json` 至少维护：交易日数、完整数据日数、OPEN/CLOSED round-trip 数、各分数桶数量、tail actionable/blocked/matured 数、各 blocked reason 分布、持有期分布、原始证据哈希和最近更新时间。
+`index.json` 至少维护：交易日数、完整数据日数、OPEN/CLOSED round-trip 数、费用完整 CLOSED 数、生产费用与历史恢复层来源计数、各分数桶数量、tail actionable/blocked/matured 数、各 blocked reason 分布、持有期分布、原始证据哈希和最近更新时间。
 
-每次执行后必须从原始文件重新计算索引关键计数，并读回验证；禁止仅根据追加调用成功判断数据已持久化。
+每次执行后必须从原始文件重新计算索引关键计数，并读回验证；禁止仅根据追加调用成功判断数据已持久化。观察基线不得重置：09-16 已核验的 58 个 lot 持续保留，之后只累计生产 `full_lifecycle` 新样本。09-03~09-11 的 46 笔发生在 generation 元数据上线前，但部署记录已确认属于 09-01 上线后的同一 P0 业务口径，计入 CLOSED≥80，同时单列 `generation_unknown` 保留证据等级；不得把基线重置为 12。09-14 后已有 generation 的样本必须按 generation 分层，真实 `cross` 不得混算。每日报告同时列出 `fee_complete_scored CLOSED / 80`、same/unknown/cross 分布和四分位最小桶；达到 80 但存在 cross 或每桶不足时必须明确指出具体剩余阻断，不得误报满足提前门槛。
 
 ## Phase 3 — §8 六问与样本门槛
 
@@ -219,7 +221,7 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 
 ## Phase 4 — 数据齐全后的动作
 
-样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
+每日持续执行本 Skill，不需要用户重复下达“继续观察”；样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
 
 1. **冻结证据窗口**：记录起止日期、session、原始文件 SHA-256、样本数和排除项。
 2. **产出端到端分析报告**：故障/机会链、逐笔闭环、分桶、离线重放、资源约束和副作用。
