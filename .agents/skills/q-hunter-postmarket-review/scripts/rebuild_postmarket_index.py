@@ -280,10 +280,15 @@ def _fifo_lots(
         if direction != "sell":
             continue
         remaining = quantity
+        # 整笔卖单可能被 FIFO 拆分成多个 buy lot（如 20260922 sell 601218 1500 股
+        # 拆为 1400+100 两个持仓），gross/net/fee 必须按数量比例分摊到每个 lot，
+        # 否则每个 lot 都会重复记整笔净收益（双倍扣除）。
+        trade_qty = int(quantity)
         queue = lots[(session_id, symbol)]
         while remaining > 0 and queue:
             lot = queue[0]
             consumed = min(remaining, int(lot["remaining"]))
+            ratio = (consumed / trade_qty) if trade_qty > 0 else 0.0
             buy = lot["trade"]
             entry = lot["entry"]
             entry_generation = str(entry.get("generation") or "generation_unknown")
@@ -296,14 +301,15 @@ def _fifo_lots(
             )
             lot_key = f"{buy.get('id')}:{trade.get('id')}:{consumed}"
             fee_status = _fee_state(trade)
-            net_pnl = _number(trade.get("net_pnl"))
+            trade_net = _number(trade.get("net_pnl"))
+            # 分摊前按整笔口径判断 fee_complete（覆盖完整性与 trade 级别费率一致）
             fee_complete = (
                 fee_status in {"actual", "confirmed_zero"}
                 and str(trade.get("realized_fee_coverage") or "") == "full_lifecycle"
-                and net_pnl is not None
+                and trade_net is not None
             )
             fee_source = "production_full_lifecycle" if fee_complete else "missing"
-            realized_fee_total = _number(trade.get("realized_pnl_fee_total"))
+            trade_fee_total = _number(trade.get("realized_pnl_fee_total"))
             override = (fee_recovery_overrides or {}).get(lot_key)
             if override is not None:
                 if (
@@ -320,6 +326,24 @@ def _fifo_lots(
                 if fee_complete:
                     fee_status = "actual"
                     fee_source = "historical_fee_recovery"
+                gross_pnl = round(_number(trade.get("gross_pnl")) * ratio, 2)
+            else:
+                # 生产路径：整笔卖单金额按 lot 数量比例分摊
+                net_pnl = (
+                    (round(trade_net * ratio, 2) if trade_net is not None else None)
+                    if fee_complete
+                    else None
+                )
+                realized_fee_total = (
+                    round(trade_fee_total * ratio, 2)
+                    if trade_fee_total is not None
+                    else None
+                )
+                gross_pnl = (
+                    round(_number(trade.get("gross_pnl")) * ratio, 2)
+                    if _number(trade.get("gross_pnl")) is not None
+                    else None
+                )
             closed.append(
                 {
                     "lot_key": lot_key,
@@ -346,7 +370,7 @@ def _fifo_lots(
                             else "unknown"
                         )
                     ),
-                    "gross_pnl": _number(trade.get("gross_pnl")),
+                    "gross_pnl": gross_pnl,
                     "net_pnl": net_pnl if fee_complete else None,
                     "fee_status": fee_status,
                     "fee_complete": fee_complete,
