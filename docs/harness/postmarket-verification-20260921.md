@@ -1,6 +1,6 @@
 # 2026-09-21 盘后验证报告（session 5，P0 后第十三个交易日）
 
-**结论先行**：P0 结构守卫全绿（PASS=24 / FAIL=0 / WARN=1，WARN 为既有声明 `risk_budget_enforcement=not_verified`，非新增）；A2 全量收口 604/604、静默失败=0；A9 funnel 守恒 604/604、unique_opportunity=14/14；A10 全同代 `gen-0001-7c1c862d6bcdde9c`。当日 7 个卖出 lot 全部 `realized_fee_coverage=full_lifecycle`，累计 eligible CLOSED 64→**71**（恢复层 58 + 生产 13），当日已实现净 **+943.41**。未达提前门槛（71/80、四分位最小桶 17/20），总裁决维持 `NOT_READY_OR_CONFLICTING`（问 2/4 tail 条件性 `KEEP_CURRENT`，连续 13 个完整交易日零触发）。未改动任何参数、配置、部署或迁移。
+**结论先行**：P0 结构守卫全绿（PASS=24 / FAIL=0 / WARN=1，WARN 为既有声明 `risk_budget_enforcement=not_verified`，非新增）；A2 全量收口 604/604、静默失败=0；A9 funnel 守恒 604/604、unique_opportunity=14/14；A10 全同代 `gen-0001-7c1c862d6bcdde9c`。当日 7 个卖出 lot 全部 `realized_fee_coverage=full_lifecycle`，累计 eligible CLOSED 64→**71**（恢复层 58 + 生产 13），当日已实现净 **+943.41**。未达提前门槛（71/80、四分位最小桶 17/20），总裁决维持 `NOT_READY_OR_CONFLICTING`（问 2/4 tail 条件性 `KEEP_CURRENT`；09-23 复核发现 09-17 有 1 次非 actionable 触发，故撤回“连续 13 日零触发”）。未改动任何参数、配置、部署或迁移。
 
 ## 1. P0 证据表（postmarket_check.py 本地快照口径）
 
@@ -62,7 +62,7 @@
 
 | 问 | 裁决 | 依据 |
 |---|---|---|
-| 问 2/4 tail 槽位/现金 | `KEEP_CURRENT`（条件性） | 连续 13 个交易日 tail triggered=0、primary=tail actionable=0（重开条件未出现） |
+| 问 2/4 tail 槽位/现金 | `KEEP_CURRENT`（条件性） | 09-03~09-16 连续十日零触发已达条件；09-17 曾触发 1 次但合法 HOLD、无 actionable，09-18/21 均零触发，重开条件未出现（09-23 复核） |
 | 问 1/5 impact 参数效果 | `NOT_READY` | 71/80 差 9 笔；候选参数未做时序离线重放 |
 | 问 3 单调性 | `NOT_READY` | 四分位 -135.87 / +19.32 / -151.79 / -78.92 非单调，最小桶 18<20 |
 | 问 6 持有期 | 可计算 | fee-complete CLOSED 71 持有期以 T+1 隔日（1 日历日）为主 47/71 |

@@ -1,6 +1,6 @@
 # 2026-09-22 盘后验证报告（session 5，P0 后第十四个交易日）
 
-**结论先行**：P0 结构守卫全绿（PASS=24 / FAIL=0 / WARN=1，WARN 为既有声明 `risk_budget_enforcement=not_verified`，非新增）；A2 全量收口 841/841、静默失败=0；A9 funnel 守恒 841/841、unique_opportunity=22/22；A10 全同代 `gen-0001-7c1c862d6bcdde9c`。当日 6 笔卖出（其中 601218 整笔 1500 股由 09-18 与 09-21 两笔持仓 FIFO 合并）全部 `realized_fee_coverage=full_lifecycle`，当日已实现净 **-348.20**，累计 eligible CLOSED 71→**78**（恢复层 58 + 生产 20）。仍未达提前门槛（78/80、四分位最小桶 19/20），总裁决维持 `NOT_READY_OR_CONFLICTING`（问 2/4 tail 条件性 KEEP_CURRENT，连续 14 个交易日零触发）。未改动任何参数、配置、部署或迁移；本地索引重建脚本修复 FIFO 拆单重复记账缺陷（§4），未触碰线上数据。
+**结论先行**：P0 结构守卫全绿（PASS=24 / FAIL=0 / WARN=1，WARN 为既有声明 `risk_budget_enforcement=not_verified`，非新增）；A2 全量收口 841/841、静默失败=0；A9 funnel 守恒 841/841、unique_opportunity=22/22；A10 全同代 `gen-0001-7c1c862d6bcdde9c`。当日 6 笔卖出（其中 601218 整笔 1500 股由 09-18 与 09-21 两笔持仓 FIFO 合并）全部 `realized_fee_coverage=full_lifecycle`，当日已实现净 **-348.20**，累计 eligible CLOSED 71→**78**（恢复层 58 + 生产 20）。仍未达提前门槛（78/80、四分位最小桶 19/20），总裁决维持 `NOT_READY_OR_CONFLICTING`（问 2/4 tail 条件性 KEEP_CURRENT；09-23 复核发现 09-17 有 1 次非 actionable 触发，故撤回“连续 14 日零触发”）。未改动任何参数、配置、部署或迁移；本地索引重建脚本修复 FIFO 拆单重复记账缺陷（§4），未触碰线上数据。
 
 ## 1. P0 证据表（postmarket_check.py 本地快照口径）
 
@@ -63,7 +63,7 @@
 
 | 问 | 裁决 | 依据 |
 |---|---|---|
-| 问 2/4 tail 槽位/现金 | `KEEP_CURRENT`（条件性） | 连续 14 个交易日 tail triggered=0、primary=tail actionable=0（重开条件未出现） |
+| 问 2/4 tail 槽位/现金 | `KEEP_CURRENT`（条件性） | 09-03~09-16 连续十日零触发已达条件；09-17 曾触发 1 次但合法 HOLD、无 actionable，09-18/21/22 均零触发，重开条件未出现（09-23 复核） |
 | 问 1/5 impact 参数效果 | `NOT_READY` | 78/80 差 2 笔、四分位最小桶 19/20；候选参数未做时序离线重放 |
 | 问 3 分数单调性 | `NOT_READY` | quartile Q1=-127.7 / Q2=+11.8 / Q3=-150.3 / Q4=-62.4 非单调；最小桶 19<20 |
 | 问 6 持有期 | 可观察 | fee-complete CLOSED 78 笔，持有期 1 日历日 55 / 2 日 1 / 3 日 21 / 4 日 1，隔日 (T+1) 为主 |

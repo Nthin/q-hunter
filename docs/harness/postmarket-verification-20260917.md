@@ -25,7 +25,7 @@
 - 成交 6 笔全部 filled：买 2（600103×2600 dragon_tiger、002584×900 impact_sweep_recovery）、卖 4（002585/002212/002491/603082，均 intraday_exit_signal）。
 - 当日已实现净收益（4 个 full_lifecycle sell）：**-80.14**（+113.85 / -295.10 / +273.32 / -172.21）。
 - 收盘持仓 2：600103、002584；cash=76,754.56 / equity=94,552.56 / floating=-709.00。
-- tail：当日 primary=tail actionable=0（含 blocked 亦为 0）——连续第十一个完整交易日零触发。
+- tail（09-23 全决策源复核更正）：当日 primary=tail actionable=0（含 blocked 亦为 0），但 `decision_id=2326084` / 002045 在 14:53 CST 有 1 条 `hunt_signals.status=triggered`；因独立族 1<OPEN 门槛 2 合法降为 HOLD，无派单。因此「连续第十一个交易日零触发」不成立，09-03~09-16 的连续十日达标仍成立。
 
 ## 3. 数据成熟度表
 
@@ -43,7 +43,7 @@
 
 | 问题 | 裁决 | 依据 |
 |---|---|---|
-| 问 2/4 tail 预留槽位/现金 | `KEEP_CURRENT`（条件性，维持 09-16 裁决） | 连续 11 个完整交易日 raw_triggered=0 且 primary=tail actionable=0，重开条件（tail actionable>0 或经确认实际下调阈值后真实触发）均未出现。 |
+| 问 2/4 tail 预留槽位/现金 | `KEEP_CURRENT`（条件性，维持 09-16 裁决） | 09-03~09-16 连续十日 triggered=0 门槛已满足；当日真实 triggered=1、primary=tail actionable=0（09-23 复核纠错），未出现既定重开条件。 |
 | 问 1/5 impact 参数效果 | `NOT_READY` | 62/80 差 18 笔；未完成候选参数时间顺序离线重放。 |
 | 问 3 分数-净收益单调性 | `NOT_READY` | 四分位均值 -114.42 / -80.80 / -145.93 / -82.87，当前不单调；每桶 15~16 < 20。 |
 | 问 6 持有期结构 | 净收益已可计算 | 后窗口 11 交易日 ≥10、fee-complete CLOSED 62 ≥50；分布以 1 个交易日（T+1 隔日）为主。 |

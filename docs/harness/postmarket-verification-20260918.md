@@ -26,7 +26,7 @@
 - 开仓活跃度显著回升：8 只新股建仓（000981 / 002655 / 600105 / 600110 / 600127 / 601208 / 601218 / 603626），entry primary 以 dragon_tiger 与 opening_auction_continuation 为主。
 - 当日已实现净收益（2 个 full_lifecycle sell）：**-494.83**（002584 -452.63 via `intraday_time_stop` / 600103 -42.20 via `intraday_exit_signal`）。
 - 收盘持仓 8：cash=43,716.73 / equity=95,017.73 / market_value=51,301.00 / floating=+281.00。
-- tail：当日 tail triggered=0 且 primary=tail actionable=0——连续第十二个完整交易日零触发。
+- tail：当日 tail triggered=0 且 primary=tail actionable=0；09-17 曾有 1 条真实 triggered 后合法 HOLD（09-23 全决策复核），故「连续第十二日零触发」撤回。
 
 ## 3. 数据成熟度表
 
@@ -55,7 +55,7 @@
 
 | 问题 | 裁决 | 依据 |
 |---|---|---|
-| 问 2/4 tail 预留槽位/现金 | `KEEP_CURRENT`（条件性，维持 09-16 裁决） | 连续 12 个完整交易日 raw_triggered=0 且 primary=tail actionable=0，重开条件（tail actionable>0 或经确认实际下调阈值后真实触发）均未出现。 |
+| 问 2/4 tail 预留槽位/现金 | `KEEP_CURRENT`（条件性，维持 09-16 裁决） | 09-03~09-16 连续十日零触发门槛已成立；09-17 的单次非 actionable 触发打断连续性，今日零触发且未出现既定重开条件（09-23 复核）。 |
 | 问 1/5 impact 参数效果 | `NOT_READY` | 64/80 差 16 笔；未完成候选参数时间顺序离线重放。 |
 | 问 3 分数-净收益单调性 | `NOT_READY` | 四分位均值 -114.42 / -79.57 / -164.13 / -86.59，当前不单调；每桶 16 < 20。 |
 | 问 6 持有期结构 | 净收益已可计算 | 后窗口 12 交易日 ≥10、fee-complete CLOSED 64 ≥50；分布以 1 个日历日（T+1 隔日）为主（49/64）。 |

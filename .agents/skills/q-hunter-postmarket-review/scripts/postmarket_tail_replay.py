@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
+import hashlib
 import json
 import math
 from collections import defaultdict
@@ -75,6 +77,7 @@ class PendingOrder:
     hypothetical: bool = False
     primary_trigger: str | None = None
     horizon_days: int = 0
+    actual_fee: float | None = None
 
 
 @dataclass
@@ -86,6 +89,9 @@ class ReplayState:
     counters: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     realized_gross: float = 0.0
     estimated_fees: float = 0.0
+    actual_fees: float = 0.0
+    actual_fee_missing_trade_ids: list[int] = field(default_factory=list)
+    actual_order_events: list[dict[str, Any]] = field(default_factory=list)
     hypothetical_closed_net: float = 0.0
     displaced_actual_trade_ids: list[int] = field(default_factory=list)
     tail_actionable_audit: list[dict[str, Any]] = field(default_factory=list)
@@ -158,10 +164,9 @@ def _apply_tail_threshold(result: StrategyResult, threshold: float) -> StrategyR
 
 
 def _fee(gross: float, *, sell: bool) -> float:
-    commission = max(gross * 0.0003, 5.0)
-    transfer = gross * 0.00001
-    stamp = gross * 0.001 if sell else 0.0
-    return commission + transfer + stamp
+    # 反事实估算：09-03~09-23 的 97 笔实买单均为 5 元、92 笔实卖单
+    # 均符合 max(5, gross * 0.00121)。买单超过最低收费区间的费率未验证。
+    return max(5.0, gross * (0.00121 if sell else 0.00021))
 
 
 def _quantity(lots: Iterable[Lot]) -> int:
@@ -353,8 +358,14 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
         estimated_fee = (
             _fee(gross, sell=order.direction == "sell") if order.hypothetical else 0.0
         )
+        actual_fee = order.actual_fee if order.actual_fee is not None else 0.0
+        if not order.hypothetical and order.actual_fee is None:
+            state.actual_fee_missing_trade_ids.append(
+                int(order.key.removeprefix("actual-"))
+            )
+        fee = estimated_fee + actual_fee
         if order.direction == "buy":
-            state.cash -= gross + estimated_fee
+            state.cash -= gross + fee
             state.positions.setdefault(order.symbol, []).append(
                 Lot(
                     qty=order.filled_qty,
@@ -363,7 +374,7 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
                     primary_trigger=order.primary_trigger,
                     horizon_days=order.horizon_days,
                     hypothetical=order.hypothetical,
-                    buy_fee=estimated_fee,
+                    buy_fee=fee,
                 )
             )
             state.last_filled_buy_date[order.symbol] = (
@@ -372,9 +383,9 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
         else:
             lots = state.positions.get(order.symbol, [])
             sold, gross_pnl, total_fees = _consume_lots(
-                lots, order.filled_qty, order.filled_price, estimated_fee
+                lots, order.filled_qty, order.filled_price, fee
             )
-            state.cash += sold * order.filled_price - estimated_fee
+            state.cash += sold * order.filled_price - fee
             state.realized_gross += gross_pnl
             state.estimated_fees += estimated_fee
             if order.hypothetical:
@@ -382,6 +393,19 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
             if not lots:
                 state.positions.pop(order.symbol, None)
         state.estimated_fees += estimated_fee if order.direction == "buy" else 0.0
+        state.actual_fees += actual_fee
+        if not order.hypothetical:
+            state.actual_order_events.append(
+                {
+                    "trade_id": int(order.key.removeprefix("actual-")),
+                    "resolved_at": order.resolve_at.isoformat(),
+                    "direction": order.direction,
+                    "filled_quantity": order.filled_qty,
+                    "filled_price": order.filled_price,
+                    "actual_fee": order.actual_fee,
+                    "cash_after": round(state.cash, 6),
+                }
+            )
         state.counters[f"{order.direction}_filled"] += 1
         if order.hypothetical:
             state.hypothetical_order_events.append(
@@ -603,7 +627,9 @@ def _submit_hypothetical_sell(
     )
 
 
-def _actual_order(trade: PaperTrade, end_at: datetime) -> PendingOrder:
+def _actual_order(
+    trade: PaperTrade, end_at: datetime, actual_fees: dict[int, float]
+) -> PendingOrder:
     submitted = trade.submitted_at or trade.created_at
     resolved = trade.filled_at or trade.updated_at or end_at
     if resolved < submitted:
@@ -635,6 +661,7 @@ def _actual_order(trade: PaperTrade, end_at: datetime) -> PendingOrder:
         hypothetical=False,
         primary_trigger=thesis.get("primary_trigger") or trade.trigger_strategy_code,
         horizon_days=int(thesis.get("effective_horizon_days") or 0),
+        actual_fee=actual_fees.get(int(trade.id)),
     )
 
 
@@ -816,6 +843,7 @@ def _run_scenario(
     cooldown_days: int,
     entry_window: str,
     exit_window: str,
+    actual_fees: dict[int, float],
 ) -> dict[str, Any]:
     state = ReplayState(cash=initial_cash, positions=copy.deepcopy(initial_positions))
     actual_trades = (
@@ -885,7 +913,7 @@ def _run_scenario(
         day = at.astimezone(CST).date().isoformat()
         time_stop(day, at)
         if kind == "actual":
-            order = _actual_order(payload, end)
+            order = _actual_order(payload, end, actual_fees)
             _submit_actual(state, order, int(payload.id), max_positions)
             continue
 
@@ -973,6 +1001,9 @@ def _run_scenario(
         "open_hypothetical_positions": open_hypothetical,
         "hypothetical_realized_net_pnl": round(state.hypothetical_closed_net, 6),
         "estimated_fees": round(state.estimated_fees, 6),
+        "actual_fees": round(state.actual_fees, 6),
+        "actual_fee_missing_trade_ids": state.actual_fee_missing_trade_ids,
+        "actual_order_events": state.actual_order_events,
         "displaced_actual_trade_ids": state.displaced_actual_trade_ids,
         "tail_actionable_audit": state.tail_actionable_audit,
         "hypothetical_order_events": state.hypothetical_order_events,
@@ -985,7 +1016,25 @@ def main() -> int:
     parser.add_argument("--start-date", required=True)
     parser.add_argument("--end-date", required=True)
     parser.add_argument("--tail-thresholds", default="0.33,0.30,0.25,0.20")
+    parser.add_argument(
+        "--actual-fees-base64",
+        help="本地逐笔核验的 {trade_id: actual_total_fee} JSON 的 base64；缺项不可推断为零费用",
+    )
     args = parser.parse_args()
+    fee_bytes = (
+        base64.b64decode(args.actual_fees_base64, validate=True)
+        if args.actual_fees_base64
+        else b"{}"
+    )
+    fee_data = json.loads(fee_bytes)
+    if not isinstance(fee_data, dict):
+        parser.error("actual fees 必须是 trade_id→实际总费用的对象")
+    actual_fees: dict[int, float] = {}
+    for key, value in fee_data.items():
+        fee = float(value)
+        if not math.isfinite(fee) or fee < 0:
+            parser.error(f"实际费用无效: trade_id={key}")
+        actual_fees[int(key)] = fee
 
     start, _ = _dt_bounds(args.start_date)
     _, end = _dt_bounds(args.end_date)
@@ -1116,6 +1165,7 @@ def main() -> int:
                 cooldown_days=int(group.cooldown_days or 0),
                 entry_window=entry_window,
                 exit_window=exit_window,
+                actual_fees=actual_fees,
             )
             for scenario in scenarios
         ]
@@ -1126,8 +1176,25 @@ def main() -> int:
             )
         persisted_end = None
         cash_difference_analysis = None
+        end_position_reconciliation = None
         if end_snapshot is not None:
             baseline_cash_delta = float(baseline["cash"]) - float(end_snapshot.cash)
+            end_qty = {
+                symbol: int((payload or {}).get("qty") or 0)
+                for symbol, payload in (end_snapshot.position_snapshot or {}).items()
+            }
+            end_mismatches = {
+                symbol: {
+                    "replay": baseline["positions"].get(symbol, 0),
+                    "snapshot": end_qty.get(symbol, 0),
+                }
+                for symbol in sorted(set(baseline["positions"]) | set(end_qty))
+                if baseline["positions"].get(symbol, 0) != end_qty.get(symbol, 0)
+            }
+            end_position_reconciliation = {
+                "ok": not end_mismatches,
+                "mismatches": end_mismatches,
+            }
             persisted_end = {
                 "cash": float(end_snapshot.cash),
                 "portfolio_value": float(end_snapshot.portfolio_value),
@@ -1147,14 +1214,16 @@ def main() -> int:
                 )
                 .all()
             )
-            standard_fee_estimate = 0.0
-            for trade in filled_trades:
-                gross = float(trade.filled_price or trade.submitted_price or 0.0) * int(
-                    trade.filled_quantity or 0
+            missing_ids = set(baseline["actual_fee_missing_trade_ids"])
+            missing_fee_model_sensitivity = sum(
+                _fee(
+                    float(trade.filled_price or trade.submitted_price or 0.0)
+                    * int(trade.filled_quantity or 0),
+                    sell=trade.direction == "sell",
                 )
-                standard_fee_estimate += max(gross * 0.0003, 5.0) + gross * 0.00001
-                if trade.direction == "sell":
-                    standard_fee_estimate += gross * 0.0005
+                for trade in filled_trades
+                if int(trade.id) in missing_ids
+            )
             sweep_effective_delta = 0.0
             sweep_events = (
                 db.query(AccountSweepEvent)
@@ -1173,14 +1242,29 @@ def main() -> int:
                 except (TypeError, ValueError):
                     continue
             cash_difference_analysis = {
-                "implied_broker_cash_cost": round(baseline_cash_delta, 6),
-                "standard_fee_estimate_stamp_0_0005": round(standard_fee_estimate, 6),
-                "residual": round(baseline_cash_delta - standard_fee_estimate, 6),
-                "filled_trade_count": len(filled_trades),
-                "persisted_commission_count": sum(
-                    1 for trade in filled_trades if trade.commission is not None
+                "verified_actual_fee_applied": baseline["actual_fees"],
+                "remaining_cash_delta": round(baseline_cash_delta, 6),
+                "missing_fee_model_sensitivity_not_actual": round(
+                    missing_fee_model_sensitivity, 6
                 ),
+                "residual_after_sensitivity_not_verified": round(
+                    baseline_cash_delta - missing_fee_model_sensitivity, 6
+                ),
+                "filled_trade_count": len(filled_trades),
+                "fee_missing_trade_ids": sorted(missing_ids),
                 "sweep_effective_delta": round(sweep_effective_delta, 6),
+                "baseline_cash_reconciled": (
+                    not missing_ids
+                    and abs(baseline_cash_delta) < 0.01
+                    and abs(
+                        float(baseline["end_equity"])
+                        - float(end_snapshot.portfolio_value)
+                    )
+                    < 0.01
+                    and abs(sweep_effective_delta) < 0.01
+                    and not end_mismatches
+                    and len(baseline["actual_order_events"]) == len(filled_trades)
+                ),
             }
 
         output = {
@@ -1190,12 +1274,18 @@ def main() -> int:
             "window": {"start_date": args.start_date, "end_date": args.end_date},
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "decision": "OBSERVATIONAL_ONLY",
+            "actual_fee_ledger": {
+                "provided_count": len(actual_fees),
+                "sha256": hashlib.sha256(fee_bytes).hexdigest(),
+                "baseline_applied_count": len(baseline["actual_order_events"]),
+                "baseline_missing_trade_ids": baseline["actual_fee_missing_trade_ids"],
+            },
             "assumptions": {
-                "actual_orders": "persisted terminal status and fill price",
+                "actual_orders": "persisted terminal status and fill price; actual fees from verified input only, missing entries reported",
                 "hypothetical_orders": "5m OHLC conservative limit-cross; one-price limit-up buy fail-closed",
                 "buy_stale_minutes": 20,
                 "sell_expiry": "15:00 CST",
-                "fees": "commission=max(gross*0.0003,5), sell stamp=0.001, transfer=0.00001",
+                "fees": "actual orders: per-trade verified ledger; hypothetical ESTIMATE in observed ticket range: buy minimum 5, sell max(5,gross*0.00121); buy above minimum not verified",
                 "constraints": [
                     "production aggregate_signals",
                     "mutex",
@@ -1212,6 +1302,7 @@ def main() -> int:
             },
             "data_quality": {
                 "initial_position_reconciliation": initial_audit,
+                "end_position_reconciliation": end_position_reconciliation,
                 "candidate_symbols": len(candidate_symbols),
                 "bar_symbols": len({key[0] for key in bars}),
                 "trade_dates": trade_dates,

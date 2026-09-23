@@ -186,7 +186,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 - **初步观察**：完整数据 ≥5 个交易日，仅报告趋势。
 - **分级提前裁决（优先）**：完整数据 ≥10 个交易日、CLOSED round-trip ≥80、final_score 四分位每桶 ≥20，且候选参数完成时间顺序离线重放；前后半窗口结论方向一致、无单笔极值主导时，可提前进入 Phase 4，不再强制等待 20 个交易日。
 - **标准裁决（提前门槛不满足时自动回退）**：完整数据 ≥20 个交易日、CLOSED round-trip ≥100，且候选参数完成时间顺序离线重放。
-- 重放必须同时执行 mutex、min independent families、槽位/现金、T+1、time-stop、费用与失败收口；否则裁决只能是 `OBSERVATIONAL_ONLY`。提前门槛任一条件不满足或证据冲突时，不得提前调参，继续积累至标准门槛。
+- 重放必须同时执行 mutex、min independent families、槽位/现金、T+1、time-stop、费用与失败收口；否则裁决只能是 `OBSERVATIONAL_ONLY`。提前门槛任一条件不满足或证据冲突时不得提前调参；**若按 Plan §8.2 完成一次有边界的终审并结案，不以标准数量门槛到来自动重试本轮候选值**。
 - tail 阈值主轨重放通过 qh 容器内只读执行，结果保存并读回：
 
 ```bash
@@ -197,7 +197,7 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
   > docs/harness/postmarket-evidence/replay/tail-threshold-replay-YYYYMMDD.json
 ```
 
-  当前参数基线初始持仓必须与窗口前一日 `paper_daily_snapshots` 精确一致；证据必须保留 `tail_actionable_audit` 与 `hypothetical_order_events` 的逐决策收口和订单生命周期。基线期末现金/权益差异必须分解到成交现金流、broker 费用及 Sweep；仍无法逐单精确分配，或反事实仅有静态触发数而无完整成交/资源链时，输出必须保持 `OBSERVATIONAL_ONLY`。
+  当前参数基线初始持仓必须与窗口前一日 `paper_daily_snapshots` 精确一致；证据必须保留 `tail_actionable_audit` 与 `hypothetical_order_events` 的逐决策收口和订单生命周期。基线期末现金/权益差异必须分解到成交现金流、broker 费用及 Sweep；仍无法逐单核验，或反事实仅有静态触发数而无完整成交/资源链时，输出必须保持 `OBSERVATIONAL_ONLY`。自 09-23 起，脚本可用 `--actual-fees-base64` 注入已核验的 `{trade_id: actual_total_fee}` JSON；`actual_fee_ledger.baseline_missing_trade_ids` 非空时不可把剩余费用按零处理或据此调参。09-16 四笔终端截图仅显示分位实费，必须与原始成交归档唯一匹配、记录截图哈希，且两端现金/权益误差均低于 0.01 元，才可宣称基线**分位精度**对账通过；不能声称六位小数的 broker 费用已恢复。历史核验记录在 Plan §8.2；`_fee` 对反事实仅为由真实样本验证过的**估算**，不代替成交真实费用。
 
 ### 问 2/4 · tail 预留槽位/现金
 
@@ -210,7 +210,7 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 
 - 使用 CLOSED round-trip，按 final_score 四分位分桶；分级提前裁决需每桶 ≥20 笔、总样本 ≥80、覆盖 ≥10 个完整交易日；标准裁决需总样本 ≥100、覆盖 ≥20 个完整交易日。
 - 同时输出各桶 n/均值/中位数/胜率、Spearman 相关方向，并将窗口拆成前后两半复核方向一致性。
-- 提前门槛下任一桶样本不足、前后窗口方向相反、收益由单笔极值主导或离线重放不完整，均不得提前调参，继续积累至标准门槛；标准门槛下仍冲突则裁决 `CONFLICTING/NOT_READY`。
+- 提前门槛下任一桶样本不足、前后窗口方向相反、收益由单笔极值主导或离线重放不完整，均不得提前调参；一般情况继续积累至标准门槛，**已按 Plan §8.2 完成有界终审且收益冲突的本轮则直接结案 `KEEP_CURRENT`，不重复每日重试**；标准门槛下仍冲突也不得强行调参。
 
 ### 问 6 · 持有期结构
 
@@ -221,7 +221,7 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 
 ## Phase 4 — 数据齐全后的动作
 
-每日持续执行本 Skill，不需要用户重复下达“继续观察”；样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
+每日结构守卫和取证继续执行，不需要用户重复下达；**调参任务本身不得无限期等待**。09-23 首次数量达标后按 Plan §8.2 完成一次有边界的费用/现金终审：旧 189/193 笔实费加 09-16 四笔终端截图分位实费（与成交归档唯一匹配）达 193/193，基线两端资产在分位精度内对账；但分数净收益冲突、0.20 假设的真实订单挤占和未平仓敞口仍在。**本轮证据判断 `NOT_READY_OR_CONFLICTING`、执行 `KEEP_CURRENT`，调参尝试结案**，不每日重复相同的候选试验。未来只在出现新的完整同代真实收益窗口、经过验收的重放及足以改变经济结论的证据时重开；达到 20 日/100 笔本身不是自动调参信号。其他样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
 
 1. **冻结证据窗口**：记录起止日期、session、原始文件 SHA-256、样本数和排除项。
 2. **产出端到端分析报告**：故障/机会链、逐笔闭环、分桶、离线重放、资源约束和副作用。
