@@ -1057,6 +1057,7 @@ Phase 1 provider contract 必须显式覆盖以下数据类型：
 - 股票基础列表 / 交易日历
 - 日线 / 分钟线
 - 日线非价格字段补源：StockDB 仅补 `turnover_rate` / `amplitude` / `pct_change`，不作为完整 OHLCV 价格 fallback
+- **daily_bars 派生三列**（2026-09-28 起）：`pct_change` / `amplitude` / `change` 在落库前按 hfq 序列前收 close 自算（`(close/prev-1)*100`、`(high-low)/prev*100`、`close-prev`），仅填 NULL 位置、不覆盖已有值（StockDB/GM enrich 语义不变）；开关 `daily_bars_derive_derived_fields_enabled`（默认 True）
 - 股本/估值补源：StockDB 可补 `total_shares` / `float_shares` / `pe_ttm` / `pb`，但不补 `listed_date`
 - 北向资金
 - 龙虎榜
@@ -1216,7 +1217,7 @@ overload”的语义；新代码优先读取 `candidate_count_before_budget`、`
   `legacy_fallback`，`llm` / `keyword_neutral` 归 `rule_based`，使决策快照 `score_method_legacy_fallback_ratio` 对 event
   类策略能真实反映 LLM 链路健康度。
 - **关键词字典 v2**：`app/services/data/event_keywords.json` 接管 regulatory（40+ 词，4 档分级：立案 / 处罚 / 警示 /
-  问询）、announcement_positive（30+ 词）、announcement_negative（30+ 词）、index_rebalance（10+ 词）。`_load_keywords_v2()` 模块
+  问询；2026-09-28 补入司法拍卖 / 破产 / 重整硬闸）、announcement_positive（30+ 词；停牌与解除风险控制措施为低于 0.6 的候选，不直接触发猎取）、announcement_negative（30+ 词；离任与辞职同档，权益变动与股权转让回退分高于 -0.4，只进精判）、index_rebalance（10+ 词）。`_load_keywords_v2()` 模块
   import 时加载，JSON 缺失 / 解析失败自动降级到现有 v1 硬编码列表并打 WARN，不阻断启动。`_classify_event_v2`
   实现最长命中词优先（解决"终止收购"被粗分到正向的陷阱）与多词增益，旧 `_classify_event` 签名保持不变作为 v2 兜底。
 

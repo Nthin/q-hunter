@@ -60,12 +60,71 @@ class BarsProvider(BaseAkshareProvider):
         with perf.timed_call("daily_bars_persist"):
             self._persist_daily_bars_to_db_impl(symbol, df)
 
+    @staticmethod
+    def _derive_derived_daily_fields(
+        df: pd.DataFrame | None,
+    ) -> pd.DataFrame:
+        """按序列自前收 close 派生三列（pct_change/amplitude/change），仅填缺失位置。
+
+        背景（2026-09-28 实测）：
+        - 新浪源不返回三列，GM 亦返回 None，历史全量 daily_bars 三列长期为 NULL；
+        - 东财 hist 实测波动（5/5→10/10 RemoteDisconnected，push2his 域名被 ban），
+          腾讯无三列，都不能作为新外部依赖；
+        - 三列可由 hfq 序列自身派生：pct_change=(close/prev-1)*100、
+          amplitude=(high-low)/prev*100、change=close-prev，已与东财当日值逐位对齐。
+        只填 NULL/NaN，不覆盖已存在值（StockDB/GM enrich 语义不变）。
+        """
+        prepared = BarsProvider._prepare_daily_bars_df(df)
+        if prepared.empty or "__bt_date_key" not in prepared.columns:
+            return prepared
+
+        numeric_cols = [c for c in ("close", "high", "low") if c in prepared.columns]
+        if not numeric_cols or "close" not in numeric_cols:
+            return prepared
+        for col in numeric_cols:
+            prepared[col] = pd.to_numeric(prepared[col], errors="coerce")
+
+        ordered = prepared.sort_values("__bt_date_key").reset_index(drop=True)
+        requires: dict[str, tuple[str, str]] = {
+            "pct_change": ("close", "close"),
+            "change": ("close", "close"),
+            "amplitude": ("high", "low"),
+        }
+        prev_close = ordered["close"].shift(1)
+        # prev_close 为空（首行或缺口）时维持 NULL，不做跨源推断
+        base = prev_close
+
+        for col, (num_a, num_b) in requires.items():
+            has_col = col in prepared.columns
+            current = (
+                pd.to_numeric(ordered[col], errors="coerce")
+                if has_col
+                else pd.Series(pd.NA, index=ordered.index)
+            )
+            if col == "pct_change":
+                vals = (ordered["close"] / base - 1.0) * 100.0
+            elif col == "amplitude":
+                vals = (ordered[num_a] - ordered[num_b]) / base * 100.0
+            else:
+                vals = ordered[num_a] - base
+            # 只填缺失位置，StockDB/GM enrich 语义不変。
+            mask = current.isna()
+            ordered.loc[mask, col] = vals[mask]
+
+        return ordered
+
     def _persist_daily_bars_to_db_impl(
         self, symbol: str, df: pd.DataFrame | None
     ) -> None:
         prepared = self._prepare_daily_bars_df(df)
         if prepared.empty:
             return
+        if settings.daily_bars_derive_derived_fields_enabled and any(
+            col in prepared.columns
+            and not BarsProvider._has_non_empty_column(prepared, col)
+            for col in ("pct_change", "amplitude", "change")
+        ):
+            prepared = self._derive_derived_daily_fields(prepared)
 
         payload: list[dict[str, Any]] = []
         for _, row in prepared.iterrows():

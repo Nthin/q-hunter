@@ -176,9 +176,7 @@ class TestFallbackToV1WhenV2Unloaded:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # 临时把模块级 _KEYWORDS_V2 设为 None → _classify_event_v2 返回 None → 走 v1
-        monkeypatch.setattr(
-            "app.services.data.event_provider._KEYWORDS_V2", None
-        )
+        monkeypatch.setattr("app.services.data.event_provider._KEYWORDS_V2", None)
         event_type, score, risk_flag = _classify_event("立案调查")
         # v1 硬编码能命中"立案"
         assert event_type == "regulatory"
@@ -210,6 +208,77 @@ class TestV2PrimaryPath:
         event_type, score, risk_flag = _classify_event("收到问询函")
         assert event_type == "regulatory"
         assert score > -0.5
+        assert risk_flag is False
+
+
+class TestKnownNeutralHoles:
+    """2026-09-28 现网中性漏判：硬事件进监管闸，轻披露只送精判。"""
+
+    def test_hard_risk_titles_are_regulatory(self) -> None:
+        cases = (
+            "关于实际控制人被司法拍卖的股份完成过户暨股东权益变动的提示性公告",
+            "关于参股公司被法院受理破产清算申请的公告",
+            "关于与产业投资人解除重整投资协议暨预重整进展的公告",
+            "关于控股股东部分股份司法拍卖中止的进展公告",
+        )
+        for title in cases:
+            event_type, score, risk_flag = _classify_event(title)
+            assert event_type == "regulatory", title
+            assert risk_flag is True, title
+            assert score <= -0.7, title
+
+    def test_departure_matches_resignation_band(self) -> None:
+        event_type, score, risk_flag = _classify_event("关于公司高级管理人员离任的公告")
+        assert event_type == "announcement_negative"
+        assert risk_flag is False
+        assert score == pytest.approx(-0.45)
+
+    def test_ambiguous_disclosures_enter_review_without_hard_gate(self) -> None:
+        cases = (
+            "关于控股股东权益变动触及1%整数倍的公告",
+            "关于控股子公司股权转让的公告",
+            "关于公司股东股份协议转让的进展公告",
+        )
+        for title in cases:
+            event_type, score, risk_flag = _classify_event(title)
+            assert event_type == "announcement_negative", title
+            assert risk_flag is False, title
+            assert -0.4 < score < 0, title
+        terminate_type, terminate_score, terminate_risk = _classify_event(
+            "关于终止本次交易相关主体买卖股票情况自查报告的公告"
+        )
+        assert terminate_type == "announcement_negative"
+        assert terminate_risk is False
+        assert terminate_score == pytest.approx(-0.5)
+
+    def test_halt_and_risk_relief_are_positive_candidates(self) -> None:
+        halt_type, halt_score, halt_risk = _classify_event(
+            "关于筹划发行股份及支付现金方式购买资产并募集配套资金事项的停牌公告"
+        )
+        relief_type, relief_score, relief_risk = _classify_event(
+            "关于收到吉林省药品监督管理局解除风险控制措施通知书的公告"
+        )
+        assert halt_type == "announcement_positive"
+        assert halt_risk is False
+        assert 0 < halt_score < 0.6
+        assert relief_type == "announcement_positive"
+        assert relief_risk is False
+        assert 0 < relief_score < 0.6
+
+    def test_acquisition_with_transfer_instrument_stays_positive(self) -> None:
+        event_type, score, risk_flag = _classify_event(
+            "关于筹划收购股权暨签署股权转让框架协议的公告"
+        )
+        assert event_type == "announcement_positive"
+        assert score > 0
+        assert risk_flag is False
+
+    def test_routine_board_resolution_stays_neutral(self) -> None:
+        event_type, score, risk_flag = _classify_event(
+            "第七届董事会第三十四次会议决议公告"
+        )
+        assert event_type == "neutral"
+        assert score == 0.0
         assert risk_flag is False
 
 

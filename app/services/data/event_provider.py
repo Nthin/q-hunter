@@ -116,6 +116,10 @@ _REGULATORY_KEYWORDS = [
     "整改",
     "暂停",
     "行政",
+    # v2 硬闸同口径；权益变动/停牌等轻分档只在 v2，避免 JSON 损坏时被这里的固定 -0.7 误打成硬风控。
+    "司法拍卖",
+    "破产",
+    "重整",
 ]
 
 _POSITIVE_KEYWORDS = [
@@ -148,6 +152,7 @@ _NEGATIVE_KEYWORDS = [
     "计提",
     "商誉减值",
     "下调评级",
+    "离任",
 ]
 
 _INDEX_REBALANCE_KEYWORDS = [

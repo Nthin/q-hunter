@@ -1,6 +1,6 @@
 {
-  "version": "2026-05-08",
-  "notes": "Event keyword dictionary v2 (Phase c) — 4+ 档分级替代硬编码 15 词列表。score: -1.0~1.0，risk_flag 控制是否触发硬风控闸；sub_category 仅作归档用途。长期可由离线分析工具反写，v1 列表在 event_provider.py 作为降级兜底。",
+  "version": "2026-09-28",
+  "notes": "Event keyword dictionary v2。score: -1.0~1.0，risk_flag 控制是否触发硬风控闸；sub_category 仅作归档用途。2026-09-28 补齐现网漏判：司法拍卖/破产/重整进 regulatory 硬闸；离任与辞职同档；权益变动与股权转让只送 LLM 精判，关键词回退分不跨过 -0.4；停牌与解除风险控制措施作正向候选，回退分不跨过 0.6。可转换公司债券等流程文件不扩进词表。",
   "regulatory": {
     "立案调查": {"score": -0.95, "risk_flag": true, "sub_category": "立案调查"},
     "立案": {"score": -0.9, "risk_flag": true, "sub_category": "立案调查"},
@@ -45,7 +45,12 @@
     "风险提示": {"score": -0.45, "risk_flag": true, "sub_category": "风险提示"},
     "风险警示": {"score": -0.6, "risk_flag": true, "sub_category": "风险提示"},
     "持续经营": {"score": -0.55, "risk_flag": true, "sub_category": "持续经营风险"},
-    "暂停": {"score": -0.4, "risk_flag": false, "sub_category": "暂停"}
+    "暂停": {"score": -0.4, "risk_flag": false, "sub_category": "暂停"},
+    "破产清算": {"score": -0.92, "risk_flag": true, "sub_category": "破产"},
+    "破产": {"score": -0.88, "risk_flag": true, "sub_category": "破产"},
+    "预重整": {"score": -0.75, "risk_flag": true, "sub_category": "重整"},
+    "重整": {"score": -0.7, "risk_flag": true, "sub_category": "重整"},
+    "司法拍卖": {"score": -0.8, "risk_flag": true, "sub_category": "司法拍卖"}
   },
   "announcement_positive": {
     "业绩预增": {"score": 0.72, "sub_category": "业绩正向"},
@@ -97,7 +102,9 @@
     "通过注册": {"score": 0.55, "sub_category": "审批通过"},
     "上市获批": {"score": 0.55, "sub_category": "审批通过"},
     "批准通知书": {"score": 0.5, "sub_category": "审批通过"},
-    "获批文": {"score": 0.5, "sub_category": "审批通过"}
+    "获批文": {"score": 0.5, "sub_category": "审批通过"},
+    "解除风险控制措施": {"score": 0.55, "risk_flag": false, "sub_category": "风险解除"},
+    "停牌": {"score": 0.55, "risk_flag": false, "sub_category": "重大事项停牌"}
   },
   "announcement_negative": {
     "业绩预减": {"score": -0.7, "sub_category": "业绩负向"},
@@ -122,6 +129,7 @@
     "辞职": {"score": -0.45, "sub_category": "高管变动"},
     "离职": {"score": -0.45, "sub_category": "高管变动"},
     "卸任": {"score": -0.4, "sub_category": "高管变动"},
+    "离任": {"score": -0.45, "sub_category": "高管变动"},
     "逝世": {"score": -0.55, "sub_category": "高管变动"},
     "商誉减值": {"score": -0.72, "sub_category": "减值"},
     "资产减值": {"score": -0.6, "sub_category": "减值"},
@@ -157,7 +165,14 @@
     "转债": {"score": -0.3, "sub_category": "可转债"},
     "回售": {"score": -0.45, "sub_category": "可转债"},
     "赎回": {"score": -0.4, "sub_category": "可转债"},
-    "信用评级": {"score": -0.35, "sub_category": "信用事件"}
+    "信用评级": {"score": -0.35, "sub_category": "信用事件"},
+    "终止本次交易": {"score": -0.5, "risk_flag": false, "sub_category": "并购终止"},
+    "子公司股权转让": {"score": -0.35, "risk_flag": false, "sub_category": "股权转让"},
+    "股权转让协议": {"score": -0.35, "risk_flag": false, "sub_category": "股权转让"},
+    "股份转让协议": {"score": -0.35, "risk_flag": false, "sub_category": "股权转让"},
+    "挂牌转让": {"score": -0.35, "risk_flag": false, "sub_category": "股权转让"},
+    "协议转让": {"score": -0.35, "risk_flag": false, "sub_category": "股权转让"},
+    "权益变动": {"score": -0.35, "risk_flag": false, "sub_category": "权益变动"}
   },
   "index_rebalance": {
     "成分股调整": {"score": 0.62, "sub_category": "指数调仓"},

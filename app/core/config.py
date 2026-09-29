@@ -109,6 +109,10 @@ class Settings(BaseSettings):
     # 分钟线：默认启用 shadow 读取与盘后观察，默认不写 minute_bars。
     stockdb_enabled: bool = True
     stockdb_bridge_timeout: int = 10
+    # daily_bars 落库前按序列前收 close 自算三列（pct_change/amplitude/change）：
+    # 新浪/GM 源均不返回三列，历史长期 NULL；已有源（StockDB/GM enrich）赋值优先，
+    # 仅填 NULL 位置。2026-09-28 实测东财/腾讯 src 均不可靠后的落地方案。
+    daily_bars_derive_derived_fields_enabled: bool = True
     # bridge 明确返回 503 后的进程级冷却时间；结束后仅放行一个半开探针。
     stockdb_circuit_breaker_cooldown_seconds: int = 300
     # 批量接口客户端超时须 > bridge STOCKDB_BATCH_TOTAL_TIMEOUT_SECONDS（默认 20）
