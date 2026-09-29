@@ -2,7 +2,8 @@
 """只读执行 tail 阈值的时间顺序离线重放。
 
 脚本设计为通过 stdin 注入 q_hunter_app 容器运行。当前真实订单沿用持久化终态；
-仅反事实新增的 tail 订单使用 5 分钟 OHLC 保守限价穿越模型。脚本不写数据库。
+反事实新增订单及因持仓变化而缩量的历史卖单仅作诊断模拟，不能视为实际成交。
+新增持仓逐 tick 核对历史决策覆盖；无法重建持仓依赖输入时明确不可验证。脚本不写数据库。
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
+
+from sqlalchemy import text
 
 from app.db.engine import SessionLocal
 from app.db.models import (
@@ -78,6 +81,7 @@ class PendingOrder:
     primary_trigger: str | None = None
     horizon_days: int = 0
     actual_fee: float | None = None
+    fee_is_estimated: bool = False
 
 
 @dataclass
@@ -96,6 +100,10 @@ class ReplayState:
     displaced_actual_trade_ids: list[int] = field(default_factory=list)
     tail_actionable_audit: list[dict[str, Any]] = field(default_factory=list)
     hypothetical_order_events: list[dict[str, Any]] = field(default_factory=list)
+    order_state_adjustments: list[dict[str, Any]] = field(default_factory=list)
+    holding_coverage: dict[tuple[str, str], dict[str, Any]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -330,6 +338,100 @@ def _hypothetical_order(
     )
 
 
+def _cap_sell_to_available(
+    state: ReplayState, order: PendingOrder, at: datetime, *, stage: str
+) -> bool:
+    """提交与成交均按本场景 T+1 可售量收口，不能继承已消失买单的卖出。"""
+    day = at.astimezone(CST).date().isoformat()
+    available = sum(
+        lot.qty for lot in state.positions.get(order.symbol, []) if lot.buy_date < day
+    )
+    if stage == "submitted":
+        available -= sum(
+            p.qty
+            for p in state.pending.values()
+            if p.symbol == order.symbol and p.direction == "sell"
+        )
+    available = max(0, available)
+    if available >= max(order.qty, order.filled_qty):
+        return True
+    before = {
+        "quantity": order.qty,
+        "filled_quantity": order.filled_qty,
+        "actual_fee": order.actual_fee,
+    }
+    order.qty = min(order.qty, available)
+    if order.filled_qty > available:
+        order.filled_qty = available
+        # 最低佣金不是线性费率；缩量后不能按比例伪造实际费。
+        order.actual_fee = None
+        order.fee_is_estimated = available > 0
+    state.order_state_adjustments.append(
+        {
+            "key": order.key,
+            "symbol": order.symbol,
+            "stage": stage,
+            "at": at.isoformat(),
+            "reason": "insufficient_t1_sellable_quantity",
+            "recorded": before,
+            "modeled_quantity": order.qty,
+            "modeled_filled_quantity": order.filled_qty,
+            "fee_source": "estimated"
+            if order.fee_is_estimated
+            else ("not_applicable" if not available else "unchanged"),
+        }
+    )
+    if not available:
+        state.counters["sell_blocked_no_sellable_position"] += 1
+        return False
+    return True
+
+
+def _audit_holding_tick(
+    state: ReplayState,
+    at: datetime,
+    decisions: dict[tuple[str, datetime], DecisionSnapshot],
+    bars: dict[tuple[str, str], list[Bar]],
+) -> None:
+    day = at.astimezone(CST).date().isoformat()
+    for symbol, lots in state.positions.items():
+        if not any(lot.hypothetical and lot.buy_date < day for lot in lots):
+            continue
+        audit = state.holding_coverage.setdefault(
+            (symbol, day),
+            {
+                "symbol": symbol,
+                "trade_date": day,
+                "required_ticks": 0,
+                "snapshot_ticks": 0,
+                "holding_context_ticks": 0,
+                "gap_counts": {},
+                "first_gap_at": None,
+                "last_gap_at": None,
+            },
+        )
+        audit["required_ticks"] += 1
+        row = decisions.get((symbol, at))
+        gaps = []
+        if row is None:
+            gaps.append("missing_decision_snapshot")
+        else:
+            audit["snapshot_ticks"] += 1
+            # 数据库模型是 extra；API 导出才把同一载荷命名为 detail。
+            detail = row.extra if isinstance(row.extra, dict) else {}
+            if detail.get("has_position") is True:
+                audit["holding_context_ticks"] += 1
+            else:
+                gaps.append("holding_context_not_reconstructed")
+        if _latest_bar(bars, symbol, at) is None:
+            gaps.append("missing_price")
+        for reason in gaps:
+            audit["gap_counts"][reason] = audit["gap_counts"].get(reason, 0) + 1
+        if gaps:
+            audit["first_gap_at"] = audit["first_gap_at"] or at.isoformat()
+            audit["last_gap_at"] = at.isoformat()
+
+
 def _resolve_pending(state: ReplayState, until: datetime) -> None:
     ready = sorted(
         (order for order in state.pending.values() if order.resolve_at <= until),
@@ -339,6 +441,10 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
         state.pending.pop(order.key, None)
         if order.direction == "buy":
             state.cash += order.reserve
+        elif not _cap_sell_to_available(
+            state, order, order.resolve_at, stage="resolved"
+        ):
+            continue
         if order.filled_qty <= 0 or order.filled_price is None:
             state.counters[f"{order.direction}_{order.final_status}"] += 1
             if order.hypothetical:
@@ -356,10 +462,16 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
             continue
         gross = order.filled_qty * order.filled_price
         estimated_fee = (
-            _fee(gross, sell=order.direction == "sell") if order.hypothetical else 0.0
+            _fee(gross, sell=order.direction == "sell")
+            if order.hypothetical or order.fee_is_estimated
+            else 0.0
         )
         actual_fee = order.actual_fee if order.actual_fee is not None else 0.0
-        if not order.hypothetical and order.actual_fee is None:
+        if (
+            not order.hypothetical
+            and not order.fee_is_estimated
+            and order.actual_fee is None
+        ):
             state.actual_fee_missing_trade_ids.append(
                 int(order.key.removeprefix("actual-"))
             )
@@ -403,6 +515,10 @@ def _resolve_pending(state: ReplayState, until: datetime) -> None:
                     "filled_quantity": order.filled_qty,
                     "filled_price": order.filled_price,
                     "actual_fee": order.actual_fee,
+                    "estimated_fee": estimated_fee,
+                    "fee_source": "estimated"
+                    if order.fee_is_estimated
+                    else ("actual" if order.actual_fee is not None else "missing"),
                     "cash_after": round(state.cash, 6),
                 }
             )
@@ -684,6 +800,10 @@ def _submit_actual(
             state.counters["actual_displaced_cash"] += 1
             return
         state.cash -= order.reserve
+    elif not _cap_sell_to_available(
+        state, order, order.submitted_at, stage="submitted"
+    ):
+        return
     state.pending[order.key] = order
 
 
@@ -877,9 +997,28 @@ def _run_scenario(
         else []
     )
     decision_events = [(row.decision_time, "decision", row) for row in decisions]
+    decisions_by_tick = {(row.symbol, row.decision_time): row for row in decisions}
+    # 全 session 的实际 tick 时钟，而非只看仍在原候选池内的股票。
+    evaluation_times = [
+        at
+        for (at,) in db.query(DecisionSnapshot.decision_time)
+        .filter(
+            DecisionSnapshot.context_type == "paper_trading",
+            DecisionSnapshot.context_id == session_id,
+            DecisionSnapshot.decision_time >= start,
+            DecisionSnapshot.decision_time < end,
+        )
+        .distinct()
+        if _window_contains(at, exit_window)
+    ]
     events = sorted(
-        actual_events + decision_events,
-        key=lambda item: (item[0], item[1] != "decision"),
+        actual_events
+        + decision_events
+        + [(at, "coverage", None) for at in evaluation_times],
+        key=lambda item: (
+            item[0],
+            {"coverage": 0, "decision": 1, "actual": 2}[item[1]],
+        ),
     )
     registry = get_registry()
 
@@ -911,6 +1050,9 @@ def _run_scenario(
     for at, kind, payload in events:
         _resolve_pending(state, at)
         day = at.astimezone(CST).date().isoformat()
+        if kind == "coverage":
+            _audit_holding_tick(state, at, decisions_by_tick, bars)
+            continue
         time_stop(day, at)
         if kind == "actual":
             order = _actual_order(payload, end, actual_fees)
@@ -1007,6 +1149,23 @@ def _run_scenario(
         "displaced_actual_trade_ids": state.displaced_actual_trade_ids,
         "tail_actionable_audit": state.tail_actionable_audit,
         "hypothetical_order_events": state.hypothetical_order_events,
+        "order_state_adjustments": state.order_state_adjustments,
+        "counterfactual_validation": {
+            "status": "COUNTERFACTUAL_UNAVAILABLE"
+            if any(row["gap_counts"] for row in state.holding_coverage.values())
+            else "OBSERVATIONAL_ONLY",
+            "eligible_for_tuning": False,
+            "validated_equity_delta": None,
+            "holding_coverage": list(state.holding_coverage.values()),
+            "coverage_scope": "sellable_hypothetical_positions_at_observed_session_exit_ticks",
+            "limitations": [
+                "historical_holding_dependent_signals_not_recomputed",
+                "five_minute_intrabar_fill_order_not_verified",
+                "non_tail_decisions_not_regenerated_after_state_changes",
+                "current_registry_metadata_used_not_historical_engine_reconstruction",
+            ],
+            "metrics_scope": "diagnostic_only_not_validated_candidate_returns",
+        },
     }
 
 
@@ -1046,6 +1205,9 @@ def main() -> int:
 
     db = SessionLocal()
     try:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        db.execute(text("SET LOCAL statement_timeout = '30s'"))
+        db.execute(text("SET LOCAL lock_timeout = '1s'"))
         session = db.get(PaperTradingSession, args.session_id)
         if session is None:
             raise SystemExit(f"session {args.session_id} 不存在")
@@ -1268,8 +1430,12 @@ def main() -> int:
             }
 
         output = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "analysis_version": "tail_replay_v4_state_and_holding_coverage",
             "source": "read_only_db_replay",
+            "transaction_read_only": db.execute(
+                text("SHOW transaction_read_only")
+            ).scalar(),
             "session_id": args.session_id,
             "window": {"start_date": args.start_date, "end_date": args.end_date},
             "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1281,8 +1447,8 @@ def main() -> int:
                 "baseline_missing_trade_ids": baseline["actual_fee_missing_trade_ids"],
             },
             "assumptions": {
-                "actual_orders": "persisted terminal status and fill price; actual fees from verified input only, missing entries reported",
-                "hypothetical_orders": "5m OHLC conservative limit-cross; one-price limit-up buy fail-closed",
+                "actual_orders": "persisted fill capped by scenario T+1 holdings at submission/resolution; zero sellable skips; reduced fills use estimated fees, never relabelled actual",
+                "hypothetical_orders": "diagnostic 5m OHLC limit-cross; intrabar order is unverified; not validated candidate returns",
                 "buy_stale_minutes": 20,
                 "sell_expiry": "15:00 CST",
                 "fees": "actual orders: per-trade verified ledger; hypothetical ESTIMATE in observed ticket range: buy minimum 5, sell max(5,gross*0.00121); buy above minimum not verified",

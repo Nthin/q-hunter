@@ -1,6 +1,6 @@
 ---
 name: q-hunter-postmarket-review
-description: q-hunter 模拟盘 P0 结构修正（2026-09-01 上线）后的每日盘后验证、完整决策证据采集、样本成熟度判断与调参分析。当用户在交易日收盘后说“盘后验证”“执行盘后验证”“P0 验证”“验证今天运行情况”“调参分析”“§8 六问”时使用。覆盖 mutex 独立族、槽位硬门、派单收口、归因、交易日 time-stop、分数-净收益单调性、impact 参数效果与 tail 预留槽位/现金必要性；只分析和提出裁决，不自动调参、部署或迁移。
+description: q-hunter 模拟盘盘后验证与专项参数复评。当用户说“盘后验证”“执行盘后验证”“P0 验证”“验证今天运行情况”“调参分析”“§8 六问”时使用。默认只做结构守卫、完整取证、FIFO 实费收益索引及新增异常摘要；专项复评只在方法修复、实质新证据或预先登记的独立窗口触发，不每日扫描参数或重放六问，不自动调参、部署或迁移。
 agent_created: true
 ---
 
@@ -12,8 +12,14 @@ q-hunter 模拟盘于 2026-09-01 部署 P0 结构修正（计划：`docs/harness
 
 1. **Phase 1 — 结构回归守卫**：验证 score 审计、OPEN/ADD 收口、槽位、mutex、运行计数与交易日 time-stop；
 2. **Phase 2 — 每日完整证据与观测状态**：保存所有决策（包括无 trade 的 blocked/hold）、交易、归因、资源快照、Sweep、风险状态、费用状态、entry funnel 与 generation；
-3. **Phase 3 — 样本成熟度与 §8 六问**：逐笔闭环 entry→exit 的**全生命周期实际费用净收益**，按行为代际判断参数效果、收益单调性和 tail 预留必要性；
-4. **Phase 4 — 报告与裁决**：结构、数据质量、风险、经济结果及成熟度分开报告；样本达标后输出明确裁决与候选优化 Plan，不自动实施。
+3. **专项 Phase 3 — 分层评估与必要的 §8 复评**：仅在下述条件触发时执行，不属于每日必跑项；分别检查主策略原始分数和组合分数、扣费收益率与完整反事实路径。
+4. **Phase 4/5 — 报告与裁决**：日常只报告健康状态、新增证据和异常；专项才提出参数裁决。`KEEP_CURRENT` 不代表现有阈值最优，数量达标不自动触发调参。
+
+### 双模式执行入口
+
+- **“执行盘后验证”默认日常模式**：Phase 0 → 1 → 2 → 日常报告。没有新增异常或专项触发事件，不重跑分数重抽样、参数网格或六问，不反复要求再等 N 天。
+- **专项模式**：方法/实现修复验收后在原冻结窗口复评一次；出现实质新证据（包括真实 tail actionable 条件性重开）；或达到事先写入 Plan 的独立窗口终点。用户明确要求调参分析时，先说明本次信息增量与范围；不以 80/100 笔或 10/20 日自动重开。未登记独立窗口时不得临时挑选盈利区间。
+- 两模式沿用当前调用方式，不新增调度器、自动调参、自动停盘或自动回滚。
 
 ## 硬约束
 
@@ -62,8 +68,11 @@ ssh qh "docker exec -i q_hunter_app python - --date YYYY-MM-DD --session-id {S}"
 python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
   --evidence-root docs/harness/postmarket-evidence/raw \
   --fee-recovery-json docs/harness/postmarket-evidence/raw/20260916-session-5/fee-recovery-with-terminal-export-audit.json \
+  --fee-recovery-baseline-index docs/harness/postmarket-evidence/index.json \
   --output docs/harness/postmarket-evidence/index.json
 ```
+
+索引进程非零退出时不得继续用旧索引宣称本次重建通过。`--fee-recovery-baseline-index` 用于读取重建前已验收的哈希登记：当前工作区原终端 CSV 不在场时，仅可沿用整文件哈希相同的恢复层，输出 `previously_verified_overlay` 和缺失源路径；不等于本轮重验原件。恢复层变动、现存源哈希不符或未登记仍硬失败；首建且原件齐全时可不传该参数。
 
 5.5 **补执行（往日）时必须冻结 manifest**：`entry_funnel.latest` / `signal_ensemble.*` / `entry_dispatch` 等均为「最近一次运行」口径，次日盘中 tick 会将其滚动覆盖。若在次日或之后补做往日验证，必须在采集完 `session.json` 后**立即**基于本地快照运行检查脚本，或让脚本优先读取本地 `session.json`；不得让脚本从实时 API 重读 manifest。否则 `latest.trade_date != --date`，A9 等依赖 `latest` 的检查会落入「缺少目标交易日 funnel」WARN，产生与当日真实状态不符的假象（09-15 补做于 09-16 的实测反例：实时 `latest` 已滚动为 2026-09-16，本地快照复跑则 A9 为 PASS）。此判定逻辑本身正确（防止用滚动后的 `latest` 冒充目标日），**不得因此修改脚本**，只修正采集时点。
 
@@ -134,7 +143,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### A11 · 索引一致性
 
-- 只接受 `rebuild_postmarket_index.py` 重建的 schema v3 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致。
+- 只接受 `rebuild_postmarket_index.py` 重建的 schema v4 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒（金额按已知精度容差 <0.01 元）。
 - 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
 
 ### E1 · 经济结果
@@ -158,9 +167,9 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### 2.2 逐笔 round-trip 闭环
 
 - 按现有归因同口径 FIFO buy lots 将 entry 决策与 sell trade 匹配；不得按“同 symbol 最近一笔”猜测。
-- 保存 entry score、entry route/family、买卖时间、交易日持有期、gross PnL、commission、**net PnL**。
+- 保存组合分数、主策略原始分数、实际参与评分方法、entry route/family、买卖时间、gross PnL、各 lot 买卖实费、**net PnL / net_return**。按各买入成交成本和买单费用分配计算；仅卖费按卖出量分配，禁止整笔卖出净額按 lot 数量分摊。`net_return=lot 净額/实际买入成交额`。
 - 未平仓样本状态为 `OPEN`，以后每日重算并成熟为 `CLOSED`；历史原始记录不改写，仅更新累计索引。
-- 分数-收益分析只使用 CLOSED round-trip 和扣费净收益。
+- 分数-收益分析以费用完整 CLOSED lot 的扣费收益率为主，净额为辅；必须注明仅覆盖当前策略接受、成交且已平仓的样本，不代表被拒机会和未平仓样本。多个 lot 共享订单/入场日不等于独立样本。
 
 ### 2.3 tail 阻断机会样本
 
@@ -172,74 +181,79 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 若缺少可验证的决策时参考价或 horizon 价格，只标 `COUNTERFACTUAL_UNAVAILABLE`，不得估算。后续收益仅是 opportunity proxy，不等同真实可成交 PnL。
 
-### 2.4 累计索引与每日成熟度
+### 2.4 累计索引与每日证据覆盖
 
 `index.json` 至少维护：交易日数、完整数据日数、OPEN/CLOSED round-trip 数、费用完整 CLOSED 数、生产费用与历史恢复层来源计数、各分数桶数量、tail actionable/blocked/matured 数、各 blocked reason 分布、持有期分布、原始证据哈希和最近更新时间。
 
-每次执行后必须从原始文件重新计算索引关键计数，并读回验证；禁止仅根据追加调用成功判断数据已持久化。观察基线不得重置：09-16 已核验的 58 个 lot 持续保留，之后只累计生产 `full_lifecycle` 新样本。09-03~09-11 的 46 笔发生在 generation 元数据上线前，但部署记录已确认属于 09-01 上线后的同一 P0 业务口径，计入 CLOSED≥80，同时单列 `generation_unknown` 保留证据等级；不得把基线重置为 12。09-14 后已有 generation 的样本必须按 generation 分层，真实 `cross` 不得混算。每日报告同时列出 `fee_complete_scored CLOSED / 80`、same/unknown/cross 分布和四分位最小桶；达到 80 但存在 cross 或每桶不足时必须明确指出具体剩余阻断，不得误报满足提前门槛。
+每次执行后必须从原始文件重新计算索引关键计数，并读回验证；禁止仅根据追加调用成功判断数据已持久化。观察基线不得重置：09-16 已核验的 58 个 lot 持续保留，之后只累计生产 `full_lifecycle` 新样本。09-03~09-11 的 46 笔发生在 generation 元数据上线前，但部署记录已确认属于 09-01 上线后的同一 P0 业务口径，保留在累计样本内，同时单列 `generation_unknown` 保留证据等级；不得把基线重置为 12。09-14 后已有 generation 的样本必须按 generation 分层，真实 `cross` 不得混算。每日报告列出新增/累计完整费用样本、same/unknown/cross 分布及策略构成；四分位仅作描述统计，同分不得为了凑每桶数量被解释成不同分数质量。旧 80/100 笔数量门槛不再充当专项触发器或调参许可。
 
-## Phase 3 — §8 六问与样本门槛
+## Phase 3 — 按事件触发的专项复评（非每日必跑）
 
-### 问 1/5 · impact 参数效果
+### 问 1/3/5 · 逐策略分层与参数效果
 
-- 每日记录 impact 的 entry_route、strategy_contribution、signal_family、槽位/资金占比和净收益。
-- **初步观察**：完整数据 ≥5 个交易日，仅报告趋势。
-- **分级提前裁决（优先）**：完整数据 ≥10 个交易日、CLOSED round-trip ≥80、final_score 四分位每桶 ≥20，且候选参数完成时间顺序离线重放；前后半窗口结论方向一致、无单笔极值主导时，可提前进入 Phase 4，不再强制等待 20 个交易日。
-- **标准裁决（提前门槛不满足时自动回退）**：完整数据 ≥20 个交易日、CLOSED round-trip ≥100，且候选参数完成时间顺序离线重放。
-- 重放必须同时执行 mutex、min independent families、槽位/现金、T+1、time-stop、费用与失败收口；否则裁决只能是 `OBSERVATIONAL_ONLY`。提前门槛任一条件不满足或证据冲突时不得提前调参；**若按 Plan §8.2 完成一次有边界的终审并结案，不以标准数量门槛到来自动重试本轮候选值**。
-- tail 阈值主轨重放通过 qh 容器内只读执行，结果保存并读回：
+1. 冻结窗口与 raw 哈希；保留 58 笔已核验恢复层、单列 generation-unknown，真实 cross 不混入同质分析。
+2. 对所有有样本的主策略分别计算**原始 score / final_score × 扣费收益率 / 净额**，输出样本数、独立入场日、共享订单数量、分数封顶/同分数量、评分方法和 generation 分层。总体零相关不替代逐策略结论，近零值变号不自动称为经济冲突。
+3. 前后窗口按完整入场日拆分，日期聚类重抽样与极值敏感性只作探索性证据，不叫样本外验证；公告等极小样本直接说明不可识别，不因总体 87 笔就宣称所有策略成熟。
+4. 显式专项分析命令（本地、不连接生产，不每日运行）：
+
+```bash
+python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
+  --evidence-root docs/harness/postmarket-evidence/raw \
+  --fee-recovery-json docs/harness/postmarket-evidence/raw/20260916-session-5/fee-recovery-with-terminal-export-audit.json \
+  --fee-recovery-baseline-index docs/harness/postmarket-evidence/index.json \
+  --output docs/harness/postmarket-evidence/index.json \
+  --score-analysis-output docs/harness/postmarket-evidence/replay/score-analysis-YYYYMMDD-v4.json
+```
+
+5. 原始主策略分数呈相关关系，只能提出研究方向；不能直接把某分数阈值、权重或实际配置写成已验证候选。impact 的 primary 路由、策略贡献、资源占用是不同口径，必须分开。
+
+### Tail 专项重放与资格判断
+
+- 仅在专项有信息增量时执行；本轮固定 09-03~09-23 原窗口一次复评，不每日重复 0.33/0.30/0.25/0.20。
+- 重放脚本在 qh 独立进程、数据库 `REPEATABLE READ, READ ONLY` 事务中运行；单查询 30 秒、锁 1 秒超时，结束 rollback。传入经核验的实际费账本；由 agent 从账本自动生成 base64，禁止让用户手填 JSON/费用。
+- 历史命令形态（先自动设置 `ACTUAL_FEES_BASE64`，不是生产环境变量）：
 
 ```bash
 ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
   --start-date YYYY-MM-DD --end-date YYYY-MM-DD \
-  --tail-thresholds 0.33,0.30,0.25,0.20" \
+  --tail-thresholds 0.33,0.30,0.25,0.20 \
+  --actual-fees-base64 '$ACTUAL_FEES_BASE64'" \
   < .agents/skills/q-hunter-postmarket-review/scripts/postmarket_tail_replay.py \
   > docs/harness/postmarket-evidence/replay/tail-threshold-replay-YYYYMMDD.json
 ```
 
-  当前参数基线初始持仓必须与窗口前一日 `paper_daily_snapshots` 精确一致；证据必须保留 `tail_actionable_audit` 与 `hypothetical_order_events` 的逐决策收口和订单生命周期。基线期末现金/权益差异必须分解到成交现金流、broker 费用及 Sweep；仍无法逐单核验，或反事实仅有静态触发数而无完整成交/资源链时，输出必须保持 `OBSERVATIONAL_ONLY`。自 09-23 起，脚本可用 `--actual-fees-base64` 注入已核验的 `{trade_id: actual_total_fee}` JSON；`actual_fee_ledger.baseline_missing_trade_ids` 非空时不可把剩余费用按零处理或据此调参。09-16 四笔终端截图仅显示分位实费，必须与原始成交归档唯一匹配、记录截图哈希，且两端现金/权益误差均低于 0.01 元，才可宣称基线**分位精度**对账通过；不能声称六位小数的 broker 费用已恢复。历史核验记录在 Plan §8.2；`_fee` 对反事实仅为由真实样本验证过的**估算**，不代替成交真实费用。
+- SSH 返回码不能单独证明远端 Python 成功：先检查输出非空且可解析为 JSON，`transaction_read_only=on`、场景数及关键校验字段齐全，再读回保存文件；空输出、Traceback 或缺字段立即记失败，不用旧结果代替。
+- **基线与反事实分别验收**：初始/期末持仓、193 笔历史实费、现金/权益的分位精度对账通过，不证明新增持仓路径正确。09-16 四笔截图仅支持 0.01 元精度，不声称六位小数实费已恢复。
+- 卖单按本场景可售量在提交和成交两处核对；零持仓不得成交/收费；部分覆盖明确估算费，不按原实费比例冒充新实际费。
+- 新增持仓按 session 实际运行 tick 检查退出窗口快照和持仓上下文。缺快照、缺价格、无法重建持仓依赖信号时输出 `COUNTERFACTUAL_UNAVAILABLE`；期限退出不能补齐其他退出政策。
+- 当前重放沿用历史信号、存在分钟内成交先后不确定性，且未重新生成所有非 tail 决策；输出的权益/净额仅为**诊断值**。必须读取 `counterfactual_validation`，不得忽略不可用状态拿正负结果证明候选有效/无效。
+- 挤占订单、未平仓不是天然否决理由；比较应包含被替换交易、实际/估算费用、期末盯市及风险。输入无法恢复只关闭该历史场景的收益判断，不阻塞其他分层分析。
 
 ### 问 2/4 · tail 预留槽位/现金
 
-- 初步复核：累计 ≥5 个交易日。
-- **非收敛裁决（triggered 恒为 0 时优先适用）**：自 P0 上线连续 ≥10 个完整交易日 tail 策略 `triggered=0`，且 `primary=tail` 的 `actionable=0` → 直接裁决 `KEEP_CURRENT`（不为 tail 预留槽位/现金），问 2/4 关闭为「已裁决（条件性）」。依据须留痕：连续 0 触发流水 + 阈值反事实表 + 度量口径说明（`tail_volume_ratio` 分母为到 14:50 累计量，PRD 要求 14:50~14:55 挂单故结构性排除最后 10 分钟量能，触发被系统性压低；属结构性错配而非数据缺失）。此路径仅治理本 skill 门槛/裁决口径，不改 `tail_vol_threshold`、session、持仓、Sweep 或交易链路。
-- **有触发样本时的必要性裁决**：完整数据 ≥10 个交易日、tail actionable ≥20、capacity/cash blocked 且 horizon 已成熟样本 ≥10。比较 blocked opportunity proxy 与被预留槽位挤出的实际持仓净收益；只看 blocked 次数不能支持预留。
-- **重开条件**：问 2/4 关闭后，若后续任一交易日出现 tail `actionable>0`；或阈值离线重放支持下调、经另行确认实际下调后 tail 开始真实触发，则自动重开，改走上一条「有触发样本时的必要性裁决」用真实 blocked 样本评估。`tail_vol_threshold ∈ {0.30, 0.25, 0.20}` 仅作为问 1/5 的离线重放候选维度，回答 tail 是否有 alpha/是否值得降阈值，不替代也不阻塞问 2/4 关闭。
-
-### 问 3 · 分数-净收益单调性
-
-- 使用 CLOSED round-trip，按 final_score 四分位分桶；分级提前裁决需每桶 ≥20 笔、总样本 ≥80、覆盖 ≥10 个完整交易日；标准裁决需总样本 ≥100、覆盖 ≥20 个完整交易日。
-- 同时输出各桶 n/均值/中位数/胜率、Spearman 相关方向，并将窗口拆成前后两半复核方向一致性。
-- 提前门槛下任一桶样本不足、前后窗口方向相反、收益由单笔极值主导或离线重放不完整，均不得提前调参；一般情况继续积累至标准门槛，**已按 Plan §8.2 完成有界终审且收益冲突的本轮则直接结案 `KEEP_CURRENT`，不重复每日重试**；标准门槛下仍冲突也不得强行调参。
+- 保留已有条件性 `KEEP_CURRENT`：09-03~09-16 十个完整日 triggered/actionable 均为 0，不预留。09-17 存在一次触发但独立族不足、合法 HOLD，不得宣称整个十五日连续零触发。
+- 日常若出现真实 `primary=tail` actionable>0，自动重开此专项。模拟阈值触发不算真实机会，也不自动授权预留或下调。
+- 必要性研究去重到“股票—交易日”，报告实际 blocked+horizon 成熟数量，比较机会 proxy 和预留所挤出的真实净收益；重复 tick/blocked 次数不等于独立样本。无法验证价格或退出时不可估算为真实 PnL。
 
 ### 问 6 · 持有期结构
 
-- 对比 08-03~09-01 与 09-02 后；后窗口至少 ≥10 个完整交易日且 CLOSED ≥50。
-- 输出交易日持有期分布、换手率、扣费净收益；跳过并标注 08-11~08-13 历史估值异常窗口。
+- 使用真实交易日历，不用工作日代理冒充交易日持有期。排除并注明 08-11~08-13 历史估值异常。
+- 老窗口缺同口径实际费用时，不能声称净收益改善；只记录该比较不可验证，不每天重复索取或等待，不阻塞当前可恢复的评估。
 
-不足时明确给出：当前值、门槛、缺口、按最近成交速度预计还需 N 个交易日；不得只写“继续观察”。
+## Phase 4 — 专项裁决与生效边界
 
-## Phase 4 — 数据齐全后的动作
-
-每日结构守卫和取证继续执行，不需要用户重复下达；**调参任务本身不得无限期等待**。09-23 首次数量达标后按 Plan §8.2 完成一次有边界的费用/现金终审：旧 189/193 笔实费加 09-16 四笔终端截图分位实费（与成交归档唯一匹配）达 193/193，基线两端资产在分位精度内对账；但分数净收益冲突、0.20 假设的真实订单挤占和未平仓敞口仍在。**本轮证据判断 `NOT_READY_OR_CONFLICTING`、执行 `KEEP_CURRENT`，调参尝试结案**，不每日重复相同的候选试验。未来只在出现新的完整同代真实收益窗口、经过验收的重放及足以改变经济结论的证据时重开；达到 20 日/100 笔本身不是自动调参信号。其他样本首次达到分级提前门槛或标准门槛时，执行以下固定顺序：
-
-1. **冻结证据窗口**：记录起止日期、session、原始文件 SHA-256、样本数和排除项。
-2. **产出端到端分析报告**：故障/机会链、逐笔闭环、分桶、离线重放、资源约束和副作用。
-3. **给出唯一裁决选项之一**：
-   - `KEEP_CURRENT`：当前参数保持；
-   - `ROBUSTNESS_ONLY`：只增强健壮性，不改业务参数；
-   - `PROPOSE_TUNING`：有足够证据支持具体候选值；
-   - `NOT_READY_OR_CONFLICTING`：样本不足或证据冲突。
-4. 若为 `PROPOSE_TUNING`，先更新 `paper-trading-order-behavior-correction-plan-20260831.md`：写明现值/候选值、证据、预期影响、语义不变项、风险、回滚值和上线后观察门槛。
-5. 向用户展示裁决与副作用，取得明确确认前不得修改代码/配置、部署或迁移。
-6. 获批后一次只改变一个变量；部署仍需显式确认。上线后继续每日执行本 Skill，并以真实持久状态和真实成交响应验收；达到回滚条件立即上报，不自动回滚。
+1. **冻结证据**：日期/session/源 SHA、方法版本、费用来源等级、样本构成及排除项；读回持久结果，不只看进程退出码。
+2. **先修方法，再评参数**：Plan §8.2.1 覆盖旧终审的研究关闭条件。本轮新发现的方法错误可立即修复、复评，不要求先有新盈利窗口；不恢复每日试参。
+3. **分开输出两类状态**：证据为 `EXPLORATORY_ONLY` / `COUNTERFACTUAL_UNAVAILABLE` / `NOT_READY_OR_CONFLICTING` 等；执行为 `KEEP_CURRENT` / `ROBUSTNESS_ONLY` / `PROPOSE_TUNING`。无可批准候选时明确保持，不宣称旧参数合理。
+4. 只有形成具体候选后，先更新既有 Plan 的现值/候选值、理由、语义不变项、独立验证窗口、净收益和风险标准、回滚值；不能事后挑窗口或边看收益边改参数。
+5. 获批后一次只改一个变量；生产代码、配置、部署及迁移仍需显式确认。自动化只负责取证、检查、统计和建议，不能自动生效参数、平仓或回滚。
+6. 历史输入不可恢复时，本轮工具修复可结案；少量固定候选的前瞻影子跟踪及必要的生产采集改动，另提最小方案并获批，不默认建设优化平台。
 
 ## Phase 5 — 报告与记录
 
-1. 每日报告：`docs/harness/postmarket-verification-YYYYMMDD.md`，结论先行 + P0 证据表 + 数据成熟度表 + 六问缺口。
-2. 每日追加计划文档 §10 一行；无新结论时只写运行摘要，不重复扩写正文。
-3. 追加 `.workbuddy/memory/YYYY-MM-DD.md` 工作日志。
-4. 样本达标或裁决变化时，另写 `docs/harness/postmarket-optimization-analysis-YYYYMMDD.md`，并先更新 Plan 再进入任何实现动作。
+1. 日常报告：`docs/harness/postmarket-verification-YYYYMMDD.md`。结构/风险、数据完整性、经济结果分开；只列新增证据、异常及专项触发原因，无事件时不重复六问和“预计再等 N 日”。
+2. 计划 §10 只追加实际结论或简短运行摘要；不重复扩写正文，不另建重复工作日志。
+3. 本轮专项更新既有 `docs/harness/postmarket-optimization-analysis-20260923.md`，保留旧证据并注明被覆盖结论、修正结果与不可验证边界。后续新专项另行冻结窗口，决策变化先更新 Plan 再实现。
 
 ## 参考资源
 
