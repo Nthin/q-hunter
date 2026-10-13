@@ -139,6 +139,13 @@ _SCORE_METHOD_CLASS_MAP: dict[str, str] = {
     "llm_call_failed_keyword": SCORE_METHOD_CLASS_LEGACY_FALLBACK,
     # neutral 事件本就不需要 LLM，算"正确的无信号"，归 rule_based 不污染 legacy 比例。
     "keyword_neutral": SCORE_METHOD_CLASS_RULE_BASED,
+    # 2026-10-12 盘后 A1 FAIL（审计静默失效第二次重现）：Eastmoney PF/RA 金融事件
+    # 接入（`announcement_event.evaluate` 在 PF 分被选中时透传
+    # `score_method="eastmoney_financial_event_v1"`）新增了该 score_method，但未登记到
+    # 本映射，导致 10-12 首次 PF 实际注入并成为选中来源后，5 条决策落 unknown、
+    # `score_method_audit_ok=false`，且混口径决策的 `score_method_mixed` 漏报。
+    # PF 是确定性公司级聚合 [0,1] 规则分（RA 仅作 0.15 有界修正），与 `event_score_0_1` 同族。
+    "eastmoney_financial_event_v1": SCORE_METHOD_CLASS_RULE_BASED,
 }
 
 

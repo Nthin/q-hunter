@@ -3,7 +3,8 @@
 负责：
 - `create_daily_snapshot`：每日收盘后从 bridge 拉账户快照（不可用则用本地持仓 close_price 估算），
   生成 `PaperDailySnapshot`（含 cash / 总市值 / daily_return / drawdown / 持仓快照）。
-- `link_decision_snapshot_to_trade`：将新生成的 PaperTrade 回填到当日同标的的 DecisionSnapshot。
+- `link_decision_snapshot_to_trade`：将新生成的 PaperTrade 按 `(session, symbol,
+  decision_time)` 精确回填到对应的 DecisionSnapshot（禁止按 trade_date 猜同日行）。
 - `purge_expired_decision_snapshots`：按 retention_days 批次清理过期 DecisionSnapshot
   （Phase B-11：避免 timescaledb 单分区无界增长）。
 
@@ -172,50 +173,32 @@ class DecisionSnapshotService(BasePaperSubService):
         self,
         session_id: int,
         trade: PaperTrade,
-        trade_date: str,
-        decision_time: datetime | None = None,
+        decision_time: datetime | None,
         *,
         commit: bool = True,
     ) -> bool:
         """将新生成交易记录回填到决策快照 linked_trade_id。
 
-        2026-08-31 委托行为修正 T4：新路径必须按 ``(session, symbol,
-        decision_time)`` **精确**链接。传入 ``decision_time`` 时禁止回退到同日
-        其它分钟快照，避免错链。仅 ``decision_time is None`` 才走历史同日回退。
-        返回是否成功写入 ``linked_trade_id``。
-        """
-        if decision_time is not None:
-            decision = (
-                self.db.query(DecisionSnapshot)
-                .filter(
-                    DecisionSnapshot.context_type == "paper_trading",
-                    DecisionSnapshot.context_id == session_id,
-                    DecisionSnapshot.symbol == trade.symbol,
-                    DecisionSnapshot.decision_time == decision_time,
-                )
-                .order_by(DecisionSnapshot.id.desc())
-                .first()
-            )
-            if decision is None:
-                return False
-            decision.linked_trade_id = trade.id
-            if commit:
-                self.db.commit()
-            return True
+        2026-08-31 委托行为修正 T4：必须按 ``(session, symbol, decision_time)``
+        **精确**链接，禁止回退到同日其它分钟快照。
 
-        day_start = trade_datetime_cst(trade_date, 0, 0, 0)
-        day_end = day_start + timedelta(days=1)
+        2026-10-12 盘后 D2：``trade_date`` 形参与「同日最新未链接快照」回退分支
+        **整段删除**——该回退会把**卖单**挂到买入侧决策行（10-12 ``decision
+        2537411`` ← 卖单 ``15479``；09-07 ``decision 2090572`` ← 卖单 ``15166``）。
+        删除后卖单不再占用任何买入侧决策行的链接；形参同时删除，避免留下被静默
+        忽略的参数。返回是否成功写入 ``linked_trade_id``。
+        """
+        if decision_time is None:
+            return False
         decision = (
             self.db.query(DecisionSnapshot)
             .filter(
                 DecisionSnapshot.context_type == "paper_trading",
                 DecisionSnapshot.context_id == session_id,
                 DecisionSnapshot.symbol == trade.symbol,
-                DecisionSnapshot.decision_time >= day_start,
-                DecisionSnapshot.decision_time < day_end,
-                DecisionSnapshot.linked_trade_id.is_(None),
+                DecisionSnapshot.decision_time == decision_time,
             )
-            .order_by(DecisionSnapshot.decision_time.desc())
+            .order_by(DecisionSnapshot.id.desc())
             .first()
         )
         if decision is None:
@@ -232,7 +215,6 @@ class DecisionSnapshotService(BasePaperSubService):
         decision_time: datetime | None,
         patch: dict[str, Any],
         *,
-        trade_date: str | None = None,
         create_if_missing: bool = False,
         final_action: str | None = None,
         commit: bool = True,
@@ -240,30 +222,31 @@ class DecisionSnapshotService(BasePaperSubService):
     ) -> bool:
         """在原值上 merge 顶层级 key 到 ``DecisionSnapshot.extra``。
 
-        - 命中多行时取最新（id 最大）的一行，避免盘中同 symbol 多时点快照互相污染；
+        - 必须按 ``(session, symbol, decision_time)`` **精确**命中，命中多行时取最新
+          （id 最大）的一行；
+        - 2026-10-12 盘后 D2：``trade_date`` 形参与「同日最新一行」回退分支已整段删除
+          ——该回退会把 time-stop 退出审计写到同日无关的 ADD 决策上（10-12
+          ``decision 2537411``）；需要按交易定位时改用
+          ``merge_decision_snapshot_extra_for_linked_trade``；
         - 每个 key 在已有 dict 上做**浅 merge**（禁止覆盖已有 extra），
           嵌套非 dict 值直接替换；
         - 返回是否命中并写入。
         """
-        if not patch:
+        if not patch or decision_time is None:
             return False
-        query = self.db.query(DecisionSnapshot).filter(
-            DecisionSnapshot.context_type == "paper_trading",
-            DecisionSnapshot.context_id == session_id,
-            DecisionSnapshot.symbol == symbol,
-        )
-        if decision_time is not None:
-            query = query.filter(DecisionSnapshot.decision_time == decision_time)
-        elif trade_date:
-            day_start = trade_datetime_cst(trade_date, 0, 0, 0)
-            day_end = day_start + timedelta(days=1)
-            query = query.filter(
-                DecisionSnapshot.decision_time >= day_start,
-                DecisionSnapshot.decision_time < day_end,
+        decision = (
+            self.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.symbol == symbol,
+                DecisionSnapshot.decision_time == decision_time,
             )
-        decision = query.order_by(DecisionSnapshot.id.desc()).first()
+            .order_by(DecisionSnapshot.id.desc())
+            .first()
+        )
         if decision is None:
-            if not create_if_missing or decision_time is None:
+            if not create_if_missing:
                 return False
             decision = DecisionSnapshot(
                 context_type="paper_trading",
@@ -285,6 +268,49 @@ class DecisionSnapshotService(BasePaperSubService):
         decision.extra = merged
         if linked_trade_id is not None:
             decision.linked_trade_id = linked_trade_id
+        if commit:
+            self.db.commit()
+        return True
+
+    def merge_decision_snapshot_extra_for_linked_trade(
+        self,
+        session_id: int,
+        linked_trade_id: int,
+        patch: dict[str, Any],
+        *,
+        commit: bool = True,
+    ) -> bool:
+        """按 ``linked_trade_id`` 精确 merge 顶层级 key 到 ``DecisionSnapshot.extra``。
+
+        2026-10-12 盘后 D2：退出路径（time-stop）的审计必须写到**入场决策行**
+        ——入场行与买入成交 1:1（``linked_trade_id == entry_buy_trade_id``）。
+        禁止按 ``(symbol, trade_date)`` 猜「同日最新一行」：那会把退出审计写到同日
+        无关的 ADD 决策上（10-12 ``decision 2537411`` 被写入卖单 ``15479`` 所属
+        lot 的 time_stop 审计）。返回是否命中并写入。
+        """
+        if not patch:
+            return False
+        decision = (
+            self.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.linked_trade_id == linked_trade_id,
+            )
+            .order_by(DecisionSnapshot.id.desc())
+            .first()
+        )
+        if decision is None:
+            return False
+        current = decision.extra if isinstance(decision.extra, dict) else {}
+        merged = dict(current)
+        for key, value in patch.items():
+            old = merged.get(key)
+            if isinstance(old, dict) and isinstance(value, dict):
+                merged[key] = {**old, **value}
+            else:
+                merged[key] = value
+        decision.extra = merged
         if commit:
             self.db.commit()
         return True

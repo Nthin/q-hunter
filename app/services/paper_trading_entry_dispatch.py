@@ -337,7 +337,6 @@ def _write_dispatch(
     decision: EntryDecision,
     payload: dict[str, Any],
     *,
-    fallback_trade_date: str,
     commit: bool = True,
     linked_trade_id: int | None = None,
 ) -> bool:
@@ -350,7 +349,6 @@ def _write_dispatch(
             decision.symbol,
             decision.decision_time,
             {"dispatch": payload, **generation_patch(ctx.session)},
-            trade_date=fallback_trade_date,
             create_if_missing=True,
             final_action=decision.action,
             commit=commit,
@@ -448,7 +446,6 @@ def execute_entry_dispatch(
                         max_positions=gate.state.max_positions,
                         reason_detail="未获取账户下单门（与结算/其它下单段互斥）",
                     ),
-                    fallback_trade_date=ctx.trade_date,
                 )
             return counters
 
@@ -470,7 +467,6 @@ def execute_entry_dispatch(
                         max_positions=gate.state.max_positions,
                         reason_detail="broker 持仓/占槽订单 strict 刷新失败，禁止以空仓解释",
                     ),
-                    fallback_trade_date=ctx.trade_date,
                 )
             return counters
 
@@ -541,7 +537,6 @@ def _dispatch_single(ctx: DispatchContext, decision: EntryDecision) -> None:
                 trade_id=trade_id,
                 order_status=order_status,
             ),
-            fallback_trade_date=ctx.trade_date,
             commit=not in_lock,
         )
 
@@ -749,7 +744,6 @@ def _dispatch_single(ctx: DispatchContext, decision: EntryDecision) -> None:
                 quantity=qty,
                 reason_detail=None,
             ),
-            fallback_trade_date=ctx.trade_date,
             commit=False,
             linked_trade_id=trade_id,
         )
@@ -759,7 +753,6 @@ def _dispatch_single(ctx: DispatchContext, decision: EntryDecision) -> None:
                 ctx.service.snapshot.link_decision_snapshot_to_trade(
                     ctx.session.id,
                     trade,
-                    ctx.trade_date,
                     decision.decision_time,
                     commit=False,
                 )
@@ -796,7 +789,6 @@ def _dispatch_single(ctx: DispatchContext, decision: EntryDecision) -> None:
                     order_status=status or None,
                     reason_detail="下单已落库但决策快照精确链接失败",
                 ),
-                fallback_trade_date=ctx.trade_date,
                 commit=False,
                 linked_trade_id=trade_id,
             )
@@ -826,11 +818,8 @@ def finalize_pending_dispatches(
                 DecisionSnapshot.context_type == "paper_trading",
                 DecisionSnapshot.context_id == ctx.session.id,
                 DecisionSnapshot.symbol == decision.symbol,
+                DecisionSnapshot.decision_time == decision.decision_time,
             )
-            if decision.decision_time is not None:
-                query = query.filter(
-                    DecisionSnapshot.decision_time == decision.decision_time
-                )
             snap = query.order_by(DecisionSnapshot.id.desc()).first()
         except Exception:  # noqa: BLE001
             logger.error(
@@ -865,7 +854,6 @@ def finalize_pending_dispatches(
                     decision.symbol,
                     decision.decision_time,
                     {"dispatch": payload},
-                    trade_date=ctx.trade_date,
                     create_if_missing=True,
                     final_action=decision.action,
                 )
@@ -887,7 +875,6 @@ def finalize_pending_dispatches(
                         ctx.service.snapshot.link_decision_snapshot_to_trade(
                             ctx.session.id,
                             trade,
-                            ctx.trade_date,
                             decision.decision_time,
                         )
                     )
@@ -925,7 +912,6 @@ def finalize_pending_dispatches(
                             decision.symbol,
                             decision.decision_time,
                             {"dispatch": payload},
-                            trade_date=ctx.trade_date,
                             linked_trade_id=trade_id,
                         )
                     except Exception:  # noqa: BLE001
@@ -1127,7 +1113,6 @@ def close_add_signals_for_time_stop(
                 decision.symbol,
                 decision.decision_time,
                 {"dispatch": payload},
-                trade_date=trade_date,
                 create_if_missing=True,
                 final_action=decision.action,
             )

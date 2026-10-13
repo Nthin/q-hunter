@@ -1262,7 +1262,6 @@ class DailyRunService(BasePaperSubService):
                     session.id,
                     trade,
                     symbol,
-                    trade_date,
                     detail,
                 )
             if trade is not None and _counts_as_effective_order(trade):
@@ -1272,9 +1271,6 @@ class DailyRunService(BasePaperSubService):
                     - int(trade.quantity or 0),
                 )
                 exit_count += 1
-                self._service.snapshot.link_decision_snapshot_to_trade(
-                    session.id, trade, trade_date
-                )
 
         reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
         for symbol in list(reduce_signals):
@@ -1314,9 +1310,6 @@ class DailyRunService(BasePaperSubService):
                     - int(trade.quantity or 0),
                 )
                 exit_count += 1
-                self._service.snapshot.link_decision_snapshot_to_trade(
-                    session.id, trade, trade_date
-                )
         return exit_count
 
     def _step_execute_opens_and_adds(

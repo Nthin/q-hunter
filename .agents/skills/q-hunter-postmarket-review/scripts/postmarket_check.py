@@ -112,11 +112,10 @@ def load_decisions(path: str, *, date_str: str, session_id: int) -> list[dict]:
             f"file={payload.get('date')}/{payload.get('session_id')} "
             f"expected={date_str}/{session_id}"
         )
-    return [
-        row
-        for row in _as_items(payload)
-        if in_cst_date(row.get("decision_time"), date_str)
-    ]
+    items = _as_items(payload)
+    if payload.get("total") != len(items):
+        raise ValueError("决策快照 total 与 items 数量不一致，不能作为完整证据")
+    return [row for row in items if in_cst_date(row.get("decision_time"), date_str)]
 
 
 def manifest_value(manifest: dict, dotted_key: str):
@@ -151,6 +150,66 @@ def load_index(path: str) -> dict:
     if not isinstance(payload, dict):
         raise ValueError("index 必须是 JSON object")
     return payload
+
+
+def audit_actionable_closure(
+    decisions: list[dict], trades: list[dict], session_id: int
+):
+    """有效买单链接或合法 outcome 可收口；错误链接另行报错，不能掩盖静默失败。"""
+    trade_map = {trade["id"]: trade for trade in trades}
+    outcomes = Counter()
+    silent_failures = []
+    invalid_links = []
+    for snapshot in decisions:
+        dispatch = (snapshot.get("detail") or {}).get("dispatch")
+        outcome = dispatch.get("outcome") if isinstance(dispatch, dict) else None
+        linked_id = snapshot.get("linked_trade_id") or snapshot.get("trade_id")
+        linked = trade_map.get(linked_id)
+        valid_link = bool(
+            linked
+            and linked.get("direction") == "buy"
+            and linked.get("symbol") == snapshot.get("symbol")
+            and linked.get("session_id") == session_id
+        )
+        evidence = f"decision={snapshot.get('id')} symbol={snapshot.get('symbol')} time={snapshot.get('decision_time')}"
+        if outcome:
+            outcomes[outcome] += 1
+        if linked_id is not None and not valid_link:
+            invalid_links.append(f"{evidence} linked_trade_id={linked_id}")
+        if not valid_link and outcome not in DISPATCH_OUTCOMES:
+            silent_failures.append(evidence)
+    return outcomes, silent_failures, invalid_links
+
+
+def valid_time_stop_snapshot(trade: dict, trades: list[dict]) -> bool:
+    """核验 time-stop 卖单所展示的快照确属该笔入场买单。"""
+    snapshot = trade.get("decision_snapshot") or {}
+    detail = (snapshot.get("detail") or {}).get("time_stop")
+    if not isinstance(detail, dict) or not {
+        "holding_trading_days",
+        "calendar_source",
+    }.issubset(detail):
+        return False
+    buy = next(
+        (row for row in trades if row.get("id") == detail.get("entry_buy_trade_id")),
+        None,
+    )
+    if (
+        not buy
+        or buy.get("direction") != "buy"
+        or (buy.get("symbol"), buy.get("session_id"))
+        != (trade.get("symbol"), trade.get("session_id"))
+    ):
+        return False
+    entry_snapshot = buy.get("decision_snapshot") or {}
+    return bool(
+        snapshot.get("decision_time")
+        and snapshot.get("decision_time") == entry_snapshot.get("decision_time")
+        and snapshot.get("final_action") in {"open", "add"}
+        and (
+            "exit_trade_id" not in detail or detail["exit_trade_id"] == trade.get("id")
+        )
+    )
 
 
 def main() -> int:
@@ -295,26 +354,14 @@ def main() -> int:
         if snapshot.get("final_action") in ("open", "add")
     ]
     if full_decision_source:
-        silent_failures = []
-        outcomes = Counter()
-        for snapshot in actionable_decisions:
-            dispatch = (snapshot.get("detail") or {}).get("dispatch")
-            outcome = dispatch.get("outcome") if isinstance(dispatch, dict) else None
-            linked_trade_id = snapshot.get("linked_trade_id") or snapshot.get(
-                "trade_id"
-            )
-            if outcome:
-                outcomes[outcome] += 1
-            if linked_trade_id is None and outcome not in DISPATCH_OUTCOMES:
-                silent_failures.append(
-                    f"decision={snapshot.get('id')} symbol={snapshot.get('symbol')} "
-                    f"time={snapshot.get('decision_time')}"
-                )
+        outcomes, silent_failures, invalid_links = audit_actionable_closure(
+            actionable_decisions, trades, session_id
+        )
         record(
-            "PASS" if not silent_failures else "FAIL",
+            "FAIL" if silent_failures or invalid_links else "PASS",
             "A2 OPEN/ADD 全量收口",
             f"actionable={len(actionable_decisions)} outcomes={dict(outcomes)}；"
-            f"静默失败={silent_failures or '无'}",
+            f"静默失败={silent_failures or '无'}；错误链接={invalid_links or '无'}",
         )
     elif today_buys:
         record(
@@ -503,10 +550,7 @@ def main() -> int:
         time_stop = snapshot_detail.get("time_stop")
         if trade.get("trigger_strategy_code") == "intraday_time_stop" or time_stop:
             time_stop_sells.append(trade)
-            if not isinstance(time_stop, dict) or not {
-                "holding_trading_days",
-                "calendar_source",
-            }.issubset(time_stop):
+            if not valid_time_stop_snapshot(trade, trades):
                 time_stop_bad.append(
                     f"trade={trade.get('id')} symbol={trade.get('symbol')}"
                 )

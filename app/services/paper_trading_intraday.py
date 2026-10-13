@@ -1983,7 +1983,6 @@ def _step_execute_intraday_exits_and_reduces(
                 session.id,
                 trade,
                 symbol,
-                trade_date,
                 detail,
             )
         if (
@@ -2004,9 +2003,6 @@ def _step_execute_intraday_exits_and_reduces(
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(
-                session.id, trade, trade_date
-            )
 
     reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
     for symbol, snapshot in state.reduce_signals:
@@ -2091,9 +2087,6 @@ def _step_execute_intraday_exits_and_reduces(
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
-            service.snapshot.link_decision_snapshot_to_trade(
-                session.id, trade, trade_date
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -2745,8 +2738,8 @@ def _queue_intraday_decision_snapshot(
     批量落库，替代逐标的 SELECT+upsert。
 
     去重口径：仅对非 actionable 结论（hold / block_new_entry）做内容指纹去重；
-    actionable 结论（open / add / reduce / exit）每分钟都落库，保证
-    `link_decision_snapshot_to_trade` 总能找到未 link 的新行（同日多笔交易场景）。
+    actionable 结论（open / add / reduce / exit）每分钟都落库，保证按
+    ``decision_time`` 精确链接到对应决策行（同日多笔交易场景）。
     """
     hunt_signals = [
         {

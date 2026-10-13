@@ -211,9 +211,9 @@ class BarsProvider(BaseAkshareProvider):
                         volume = EXCLUDED.volume,
                         amount = EXCLUDED.amount,
                         turnover_rate = EXCLUDED.turnover_rate,
-                        amplitude = EXCLUDED.amplitude,
-                        pct_change = EXCLUDED.pct_change,
-                        change = EXCLUDED.change,
+                        amplitude = COALESCE(EXCLUDED.amplitude, daily_bars.amplitude),
+                        pct_change = COALESCE(EXCLUDED.pct_change, daily_bars.pct_change),
+                        change = COALESCE(EXCLUDED.change, daily_bars.change),
                         cached_at = NOW()
                     """
                 ),

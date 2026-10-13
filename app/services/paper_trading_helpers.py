@@ -1538,28 +1538,53 @@ def persist_time_stop_exit_detail(
     session_id: int,
     trade: Any,
     symbol: str,
-    trade_date: str,
     detail: dict[str, Any],
 ) -> None:
-    """把 time-stop 审计写到卖单 extra 与决策快照 extra.time_stop。"""
+    """把 time-stop 审计写到卖单 extra 与**入场决策快照** extra.time_stop。
+
+    2026-10-12 盘后 D2：原先按 ``(symbol, trade_date)`` 猜「同日最新快照」，会把
+    退出审计写到同日无关的 ADD 决策行上（10-12 ``decision 2537411`` 被写入卖单
+    ``15479`` 所属 lot 的 time_stop）。现在按 ``detail["entry_buy_trade_id"]``
+    对应的入场决策行精确写入，并记录 ``exit_trade_id`` 以便反向追溯。
+    """
     extra = trade.extra if isinstance(getattr(trade, "extra", None), dict) else {}
-    trade.extra = {**extra, "time_stop": dict(detail)}
+    payload = {**dict(detail), "exit_trade_id": getattr(trade, "id", None)}
+    trade.extra = {**extra, "time_stop": payload}
     try:
         service.db.commit()
     except Exception:
         service.db.rollback()
-        logger.debug("time_stop trade extra 写入失败", exc_info=True)
+        logger.error("time_stop trade extra 写入失败", exc_info=True)
         return
-    try:
-        service.snapshot.merge_decision_snapshot_extra(
+    entry_buy_trade_id = detail.get("entry_buy_trade_id")
+    if entry_buy_trade_id is None:
+        logger.warning(
+            "time_stop 缺 entry_buy_trade_id，入场决策快照未写入 | session=%s "
+            "symbol=%s exit_trade=%s",
             session_id,
             symbol,
-            None,
-            {"time_stop": dict(detail)},
-            trade_date=trade_date,
+            getattr(trade, "id", None),
+        )
+        return
+    try:
+        written = service.snapshot.merge_decision_snapshot_extra_for_linked_trade(
+            session_id,
+            int(entry_buy_trade_id),
+            {"time_stop": payload},
         )
     except Exception:
-        logger.debug("time_stop 决策快照写入失败", exc_info=True)
+        service.db.rollback()
+        logger.error("time_stop 决策快照写入失败", exc_info=True)
+        return
+    if not written:
+        logger.warning(
+            "time_stop 入场决策快照未命中 | session=%s symbol=%s "
+            "entry_buy_trade_id=%s exit_trade=%s",
+            session_id,
+            symbol,
+            entry_buy_trade_id,
+            getattr(trade, "id", None),
+        )
 
 
 def inspect_trade_calendar_result(result: Any) -> dict[str, Any]:

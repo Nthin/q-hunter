@@ -749,6 +749,45 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 
 评审规则固化：反事实验收必须覆盖买单被挤占后的卖单/费用和新增持仓后续运行池，基线对账不代替状态变化验证；跨API与数据库入口分别用真实对象验证有数据/缺数据/状态变化分支（ORM `extra` 不等于导出的 `detail`）；SSH退出码不能代替非空JSON与持久状态读回。
 
+### 8.3 2026-10-12 审计通道与决策链接缺陷（本轮裁决与实现）
+
+10-12 盘后 A1 FAIL。根因不在 ABR，而在 PF/RA 金融事件接入遗留的分类缺口。两项缺陷分别处置：
+
+**D1 `eastmoney_financial_event_v1` 未登记 → 审计静默失效（本轮修复）**
+
+- 事实链：`app/domain/strategies/hunt/announcement_event.py:135/162/182` 在 PF 金融事件分被选中时写 `detail.score_method="eastmoney_financial_event_v1"`；`app/domain/strategies/signal_aggregator.py:110-142` 的 `_SCORE_METHOD_CLASS_MAP` 无该键，`classify_score_method` 落 `unknown`，`score_method_audit_ok=false`。
+- 首次暴露：09-29 / 09-30 全量决策的 `score_methods` 中不存在该值（PF 未被选中）；10-12 `financial_events.pf.injected=7`，5 条决策 `selected_financial=true`（`score_method_unknown_codes=["announcement_event"]`），其中 `decision 2558610 / 600256` 为真实 `open` 决策（dispatch `price_invalid`），即 unknown 已落在主入场链路上。
+- 连带失真：600256 实际混用 rule_based（事件）+ percentile_dynamic（开板承接），因 unknown 被排除在 `score_method_mixed` 判定外而 `mixed=false`（漏报）。
+- 与 T2（08-31）同型：新增 `score_method` 未归类导致审计字段静默失效。
+- 裁决：该 method 是 PF 确定性公司级聚合分（[0,1] 规则口径，与 `event_score_0_1` 同族），登记为 `SCORE_METHOD_CLASS_RULE_BASED`。
+- 影响面核查：`score_method_unknown_count` 仅被 `record_signal_audit_counters`（`app/services/paper_trading_helpers.py:1473-1476`）用于累加观测计数，不参与 verdict / hunt_score / 阈值 / 派单判定，故本修复只改变审计字段，不改变任何交易语义。
+- 验收：部署后对同一份 10-12 冻结决策重算，要求 `unknown=0`、`audit_ok=true`、`score_method_mixed=true`（600256），`score_audit.unknown_triggered` 由 5 归 0；分数、阈值、派单结果不得变化。
+
+**D2 退出路径 `linked_trade_id` 回填污染买入侧决策（已选 C，本地修复；禁止部署）**
+
+- 事实链：`paper_trading_daily.py:1275/1317`、`paper_trading_intraday.py:2007/2094` 对卖单调用 `link_decision_snapshot_to_trade(session.id, trade, trade_date)` **不传 `decision_time`**，走 `paper_trading_snapshot.py:206-226` 的“同日最新未链接快照”回退分支，把卖单交易挂到买入侧决策行。
+- 实证：10-12 `decision 2537411`（001330，09:30，`final_action=add`，dispatch `window_blocked`）`linked_trade_id=15479`（卖单 `intraday_time_stop`）；09-07 `decision 2090572`（002104，09:30，`add`/`window_blocked`）`linked_trade_id=15166`（卖单）。20 个证据日中 2 日命中，此前报告未识别。
+- 连带：`persist_time_stop_exit_detail` 以 `decision_time=None + trade_date` 调 `merge_decision_snapshot_extra`，同样取“同日最新”行，把该 lot 的 `time_stop` 审计写进上述无关的 add 决策；卖单 DTO 的 `decision_snapshot` 经 `find_trade_decision_snapshot` 优先按 `linked_trade_id` 命中该行，故 A6 虽能读回 `detail.time_stop`，语义已错。
+- 风险：A2 的通过条件允许“`linked_trade_id` 存在”单独成立；一旦某 `open/add` 决策的 `dispatch.outcome` 落入非合法枚举而同日该标的恰有卖单，卖单会抢占该行链接使 A2 假通过——与静默失败同型。今日未实际掩盖（该行 outcome 合法）。
+- 已确认裁决：用户选择 C（修生产写入路径并收紧 A2）；10-13 最新指令要求先复核、必要时本地修复，**不部署、不改生产数据**，覆盖此前 D1 部署授权。
+- 10-13 重新核实：生产镜像 `q-hunter:20260930-212656-b409391`；新独立进程在 `READ ONLY` 事务中查得上述两条错链及 5 条 D1 异常仍存在；真实 `/sessions/5/trades` 响应返回卖单 15479 的快照为 10-12 09:30 ADD，而真实入场快照是 `2515552`（10-09 09:41 OPEN，linked buy 15471）。不是静态推测。
+- 实施边界：删除 daily/intraday 四处卖单链接与两个「同日猜行」写入回退；买入仍按精确 decision_time 链接，缺时间返回未写入，禁止创建空时间快照。time-stop 审计以卖单 extra 为逐笔事实源，按 entry_buy_trade_id 写入场决策并记录 exit_trade_id；审计写入失败必须可见且 rollback。
+- API 与 A6：time-stop 卖单优先按 entry_buy_trade_id 批量定位入场决策（包括历史错链，仅读取修正，不改旧库）；无入场决策则不冒用同日行。卖单 DTO 以入场决策内容加该卖单自己的 time_stop 审计组装，避免一个入场 lot 多次退出后旧卖单读到最新退出审计。其它交易的既有读取契约保持。A6 核验买卖方向、symbol/session、入场快照时点与 exit_trade_id，不只检查两个字段存在。
+- A2：只把同 session/symbol 的真实买单链接视为收口证据；错链即单独 FAIL，即使 outcome 合法；非法 outcome + 卖单链接必须被判静默失败。合法阻断但无链接仍合法，不能改变成交/交易语义。
+- 验证：冻结证据复算 D1，并比较完整聚合输出除审计字段外一致；旧 HEAD 与修复版分别在本地隔离数据库重放真实买卖记录，关闭并新建进程读回快照与真实 HTTP 响应；覆盖 finalize 两个补写分支、空 decision_time、缺入场行及多次退出。现有测试与 HEAD 对照，新增失败清零。不写新增测试文件、不迁移历史数据。
+- 状态：核实与本地实现/验证完成；生产修复未生效，禁止部署与历史数据迁移。旧 HEAD 在隔离 SQLite 重放真实数据复现 `2537411→15479`；修复版关闭连接后由独立 HTTP 服务进程读回 `15479→2515552/10-09 09:41 OPEN`，无关 ADD 保持未链接且无 time_stop。策略过滤只返回卖单也能读回入场快照，多次退出、缺入场行、空时间与两个 finalize 补写分支验证通过。D1 全部 22,385 条真实冻结输入对照，仅 5 条审计变化，非审计聚合输出差异=0。
+
+**D3 RA 持续 DEGRADED：日期引号错误与上游错误响应被误读（10-13 复核确认，本地修复）**
+
+- 覆盖范围：15 个有 daily_perf 的冻结证据日全部 `ra.error=1/raw_rows=0/injected=0`。只能说明这些窗口未注入，不外推系统全部历史。
+- 真实只读对照：qh 向 `RPT_PUBLIC_BS_APPOIN` 请求 `REPORT_DATE="2026-09-30"` 时 HTTP 200、`success=false/code=9501/message=filter字段中日期参数格式错误`；同一请求改为 `REPORT_DATE='2026-09-30'` 时 `success=true/code=0/count=5579`，小页返回真实预约数据。双引号加完整时分秒仍失败，单引号日期与完整时分秒均成功。
+- 故障链：`SectorProvider.get_report_appointment_market` 用错误双引号 → `_fetch_eastmoney_market_rows` 只检查 rc（实际响应使用 success/code）且提前 record_success → result 空被当作分页不完整，丢失真正错误原因。
+- 裁决：仅改 RA 日级过滤日期引号；日级共用请求检查 success/code/rc 并保留 message，成功记录移到错误判定之后。不改 PF 评分、RA 的 0.15 修正公式、交易日历、缓存时长或历史数据，不删除已有 RA 能力。
+- 验证：当前本地 Provider 的真实请求 `status=ok/pages_fetched=12/total_count=raw_row_count=row_count=5579/pagination_complete=true`，归一化预约日期读回；错误响应复放为 ERROR 并保留 `code=9501/message`，不再误报分页。只读请求不等于生产事件已持久化或注入，后者未部署、未验证。RA 数据恢复后可能改变事件分与交易决策，这是既有业务能力恢复，不是纯审计改动；公式与参数未变。
+- 回归限制：201 项相关现有测试，当前与干净 HEAD 均 184 PASS/17 FAIL，失败项逐项一致，新增失败=0；9 个调用外部日历的旧集成用例未完成（首次组合运行 120 s 超时），不宣称全套通过。AFT diagnostics 未启用，已用 compileall 与 git diff --check 补做静态检查。
+- 复核裁决：冻结原始证据按修正 A2/A6 复跑为 **PASS=21/FAIL=3/WARN=1**（A1、错误买卖链接 A2、错位退出审计 A6），明确覆盖初检 23/1/1；原始文件与旧检查日志不改写。
+- 本轮 review 规则：链接/审计验收必须核对实体身份（买卖方向、session、symbol、入场与退出 id），字段存在不等于关联正确；改签名前穷举调用点并执行补写/异常分支，不能只验常见成功路径；HTTP 200 不等于业务成功，上游错误 code/message 不得被转换成空健康数据或无关降级理由；大文件远端压缩并校验压缩流、完整 JSON 和条数后才能发布证据。
+
 ---
 
 ## 9. 任务状态表
@@ -827,3 +866,6 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-09-23 | tail 历史触发计数纠错（完整决策源复核） | 逐日扫描 09-03~09-23 全部 DecisionSnapshot 的 `hunt_signals.status` 发现 **09-17 14:53 CST，decision 2326084 / 002045 的 tail 信号真实 triggered=1**（量比 0.338854≥0.33），但只有 1 个独立族、OPEN 需 2 族，故合法 `final_action=hold`，无派单；全窗口 `primary=tail` actionable 仍为 0。撤回 09-17 后各日报告/§10 行中的“连续 11~15 日 triggered=0”表述：真正连续零触发的窗口为 09-03~09-16（10 个完整原始证据日；此前 09-16 行写的“09-02~09-16 连续 10 日”起点有误），该窗口已使问 2/4 达到原定条件性 `KEEP_CURRENT`；09-17 的单次非 actionable 触发打断后续连续零触发流水，但**没有触发已约定的重开条件**（真实 actionable>0 或获批降阈值后真实触发），故条件性不预留裁决维持，并单列触发异常、不把“触发”偷换成“actionable”。09-18~09-23 四个完整证据日再次零触发。原始证据不覆盖。|
 | 2026-09-23 夜 | 调参可行性一次性审计（等精确缺口） | 见 `postmarket-optimization-analysis-20260923.md` 新增复核段。旧终端 CSV 精确匹配 122 笔（费 850.640386），生产实费 67 笔（438.145223），193 笔中 189 笔有真实费用；仅缺 09-16 四笔卖单（15296~15299）。现网 bridge 的这四笔为 filled_quantity=0/无 filled_commission 的旧格式占位，不能假定零费用。读回只读重放后基线现金差从 1326.348850 减至 37.563241；用已在 189/189 笔真实费用样本验证的费率估算四笔恰约 37.563240、残差 0.000001，但必须以原始终端导出取代估算后才可宣布对账闭环。起/终仓位精确匹配，`baseline_cash_reconciled=false`；0.20 场景仍含四笔真实交易挤占和 1100 股未平仓，无可上线调参裁决。只请用户补 09-16 全日交易/资金流水一次；其余日不重导，不变更生产。|
 | 2026-09-23 夜 | 一次性调参可行性审计终结 | 用户 09-16 原始归档 8 笔成交 + 终端同屏截图 8 笔及手续费四笔逐单唯一匹配；屏显卖费 9.93/8.86/8.89/9.88 元（总 37.56 元，精度 0.01），补完 193/193 笔实际费。只读重放原件 `postmarket-evidence/replay/tail-threshold-fee-audit-20260923-v3.json`：期末仓位及 193 笔唯一 ID 一致，现金差 +0.003241、权益差 +0.004034，均在终端显示分位精度内；原费用/现金阻断闭合。0.20 的相对权益 +669.092525 含 4 笔真实交易挤占、1100 股未平仓及估计反事实费，不可当已实现 alpha；分数真实净额仍无可靠单调性。证据裁决 `NOT_READY_OR_CONFLICTING`、执行 `KEEP_CURRENT`，**本轮调参尝试结案**；非自动延续至 20 日/100 笔，也不继续索取费用文件。只维持常规 P0 结构巡检和本节所列条件性重开。|
+
+| 2026-10-12 | P0 后第二十个完整交易日盘后验证 | 见 `postmarket-verification-20261012.md`。初检 23/1/1 已被 10-13 冻结证据复核 **PASS=21 / FAIL=3 / WARN=1** 覆盖（A1 分类缺口、A2 卖单错链、A6 错位审计）：22,385 条决策、693 actionable 全部合法收口（cooldown=657 / window_blocked=26 / load_guard_blocked=4 / ordered=5 / price_invalid=1），静默失败=0；A9 funnel 三项守恒（actionable=693/693、unique_opportunity=18/18）；A10 全部同代 gen-0001-7c1c862d6bcdde9c。当日 11 笔成交（5 buy + 6 sell 全 filled），6 个卖出 lot 全部 `realized_fee_coverage=full_lifecycle`，production_full_lifecycle 66→81；归因 daily 双口径一致（gross=+1,771.00 / net=+1,687.91 = 6 笔卖单合计）。**FAIL 项 A1**：5 条决策 `score_method=eastmoney_financial_event_v1` 落 `unknown`（根因见 §8.3 D1，本轮已修复本地代码、未部署）。**D2**：退出路径 `linked_trade_id` 回填污染买入侧决策，已选 C 并本地验证；**D3** RA 日期引号错误已真实上游确认并本地修复（§8.3）。用户 10-13 最新指令禁止部署。数量门槛全部达成：完整原始证据日 20/20、费用完整有分数 CLOSED 133/133、四分位 34/33/33/33；按 §8.2 与 §8.2.1「数量达标本身不触发调参」，问 1/3/5 维持 `NOT_READY_OR_CONFLICTING`、问 2/4 维持条件性 `KEEP_CURRENT`。Sweep 已结算（high-water 113,026.03、已扫出 6,000、pending/inflight=0）。未改参数、未部署、未迁移。|
+| 2026-09-30 | P0 后第十九个完整交易日盘后验证（含 09-24/09-28/09-29 三日补录） | 见 `postmarket-verification-20260930.md`。四日合计 87,157 条决策、A2 静默失败均 0；09-30 当日 PASS=24/FAIL=0/WARN=1（A7 声明性）。当日 10 buy（1 expired）+7 sell 全 filled，7 个卖出 lot 全为生产 full_lifecycle、net=-379.61；累计费用完整有分数 CLOSED **124/124**（历史恢复 58 + 生产 66），四分位 31/31/31/31、同代/元数据未知/跨代=78/46/0，完整原始证据日 19/20（仅差 1 完整日，09-25 中秋休市不计）。**补录揭示新证据**：09-28 14:54 完整决策 2464651/603396 tail 信号量比 0.440≥0.33、独立族=2 达 OPEN 门槛、`final_action=open`，但 dispatch `capacity_blocked`（占槽 10/10）未派单；随后两日 603396 由 39.20 跌至 35.28→33.50（-14.6%），系问 2/4 首例真实可执行 tail 被占槽挤出的样本，但后续大跌反证「不预留」方向正确，裁决维持条件性 `KEEP_CURRENT` 且把此前「无 tail 触发」的表述修正为「09-17 触发 HOLD + 09-28 真实可执行被容量拦截」。09-25 中秋休市、26/27 周末无数据。Sweep 09-30 已结算（high-water 113,026.03，pending/inflight=0，已提 6,000）。未改参数/配置/部署/迁移。|

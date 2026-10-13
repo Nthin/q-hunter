@@ -111,6 +111,13 @@ def _build_paper_trade_decision_snapshot_dto(
         signal_dto_cls=PaperDecisionSignalSnapshotDTO,
         include_detail=True,
     )
+    # 入场行可被同一 lot 的后续退出更新；卖单必须展示自己的逐笔审计。
+    time_stop = trade.extra.get("time_stop") if isinstance(trade.extra, dict) else None
+    if trade.direction == "sell" and isinstance(time_stop, dict):
+        payload["detail"] = {
+            **payload["detail"],
+            "time_stop": {**time_stop, "entry_decision_id": decision.id},
+        }
     return PaperTradeDecisionSnapshotDTO(
         trade_id=trade.id,
         **payload,
@@ -737,6 +744,26 @@ def list_trades(
     rows = query.order_by(PaperTrade.created_at.desc()).all()
 
     trade_ids = [trade.id for trade in rows]
+    exit_entries: dict[int, int | None] = {}
+    for trade in rows:
+        extra = trade.extra if isinstance(trade.extra, dict) else {}
+        time_stop = extra.get("time_stop")
+        if trade.direction != "sell" or not (
+            trade.trigger_strategy_code == "intraday_time_stop"
+            or isinstance(time_stop, dict)
+        ):
+            continue
+        entry_id = (
+            time_stop.get("entry_buy_trade_id") if isinstance(time_stop, dict) else None
+        )
+        try:
+            exit_entries[trade.id] = int(entry_id) if entry_id is not None else None
+        except (TypeError, ValueError):
+            exit_entries[trade.id] = None
+    # 策略过滤时入场买单未必在 rows 中，仍需批量读取其决策，不能 N+1 查库。
+    trade_ids.extend(
+        entry_id for entry_id in exit_entries.values() if entry_id is not None
+    )
     decision_map: dict[int, DecisionSnapshot] = {}
     if trade_ids:
         decisions = (
@@ -776,8 +803,17 @@ def list_trades(
             if meta:
                 trigger_strategy_name = meta.name
         decision_snapshot = None
-        decision = decision_map.get(trade.id)
-        if decision is None:
+        if trade.id in exit_entries:
+            # time-stop 只读真实入场行，既不读历史卖单错链，也不猜同日最新行。
+            decision = decision_map.get(exit_entries[trade.id])
+            if decision is not None and (
+                decision.symbol != trade.symbol
+                or decision.final_action not in {"open", "add"}
+            ):
+                decision = None
+        else:
+            decision = decision_map.get(trade.id)
+        if decision is None and trade.id not in exit_entries:
             decision = find_trade_decision_snapshot(
                 db,
                 context_type="paper_trading",

@@ -25,7 +25,7 @@ q-hunter 模拟盘于 2026-09-01 部署 P0 结构修正（计划：`docs/harness
 
 - **远端只读**：不修改 session、持仓、参数、归因、Sweep；不调用 rebuild/backfill/settle/reconcile 等写接口。允许在本地仓库写验证证据和报告。
 - **全决策源强制**：`/trades` 只能看到 linked trade，不能证明无 trade 的 blocked/静默失败决策。A2 和 tail 分析必须读取 `decision_snapshots` 全量；缺失时只能 WARN/NOT_READY，不得裁决 PASS。
-- **P0 静默失败立即阻断**：任一 `final_action ∈ {open, add}` 决策既无 `linked_trade_id`，又无合法 `dispatch.outcome`，立即停止调参分析并按计划 §5.3 上报；不得被成交样本掩盖。
+- **P0 静默失败立即阻断**：任一 `final_action ∈ {open, add}` 决策既无同 session/symbol 的真实买单链接，又无合法 `dispatch.outcome`，立即停止调参分析并按计划 §5.3 上报；卖单/不存在/错标的链接另报 FAIL，即使 outcome 合法也不能忽略。
 - `input_manifest.entry_dispatch` / `signal_ensemble.*` / `score_audit.*` 仅代表最近一次运行，不能冒充当日累计；每日累计以完整 DecisionSnapshot 为准。
 - 非交易日无数据正常 SKIP；08-12 前 unattributed 历史记录、08-31 前 ABR `score_method=unknown` 不算回归。
 - **不自动调参**：即使样本达标也只输出裁决和候选值。参数、配置、代码、部署、迁移必须先更新 Plan，再取得用户明确确认。
@@ -53,13 +53,36 @@ ssh -f -N -L 44000:127.0.0.1:44000 qh
    - `session.json`、`trades.json`、`positions.json`；
    - `attribution-strategy_contribution.json`、`attribution-signal_family.json`、`attribution-entry_route.json`、`attribution-daily.json`；
    - `sweep-status.json`、`sweep-ledger.json`。
-3. 通过 qh 容器内 SQLAlchemy **只读**导出完整 DecisionSnapshot（包含 `linked_trade_id=NULL`）：
+3. 通过 qh 容器内 SQLAlchemy **只读**导出完整 DecisionSnapshot（包含 `linked_trade_id=NULL`）。该文件展开 `hunt_signals`/`avoid_hits` 后可达数百 MB（10-12 约 240 MB）；裸管道 300 s 曾留下约 111 MB 的**截断 JSON**。固定在 **qh 端先 gzip 再经 SSH 传输**（在本机 gzip 不会减少网络传输量），执行工具超时设为 **2,400,000 ms（40 分钟）**。远端启用 pipefail，全部校验后才落盘：
 
 ```bash
-ssh qh "docker exec -i q_hunter_app python - --date YYYY-MM-DD --session-id {S}" \
+# 使用 bash 执行；DAY/SID 根据目标日和已发现会话填写，DEST 已存在时按第 4 步选 revision-N。
+DAY=YYYY-MM-DD; SID={S}
+DEST=docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json
+TMP=$(mktemp -d)
+if ssh qh "bash -o pipefail -c 'docker exec -i q_hunter_app python - --date $DAY --session-id $SID | gzip -1'" \
   < .agents/skills/q-hunter-postmarket-review/scripts/export_decision_snapshots.py \
-  > docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json
+  > "$TMP/decisions.json.gz" 2> "$TMP/decisions.err" \
+  && gzip -t "$TMP/decisions.json.gz" \
+  && gzip -dc "$TMP/decisions.json.gz" > "$TMP/decisions.json" \
+  && python3 - "$TMP/decisions.json" "$DAY" "$SID" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    d = json.load(f)
+assert d['date'] == sys.argv[2] and d['session_id'] == int(sys.argv[3])
+assert d['total'] == len(d['items'])
+print(d['date'], d['total'], len(d['items']))
+PY
+then
+  # 不覆盖已有冻结证据；先校验 JSON，再发布最终文件。
+  test ! -e "$DEST" && mv "$TMP/decisions.json" "$DEST"
+else
+  echo "导出失败，保留 $TMP 中的错误与截断文件供排查；不得用于验证" >&2
+  exit 1
+fi
 ```
+
+   判定规则：SSH/远端 Python/gzip 任一失败、错误文件出现 `Exited due to signal`、gzip 校验失败、JSON 不可解析、date/session 不符或 `total != len(items)` 一律视为**导出失败**，不得发布最终文件或继续 A2/A9/A10/tail 分析。错误文件留在独立临时目录，避免并行任务混用；排查后可重跑。`entry_funnel.latest` 是最近一次运行口径，仅在覆盖同一目标窗口时与导出条数核对，不把相近量级当完整性证明。
 
 4. 幂等规则：同 date/session 再执行时先计算 SHA-256；相同则不重复写；不同则保留 `revision-N` 并在报告列出变化原因，禁止静默覆盖历史证据。
 5. 从全部原始证据完整重建累计索引并读回；禁止仅凭哈希或追加调用成功声称计数正确：
@@ -97,7 +120,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### A2 · OPEN/ADD 全量收口
 
 - 遍历完整 `decisions.json` 中所有 `final_action=open/add`，不是仅遍历 trades。
-- 每笔必须满足：`linked_trade_id` 存在，或 `detail.dispatch.outcome` 属于合法收口枚举。
+- 每笔必须满足：链接到同 session/symbol 的真实 **buy**，或 `detail.dispatch.outcome` 属于合法收口枚举；任何错误链接另报 FAIL，不能靠卖单链接掩盖非法 outcome。
 - 当日 outcome 分布写入证据；`pending_after_finalize=0`。
 - manifest 最近一次运行守恒：`actionable = ordered + submission_unknown + Σ blocked.values()`。
 
@@ -114,7 +137,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### A6 · 交易日 time stop
 
-- 仅检查真实 `intraday_time_stop` 卖单：必须有 `holding_trading_days`、`calendar_source`。
+- 真实 time-stop 卖单必须有 `holding_trading_days`、`calendar_source`；`entry_buy_trade_id` 必须命中同 session/symbol 的买单，卖单所展示的决策时点必须与该买单的入场快照一致；`exit_trade_id` 存在时必须等于卖单 id。字段齐全但写在无关 ADD 行不算 PASS。
 - 日历健康状态接受 `ok` 或 `available`，同时要求 coverage=true、skipped=false。
 - 日历不可用时必须 skipped=true 且 time-stop 卖单=0，证明 fail-closed；否则 FAIL。
 

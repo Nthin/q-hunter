@@ -527,11 +527,16 @@ class SectorProvider(BaseAkshareProvider):
                     },
                     referer="https://data.eastmoney.com/",
                 )
-                p0_datacenter_breaker.record_success()
-                if int(payload.get("rc", 0)) != 0:
+                if (
+                    payload.get("success") is False
+                    or int(payload.get("code", 0)) != 0
+                    or int(payload.get("rc", 0)) != 0
+                ):
                     raise RuntimeError(
-                        f"Eastmoney {report_name} rc={payload.get('rc')}"
+                        f"Eastmoney {report_name} code={payload.get('code')} "
+                        f"rc={payload.get('rc')} message={payload.get('message')}"
                     )
+                p0_datacenter_breaker.record_success()
                 data = payload.get("result") or {}
                 if total_count is None:
                     raw_total = data.get("count") or data.get("total")
@@ -644,7 +649,7 @@ class SectorProvider(BaseAkshareProvider):
         return self._fetch_eastmoney_market_rows(
             "RPT_PUBLIC_BS_APPOIN",
             columns,
-            f'(REPORT_DATE="{report_date}")',
+            f"(REPORT_DATE='{report_date}')",
             query,
             use_cache=use_cache,
             cache_key=("report_appointment_market", report_date),
