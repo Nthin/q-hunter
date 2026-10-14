@@ -166,7 +166,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### A11 · 索引一致性
 
-- 只接受 `rebuild_postmarket_index.py` 重建的 schema v4 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒（金额按已知精度容差 <0.01 元）。
+- 只接受 `rebuild_postmarket_index.py` 重建的 schema v4 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒。金额容差按口径建模，不取固定值：费用残差 ≤0.01 元；毛利/净额容差 = `0.00005 × 数量 + 0.005`（成本基准快照 `round(avg_cost,4)` 的舍入上界）与 `+0.01`（净额另含费用分摊）。**不得用固定 0.01 元比较全精度 FIFO 重算结果**：数量越大残差越大（2026-10-14 实例：卖单 15498/700 股残差 0.019966 元被判硬失败，而生产侧 89/89 卖单的 `gross=(filled_price-round(avg_cost,4))*qty` 与 `net=gross-fee` 精确自洽）。
 - 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
 
 ### E1 · 经济结果

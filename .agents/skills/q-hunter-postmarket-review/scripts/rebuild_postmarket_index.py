@@ -488,6 +488,22 @@ def _fifo_lots(
     return closed, open_count
 
 
+def _cost_basis_precision_tolerance(quantity: int) -> float:
+    """FIFO 全精度重算与生产持久化 gross 之间的允许偏差上界。
+
+    生产侧 `derive_trade_pnl_from_snapshot` 用成交时的成本基准快照
+    （`extra.cost_basis_at_fill` = 券商 `/account` 的 `vwap`，已被
+    `paper_trading_accounting` round 到 4 位小数）计算：
+
+        gross = round((filled_price - round(avg_cost, 4)) * quantity, 2)
+
+    本索引按买入单 `filled_price` 全精度重算，因此两项差异上界为
+    `0.00005 * quantity`（成本基准舍入）加上 `0.005`（毛利 round 2）。
+    这不是放宽容差：超出该上界的偏差仍按账务不一致硬失败。
+    """
+    return round(0.00005 * max(int(quantity), 0) + 0.005, 6)
+
+
 def _accounting_audit(
     lots: list[dict[str, Any]], trades: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -502,6 +518,13 @@ def _accounting_audit(
         ):
             continue
         rows = by_sell.get(int(trade["id"]), [])
+        quantity = _quantity(trade)
+        gross_tolerance = _cost_basis_precision_tolerance(quantity)
+        tolerances = {
+            "gross_pnl": gross_tolerance,
+            "net_pnl": round(gross_tolerance + 0.01, 6),
+            "realized_pnl_fee_total": 0.01,
+        }
         residuals = {}
         for lot_key, trade_key in (
             ("gross_pnl", "gross_pnl"),
@@ -519,15 +542,36 @@ def _accounting_audit(
         ok = (
             bool(rows)
             and all(row["fee_complete"] for row in rows)
-            and sum(row["quantity"] for row in rows) == _quantity(trade)
+            and sum(row["quantity"] for row in rows) == quantity
             and all(
-                value is not None and abs(value) < 0.01 for value in residuals.values()
+                value is not None and abs(value) <= tolerances[lot_key]
+                for lot_key, value in residuals.items()
             )
         )
-        checks.append({"sell_trade_id": trade["id"], "ok": ok, "residuals": residuals})
+        checks.append(
+            {
+                "sell_trade_id": trade["id"],
+                "ok": ok,
+                "quantity": quantity,
+                "residuals": residuals,
+                "tolerances": tolerances,
+            }
+        )
     return {
         "ok": all(row["ok"] for row in checks),
-        "tolerance": 0.01,
+        "tolerance": (
+            "gross/net 按成本基准精度上界 0.00005*qty+0.005（+0.01 费用分摊）；"
+            "费用残差 0.01"
+        ),
+        "tolerance_model": {
+            "gross_pnl": "0.00005 * quantity + 0.005",
+            "net_pnl": "0.00005 * quantity + 0.015",
+            "realized_pnl_fee_total": 0.01,
+            "reason": (
+                "生产 gross 使用 round(avg_cost, 4) 的成本基准快照，索引按 "
+                "filled_price 全精度重算"
+            ),
+        },
         "scope": "production_full_lifecycle_sell_orders",
         "sell_orders": checks,
     }
