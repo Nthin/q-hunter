@@ -86,8 +86,14 @@ from app.services.paper_trading_observability import refresh_session_observabili
 from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_COOLDOWN,
     DISPATCH_OUTCOME_LOAD_GUARD_BLOCKED,
+    DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+    DISPATCH_OUTCOME_OPEN_ORDER_EXISTS,
+    DISPATCH_OUTCOME_ORDER_GATE_BLOCKED,
     DISPATCH_OUTCOME_PENDING_DISPATCH,
+    DISPATCH_OUTCOME_POSITION_SYNC_FAILED,
+    DISPATCH_OUTCOME_PRICE_INVALID,
     DISPATCH_OUTCOME_TIME_STOP_EXIT,
+    DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
     DISPATCH_OUTCOME_WINDOW_BLOCKED,
     SIGNAL_AUDIT_COUNTER_KEYS,
     _coerce_initial_size_fraction,
@@ -96,9 +102,12 @@ from app.services.paper_trading_helpers import (
     _is_open_sell_order_status,
     _utc_now,
     attach_pending_entry_fields,
+    broker_position_sell_inputs,
     build_dispatch_payload,
     build_entry_thesis,
     build_mutex_group_mapping,
+    classify_exit_order_outcome,
+    close_exit_dispatch,
     compute_buy_quantity,
     persist_time_stop_exit_detail,
     record_signal_audit_counters,
@@ -107,7 +116,6 @@ from app.services.paper_trading_service import (
     RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     analyze_sellable_quantity_from_trade_log,
-    estimate_sellable_quantity_from_trade_log,
     make_trade_idempotency_prefix,
 )
 from app.services.strategy_runtime import (
@@ -474,6 +482,7 @@ class _IntradayTickState:
     gateway: Any = None
     local_positions: dict[str, Any] = field(default_factory=dict)
     bridge_positions_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
+    broker_positions_query_ok: bool = False
     load_guard: IntradayLoadGuard | None = None
 
     # --- _step_load_intraday_candidates 产出 ---
@@ -625,6 +634,16 @@ def _execute_intraday_impl(
         if order_gate_acquired:
             _step_retry_rejected_orders(state)
             _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
+        else:
+            logger.error(
+                "exit dispatch blocked: order gate not acquired | session=%s",
+                session_id,
+            )
+            _close_intraday_exit_dispatches(
+                state,
+                outcome=DISPATCH_OUTCOME_ORDER_GATE_BLOCKED,
+                reason_detail="下单门未获得，本批退出未执行",
+            )
         state.time_stop_add_blocked = 0
         if time_stop_holding_days:
             state.add_signals, state.time_stop_add_blocked = (
@@ -744,12 +763,17 @@ def _step_initial_reconcile(state: _IntradayTickState) -> None:
 
     state.gateway = service._get_realtime_market_provider()
     service.reconciler.reconcile_orders(session_id)
-    synced_positions = service.reconciler.sync_positions(session_id)
-    state.bridge_positions_by_symbol = {
-        str(item.get("symbol") or ""): item
-        for item in synced_positions
-        if item.get("symbol")
-    }
+    query_ok, synced_positions = service.reconciler.sync_positions_strict(session_id)
+    state.broker_positions_query_ok = bool(query_ok)
+    state.bridge_positions_by_symbol = (
+        {
+            str(item.get("symbol") or ""): item
+            for item in synced_positions
+            if item.get("symbol")
+        }
+        if query_ok
+        else {}
+    )
     # 拒单自动重试改到账户下单门内（T3-9）；此处只同步持仓投影。
     state.local_positions = service.reconciler.load_local_positions(session_id)
     state.load_guard = _get_intraday_load_guard(state.session.id)
@@ -777,6 +801,7 @@ def _step_retry_rejected_orders(state: _IntradayTickState) -> None:
             session_id,
             trade_date=state.trade_date,
             bridge_positions_by_symbol=state.bridge_positions_by_symbol,
+            broker_query_ok=state.broker_positions_query_ok,
             max_positions=int(getattr(state.group, "max_positions", 0) or 0),
             slot_gate=None if skip_buys else slot_gate,
             skip_buys=skip_buys,
@@ -1769,6 +1794,29 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                     state.open_signals.append(decision)
                 else:
                     state.add_signals.append(decision)
+        elif aggregated.verdict in (ActionVerdict.EXIT, ActionVerdict.REDUCE):
+            has_position = (
+                symbol in local_positions and local_positions[symbol].quantity > 0
+            )
+            if not state.in_exit_window:
+                exit_outcome = DISPATCH_OUTCOME_WINDOW_BLOCKED
+                exit_reason = "不在退出窗口"
+            elif not has_position:
+                exit_outcome = DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                exit_reason = "no_position"
+            else:
+                exit_outcome = DISPATCH_OUTCOME_PENDING_DISPATCH
+                exit_reason = "评估完成，等待退出派单收口"
+            extra_patch["dispatch"] = build_dispatch_payload(
+                outcome=exit_outcome,
+                action=aggregated.verdict.value,
+                decision_time=(
+                    state.decision_time.isoformat()
+                    if state.decision_time is not None
+                    else None
+                ),
+                reason_detail=exit_reason,
+            )
         record_signal_audit_counters(
             lambda key, n=1: state.audit_counters.__setitem__(
                 key, state.audit_counters.get(key, 0) + n
@@ -1854,6 +1902,42 @@ def _step_apply_intraday_time_stop(state: _IntradayTickState) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+def _close_intraday_sell_dispatch(
+    state: _IntradayTickState,
+    symbol: str,
+    action: str,
+    outcome: str,
+    reason_detail: str | None = None,
+    trade: Any = None,
+    price: float | None = None,
+    quantity: int | None = None,
+) -> None:
+    close_exit_dispatch(
+        state.service,
+        state.session_id,
+        symbol,
+        state.decision_time,
+        action=action,
+        outcome=outcome,
+        reason_detail=reason_detail,
+        trade=trade,
+        price=price,
+        quantity=quantity,
+    )
+
+
+def _close_intraday_exit_dispatches(
+    state: _IntradayTickState,
+    *,
+    outcome: str,
+    reason_detail: str,
+) -> None:
+    for symbol, _snapshot in list(state.exit_signals):
+        _close_intraday_sell_dispatch(state, symbol, "exit", outcome, reason_detail)
+    for symbol, _snapshot in list(state.reduce_signals):
+        _close_intraday_sell_dispatch(state, symbol, "reduce", outcome, reason_detail)
+
+
 def _step_execute_intraday_exits_and_reduces(
     state: _IntradayTickState,
     time_stop_holding_days: dict[str, int],
@@ -1870,7 +1954,18 @@ def _step_execute_intraday_exits_and_reduces(
     now_cst = state.now_cst
 
     if not (state.in_exit_window and _is_now_in_market_session(datetime.now(_CST))):
+        _close_intraday_exit_dispatches(
+            state,
+            outcome=DISPATCH_OUTCOME_WINDOW_BLOCKED,
+            reason_detail="不在退出窗口或非交易时段",
+        )
         return
+
+    if not state.broker_positions_query_ok:
+        logger.error(
+            "exit sellable unavailable: broker position query failed, fail-closed | session=%s",
+            session.id,
+        )
 
     time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
@@ -1880,6 +1975,13 @@ def _step_execute_intraday_exits_and_reduces(
     for symbol, snapshot in state.exit_signals:
         pos = local_positions.get(symbol)
         if pos is None or pos.quantity <= 0:
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+                "no_position",
+            )
             continue
         existing_open_sells = open_sell_trade_map.get(symbol, [])
         if existing_open_sells:
@@ -1890,6 +1992,13 @@ def _step_execute_intraday_exits_and_reduces(
                 symbol,
                 len(existing_open_sells),
             )
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                DISPATCH_OUTCOME_OPEN_ORDER_EXISTS,
+                "open_sell_exists",
+            )
             continue
         if _should_skip_symbol_for_recommended_action(
             service,
@@ -1899,6 +2008,13 @@ def _step_execute_intraday_exits_and_reduces(
             RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
             sell_reject_cooldown_cache,
         ):
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                DISPATCH_OUTCOME_COOLDOWN,
+                "recommended_action_block_symbol_today",
+            )
             continue
         if _should_skip_symbol_for_uncertain_submission(
             service,
@@ -1907,29 +2023,39 @@ def _step_execute_intraday_exits_and_reduces(
             symbol,
             uncertain_sell_cache,
         ):
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
+                "submission_unknown_sell_frozen",
+            )
             continue
         priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         broker_position = state.bridge_positions_by_symbol.get(symbol) or {}
-        broker_sellable_qty = int(broker_position.get("sellable_quantity") or 0)
-        broker_volume_today = int(broker_position.get("volume_today") or 0)
         sellable_summary = analyze_sellable_quantity_from_trade_log(
             service,
             session.id,
             symbol,
             pos.quantity,
             trade_date,
-            broker_sellable_qty=broker_sellable_qty,
-            broker_volume_today=broker_volume_today,
+            **broker_position_sell_inputs(
+                state.bridge_positions_by_symbol.get(symbol),
+                query_ok=state.broker_positions_query_ok,
+            ),
         )
         sellable_qty = int(sellable_summary["sellable_qty"] or 0)
         if sellable_qty <= 0:
-            if symbol in time_stop_holding_days:
+            sell_reason = str(
+                sellable_summary.get("reason") or "insufficient_sellable_qty"
+            )
+            if symbol in time_stop_holding_days or sell_reason == "broker_query_failed":
                 logger.info(
                     "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                     session.id,
                     now_cst.isoformat(),
                     symbol,
-                    time_stop_holding_days[symbol],
+                    time_stop_holding_days.get(symbol),
                     time_stop_days,
                     pos.quantity,
                     sellable_qty,
@@ -1941,9 +2067,27 @@ def _step_execute_intraday_exits_and_reduces(
                     sellable_summary.get("open_sell_frozen"),
                     sellable_summary.get("uncertain_sell_frozen"),
                 )
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                (
+                    DISPATCH_OUTCOME_POSITION_SYNC_FAILED
+                    if sell_reason == "broker_query_failed"
+                    else DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                ),
+                sell_reason,
+            )
             continue
         price = priced_snapshot.best_bid_price or priced_snapshot.last_price
         if price is None or price <= 0:
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "exit",
+                DISPATCH_OUTCOME_PRICE_INVALID,
+                "price_invalid",
+            )
             continue
         prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
             symbol, trade_date
@@ -1995,19 +2139,37 @@ def _step_execute_intraday_exits_and_reduces(
                 (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
             ] = True
         if trade is not None and _counts_as_effective_order(trade):
-            broker_position["sellable_quantity"] = max(
-                0,
-                int(broker_position.get("sellable_quantity") or 0)
-                - int(trade.quantity or 0),
-            )
+            if symbol in state.bridge_positions_by_symbol:
+                broker_position["sellable_quantity"] = max(
+                    0,
+                    int(broker_position.get("sellable_quantity") or 0)
+                    - int(trade.quantity or 0),
+                )
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
+        _close_intraday_sell_dispatch(
+            state,
+            symbol,
+            "exit",
+            classify_exit_order_outcome(trade),
+            None,
+            trade=trade,
+            price=float(price) if price is not None else None,
+            quantity=sellable_qty,
+        )
 
     reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
     for symbol, snapshot in state.reduce_signals:
         pos = local_positions.get(symbol)
         if pos is None or pos.quantity <= 0:
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+                "no_position",
+            )
             continue
         existing_open_sells = open_sell_trade_map.get(symbol, [])
         if existing_open_sells:
@@ -2018,6 +2180,13 @@ def _step_execute_intraday_exits_and_reduces(
                 symbol,
                 len(existing_open_sells),
             )
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_OPEN_ORDER_EXISTS,
+                "open_sell_exists",
+            )
             continue
         if _should_skip_symbol_for_recommended_action(
             service,
@@ -2027,6 +2196,13 @@ def _step_execute_intraday_exits_and_reduces(
             RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY,
             sell_reject_cooldown_cache,
         ):
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_COOLDOWN,
+                "recommended_action_block_symbol_today",
+            )
             continue
         if _should_skip_symbol_for_uncertain_submission(
             service,
@@ -2035,26 +2211,63 @@ def _step_execute_intraday_exits_and_reduces(
             symbol,
             uncertain_sell_cache,
         ):
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
+                "submission_unknown_sell_frozen",
+            )
             continue
         reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
         if reduce_qty <= 0:
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+                "reduce_qty_below_lot",
+            )
             continue
         priced_snapshot = gateway.get_snapshot(symbol, include_bridge=True) or snapshot
         broker_position = state.bridge_positions_by_symbol.get(symbol) or {}
-        sellable_qty = _estimate_sellable_quantity(
+        sellable_summary = analyze_sellable_quantity_from_trade_log(
             service,
             session.id,
             symbol,
             pos.quantity,
             trade_date,
-            broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
-            broker_volume_today=int(broker_position.get("volume_today") or 0),
+            **broker_position_sell_inputs(
+                state.bridge_positions_by_symbol.get(symbol),
+                query_ok=state.broker_positions_query_ok,
+            ),
         )
-        sellable_qty = min(sellable_qty, reduce_qty)
+        sellable_qty = min(int(sellable_summary["sellable_qty"] or 0), reduce_qty)
         if sellable_qty <= 0:
+            sell_reason = str(
+                sellable_summary.get("reason") or "insufficient_sellable_qty"
+            )
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                (
+                    DISPATCH_OUTCOME_POSITION_SYNC_FAILED
+                    if sell_reason == "broker_query_failed"
+                    else DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                ),
+                sell_reason,
+            )
             continue
         price = priced_snapshot.best_bid_price or priced_snapshot.last_price
         if price is None or price <= 0:
+            _close_intraday_sell_dispatch(
+                state,
+                symbol,
+                "reduce",
+                DISPATCH_OUTCOME_PRICE_INVALID,
+                "price_invalid",
+            )
             continue
         prev_close = priced_snapshot.prev_close or service.orders.get_prev_close(
             symbol, trade_date
@@ -2079,14 +2292,25 @@ def _step_execute_intraday_exits_and_reduces(
                 (symbol, RECOMMENDED_ACTION_BLOCK_SYMBOL_TODAY)
             ] = True
         if trade is not None and _counts_as_effective_order(trade):
-            broker_position["sellable_quantity"] = max(
-                0,
-                int(broker_position.get("sellable_quantity") or 0)
-                - int(trade.quantity or 0),
-            )
+            if symbol in state.bridge_positions_by_symbol:
+                broker_position["sellable_quantity"] = max(
+                    0,
+                    int(broker_position.get("sellable_quantity") or 0)
+                    - int(trade.quantity or 0),
+                )
             state.exit_count += 1
             if _is_open_sell_order_status(trade.order_status):
                 open_sell_trade_map.setdefault(symbol, []).append(trade)
+        _close_intraday_sell_dispatch(
+            state,
+            symbol,
+            "reduce",
+            classify_exit_order_outcome(trade),
+            None,
+            trade=trade,
+            price=float(price) if price is not None else None,
+            quantity=sellable_qty,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2998,27 +3222,6 @@ def _apply_loss_budget(
     service.db.refresh(session)
     raise ValueError(
         f"会话 {session_id} 盘中自动暂停：{manifest['auto_paused_reason']}"
-    )
-
-
-def _estimate_sellable_quantity(
-    service: "PaperTradingService",
-    session_id: int,
-    symbol: str,
-    current_qty: int,
-    trade_date: str,
-    *,
-    broker_sellable_qty: int | None = None,
-    broker_volume_today: int | None = None,
-) -> int:
-    return estimate_sellable_quantity_from_trade_log(
-        service,
-        session_id,
-        symbol,
-        current_qty,
-        trade_date,
-        broker_sellable_qty=broker_sellable_qty,
-        broker_volume_today=broker_volume_today,
     )
 
 

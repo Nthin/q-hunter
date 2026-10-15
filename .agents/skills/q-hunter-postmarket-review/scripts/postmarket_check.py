@@ -50,7 +50,10 @@ DISPATCH_OUTCOMES = {
     "order_gate_blocked",
     "time_stop_exit",
     "idempotent_replay",
+    "no_sellable_qty",
+    "uncertain_sell_blocked",
 }
+# pending_dispatch 不在上列中。EXIT/REDUCE 结束后仍为该值或缺失，即未收口。
 
 results: list[tuple[str, str, str]] = []  # (status, item, evidence)
 
@@ -63,7 +66,9 @@ def record(status: str, item: str, evidence: str = "") -> None:
     print(f"{mark} {item}" + (f" — {evidence}" if evidence else ""))
 
 
-def get_json(base: str, path: str, timeout: int = 15) -> dict | list:
+# 默认超时 90s：bridge 不可达时 /positions、/sweep/status 等端点会各自等待
+# bridge connect timeout（30s / 60s / 180s）后才返回，15s 会让脚本中途崩溃。
+def get_json(base: str, path: str, timeout: int = 90) -> dict | list:
     url = base.rstrip("/") + path
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -362,6 +367,28 @@ def main() -> int:
             "A2 OPEN/ADD 全量收口",
             f"actionable={len(actionable_decisions)} outcomes={dict(outcomes)}；"
             f"静默失败={silent_failures or '无'}；错误链接={invalid_links or '无'}",
+        )
+        exit_rows = [
+            snapshot
+            for snapshot in decision_snapshots
+            if snapshot.get("final_action") in {"exit", "reduce"}
+        ]
+        exit_missing = []
+        exit_outcomes = Counter()
+        for snapshot in exit_rows:
+            dispatch = (snapshot.get("detail") or {}).get("dispatch")
+            outcome = dispatch.get("outcome") if isinstance(dispatch, dict) else None
+            if outcome:
+                exit_outcomes[outcome] += 1
+            if outcome not in DISPATCH_OUTCOMES or outcome == "pending_dispatch":
+                exit_missing.append(
+                    f"decision={snapshot.get('id')} symbol={snapshot.get('symbol')} outcome={outcome or 'missing'}"
+                )
+        record(
+            "FAIL" if exit_missing else "PASS",
+            "A2x EXIT/REDUCE 派单收口",
+            f"exit/reduce={len(exit_rows)} outcomes={dict(exit_outcomes)}；"
+            f"未收口={len(exit_missing)}；样例={exit_missing[:5] or '无'}",
         )
     elif today_buys:
         record(

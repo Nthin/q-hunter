@@ -57,6 +57,9 @@ from app.services.paper_trading_generation import (
 from app.services.paper_trading_observability import refresh_session_observability
 from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_COOLDOWN,
+    DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+    DISPATCH_OUTCOME_PENDING_DISPATCH,
+    DISPATCH_OUTCOME_POSITION_SYNC_FAILED,
     DISPATCH_OUTCOME_TIME_STOP_EXIT,
     DISPATCH_OUTCOME_WINDOW_BLOCKED,
     _counts_as_effective_order,
@@ -66,11 +69,14 @@ from app.services.paper_trading_helpers import (
     _coerce_initial_size_fraction,
     analyze_sellable_quantity_from_trade_log,
     attach_pending_entry_fields,
+    broker_position_sell_inputs,
+    build_dispatch_payload,
     build_entry_thesis,
     build_mutex_group_mapping,
+    classify_exit_order_outcome,
+    close_exit_dispatch,
     compute_buy_quantity,
     count_holding_trading_days,
-    estimate_sellable_quantity_from_trade_log,
     inspect_trade_calendar_result,
     persist_time_stop_exit_detail,
     record_signal_audit_counters,
@@ -304,9 +310,10 @@ class DailyRunService(BasePaperSubService):
             )
             mutex_groups = build_mutex_group_mapping(members)
 
-        # 先同步 bridge 真相源，再加载本地投影用于后续计算
+        # 先同步 bridge 真相源，再加载本地投影用于后续计算。
+        # 查询失败不得当成空仓；这里只刷新投影，卖出以评估后的 strict 结果为准。
         with perf.step("sync_positions_pre"):
-            self._service.reconciler.sync_positions(session_id)
+            self._service.reconciler.sync_positions_strict(session_id)
 
         # 1. 候选池（粗筛 + Phase A 执行预筛）
         with perf.step("load_runtime_candidates"):
@@ -352,12 +359,18 @@ class DailyRunService(BasePaperSubService):
 
         # 卖出前再次读取 broker 当前可用量；日级评估耗时较长，不能复用开始时的快照。
         with perf.step("sync_positions_post_evaluate"):
-            synced_positions = self._service.reconciler.sync_positions(session_id)
-            bridge_positions_by_symbol = {
-                str(item.get("symbol") or ""): item
-                for item in synced_positions
-                if item.get("symbol")
-            }
+            broker_query_ok, synced_positions = (
+                self._service.reconciler.sync_positions_strict(session_id)
+            )
+            bridge_positions_by_symbol = (
+                {
+                    str(item.get("symbol") or ""): item
+                    for item in synced_positions
+                    if item.get("symbol")
+                }
+                if broker_query_ok
+                else {}
+            )
             local_positions = self._service.reconciler.load_local_positions(session_id)
 
         # 3.5 time_stop_days 超时止损
@@ -399,6 +412,7 @@ class DailyRunService(BasePaperSubService):
                     trade_date=trade_date,
                     local_positions=local_positions,
                     bridge_positions_by_symbol=bridge_positions_by_symbol,
+                    broker_query_ok=bool(broker_query_ok),
                     exit_signals=signals["exit_signals"],
                     reduce_signals=signals["reduce_signals"],
                     time_stop_holding_days=time_stop_holding_days,
@@ -1120,14 +1134,28 @@ class DailyRunService(BasePaperSubService):
                     open_signals.append(decision)
                 else:
                     add_signals.append(decision)
+            if aggregated.verdict in (ActionVerdict.EXIT, ActionVerdict.REDUCE):
+                has_position = (
+                    symbol in local_positions and local_positions[symbol].quantity > 0
+                )
+                extra["dispatch"] = build_dispatch_payload(
+                    outcome=(
+                        DISPATCH_OUTCOME_PENDING_DISPATCH
+                        if has_position
+                        else DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                    ),
+                    action=aggregated.verdict.value,
+                    decision_time=decision_time.isoformat(),
+                    reason_detail=(
+                        "评估完成，等待退出派单收口" if has_position else "no_position"
+                    ),
+                )
+                if has_position and aggregated.verdict == ActionVerdict.EXIT:
+                    exit_signals.add(symbol)
+                if has_position and aggregated.verdict == ActionVerdict.REDUCE:
+                    reduce_signals.add(symbol)
             snap.extra = extra
             record_signal_audit_counters(perf.incr, extra)
-
-            if symbol in local_positions and aggregated.verdict == ActionVerdict.EXIT:
-                exit_signals.add(symbol)
-
-            if symbol in local_positions and aggregated.verdict == ActionVerdict.REDUCE:
-                reduce_signals.add(symbol)
 
             # 每 20 标的提交一次，避免单次事务过大阻塞决策快照表
             eval_count += 1
@@ -1193,12 +1221,44 @@ class DailyRunService(BasePaperSubService):
         exit_signals: set[str],
         reduce_signals: set[str],
         time_stop_holding_days: dict[str, int],
+        broker_query_ok: bool = True,
     ) -> int:
         time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
         exit_count = 0
+        decision_time = trade_datetime_cst(trade_date, 15, 0, 0)
+        if not broker_query_ok:
+            logger.error(
+                "daily exit sellable unavailable: broker position query failed, fail-closed | session=%s trade_date=%s",
+                session.id,
+                trade_date,
+            )
+
+        def _close(
+            symbol: str,
+            action: str,
+            outcome: str,
+            reason: str | None,
+            trade: Any = None,
+            price: float | None = None,
+            quantity: int | None = None,
+        ) -> None:
+            close_exit_dispatch(
+                self._service,
+                session.id,
+                symbol,
+                decision_time,
+                action=action,
+                outcome=outcome,
+                reason_detail=reason,
+                trade=trade,
+                price=price,
+                quantity=quantity,
+            )
+
         for symbol in list(exit_signals):
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                _close(symbol, "exit", DISPATCH_OUTCOME_NO_SELLABLE_QTY, "no_position")
                 continue
             broker_position = bridge_positions_by_symbol.get(symbol) or {}
             sellable_summary = analyze_sellable_quantity_from_trade_log(
@@ -1207,18 +1267,26 @@ class DailyRunService(BasePaperSubService):
                 symbol,
                 pos.quantity,
                 trade_date,
-                broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
-                broker_volume_today=int(broker_position.get("volume_today") or 0),
+                **broker_position_sell_inputs(
+                    bridge_positions_by_symbol.get(symbol),
+                    query_ok=broker_query_ok,
+                ),
             )
             sellable_qty = int(sellable_summary["sellable_qty"] or 0)
             if sellable_qty <= 0:
-                if symbol in time_stop_holding_days:
+                sell_reason = str(
+                    sellable_summary.get("reason") or "insufficient_sellable_qty"
+                )
+                if (
+                    symbol in time_stop_holding_days
+                    or sell_reason == "broker_query_failed"
+                ):
                     logger.info(
                         "time_stop detected but no sellable quantity: session=%s symbol=%s trade_date=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                         session.id,
                         symbol,
                         trade_date,
-                        time_stop_holding_days[symbol],
+                        time_stop_holding_days.get(symbol),
                         time_stop_days,
                         pos.quantity,
                         sellable_qty,
@@ -1230,6 +1298,16 @@ class DailyRunService(BasePaperSubService):
                         sellable_summary.get("open_sell_frozen"),
                         sellable_summary.get("uncertain_sell_frozen"),
                     )
+                _close(
+                    symbol,
+                    "exit",
+                    (
+                        DISPATCH_OUTCOME_POSITION_SYNC_FAILED
+                        if sell_reason == "broker_query_failed"
+                        else DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                    ),
+                    sell_reason,
+                )
                 continue
             prev_close = self._service.orders.get_prev_close(symbol, trade_date)
             trigger = "time_stop" if symbol in time_stop_holding_days else "exit_signal"
@@ -1265,33 +1343,66 @@ class DailyRunService(BasePaperSubService):
                     detail,
                 )
             if trade is not None and _counts_as_effective_order(trade):
-                broker_position["sellable_quantity"] = max(
-                    0,
-                    int(broker_position.get("sellable_quantity") or 0)
-                    - int(trade.quantity or 0),
-                )
+                if symbol in bridge_positions_by_symbol:
+                    broker_position["sellable_quantity"] = max(
+                        0,
+                        int(broker_position.get("sellable_quantity") or 0)
+                        - int(trade.quantity or 0),
+                    )
                 exit_count += 1
+            _close(
+                symbol,
+                "exit",
+                classify_exit_order_outcome(trade),
+                None,
+                trade=trade,
+                quantity=sellable_qty,
+            )
 
         reduce_fraction = float((group.action_policy or {}).get("reduce_fraction", 0.5))
         for symbol in list(reduce_signals):
             pos = local_positions.get(symbol)
             if pos is None or pos.quantity <= 0:
+                _close(
+                    symbol, "reduce", DISPATCH_OUTCOME_NO_SELLABLE_QTY, "no_position"
+                )
                 continue
             reduce_qty = int(pos.quantity * reduce_fraction / _LOT_SIZE) * _LOT_SIZE
             if reduce_qty <= 0:
+                _close(
+                    symbol,
+                    "reduce",
+                    DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+                    "reduce_qty_below_lot",
+                )
                 continue
             broker_position = bridge_positions_by_symbol.get(symbol) or {}
-            sellable_qty = estimate_sellable_quantity_from_trade_log(
+            sellable_summary = analyze_sellable_quantity_from_trade_log(
                 self._service,
                 session.id,
                 symbol,
                 pos.quantity,
                 trade_date,
-                broker_sellable_qty=int(broker_position.get("sellable_quantity") or 0),
-                broker_volume_today=int(broker_position.get("volume_today") or 0),
+                **broker_position_sell_inputs(
+                    bridge_positions_by_symbol.get(symbol),
+                    query_ok=broker_query_ok,
+                ),
             )
-            sellable_qty = min(sellable_qty, reduce_qty)
+            sellable_qty = min(int(sellable_summary["sellable_qty"] or 0), reduce_qty)
             if sellable_qty <= 0:
+                sell_reason = str(
+                    sellable_summary.get("reason") or "insufficient_sellable_qty"
+                )
+                _close(
+                    symbol,
+                    "reduce",
+                    (
+                        DISPATCH_OUTCOME_POSITION_SYNC_FAILED
+                        if sell_reason == "broker_query_failed"
+                        else DISPATCH_OUTCOME_NO_SELLABLE_QTY
+                    ),
+                    sell_reason,
+                )
                 continue
             prev_close = self._service.orders.get_prev_close(symbol, trade_date)
             trade = self._service.orders.place_sell_order(
@@ -1304,12 +1415,21 @@ class DailyRunService(BasePaperSubService):
                 slot_label="reduce_signal",
             )
             if trade is not None and _counts_as_effective_order(trade):
-                broker_position["sellable_quantity"] = max(
-                    0,
-                    int(broker_position.get("sellable_quantity") or 0)
-                    - int(trade.quantity or 0),
-                )
+                if symbol in bridge_positions_by_symbol:
+                    broker_position["sellable_quantity"] = max(
+                        0,
+                        int(broker_position.get("sellable_quantity") or 0)
+                        - int(trade.quantity or 0),
+                    )
                 exit_count += 1
+            _close(
+                symbol,
+                "reduce",
+                classify_exit_order_outcome(trade),
+                None,
+                trade=trade,
+                quantity=sellable_qty,
+            )
         return exit_count
 
     def _step_execute_opens_and_adds(

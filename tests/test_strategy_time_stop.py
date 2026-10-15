@@ -28,8 +28,10 @@ from app.domain.strategies.base import (
 )
 from app.domain.strategies.registry import get_registry
 from app.services.paper_trading_helpers import (
+    broker_position_sell_inputs,
     resolve_remaining_position_entry_info,
     resolve_remaining_position_entry_time,
+    summarize_sellable_quantity,
 )
 from app.services.paper_trading_service import PaperTradingService
 
@@ -547,3 +549,43 @@ class TestDetectTimeStopExits:
         )
         # 组级 0 + 全部策略 0 → 快速 return 空
         assert result == {}
+
+
+def test_broker_query_failure_is_not_confirmed_zero_sellable():
+    """查询失败不得被压成 broker 确认无可售，也不得按本地数量放行。"""
+    failed = broker_position_sell_inputs(None, query_ok=False)
+    assert failed["broker_query_ok"] is False
+    assert failed["broker_sellable_qty"] is None
+
+    confirmed_absent = broker_position_sell_inputs(None, query_ok=True)
+    assert confirmed_absent == {
+        "broker_sellable_qty": 0,
+        "broker_volume_today": 0,
+        "broker_query_ok": True,
+    }
+
+    summary = summarize_sellable_quantity(
+        [],
+        1000,
+        broker_sellable_qty=0,
+        broker_volume_today=0,
+        broker_query_ok=False,
+    )
+    assert summary["sellable_qty"] == 0
+    assert summary["broker_sellable_qty"] is None
+    assert summary["reason"] == "broker_query_failed"
+
+    confirmed = summarize_sellable_quantity(
+        [],
+        1000,
+        broker_sellable_qty=0,
+        broker_volume_today=0,
+        broker_query_ok=True,
+    )
+    assert confirmed["sellable_qty"] == 0
+    assert confirmed["reason"] == "broker_no_sellable_qty"
+
+    # None 且查询成功仍表示「不套 broker 上限」，不能被新参数改掉。
+    local_only = summarize_sellable_quantity([], 1000, broker_sellable_qty=None)
+    assert local_only["sellable_qty"] == 1000
+    assert local_only["reason"] is None

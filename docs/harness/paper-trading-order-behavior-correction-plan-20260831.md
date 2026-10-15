@@ -191,6 +191,8 @@ reason_detail
 
 不适用字段可为 null，但 key 不能因分支不同而任意漂移。
 
+EXIT/REDUCE 使用同一套 `dispatch` 字段。除上列 OPEN/ADD 结果外，退出侧还可以是 `no_sellable_qty`（查询成功但确认卖不出，具体原因写在 `reason_detail`）和 `uncertain_sell_blocked`（当日已有提交不确定的卖单，禁止再卖）。broker 持仓查询失败必须是 `position_sync_failed`，`reason_detail=broker_query_failed`，不得写成 `no_sellable_qty`。
+
 ### 3.5 Entry thesis 与持有期
 
 OPEN/ADD 时在 `DecisionSnapshot.extra.entry_thesis` 和 `PaperTrade.extra.entry_thesis` 同步冻结：
@@ -788,6 +790,18 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 - 复核裁决：冻结原始证据按修正 A2/A6 复跑为 **PASS=21/FAIL=3/WARN=1**（A1、错误买卖链接 A2、错位退出审计 A6），明确覆盖初检 23/1/1；原始文件与旧检查日志不改写。
 - 本轮 review 规则：链接/审计验收必须核对实体身份（买卖方向、session、symbol、入场与退出 id），字段存在不等于关联正确；改签名前穷举调用点并执行补写/异常分支，不能只验常见成功路径；HTTP 200 不等于业务成功，上游错误 code/message 不得被转换成空健康数据或无关降级理由；大文件远端压缩并校验压缩流、完整 JSON 和条数后才能发布证据。
 
+### 8.4 2026-10-15 卖出查询失败与退出派单收口（用户已授权实现，不部署）
+
+10-15 盘后确认：bridge 从 09:31:29 起持续不可达时，买入侧 strict 刷新能 fail-closed，卖出侧把查询失败写成 `broker_no_sellable_qty`。8 只 `impact_sweep_recovery` 持仓按冻结 thesis 已到期，368 次 time-stop 被跳过；另 2 只未到期的 exit 决策连日志都没有。490 条 exit 决策都没有 `dispatch`。
+
+**已确认口径，按此实现：**
+
+- 给卖出供数的持仓同步改走 `sync_positions_strict`。`ok=False` 是查询失败，不是空仓。成功但该标的不在持仓里，仍是确认可售量为 0。
+- `summarize_sellable_quantity` 增加 `broker_query_ok`。失败时 `sellable_qty=0`、`broker_sellable_qty=None`、`reason=broker_query_failed`，禁止下卖单。`broker_sellable_qty=None` 且查询成功的旧语义不变：不套 broker 上限，只用于展示估算。
+- 四个卖出调用点（intraday exit/reduce、daily exit/reduce）和两处日级同步、盘中首轮同步一次改完。卖单重试在查询失败时也不得下单，并留下错误日志。
+- EXIT/REDUCE 决策必须写入 `detail.dispatch`。窗口外写 `window_blocked`；窗口内先写 `pending_dispatch`，执行时收口。下单门未获得写 `order_gate_blocked`。查询失败写 `position_sync_failed`。确认卖不出写 `no_sellable_qty`。成交或提交不确定只按精确 `decision_time` 链接到 `final_action` 为 exit/reduce 的行，禁止再按同日最新行猜。
+- 不改 OPEN/ADD 收口枚举，不改费用、槽位、time-stop 期限。不部署，不改生产数据。
+
 ---
 
 ## 9. 任务状态表
@@ -872,3 +886,4 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-10-13 | P0 后第二十一个完整交易日盘后验证 | 见 `postmarket-verification-20261013.md`。PASS=23 / FAIL=1 / WARN=1：22,295 条决策、588 个 OPEN/ADD 全部合法收口，静默失败=0、卖单错链=0。A1 FAIL 是 11 条 `eastmoney_financial_event_v1` 仍为 unknown；它们写于 15:36–16:00 旧进程日级任务，新镜像 `q-hunter:20261013-172145-ad102ab` 17:45 才启动。运行中进程把该分类读回为 `rule_based`，但重启后没有新决策，D1/D3 生产决策路径未验收；D2 读路径已把 time-stop `15488` 读回真实入场，旧写入 `2559796→15488` 仍在且写路径未验收。当日 4 个成交卖单 net=-1,480.97，全为生产 full_lifecycle；累计费用完整有分数 CLOSED 137（恢复 58 + 生产 85），四分位 35/34/34/34。tail 可执行=0，不重开六问、不调参。Sweep 已结算。本轮验证未改参数、未迁移。|
 
 | 2026-10-14 | P0 后第二十二个完整交易日盘后验证 | 见 `postmarket-verification-20261014.md`。PASS=23 / FAIL=0 / WARN=1（`risk_budget_enforcement=not_verified` 声明性）：24,051 条决策、3,831 个 OPEN/ADD 全部合法收口（capacity_blocked=3,314 / cooldown=402 / window_blocked=102 / ordered=10 / load_guard_blocked=3），静默失败=0、错误链接=0；A9 漏斗三项守恒（actionable=3,831/3,831、unique_opportunity=181/181）；A10 全部同代 gen-0001-7c1c862d6bcdde9c。当日 15 笔委托（10 buy filled + 5 sell filled，全部 `intraday_exit_signal`，无 time-stop 卖单），5 个卖出 lot 全为生产 `full_lifecycle`、净额 +148.87；累计费用完整有分数 CLOSED 137→**142**（恢复 58 + 生产 90），四分位 36/35/36/35，完整原始证据日 19（另 3 个缺 session.json 的补录日）。**10-13 遗留三项缺陷首次取得重启后新写入证据**：D1 生产验收通过（21 条 `announcement_event` 决策全 `rule_based`、unknown=0，10-13 的 A1 FAIL 闭环）；D3 生产验收通过（`ra.provider_ok=1 / raw_rows=1359 / injected=1359 / persisted_readback=1359`，PF injected=20）；D2 写入路径部分验收（今日 5 笔真实卖单无任何决策行 `linked_trade_id` 指向它们，买入侧决策未被抢占；运行镜像内卖单链接调用点已删除），但 time-stop 写路径仍无真实样本、未验收，历史错链 `2559796→15488` 按裁决不迁移。**本轮工具修正**：`rebuild_postmarket_index.py` 的 FIFO 守恒审计原用固定 0.01 元容差比较「全精度重算」与「生产 `round(avg_cost,4)` 成本基准」，在卖单 15498（700 股）误报不守恒（残差 0.019966）；改为按 `0.00005×qty+0.005`（净额另 +0.01）建模上界，全量 89 笔卖单最大残差 0.019966 全部在界内、生产 89/89 公式自洽；修正只改审计阈值不改任何计算口径，历史 eligible 净额一字未变（-13,548.68 + 当日 148.89 = -13,399.79），故不触发六问专项复评，同步更新 SKILL.md A11 口径避免文档漂移。tail `primary` 可执行=0，问 1/3/5 维持 `NOT_READY_OR_CONFLICTING`、问 2/4 维持条件性 `KEEP_CURRENT`。Sweep 已结算（high-water 113,026.03、已扫出 6,000、pending/inflight=0）。未改参数、未部署、未迁移。|
+| 2026-10-15 | P0 后第二十三个完整交易日盘后验证（数据源全断日） | 见 `postmarket-verification-20261015.md`。PASS=19 / FAIL=1 / WARN=1 / SKIP=1。唯一 FAIL 是 `entry_slot.query_ok=false / failed_stage=positions`，为 bridge 不可达下**正确的 fail-closed**（occupied=null 而非 0），非代码回归；WARN 仍是 `risk_budget_enforcement=not_verified` 声明项。**gmtrade bridge（192.168.100.188:4400）自 09:31:29 CST 起完全不可达并持续至收盘后**（失败条数是时点值：初检约 641，17:26 复核 701 且仍在增加；ping 2 发 0 收、复测 HTTP=000），BaoStock 15:59:40 起持续 `登录失败 10002007`；当日 **0 买 0 卖**，决策快照由 10-14 的 24,051 条降至 490 条（10 持仓 × 49 tick，tick 由每分钟退化为约 5 分钟）。**X1**：`strict 持仓同步失败` 自 15:00 起持续；日级任务 15:40 启动后未完成，`last_daily_executed_at` 仍为 10-14；`sweep/status` 顶层是 `unknown / bridge_account_snapshot_unavailable`，子状态才是 `settlement=blocked / settlement_missing_after_1545` 与 `request_gate=daily_worker_not_finished`（21600 秒只是超时上限，不证明届时一定退出）；两台上游同时不可用、本机外网正常，具体环节待现场确认。**X2（P0 静默失败，本轮关键新证据）**：卖出路径把「broker 查询失败」压成「确认 0 可售」——`_step_initial_reconcile` 用非 strict `sync_positions()`（其 docstring 明示 fail-closed 须走 `sync_positions_strict`）在 bridge 失败时返回空列表 → `bridge_positions_by_symbol={}` → `int(broker_position.get("sellable_quantity") or 0)` 把未知压成 0 → `summarize_sellable_quantity` 判 `reason=broker_no_sellable_qty` → 跳过卖单。当日 368 条 `time_stop skipped`（8 符号 × 46 tick，`holding_days=1`、`broker_sellable_qty=0`）。日志 `threshold=4` 是组级策略不是生效阈值；只读 SQL 确认这 8 笔买单 `extra.entry_thesis.effective_horizon_days=1`。另 2 只 `dragon_tiger` horizon=5 未到期，静默跳过是代码路径推断。11:29 有决策但无跳过日志，原因未证明。bridge 全断时下单大概率也会失败，这是推断，当天没有卖单提交回执，缺陷实质是**状态语义被篡改 + 部分故障下会真实不执行退出**（买入侧同日已按 `entry slot strict refresh failed / retry buy fail-closed` 正确 fail-closed，退出侧无对应保护）。同型未改全：`int(... or 0)` 共 4 处（intraday 1913/2050、daily 1210/1290）+ 非 strict 同步 2 处（daily 309/355）。**X3**：490 条 exit 决策 `detail` 无 `dispatch` 字段，退出侧静默失败无法从全量决策源检出。**X4**：当日权益/市值读回均为 10-14 陈旧快照（`account_snapshot_at=2026-10-14T07:56:50Z`），10-15 真实经济状态未知，输出 `NOT_EVALUABLE`。索引重建 371 closed / 142 eligible（历史恢复 58 + 生产 84）、净额 -13,399.79 与 10-14 逐项相同，仅 `raw_complete_days` 19→20；A11 一致性、归因守恒（delta≈-5.5e-12）通过。tail 可执行=0，问 1/3/5 维持 `NOT_READY_OR_CONFLICTING`、问 2/4 维持条件性 `KEEP_CURRENT`。未改参数、未改生产代码、未部署、未迁移；唯一本地改动是 `postmarket_check.py` HTTP 默认超时 15s→90s（bridge 不可达时 `/positions` 需 30s、`/sweep/status` 需 60s），判定逻辑未改。X2/X3 修复方案与 X1 现场确认已列入报告待裁决，未实施。|

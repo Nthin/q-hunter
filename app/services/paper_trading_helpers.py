@@ -25,7 +25,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from app.db.models import PaperTrade
+from app.db.models import DecisionSnapshot, PaperTrade
 from app.services.paper_trading_accounting import actual_realized_pnl_fee_total
 
 if TYPE_CHECKING:
@@ -892,14 +892,51 @@ def resolve_remaining_position_entry_lot(
     return entry_time, trigger_code, lots[0][3]
 
 
+def broker_position_sell_inputs(
+    position: dict[str, Any] | None,
+    *,
+    query_ok: bool,
+) -> dict[str, int | bool | None]:
+    """把 broker 持仓行转成可售量参数。
+
+    查询失败与「成功但该标的不在持仓里」必须分开：前者不可售量未知，
+    后者才是确认可售量为 0。不得用空 dict 的 ``or 0`` 把前者压成后者。
+    """
+    if not query_ok:
+        return {
+            "broker_sellable_qty": None,
+            "broker_volume_today": None,
+            "broker_query_ok": False,
+        }
+    if not position:
+        return {
+            "broker_sellable_qty": 0,
+            "broker_volume_today": 0,
+            "broker_query_ok": True,
+        }
+    sellable = position.get("sellable_quantity")
+    volume = position.get("volume_today")
+    return {
+        "broker_sellable_qty": 0 if sellable is None else int(sellable),
+        "broker_volume_today": 0 if volume is None else int(volume),
+        "broker_query_ok": True,
+    }
+
+
 def summarize_sellable_quantity(
     today_trades: list[Any],
     current_qty: int,
     *,
     broker_sellable_qty: int | None = None,
     broker_volume_today: int | None = None,
+    broker_query_ok: bool = True,
 ) -> dict[str, int | str | None]:
-    """汇总当日可卖数量，并以 broker 当前可用仓位作为最终上限。"""
+    """汇总当日可卖数量，并以 broker 当前可用仓位作为最终上限。
+
+    ``broker_query_ok=False`` 表示持仓查询失败：可售量未知，返回 0 且
+    ``reason=broker_query_failed``，调用方不得下卖单。
+    ``broker_sellable_qty=None`` 且查询成功时保持旧语义：不套 broker 上限。
+    """
     bought_today = sum(
         _filled_trade_quantity(trade)
         for trade in today_trades
@@ -939,6 +976,20 @@ def summarize_sellable_quantity(
         0,
         int(current_qty) - net_bought_today - total_sell_frozen,
     )
+    if not broker_query_ok:
+        # 查询失败不能套用调用方误传的 0，也不能按本地估算放行卖单。
+        return {
+            "sellable_qty": 0,
+            "local_sellable_qty": local_sellable_qty,
+            "broker_sellable_qty": None,
+            "broker_volume_today": None,
+            "bought_today": bought_today,
+            "sold_today": sold_today,
+            "open_sell_frozen": open_sell_frozen,
+            "uncertain_sell_frozen": uncertain_sell_frozen,
+            "reason": "broker_query_failed",
+        }
+
     normalized_broker_sellable = (
         None
         if broker_sellable_qty is None
@@ -989,6 +1040,7 @@ def analyze_sellable_quantity_from_trade_log(
     *,
     broker_sellable_qty: int | None = None,
     broker_volume_today: int | None = None,
+    broker_query_ok: bool = True,
 ) -> dict[str, int | str | None]:
     idempotency_prefix = make_trade_idempotency_prefix(session_id, trade_date, symbol)
     today_trades = (
@@ -1005,6 +1057,7 @@ def analyze_sellable_quantity_from_trade_log(
         current_qty,
         broker_sellable_qty=broker_sellable_qty,
         broker_volume_today=broker_volume_today,
+        broker_query_ok=broker_query_ok,
     )
 
 
@@ -1017,6 +1070,7 @@ def estimate_sellable_quantity_from_trade_log(
     *,
     broker_sellable_qty: int | None = None,
     broker_volume_today: int | None = None,
+    broker_query_ok: bool = True,
 ) -> int:
     """基于当日买卖记录估算可卖数量，避免 T+1 当日买入仓位被误卖出。"""
     summary = analyze_sellable_quantity_from_trade_log(
@@ -1027,6 +1081,7 @@ def estimate_sellable_quantity_from_trade_log(
         trade_date,
         broker_sellable_qty=broker_sellable_qty,
         broker_volume_today=broker_volume_today,
+        broker_query_ok=broker_query_ok,
     )
     return int(summary["sellable_qty"] or 0)
 
@@ -1177,6 +1232,10 @@ DISPATCH_OUTCOME_ORDER_GATE_BLOCKED = "order_gate_blocked"
 DISPATCH_OUTCOME_TIME_STOP_EXIT = "time_stop_exit"
 DISPATCH_OUTCOME_IDEMPOTENT_REPLAY = "idempotent_replay"
 DISPATCH_OUTCOME_PENDING_DISPATCH = "pending_dispatch"
+# 仅退出侧：查询成功但确认卖不出。具体原因放 reason_detail，不得拿来表示查询失败。
+DISPATCH_OUTCOME_NO_SELLABLE_QTY = "no_sellable_qty"
+# 仅退出侧：当日已有提交不确定的卖单，禁止再发一笔。
+DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED = "uncertain_sell_blocked"
 
 DISPATCH_BLOCKED_OUTCOMES = frozenset(
     {
@@ -1194,6 +1253,8 @@ DISPATCH_BLOCKED_OUTCOMES = frozenset(
         DISPATCH_OUTCOME_ORDER_GATE_BLOCKED,
         DISPATCH_OUTCOME_TIME_STOP_EXIT,
         DISPATCH_OUTCOME_IDEMPOTENT_REPLAY,
+        DISPATCH_OUTCOME_NO_SELLABLE_QTY,
+        DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
     }
 )
 
@@ -1408,6 +1469,120 @@ def build_dispatch_payload(
         "quantity": quantity,
         "reason_detail": reason_detail,
     }
+
+
+def classify_exit_order_outcome(trade: Any) -> str:
+    """按已落库卖单状态收口退出派单结果。无订单视为订单服务无结果。"""
+    if trade is None:
+        return DISPATCH_OUTCOME_ORDER_SERVICE_NO_RESULT
+    status = str(getattr(trade, "order_status", "") or "").strip().lower()
+    if not status:
+        return DISPATCH_OUTCOME_ORDER_SERVICE_NO_RESULT
+    if status in {"rejected", "price_rejected"}:
+        return DISPATCH_OUTCOME_ORDER_REJECTED
+    if status in {"bridge_error", "submission_unknown"}:
+        return DISPATCH_OUTCOME_SUBMISSION_UNKNOWN
+    return DISPATCH_OUTCOME_ORDERED
+
+
+def close_exit_dispatch(
+    service: "PaperTradingService",
+    session_id: int,
+    symbol: str,
+    decision_time: datetime | None,
+    *,
+    action: str,
+    outcome: str,
+    reason_detail: str | None = None,
+    trade: Any = None,
+    price: float | None = None,
+    quantity: int | None = None,
+) -> bool:
+    """把退出/减仓派单结果写到同一 decision_time 的决策快照。
+
+    只把卖单链接到 ``final_action`` 为 exit/reduce 的行。查不到行时才按本次
+    action 补一行；禁止按同日最新行猜测，避免再把卖单挂到无关的 ADD 决策。
+    写入失败只记错误，不把异常抛回卖出循环。
+    """
+    if decision_time is None or not symbol:
+        logger.error(
+            "exit dispatch skipped: missing decision_time or symbol | session=%s symbol=%s outcome=%s",
+            session_id,
+            symbol,
+            outcome,
+        )
+        return False
+    decision_time_iso = (
+        decision_time.isoformat()
+        if hasattr(decision_time, "isoformat")
+        else str(decision_time)
+    )
+    trade_id = getattr(trade, "id", None) if trade is not None else None
+    try:
+        trade_id = int(trade_id) if trade_id is not None else None
+    except (TypeError, ValueError):
+        trade_id = None
+    payload = build_dispatch_payload(
+        outcome=outcome,
+        action=action,
+        decision_time=decision_time_iso,
+        trade_id=trade_id,
+        order_status=(
+            str(getattr(trade, "order_status", "") or "") or None
+            if trade is not None
+            else None
+        ),
+        price=price,
+        quantity=quantity,
+        reason_detail=reason_detail,
+    )
+    link_id = None
+    if trade_id is not None and outcome in {
+        DISPATCH_OUTCOME_ORDERED,
+        DISPATCH_OUTCOME_SUBMISSION_UNKNOWN,
+    }:
+        link_id = trade_id
+    try:
+        existing = (
+            service.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.symbol == symbol,
+                DecisionSnapshot.decision_time == decision_time,
+            )
+            .order_by(DecisionSnapshot.id.desc())
+            .first()
+        )
+        if existing is not None and str(existing.final_action or "") not in {
+            "exit",
+            "reduce",
+        }:
+            link_id = None
+        return bool(
+            service.snapshot.merge_decision_snapshot_extra(
+                session_id,
+                symbol,
+                decision_time,
+                {"dispatch": payload},
+                create_if_missing=existing is None,
+                final_action=action if existing is None else None,
+                linked_trade_id=link_id,
+            )
+        )
+    except Exception:  # noqa: BLE001 — 派单收口失败不得阻断已发生的卖出
+        logger.error(
+            "exit dispatch write failed | session=%s symbol=%s outcome=%s",
+            session_id,
+            symbol,
+            outcome,
+            exc_info=True,
+        )
+        try:
+            service.db.rollback()
+        except Exception:  # noqa: BLE001
+            logger.error("exit dispatch rollback failed", exc_info=True)
+        return False
 
 
 def resolve_slot_occupying_buy_statuses() -> set[str]:

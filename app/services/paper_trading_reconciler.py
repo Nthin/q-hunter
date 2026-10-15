@@ -885,6 +885,7 @@ class OrderReconcilerService(BasePaperSubService):
         max_positions: int | None = None,
         slot_gate: Any = None,
         skip_buys: bool = False,
+        broker_query_ok: bool = True,
     ) -> list[dict[str, Any]]:
         """扫描会话内可重试的拒单 / 未确认 trade，按指数退避节奏触发新一轮重试。
 
@@ -982,6 +983,7 @@ class OrderReconcilerService(BasePaperSubService):
                     bridge_positions_by_symbol=bridge_positions_by_symbol,
                     max_positions=max_positions,
                     slot_gate=slot_gate,
+                    broker_query_ok=broker_query_ok,
                 )
             except Exception:
                 logger.warning(
@@ -1027,6 +1029,7 @@ class OrderReconcilerService(BasePaperSubService):
         bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
         max_positions: int | None = None,
         slot_gate: Any = None,
+        broker_query_ok: bool = True,
     ) -> PaperTrade | None:
         """根据 trade 方向调用 :class:`OrderPlacementService`，并把失败的父 trade 透传。
 
@@ -1113,6 +1116,13 @@ class OrderReconcilerService(BasePaperSubService):
                     )
                 return child
         if trade.direction == "sell":
+            if not broker_query_ok:
+                logger.error(
+                    "retry sell skipped: broker position query failed | trade_id=%s symbol=%s",
+                    trade.id,
+                    symbol,
+                )
+                return None
             broker_position = (bridge_positions_by_symbol or {}).get(symbol)
             if broker_position is None:
                 return None
