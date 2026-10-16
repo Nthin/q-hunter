@@ -686,6 +686,147 @@ elif _em_http_error_total > 0:
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
+
+# ---------------------------------------------------------------------------
+# tick 预取生效性与周期预算挤压（2026-10-16 修复后专项，盘中必报）
+# 背景：预取调用点曾把已是 ISO 字符串的 state.trade_date 当 date 对象调 .isoformat()，
+# 抛 AttributeError 后被同层 except 静默吞掉，自 2026-08-13 接入起从未真正执行。
+# 修复后必须确认两件事：(a) 预取真的被调用；(b) 它没有挤压策略评估阶段的取数预算。
+# 注意：预取与评估共享同一周期远程墙钟预算（budget_seconds）与每周期取数额度
+# （max_fetches_per_cycle），因此预取耗时必然计入评估阶段可用窗口。
+# ---------------------------------------------------------------------------
+_tk_interval = int(
+    runtime_data.get("interval_seconds")
+    or config_data.get("paper_trading_intraday_interval_seconds")
+    or 60
+)
+_tk_budget = float(tick_coordinator_stats.get("budget_seconds") or 0.0)
+_tk_fetch_elapsed = float(tick_coordinator_stats.get("fetch_elapsed_seconds") or 0.0)
+_tk_pf_calls = tick_coordinator_stats.get("prefetch_calls")
+_tk_pf_symbols = int(tick_coordinator_stats.get("prefetch_symbols") or 0)
+_tk_pf_hits = int(tick_coordinator_stats.get("prefetch_hits") or 0)
+_tk_pf_elapsed = float(tick_coordinator_stats.get("prefetch_elapsed_seconds") or 0.0)
+_tk_outcome_counts = tick_coordinator_stats.get("outcome_counts") or {}
+_tk_budget_exhausted = int(_tk_outcome_counts.get("budget_exhausted") or 0)
+_tk_prefetch_skipped = int(_tk_outcome_counts.get("prefetch_skipped") or 0)
+_tk_cycle_duration = float(
+    session_input_manifest.get("cycle_duration_seconds")
+    or tick_coordinator_stats.get("cycle_duration_seconds")
+    or 0.0
+)
+_tk_deadline_ratio = float(session_input_manifest.get("deadline_ratio") or 0.0)
+_tk_ewma_duration = float(session_input_manifest.get("ewma_duration_seconds") or 0.0)
+_tk_candidate_before = int(session_input_manifest.get("candidate_count_before_budget") or 0)
+_tk_candidate_after = int(session_input_manifest.get("candidate_count_after_budget") or 0)
+_tk_slow_threshold = 0.85 * _tk_interval
+_tk_overrun_ratio = float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2)
+_tk_overrun_ratio_source = (
+    "runtime_config"
+    if config_data.get("paper_trading_intraday_load_overrun_ratio") is not None
+    else "script_default（/api/system/config 未暴露该阈值，仅作比较基线）"
+)
+_tk_prefetch_coverage = (
+    _tk_pf_symbols / _tk_candidate_after
+    if (_tk_candidate_after > 0 and _tk_pf_calls is not None)
+    else None
+)
+_tk_prefetch_hit_ratio = _tk_pf_hits / _tk_pf_symbols if _tk_pf_symbols > 0 else None
+_tk_verdicts = []
+if _tk_pf_calls is None:
+    _tk_verdicts.append("unknown: manifest 缺 prefetch_calls，无法区分「未调用」与「全命中缓存」")
+elif "tick_data" in disabled_data_lanes:
+    _tk_verdicts.append("not_applicable: 本周期 tick_data lane 被负载守卫禁用，预取按设计未进入")
+elif int(_tk_pf_calls) == 0:
+    _tk_verdicts.append(
+        "must_handle: 预取未被调用（prefetch_calls=0）——检查预取调用点是否抛异常被 except 静默吞掉"
+    )
+else:
+    if _tk_prefetch_coverage is not None and _tk_prefetch_coverage < 0.5:
+        _tk_verdicts.append(
+            f"observe: 预取覆盖 {_tk_pf_symbols}/{_tk_candidate_after}"
+            f"（{_tk_prefetch_coverage:.1%}）低于切片候选数 50%，预取未跑满运行池"
+        )
+    if _tk_budget > 0 and _tk_pf_elapsed >= _tk_budget * 0.9:
+        _tk_verdicts.append(
+            f"observe: 预取耗时 {_tk_pf_elapsed:.2f}s 接近周期远程预算 {_tk_budget:.1f}s，"
+            "评估阶段可用取数窗口被压缩"
+        )
+    if _tk_budget_exhausted > 0:
+        _tk_verdicts.append(
+            f"observe: budget_exhausted={_tk_budget_exhausted}，须区分「预取自身按预算收手」"
+            "与「评估阶段取数被拒」，后者表现为 tick 策略 MISSING_DATA 上升"
+        )
+    if _tk_prefetch_skipped > 0:
+        _tk_verdicts.append(
+            f"observe: prefetch_skipped={_tk_prefetch_skipped}，预取已因预算耗尽收手并取消剩余预取"
+        )
+    if _tk_fetch_elapsed >= _tk_budget > 0:
+        _tk_verdicts.append(
+            f"observe: fetch_elapsed_seconds={_tk_fetch_elapsed:.2f} 已达预算 {_tk_budget:.1f}s，"
+            "本周期后续取数将被 budget_exhausted 拒绝"
+        )
+    if _tk_cycle_duration >= _tk_slow_threshold:
+        _tk_verdicts.append(
+            f"must_handle: 周期耗时 {_tk_cycle_duration:.2f}s 达到慢 tick 阈值 "
+            f"{_tk_slow_threshold:.1f}s（0.85×{_tk_interval}s），负载守卫将累积降载"
+        )
+    if _tk_deadline_ratio > _tk_overrun_ratio:
+        _tk_verdicts.append(
+            f"must_handle: deadline_ratio={_tk_deadline_ratio:.3f} 超 overrun 阈值 {_tk_overrun_ratio}"
+        )
+    if session_input_manifest.get("load_shed_applied"):
+        _tk_verdicts.append(
+            "must_handle: 本周期已触发降载（load_shed_applied=true）"
+        )
+    if session_input_manifest.get("partial_evaluation"):
+        _tk_verdicts.append("must_handle: 本周期 partial_evaluation=true，周期未跑完")
+
+# 负载守卫状态与预取是否执行无关，单独在链后追加，避免被上面的分支提前截断。
+_tk_load_state = session_input_manifest.get("intraday_load_state")
+if _tk_load_state and _tk_load_state != "closed":
+    _tk_verdicts.append(
+        f"must_handle: 负载守卫非闭合（intraday_load_state={_tk_load_state}，"
+        f"reason={session_input_manifest.get('intraday_load_reason')}）；"
+        "half_open 为保护性限流、open 时只平仓"
+    )
+if not _tk_verdicts:
+    _tk_verdicts.append("pass: 预取已执行且未观测到预算挤压信号")
+tick_prefetch_effect = {
+    "scope": "上一完成盘中周期（input_manifest 快照）；非盘中读数可能滞后于最近周期",
+    "interval_seconds": _tk_interval,
+    "prefetch_calls": _tk_pf_calls,
+    "prefetch_symbols": _tk_pf_symbols,
+    "prefetch_hits": _tk_pf_hits,
+    "prefetch_elapsed_seconds": _tk_pf_elapsed,
+    "prefetch_hit_ratio": (
+        round(_tk_prefetch_hit_ratio, 4) if _tk_prefetch_hit_ratio is not None else None
+    ),
+    "prefetch_coverage_of_sliced_candidates": (
+        round(_tk_prefetch_coverage, 4) if _tk_prefetch_coverage is not None else None
+    ),
+    "budget_seconds": _tk_budget,
+    "fetch_elapsed_seconds": _tk_fetch_elapsed,
+    "cycle_duration_seconds": _tk_cycle_duration,
+    "deadline_ratio": _tk_deadline_ratio,
+    "ewma_duration_seconds": _tk_ewma_duration,
+    "slow_tick_threshold_seconds": round(_tk_slow_threshold, 1),
+    "overrun_ratio_threshold": _tk_overrun_ratio,
+    "overrun_ratio_threshold_source": _tk_overrun_ratio_source,
+    "candidate_count_before_budget": _tk_candidate_before,
+    "candidate_count_after_budget": _tk_candidate_after,
+    "candidate_budget": session_input_manifest.get("candidate_budget"),
+    "next_candidate_budget": session_input_manifest.get("next_candidate_budget"),
+    "intraday_load_state": session_input_manifest.get("intraday_load_state"),
+    "intraday_load_reason": session_input_manifest.get("intraday_load_reason"),
+    "load_shed_applied": session_input_manifest.get("load_shed_applied"),
+    "partial_evaluation": session_input_manifest.get("partial_evaluation"),
+    "tick_lane_disabled": "tick_data" in disabled_data_lanes,
+    "budget_exhausted": _tk_budget_exhausted,
+    "prefetch_skipped": _tk_prefetch_skipped,
+    "day_remote_fetches": tick_coordinator_stats.get("day_remote_fetches"),
+    "max_fetches_per_day": tick_coordinator_stats.get("max_fetches_per_day"),
+    "verdicts": _tk_verdicts,
+}
 index_event_db = (
     strategy_data_db_probe.get("index_events")
     if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("index_events"), dict)
@@ -700,6 +841,7 @@ data_source_strategy_summary = {
     },
     "tick": {
         "coordinator": tick_coordinator_stats,
+        "prefetch_effect": tick_prefetch_effect,
         "disabled_by_load_guard": "tick_data" in disabled_data_lanes,
         "latest_hunt_status": {
             code: strategy_status_summary.get(code) for code in TICK_HUNT_STRATEGY_CODES
@@ -775,6 +917,13 @@ if selected_session_is_active:
             suggestions.append(
                 "tick manifest 缺 cycle_holders，无法确认进程级共享周期状态"
             )
+        # 预取调用插桩（2026-10-16）：prefetch_calls=0 与「已调用但全部命中缓存」
+        # 必须分开判读；前者是调用点异常被 except 吞掉的典型症状，按需处理项。
+        # tick_data lane 被禁用时预取按设计不会进入，不算调用点故障。
+        if tick_coordinator_stats.get("prefetch_calls") is None:
+            suggestions.append(
+                "tick manifest 缺 prefetch_calls，无法区分「预取未调用」与「预取全命中缓存」"
+            )
         for code in TICK_HUNT_STRATEGY_CODES:
             status = strategy_status_summary.get(code) or {}
             total = int(status.get("latest_symbol_count") or 0)
@@ -839,6 +988,56 @@ if group_summary_item:
     selection_status = group_summary_item.get("selection_filter_status")
     if selection_status == "selection_filters_contract_degraded":
         suggestions.append("selection_filters 仍处于 contract degraded，需结合 execution_prefilter 一起解读")
+    # 候选池覆盖文案一致性（2026-10-16 修复专项）：notes 里的市值覆盖计数必须与
+    # market_cap_coverage_summary 同源。旧实现用未过滤股票列表全量作分母，
+    # 与 summary 的 scope 分母不同，导致同一接口自相矛盾（生产实例 3197/5572 vs 3044/3044）。
+    _mc_summary = group_summary_item.get("market_cap_coverage_summary") or {}
+    _mc_derived = _mc_summary.get("derived_count")
+    _mc_total = _mc_summary.get("candidate_total")
+    _coverage_notes = [
+        n
+        for n in (group_summary_item.get("notes") or [])
+        if isinstance(n, str) and n.startswith("当前市值派生覆盖")
+    ]
+    _mc_note_nums = None
+    if _coverage_notes:
+        _m = re.search(r"覆盖\s*(\d+)\s*/\s*(\d+)", _coverage_notes[0])
+        if _m:
+            _mc_note_nums = (int(_m.group(1)), int(_m.group(2)))
+    tick_candidate_note_consistency = {
+        "summary_derived": _mc_derived,
+        "summary_candidate_total": _mc_total,
+        "note_counts": list(_mc_note_nums) if _mc_note_nums else None,
+        "coverage_note_count": len(_coverage_notes),
+        "consistent": None,
+    }
+    if _mc_note_nums and _mc_derived is not None and _mc_total is not None:
+        tick_candidate_note_consistency["consistent"] = _mc_note_nums == (
+            int(_mc_derived),
+            int(_mc_total),
+        )
+        if not tick_candidate_note_consistency["consistent"]:
+            risks.append(
+                f"候选池市值覆盖文案与 summary 口径漂移：notes {_mc_note_nums[0]}/{_mc_note_nums[1]} "
+                f"vs summary {_mc_derived}/{_mc_total}；同一接口存在两套覆盖计数"
+            )
+    elif _mc_note_nums is None:
+        suggestions.append(
+            "候选池摘要缺市值覆盖文案，无法核对 notes 与 market_cap_coverage_summary 是否同源"
+        )
+    if len(_coverage_notes) > 1:
+        suggestions.append(
+            f"候选池摘要出现 {len(_coverage_notes)} 条市值覆盖文案，应只有 1 条（重算后未去重）"
+        )
+
+# tick 预取专项结论：只要 manifest 带协调器快照就报，不依赖 tick 策略成员或交易时段。
+# 预取由盘中调度在每个 tick 调用（只受 tick_data lane 门禁），与 tick 策略是否入组无关。
+if tick_coordinator_stats:
+    for _verdict in tick_prefetch_effect.get("verdicts") or []:
+        if _verdict.startswith("must_handle:"):
+            risks.append("tick 预取专项核查 " + _verdict)
+        elif _verdict.startswith(("observe:", "unknown:")):
+            suggestions.append("tick 预取专项核查 " + _verdict)
 
 if provider_manifest:
     unavailable = sorted([key for key, value in provider_manifest.items() if value == "unavailable"])
@@ -1438,6 +1637,7 @@ result = {
         },
         "candidate_pool": {
             "group_summary": group_summary_item,
+            "market_cap_note_consistency": tick_candidate_note_consistency,
             "group_preview": (
                 group_preview.get("data")
                 if group_preview and group_preview.get("ok")

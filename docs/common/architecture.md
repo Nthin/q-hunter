@@ -377,7 +377,9 @@ title: "architecture.md"
   旗标，供创建 / 编辑组前的预演查询。
   `selection_filters.min_turnover_rate` 当前仍未实现硬过滤，属于配置保留项；当前换手率筛选仅由 Phase A
   `execution_prefilter` 按组内置阈值独立执行，与该配置值无关。当前还会同步返回 `field_contract_summary`、
-  `contract_violation_count` 与审计矩阵，作为最小覆盖率/违约摘要。
+  `contract_violation_count` 与审计矩阵，作为最小覆盖率/违约摘要。`min_market_cap` 的 notes 覆盖文案与
+  `market_cap_coverage_summary` 同源，统一取 `derived_count` / `candidate_total`（受 `boards` / `exclude_st` /
+  新股天数约束后的候选范围），不得再用未过滤的股票列表全量作分母，也不得并存两套覆盖计数。
 
 ---
 
@@ -1523,6 +1525,8 @@ bridge 返回状态统一映射为：
   → TickDataCoordinator
        - 协调器 300 次/周期、72000 次/日；MCP provider 另有独立 2880 次/日预算
        - 正缓存 TTL=90s，负缓存 TTL=120s；远程窗口预算 25s，预取线程 4
+       - 预取是否真正执行以 manifest 的 `prefetch_calls` 为准（`prefetch_calls=0` 表示未调用）；
+         调用点异常曾因 `except Exception` 降为 debug 而长期静默（2026-10-16 修正）
        - 当日 tick 最新时间滞后 >15 分钟即拒绝
        - generation 轮转：按本 pass 已尝试推进，离开运行池的标的在 end_cycle 裁剪
        - policy_denied 等明确阻断进入 source cooldown，不换 symbol 放大、不增协调器远程计数

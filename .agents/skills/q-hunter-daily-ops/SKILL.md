@@ -1,6 +1,6 @@
 ---
 name: q-hunter-daily-ops
-description: Use when checking current q-hunter service connectivity, paper-trading business status, production data-source quality, strategy health, account P&L and capital state, Profit Sweep, or daily task health on qh.
+description: Use when checking current q-hunter service connectivity, paper-trading business status, production data-source quality, strategy health, account P&L and capital state, Profit Sweep, daily task health, or intraday tick-prefetch effectiveness and cycle budget pressure on qh.
 ---
 
 # Q-Hunter Daily Ops
@@ -37,6 +37,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 4. 行情可用不能替代交易账户可用；必须同时看 bridge、gm-api agent、账户快照和命令队列。
 5. 无 active session 时，历史 closed session 的权益和持仓不得当作当前账户状态。
 6. 不检查或报告磁盘、Docker build cache、镜像 tag、容器大小等资源维度。
+7. 盘中运行（连续竞价时段）时必须额外执行「预取生效性与周期预算挤压」专项，并报 `data_source_quality.tick.prefetch_effect` 整块与 `verdicts` 结论。
 
 ## 一、API 与服务连接
 
@@ -69,6 +70,8 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `candidate-summary` 不可用或全量接口超过 20 秒进入必须处理。
 - `selection_filters_contract_degraded`、`itick=degraded` 可作为数据降级观察；只有主链 provider `unavailable` 才进入必须处理。
 - 字段契约需报告 ready/degraded 数量、覆盖率和 execution prefilter 状态，不能只报候选数量。
+- 必报 `market_cap_note_consistency`：候选池 `notes` 里的市值覆盖计数必须与 `market_cap_coverage_summary` 完全一致（旧实现用未过滤股票列表全量作分母，生产实例曾出现 notes 3197/5572 vs summary 3044/3044，属同一接口两套口径）。`consistent=false` 为**必须处理**；`coverage_note_count>1` 为观察（同一次重算未去重）。
+- 快照由调度器在**交易日 09:20 前的预热窗口**写入，当日 15:35 日级执行命中当日快照时不重写；因此候选池生成逻辑的修复要到下一个交易日盘前预热后才体现，当天旧快照仍会显示旧文案，不得当作修复未生效。
 
 ## 三、数据源质量
 
@@ -96,11 +99,60 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 ### Tick 数据
 
 - active session 必须真实包含四个 tick 策略成员；缺失时说明当前未进入运行链路。
-- 协调器固定契约：每周期 300、每日 72000、正缓存 90s、负缓存 120s、远程窗口 25s、预取线程 4。
-- 必报 `budget_seconds`、`cycle_holders`、`day_remote_fetches`、timeouts、轮转字段、cache_size 与 outcome_counts。
+- 协调器固定契约：每周期 300、每日 72000。正缓存 / 负缓存 TTL、远程窗口预算、预取线程数一律以 manifest 实际回显值为准（2026-10-16 实测 90s / 120s / 25s / 4），不得仅凭本文件或文档声明推定；不一致时报实际值并进入观察。
+- 必报 `cache_ttl_seconds`、`negative_cache_ttl_seconds`、`prefetch_workers`、`budget_seconds`、`cycle_holders`、`day_remote_fetches`、timeouts、轮转字段、cache_size 与 outcome_counts。
+- 必报 `prefetch_calls` / `prefetch_symbols`：`prefetch_calls=0` 表示本周期预取**未被调用**（典型成因是调用点异常被 `except` 静默吞掉）；与「已调用但全部命中缓存（`prefetch_calls>0`、`prefetch_hits` 可能为 0）」严格区分，前者属需要处理项。
 - `remote_fetches=0` 可能是正/负缓存命中，不得单独判故障。
 - 三类 hunt 样本至少 5 且 MISSING_DATA ≥80% 时进入观察；不扩大为模拟盘主链故障。
 - `liquidity_toxicity_alert` 的非触发 MISSING_DATA 不写快照，不能伪造完整缺数率。
+
+#### 预取生效性与周期预算挤压（2026-10-16 修复后专项，盘中必报）
+
+必须执行：盘中运行本 skill 时，除常规 tick 项外，额外读取并报告
+`data_source_quality.tick.prefetch_effect` 整块，并按其 `verdicts` 给出结论。
+背景：预取调用点曾把已是 ISO 字符串的 `state.trade_date` 当 date 对象调 `.isoformat()`，
+抛 `AttributeError` 后被同层 `except` 静默吞掉，导致并发预取自 2026-08-13 接入起从未执行；
+2026-10-16 已修复并部署（镜像 `20261016-160023-01d2122`）。此专项用于确认
+（a）预取真的被调用，（b）它没有挤压策略评估阶段的取数预算。
+
+必报字段（全部取自上一完成周期的 manifest 快照）：
+
+- 生效性：`prefetch_calls`、`prefetch_symbols`、`prefetch_hits`、`prefetch_elapsed_seconds`。
+- 护栏回显：`budget_seconds`、`fetch_elapsed_seconds`、`cycle_duration_seconds`、`deadline_ratio`、`ewma_duration_seconds`。
+- 负载上下文：`candidate_count_before_budget`、`candidate_count_after_budget`、`candidate_budget`、`next_candidate_budget`、`intraday_load_state`、`intraday_load_reason`、`load_shed_applied`、`partial_evaluation`、`tick_lane_disabled`。
+- 预算消耗：`budget_exhausted`、`prefetch_skipped`、`day_remote_fetches` / `max_fetches_per_day`。
+
+判断逻辑（预取与评估共享同一周期远程墙钟预算与每周期取数额度，故预取耗时必然计入评估可用窗口）：
+
+| 观测 | 判定 |
+| --- | --- |
+| `prefetch_calls >= 1` 且无下列任一异常 | 通过：预取已执行且未观测到预算挤压 |
+| `prefetch_calls = 0` 且 `tick_lane_disabled = false` | **必须处理**：调用点异常被 `except` 吞掉的典型症状 |
+| `prefetch_calls = 0` 且 `tick_lane_disabled = true` | 不适用：预取按设计未进入，按降载解读而非缺陷 |
+| `prefetch_calls` 字段缺失 | 观察：无法区分「未调用」与「全命中缓存」 |
+| `prefetch_symbols / candidate_count_after_budget < 50%` | 观察：预取未跑满运行池 |
+| `prefetch_elapsed_seconds >= 0.9 × budget_seconds` | 观察：预取吃满远程预算，评估窗口被压缩 |
+| `fetch_elapsed_seconds >= budget_seconds` | 观察：本周期后续取数将被 `budget_exhausted` 拒绝 |
+| `budget_exhausted > 0` | 观察：须区分「预取自身按预算收手」与「评估阶段取数被拒」；后者表现为 tick 策略 MISSING_DATA 上升 |
+| `prefetch_skipped > 0` | 观察：预取已因预算耗尽收手并取消剩余预取 |
+| `cycle_duration_seconds >= 0.85 × interval_seconds` | **必须处理**：达到慢 tick 阈值，负载守卫将累积降载（连续 3 次推进 breaker） |
+| `deadline_ratio > 1.2` | **必须处理**：超 overrun 阈值，直接记 breaker 失败 |
+| `load_shed_applied = true` 或 `partial_evaluation = true` | **必须处理**：本周期已降载或未跑完 |
+| `intraday_load_state != closed` | **必须处理**：breaker 非闭合（`half_open` / `open`），`open` 时为保护性只平仓 |
+
+结论口径：
+
+- 通过 = `prefetch_calls >= 1`、`prefetch_symbols` 接近切片后候选数、`prefetch_elapsed_seconds < budget_seconds`、`budget_exhausted = 0`、`cycle_duration_seconds < 0.85 × interval`、`deadline_ratio <= 1.2`、`load_shed_applied = false`、`tick_lane_disabled = false`。
+- 只有连续多个盘中周期均通过，才可判定预取恢复未引入回归；单周期通过只作阶段结论。
+- 判定“挤压”时必须以 `cycle_duration_seconds` / `deadline_ratio` / `ewma_duration_seconds` 为主证据，不能只看 `prefetch_hits`：预取的目的是让评估阶段命中正缓存，`prefetch_hits` 偏低但评估阶段 `outcome_counts.cache` 高仍属正常。
+
+已知误判边界：
+
+- 预取与评估共用同一协调器与同一周期预算，`prefetch_elapsed_seconds` 是**周期内累计**，不是单次调用耗时。
+- `prefetch_hits=0` 但 `prefetch_calls>0` = 已调用但全未命中（可能是负缓存或上游不可用），与未调用严格区分。
+- `candidate_count_after_budget < candidate_count_before_budget` 不代表预算被预取挤压：从 1311 收到 200 是运行池常规收敛（受 `paper_trading_intraday_runtime_candidate_limit` 与 EWMA 预算约束），不单独作为动作项；只有 `load_shed_applied=true` 才表示发生降载。
+- 非盘中读数取自最近一次完成周期的快照，不代表当前时刻；跨时段比较需先确认周期时点。
+- `cycle_duration_seconds` 含预取阻塞时间与评估时间；修前周期已出现过 51.66s / `deadline_ratio` 0.86（200 个运行候选、`deadline_reserved_for_orders`），因此预取恢复后必须重点看该值是否继续上行。
 
 ### 当前无生产写入的数据
 
@@ -213,3 +265,6 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - index_rebalance 无事件时 NOT_TRIGGERED 正常；main_money_flow fail-closed 不作为当前故障。
 - daily predownload 慢不代表当日决策晚，也不再解释为结算被 worker 阻塞。
 - `lockable_total=0` 不代表 Profit Sweep 失效；仍需核对结算是否到期、台账和占用不变量。
+- `prefetch_calls=0` 不等于调用点故障：若 `tick_lane_disabled=true`，预取按设计未进入，属降载现象。
+- `prefetch_hits` 低不代表预取失效；它低而评估阶段 `outcome_counts.cache` 高属正常（预取的目的就是让评估命中正缓存）。
+- 非盘中读到的是上一完成周期的 manifest 快照，不代表当前时刻状态。

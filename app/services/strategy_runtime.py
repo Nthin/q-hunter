@@ -34,6 +34,13 @@ MAIN_BOARD_ALLOWLIST: set[str] = {"sh_main", "sz_main"}
 SELECTION_FILTERS_READY_STATUS = "selection_filters_ready"
 SELECTION_FILTERS_DEGRADED_STATUS = "selection_filters_contract_degraded"
 _NEW_LISTING_CUTOFF_FILTER_KEY = "__new_listing_cutoff_trade_date"
+# 市值覆盖面文案的首词，用于在同一调用内重算 summary 后重建该组文案。
+_MARKET_CAP_NOTE_PREFIXES = (
+    "min_market_cap 已恢复为真实硬过滤",
+    "当前市值派生覆盖",
+    "min_market_cap 当前仅对已派生出市值的标的生效",
+    "min_market_cap 严格模式：未派生出市值的标的",
+)
 _MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_market_cap_by_symbol"
 _FLOAT_MARKET_CAP_BY_SYMBOL_FILTER_KEY = "__derived_float_market_cap_by_symbol"
 _MARKET_CAP_ASOF_FILTER_KEY = "__derived_market_cap_asof_trade_date"
@@ -475,6 +482,50 @@ def resolve_selection_filters_with_contracts(
         None
     ).isoformat()
     market_cap_coverage_status = "not_configured"
+    # 市值派生 ready 时，覆盖面文案延后到 coverage summary 算完再生成，
+    # 确保 notes 与 market_cap_coverage_summary 使用完全相同的计数口径。
+    market_cap_coverage_ready = False
+    market_cap_strict_flag = False
+
+    def _rebuild_market_cap_coverage_summary() -> dict[str, Any]:
+        return build_market_cap_coverage_summary(
+            stock_df,
+            filters,
+            market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
+            asof_trade_date=asof_trade_date,
+            status=market_cap_coverage_status,
+        )
+
+    def _finalize_market_cap_coverage_notes(summary: Mapping[str, Any]) -> None:
+        if not market_cap_coverage_ready:
+            return
+        # 同一次调用可能多次重算 summary（新股 cutoff 生效前后），先清掉上一轮
+        # 生成的市值文案再重建，避免同一调用内出现重复条目。
+        for prefix in _MARKET_CAP_NOTE_PREFIXES:
+            notes[:] = [n for n in notes if not n.startswith(prefix)]
+        # notes 与 market_cap_coverage_summary 同源：分子/分母直接取 summary 的
+        # derived_count / candidate_total，避免出现两套覆盖计数（分母不得用
+        # 未过滤板块的 stock_df 全量）。
+        notes.append(
+            "min_market_cap 已恢复为真实硬过滤；"
+            "严格模式下单标的缺少 close/股本将被剔除，口径不会被动放宽。"
+            if market_cap_strict_flag
+            else "min_market_cap 已恢复为真实硬过滤；"
+            "当单标的缺少 close/股本时仅该标的跳过市值比较，不抛异常。"
+        )
+        notes.append(
+            f"当前市值派生覆盖 {int(summary.get('derived_count') or 0)}"
+            f"/{int(summary.get('candidate_total') or 0)} 只候选标的；"
+            "未覆盖标的跳过市值比较。"
+        )
+        if int(summary.get("missing_count") or 0) > 0:
+            notes.append(
+                "min_market_cap 严格模式：未派生出市值的标的已在 filter_coarse_candidates 中剔除，"
+                "实际筛选口径不会放宽。"
+                if market_cap_strict_flag
+                else "min_market_cap 当前仅对已派生出市值的标的生效；"
+                "未覆盖标的跳过市值比较，可能放宽实际筛选口径。"
+            )
 
     min_turnover_rate = _to_positive_float(filters.get("min_turnover_rate"))
     if min_turnover_rate is not None:
@@ -541,28 +592,8 @@ def resolve_selection_filters_with_contracts(
                     f"已基于 security_instruments.float_shares + daily_bars.close 动态派生流通市值（截至 {asof_trade_date}），"
                     "当前作为运行时可读派生字段。"
                 )
-                if strict_flag:
-                    notes.append(
-                        "min_market_cap 已恢复为真实硬过滤；严格模式下单标的缺少 close/股本将被剔除，口径不会被动放宽。"
-                    )
-                else:
-                    notes.append(
-                        "min_market_cap 已恢复为真实硬过滤；当单标的缺少 close/股本时仅该标的跳过市值比较，不抛异常。"
-                    )
-                notes.append(
-                    f"当前市值派生覆盖 {len(market_cap_by_symbol)}/{len([symbol for symbol in symbol_candidates if str(symbol).strip()])} 只候选标的；未覆盖标的跳过市值比较。"
-                )
-                if len(market_cap_by_symbol) < len(
-                    [symbol for symbol in symbol_candidates if str(symbol).strip()]
-                ):
-                    if strict_flag:
-                        notes.append(
-                            "min_market_cap 严格模式：未派生出市值的标的已在 filter_coarse_candidates 中剔除，实际筛选口径不会放宽。"
-                        )
-                    else:
-                        notes.append(
-                            "min_market_cap 当前仅对已派生出市值的标的生效；未覆盖标的跳过市值比较，可能放宽实际筛选口径。"
-                        )
+                market_cap_coverage_ready = True
+                market_cap_strict_flag = strict_flag
             else:
                 filters.pop("min_market_cap", None)
                 status = SELECTION_FILTERS_DEGRADED_STATUS
@@ -586,13 +617,8 @@ def resolve_selection_filters_with_contracts(
         if float_market_cap_contract:
             market_cap_contracts.append(float_market_cap_contract)
 
-    market_cap_coverage_summary = build_market_cap_coverage_summary(
-        stock_df,
-        filters,
-        market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
-        asof_trade_date=asof_trade_date,
-        status=market_cap_coverage_status,
-    )
+    market_cap_coverage_summary = _rebuild_market_cap_coverage_summary()
+    _finalize_market_cap_coverage_notes(market_cap_coverage_summary)
 
     listed_date_contract = build_field_contract_runtime_dict(
         "security_instruments.listed_date",
@@ -630,13 +656,10 @@ def resolve_selection_filters_with_contracts(
             *market_cap_contracts,
             *([listed_date_contract] if listed_date_contract else []),
         ]
-        market_cap_coverage_summary = build_market_cap_coverage_summary(
-            stock_df,
-            filters,
-            market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
-            asof_trade_date=asof_trade_date,
-            status=market_cap_coverage_status,
-        )
+        # 上市天数过滤未生效 → coverage scope 会因缺 cutoff 变化，重算 summary，
+        # 并把覆盖文案重建到最新一次计算之后（保持 notes 与 summary 同源）。
+        market_cap_coverage_summary = _rebuild_market_cap_coverage_summary()
+        _finalize_market_cap_coverage_notes(market_cap_coverage_summary)
         return SelectionFilterResolution(
             filters,
             status,
@@ -663,13 +686,10 @@ def resolve_selection_filters_with_contracts(
             *market_cap_contracts,
             *([listed_date_contract] if listed_date_contract else []),
         ]
-        market_cap_coverage_summary = build_market_cap_coverage_summary(
-            stock_df,
-            filters,
-            market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
-            asof_trade_date=asof_trade_date,
-            status=market_cap_coverage_status,
-        )
+        # 上市天数过滤未生效 → coverage scope 因缺 cutoff 变化，重算 summary 并把
+        # 覆盖文案重建到最新一次计算之后（保持 notes 与 summary 同源）。
+        market_cap_coverage_summary = _rebuild_market_cap_coverage_summary()
+        _finalize_market_cap_coverage_notes(market_cap_coverage_summary)
         return SelectionFilterResolution(
             filters,
             status,
@@ -692,13 +712,11 @@ def resolve_selection_filters_with_contracts(
     notes.append(
         f"当前已按交易日口径执行新股天数过滤：上市未满 {exclude_new_listing_days} 个交易日的标的不进入主板基础池。"
     )
-    market_cap_coverage_summary = build_market_cap_coverage_summary(
-        stock_df,
-        filters,
-        market_cap_by_symbol=filters.get(_MARKET_CAP_BY_SYMBOL_FILTER_KEY) or {},
-        asof_trade_date=asof_trade_date,
-        status=market_cap_coverage_status,
-    )
+    market_cap_coverage_summary = _rebuild_market_cap_coverage_summary()
+    # 覆盖文案必须放在最后一次 summary 计算之后：早期代码在 cutoff 生效前
+    # 生成文案，导致 notes 数字与最终 summary 不一致（2026-10-16 生产实况：
+    # notes 3197/5572 vs summary 3044/3044）。
+    _finalize_market_cap_coverage_notes(market_cap_coverage_summary)
     return SelectionFilterResolution(
         filters,
         status,

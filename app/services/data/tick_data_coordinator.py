@@ -107,6 +107,8 @@ class TickDataCoordinator:
         self._remote_fetch_started_at = 0.0
         self._prefetch_hits = 0
         self._prefetch_elapsed_seconds = 0.0
+        self._prefetch_calls = 0
+        self._prefetch_symbols = 0
         self._cycle_holders = 0
         self._prefetch_closed = False
 
@@ -143,6 +145,8 @@ class TickDataCoordinator:
             self._remote_fetch_started_at = 0.0
             self._prefetch_hits = 0
             self._prefetch_elapsed_seconds = 0.0
+            self._prefetch_calls = 0
+            self._prefetch_symbols = 0
             self._seen_this_cycle.clear()
             from app.core.config import settings
 
@@ -189,6 +193,8 @@ class TickDataCoordinator:
                 "day_remote_fetches": self._day_fetch_count,
                 "max_fetches_per_day": self.max_fetches_per_day,
                 "cache_ttl_seconds": self.cache_ttl_seconds,
+                "negative_cache_ttl_seconds": self.negative_cache_ttl_seconds,
+                "prefetch_workers": self.prefetch_workers,
                 "fetch_timeout_seconds": self.fetch_timeout_seconds,
                 "fetch_hard_timeout_seconds": self.fetch_timeout_seconds,
                 "outcome_counts": dict(self._cycle_outcome_counts),
@@ -199,6 +205,10 @@ class TickDataCoordinator:
                 ),
                 "prefetch_hits": self._prefetch_hits,
                 "prefetch_elapsed_seconds": round(self._prefetch_elapsed_seconds, 3),
+                # prefetch_calls/symbols：区分「预取跑了但全部命中缓存」与
+                # 「预取根本没被调用」（后者是调用点异常被吞的典型症状）。
+                "prefetch_calls": self._prefetch_calls,
+                "prefetch_symbols": self._prefetch_symbols,
                 "budget_exhausted": self._cycle_outcome_counts.get(
                     "budget_exhausted", 0
                 ),
@@ -506,6 +516,9 @@ class TickDataCoordinator:
         hits = 0
         worker_count = max(1, int(workers or self.prefetch_workers))
         unique_symbols = list(dict.fromkeys(str(symbol) for symbol in symbols))
+        with self._lock:
+            self._prefetch_calls += 1
+            self._prefetch_symbols += len(unique_symbols)
         if max_seconds is not None and float(max_seconds) <= 0:
             return {
                 "symbols": len(unique_symbols),

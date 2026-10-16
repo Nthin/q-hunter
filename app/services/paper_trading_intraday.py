@@ -938,7 +938,10 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
             )
             get_tick_data_coordinator().prefetch(
                 candidates,
-                trade_date.isoformat(),
+                # state.trade_date 自 2026-08 起已是 ISO 字符串（原先的 date 对象
+                # 调用 .isoformat() 会抛 AttributeError，被下方 except Exception
+                # 静默吞掉，预取从未真正执行）。
+                str(trade_date),
                 max_seconds=max(0.0, max_seconds),
             )
         except Exception:

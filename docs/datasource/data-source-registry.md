@@ -304,6 +304,7 @@ title: "data-source-registry.md"
 - 熔断与自适应 pacing 按 `failure_domain` 分离为 `tick` / 镜像各 domain；日预算分域（tick 独立）。
 - **source cooldown（2026-08-04 §13.3.3）**：provider 返回 policy_denied/domain_blocked/rate_limited/circuit_open 时同步到协调器；冷却内其它 symbol 返回 `source_cooldown`，不调 ITickProvider、不增 cycle/day remote 计数、不写新的 symbol 负缓存；正缓存仍可读。单票 stale/timeout 仍只做 symbol 负缓存。
 - `end_cycle()` 报告 `outcome_counts`（fresh/cache/negative_cache/stale_rejected/timeout/policy_denied/circuit_open/source_cooldown/budget_exhausted）与 source cooldown 插桩。
+- `end_cycle()` 同时回显生效护栏（`cache_ttl_seconds` / `negative_cache_ttl_seconds` / `prefetch_workers` / `budget_seconds`）与预取插桩（`prefetch_calls` / `prefetch_symbols` / `prefetch_hits` / `prefetch_elapsed_seconds`）：`prefetch_calls=0` 表示本周期预取未被调用（调用点异常被 `except` 吞掉的典型信号），全命中缓存时 `prefetch_calls>0` 而 `prefetch_hits` 可能为 0，两者不得混为一谈；预取调用点传入的 `trade_date` 为 ISO 字符串（`state.trade_date`）。
 - generation 以“本 pass 已尝试”推进；成功、失败和缓存命中都不阻塞 pass，`end_cycle` 裁剪已离开运行池的标的。
 - `liquidity_toxicity_alert.missing_data_escalatable=False`，tick 缺失不能在 strict 模式下升级为全组 BLOCK/EXIT。
 - load guard 关闭 `tick_data` 与 MCP 上游冷却必须分层，禁止合并成笼统 MISSING_DATA。
