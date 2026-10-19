@@ -1085,6 +1085,15 @@ def _run_scenario(
             mutex_groups=mutex_groups,
             hard_exit_avoid_codes=hard_exit_codes,
             non_escalatable_missing_avoid_codes=non_escalatable_codes,
+            # 方案 §3.7：生产链路会把因降载剖除/评估异常而未产出结果的 hunt 策略
+            # 计入 unevaluated_hunt_codes，用于在无触发分支区分「已评估未触发」与
+            # 「未评估」，弱信号退出只在「已评估完整」时才会触发（X3 修复）。
+            # 回放若不传，会把「未评估」当成「无信号」，在无触发分支上错误地放行
+            # 弱信号退出，与生产行为分叉。此处从快照 extra 的 hunt_missing_data
+            # 提取同等口径的未评估集合，使回放与生产一致（保持 OBSERVATIONAL_ONLY）。
+            unevaluated_hunt_codes=set(
+                (row.extra or {}).get("hunt_missing_data") or []
+            ),
         )
         primary = str((aggregate.detail or {}).get("top_hunt_code") or "")
         if aggregate.verdict in (ActionVerdict.EXIT, ActionVerdict.REDUCE):
