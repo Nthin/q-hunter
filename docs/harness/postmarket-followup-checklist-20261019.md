@@ -8,7 +8,9 @@
 
 ---
 
-## R1 · 盘中 tick 降载根因与优化（P1，性能）
+## R1 · 盘中 tick 降载根因与优化（P1，性能）—— 本轮分析完成（未改代码，性能修复需先进方案文档）
+
+> 结论：实测候选池 200 只时 `minute_bars(freq=5)` 无缓存、每 tick 全量重拉 26.2s，叠加策略评估。建议按 5 分钟 bar bucket 做 TTL 缓存，稳态每 tick 从 26.2s → ~0；语义漂移评估为可忽略（仅进行中 bar 的 volume 未改，tail_volume_ratio/vwap 中约抵消）。详见 `postmarket-evidence/checklist-20261019-conclusions.md`。
 
 ### 背景
 
@@ -53,7 +55,9 @@
 
 ---
 
-## R2 · 盘中事件数据为空（P2，数据链路）
+## R2 · 盘中事件数据为空（P2，数据链路）—— 本轮已修复并验证 ✅
+
+> 结论：根因是 `announcement_event` 无法区分「事件源失败」与「该标的当日无公告」。已加 `FactorContext.event_source_loaded`，并按标的级四项全满足判定。三层验证通过（missing→0.0 / missing_data→not_triggered / unevaluated_hunt_codes 变空）；全量测试 685 passed。
 
 ### 背景
 
@@ -92,7 +96,9 @@ X3 排查时发现 `announcement_event` 在盘中**常态返回 `MISSING_DATA`**
 
 ---
 
-## R3 · 弱信号退出与入场持有期口径冲突（P2，语义）
+## R3 · 弱信号退出与入场持有期口径冲突（P2，语义）—— 本轮给出裁决建议（依边界留待用户）
+
+> 建议：维持现状。两条路径语义互补（time-stop=最长持有上限；弱信号退出=催化剂熄灭提前止损），`effective_horizon_days` 只约束「最晚」。若仍要统一，方向是「弱信号退出仅在无触发占位时尊重 horizon 下限」，缺失时回退组级 `time_stop_days`。
 
 ### 背景
 
@@ -128,7 +134,9 @@ X3 排查时发现同一笔持仓的两条退出路径对 `effective_horizon_day
 
 ---
 
-## R4 · 既有 6 个 pytest 失败（P2，测试基线）
+## R4 · 既有 6 个 pytest 失败（P2，测试基线）—— 本轮已修复 ✅
+
+> 结论：全量套件从 22 failed / 663 passed 修到 **685 passed**。逐条分类均为「测试断言过期」，无实现回归（基线 `git archive HEAD~1` 同为 22 failed）。
 
 ### 背景
 
@@ -168,7 +176,9 @@ X3 修复后跑聚合器相关测试套件，得到 `110 passed / 6 failed`。�
 
 ---
 
-## R5 · `sellable_quantity or 0` 残留清理（P3，冗余防御）
+## R5 · `sellable_quantity or 0` 残留清理（P3，冗余防御）—— 本轮已清理并分类 ✅
+
+> 结论：8 处消费点全部「可清理」（`normalize_bridge_position` 保证恒 int、`or 0` 分支不可达），已清理；唯一保留 `helpers.py:920`（query_ok 语义契约所在）。零行为漂移，全量测试 685 passed。
 
 ### 背景
 
@@ -202,7 +212,9 @@ X3 修复后跑聚合器相关测试套件，得到 `110 passed / 6 failed`。�
 
 ---
 
-## R6 · 历史证据目录 6 个不完整（P3，取证完整性）
+## R6 · 历史证据目录 6 个不完整（P3，取证完整性）—— 本轮分析完成（建议留待用户）
+
+> 结论：6 个不完整日分两类——A 组（09-24/09-28/09-29，仅缺 session.json）与 B 组（10-08/10-09/10-16，缺 session.json 且 trades.json 为同一单日副本）。影响面：累计聚合总量内部一致（closed=391/eligible=168），但按日分层结论对 6 日（尤其 B 组 3 日）不可靠。建议 `input_manifest` 按日期持久化；短期至少区分「文件存在」与「数据每日真实」。
 
 ### 背景
 
@@ -235,7 +247,9 @@ X3 修复后跑聚合器相关测试套件，得到 `110 passed / 6 failed`。�
 
 ---
 
-## R7 · X3 修复后的长期影响（观察项）
+## R7 · X3 修复后的长期影响（观察项）—— 本轮分析完成
+
+> 结论：扫描 27 个历史目录、共 4,881 条 exit/reduce，`raw_triggered_hunt_count > 0` 恒为 0。即「有触发但低分」的真实弱信号路径历史从未触发；实际弱信号退出走的是「无触发占位 0.0 → EXIT」分支（与 R3 联动）。
 
 ### 背景
 
@@ -267,7 +281,9 @@ X3 修复后，弱信号退出路径在降载发生时整体失效（10-19 实�
 
 ---
 
-## R8 · tail replay 脚本未同步新参数（P3，工具一致性）
+## R8 · tail replay 脚本未同步新参数（P3，工具一致性）—— 本轮已修复 ✅
+
+> 结论：tail 回放脚本调用 `aggregate_signals` 未传 `unevaluated_hunt_codes`，与生产分叉。已从快照 extra 的 `hunt_missing_data` 提取等效集合补传；回放仍为 `OBSERVATIONAL_ONLY`，`py_compile` 通过。
 
 ### 背景
 
