@@ -66,10 +66,10 @@ def test_score_weighted_weights_basic(
         symbol="SHSE.600000",
         linked_trade_id=trade.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.6},
-            {"strategy_code": "B", "status": "ok", "score": 0.4},
+            {"strategy_code": "A", "status": "triggered", "score": 0.6},
+            {"strategy_code": "B", "status": "triggered", "score": 0.4},
             {"strategy_code": "C", "status": "blocked", "score": 0.5},  # 应忽略
-            {"strategy_code": "D", "status": "ok", "score": 0.0},  # score=0 忽略
+            {"strategy_code": "D", "status": "triggered", "score": 0.0},  # score=0 忽略
         ],
     )
     svc = _service(in_memory_db)
@@ -126,8 +126,8 @@ def test_zero_scores_falls_back_to_unattributed(
         symbol="SHSE.600000",
         linked_trade_id=trade.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.0},
-            {"strategy_code": "B", "status": "ok", "score": 0.0},
+            {"strategy_code": "A", "status": "triggered", "score": 0.0},
+            {"strategy_code": "B", "status": "triggered", "score": 0.0},
         ],
     )
     svc = _service(in_memory_db)
@@ -158,8 +158,8 @@ def test_pnl_share_sums_to_trade_pnl(
         symbol="SHSE.600000",
         linked_trade_id=trade.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.6},
-            {"strategy_code": "B", "status": "ok", "score": 0.4},
+            {"strategy_code": "A", "status": "triggered", "score": 0.6},
+            {"strategy_code": "B", "status": "triggered", "score": 0.4},
         ],
     )
     svc = _service(in_memory_db)
@@ -194,8 +194,8 @@ def test_sell_inherits_weights_from_prior_buy(
         symbol="SHSE.600000",
         linked_trade_id=buy.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.7},
-            {"strategy_code": "B", "status": "ok", "score": 0.3},
+            {"strategy_code": "A", "status": "triggered", "score": 0.7},
+            {"strategy_code": "B", "status": "triggered", "score": 0.3},
         ],
     )
     svc = _service(in_memory_db)
@@ -220,7 +220,7 @@ def test_sell_inherits_weights_from_prior_buy(
     assert by_code["B"].net_pnl_share == pytest.approx(60.0)
 
 
-def test_sell_with_no_prior_buy_falls_back_to_own_signals(
+def test_sell_with_no_prior_buy_lots_lands_unattributed(
     in_memory_db, make_session, make_trade, make_decision_snapshot
 ):
     s = make_session()
@@ -231,17 +231,24 @@ def test_sell_with_no_prior_buy_falls_back_to_own_signals(
         gross_pnl=100.0,
         net_pnl=80.0,
     )
-    # 直接用 sell trade 的决策快照
+    # sell 路径**只**按 FIFO 入场 lot 继承权重；无前置买单时不回退到卖单自身的
+    # 决策快照，而是如实落 ``unattributed`` / ``no_fifo_buy_lots``。
+    # （生产 10-19 归因守恒的 unattributed 原因分布里 ``no_fifo_buy_lots=250``，
+    # 即该回退路径在现网确实不存在；旧测试名与断言描述的是已废弃行为。）
     make_decision_snapshot(
         session=s,
         symbol="SHSE.600000",
         linked_trade_id=sell.id,
-        hunt_signals=[{"strategy_code": "Z", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "Z", "status": "triggered", "score": 1.0}],
     )
     svc = _service(in_memory_db)
     rows = svc.upsert_trade_attribution(sell.id)
     assert len(rows) == 1
-    assert rows[0].strategy_code == "Z"
+    assert rows[0].strategy_code == UNATTRIBUTED_STRATEGY_CODE
+    assert rows[0].weight == 1.0
+    extra = sell.extra if isinstance(sell.extra, dict) else {}
+    assert extra["attribution_v2"]["status"] == "unattributed"
+    assert extra["attribution_v2"]["unattributed_reason"] == "no_fifo_buy_lots"
 
 
 # ---------------------------------------------------------------------------
@@ -259,8 +266,8 @@ def test_upsert_idempotent(
         symbol="SHSE.600000",
         linked_trade_id=trade.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.6},
-            {"strategy_code": "B", "status": "ok", "score": 0.4},
+            {"strategy_code": "A", "status": "triggered", "score": 0.6},
+            {"strategy_code": "B", "status": "triggered", "score": 0.4},
         ],
     )
     svc = _service(in_memory_db)
@@ -312,7 +319,7 @@ def test_apply_trade_pnl_attribution_idempotent_and_safe(
         symbol="SHSE.600000",
         linked_trade_id=trade.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 1.0},
+            {"strategy_code": "A", "status": "triggered", "score": 1.0},
         ],
     )
     svc = _service(in_memory_db)
@@ -365,7 +372,7 @@ def test_fallback_to_symbol_date_match_when_no_linked_trade_id(
         symbol="SHSE.600000",
         decision_time=datetime(2026, 1, 5, 9, 30, tzinfo=timezone.utc),
         hunt_signals=[
-            {"strategy_code": "X", "status": "ok", "score": 1.0},
+            {"strategy_code": "X", "status": "triggered", "score": 1.0},
         ],
         linked_trade_id=None,
     )
@@ -406,8 +413,8 @@ def test_compute_session_attribution_aggregates_kpis(
         symbol="SHSE.600000",
         linked_trade_id=t1.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.6},
-            {"strategy_code": "B", "status": "ok", "score": 0.4},
+            {"strategy_code": "A", "status": "triggered", "score": 0.6},
+            {"strategy_code": "B", "status": "triggered", "score": 0.4},
         ],
     )
     # trade 2：A 100%，net_pnl=-50 → A=-50
@@ -424,7 +431,7 @@ def test_compute_session_attribution_aggregates_kpis(
         symbol="SHSE.600001",
         linked_trade_id=t2.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 1.0},
+            {"strategy_code": "A", "status": "triggered", "score": 1.0},
         ],
     )
     # trade 3：B 100%，net_pnl=200 → B=200
@@ -441,7 +448,7 @@ def test_compute_session_attribution_aggregates_kpis(
         symbol="SHSE.600002",
         linked_trade_id=t3.id,
         hunt_signals=[
-            {"strategy_code": "B", "status": "ok", "score": 1.0},
+            {"strategy_code": "B", "status": "triggered", "score": 1.0},
         ],
     )
 
@@ -483,7 +490,7 @@ def test_compute_session_daily_attribution_matrix(
         session=s,
         symbol="SHSE.600000",
         linked_trade_id=t1.id,
-        hunt_signals=[{"strategy_code": "A", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "A", "status": "triggered", "score": 1.0}],
     )
     t2 = make_trade(
         session=s,
@@ -497,7 +504,7 @@ def test_compute_session_daily_attribution_matrix(
         session=s,
         symbol="SHSE.600001",
         linked_trade_id=t2.id,
-        hunt_signals=[{"strategy_code": "A", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "A", "status": "triggered", "score": 1.0}],
     )
     # 第二天 1 个 trade，B 100%
     t3 = make_trade(
@@ -512,7 +519,7 @@ def test_compute_session_daily_attribution_matrix(
         session=s,
         symbol="SHSE.600002",
         linked_trade_id=t3.id,
-        hunt_signals=[{"strategy_code": "B", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "B", "status": "triggered", "score": 1.0}],
     )
 
     svc = _service(in_memory_db)
@@ -550,8 +557,8 @@ def test_trades_filter_by_strategy_code_with_distinct(
         symbol="SHSE.600000",
         linked_trade_id=t1.id,
         hunt_signals=[
-            {"strategy_code": "A", "status": "ok", "score": 0.5},
-            {"strategy_code": "B", "status": "ok", "score": 0.5},
+            {"strategy_code": "A", "status": "triggered", "score": 0.5},
+            {"strategy_code": "B", "status": "triggered", "score": 0.5},
         ],
     )
     # trade 2: A only
@@ -560,7 +567,7 @@ def test_trades_filter_by_strategy_code_with_distinct(
         session=s,
         symbol="SHSE.600001",
         linked_trade_id=t2.id,
-        hunt_signals=[{"strategy_code": "A", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "A", "status": "triggered", "score": 1.0}],
     )
     # trade 3: B only
     t3 = make_trade(session=s, symbol="SHSE.600002", direction="buy", net_pnl=20.0)
@@ -568,7 +575,7 @@ def test_trades_filter_by_strategy_code_with_distinct(
         session=s,
         symbol="SHSE.600002",
         linked_trade_id=t3.id,
-        hunt_signals=[{"strategy_code": "B", "status": "ok", "score": 1.0}],
+        hunt_signals=[{"strategy_code": "B", "status": "triggered", "score": 1.0}],
     )
 
     svc = _service(in_memory_db)

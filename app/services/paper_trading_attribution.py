@@ -10,11 +10,13 @@
   矩阵（用于堆叠柱图）。
 
 设计要点：
-- 归因方法学：score_weighted。从 `DecisionSnapshot.hunt_signals` 取 status='ok'
+- 归因方法学：score_weighted。从 `DecisionSnapshot.hunt_signals` 取 status='triggered'
   且 score>0 的策略，按 score 占比加权 → 每个策略一行；权重之和 = 1。
+  （status 取值与 `StrategyResultStatus.TRIGGERED.value` 对齐；历史文档曾写 'ok'，
+  实现自 T2 起只认 'triggered'，2026-10-19 同步文档与测试夹具。）
 - buy 路径：直接读 hunt_signals 计算权重。
 - sell 路径：FIFO 沿用同 session 同 symbol 上一笔 buy 的权重（不引入 lot tracking）。
-- 缺失数据：找不到 hunt_signals / 全 status≠ok / score 全 0 → 落单条
+- 缺失数据：找不到 hunt_signals / 全 status≠'triggered' / score 全 0 → 落单条
   `strategy_code='unattributed'` weight=1.0。
 - 幂等：`paper_trade_attribution(trade_id, strategy_code)` UniqueConstraint，
   重复 upsert 不会产生重复行。

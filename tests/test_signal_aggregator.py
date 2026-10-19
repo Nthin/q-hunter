@@ -128,8 +128,11 @@ def test_A2_avoid_block_only_is_default():
 
 def test_A3_avoid_force_exit_short_circuits_to_exit():
     avoids = [_triggered("regulatory_risk_suppression", 0.9)]
-    res = _aggregate([_triggered("opening_auction_continuation", 0.95)], avoids,
-                     avoid_policy="force_exit")
+    res = _aggregate(
+        [_triggered("opening_auction_continuation", 0.95)],
+        avoids,
+        avoid_policy="force_exit",
+    )
     assert res.verdict == ActionVerdict.EXIT
     assert res.avoid_triggered is True
     # hunt 得分计算应被跳过
@@ -140,8 +143,9 @@ def test_A4_avoid_missing_data_does_not_trigger():
     """MISSING_DATA avoid 不应阻断 hunt 开仓。"""
     hunts = [_triggered("opening_auction_continuation", 0.9)]
     avoids = [_missing("regulatory_risk_suppression")]
-    res = _aggregate(hunts, avoids, threshold=0.5,
-                     action_policy={"open_threshold": 0.5})
+    res = _aggregate(
+        hunts, avoids, threshold=0.5, action_policy={"open_threshold": 0.5}
+    )
     assert res.verdict == ActionVerdict.OPEN
     assert res.avoid_triggered is False
     # detail 中应明确记录 avoid missing
@@ -341,7 +345,13 @@ def test_D1_custom_weights_biases_norm_score():
 
 
 def test_E1_mutex_group_keeps_highest_score_hunt_only():
-    """两个 hunt 同属 mutex_group=event，仅保留 score 较高者参与聚合。"""
+    """两个 hunt 同属 mutex_group=event，仅保留 score 较高者参与聚合。
+
+    2026-10-19 修正断言口径（原断言已过期）：T2 起 mutex 去重**只影响加权聚合与
+    独立族计数**，不再从 ``hunt_signals`` 移除被淘汰的策略——被淘汰者必须留在
+    快照里供审计，并记入 ``mutex_suppressed_trigger_codes``，以维持
+    ``raw = independent + len(suppressed)`` 守恒（生产 A4 检查依赖该守恒）。
+    """
     hunts = [
         _triggered("announcement_event", 0.4),
         _triggered("sector_leader_diffusion", 0.9),
@@ -360,13 +370,35 @@ def test_E1_mutex_group_keeps_highest_score_hunt_only():
     # 分母只包含 sector_leader_diffusion (0.9) 和 opening_auction_continuation (0.2)，
     # 均分后 norm = (0.9+0.2)/2 = 0.55 → OPEN
     assert res.verdict == ActionVerdict.OPEN
+    # 审计面：三条 triggered 全量保留，被淘汰者单独登记
     codes_in_signals = {r.strategy_code for r in res.hunt_signals}
-    # announcement_event 已被 mutex 剔除
-    assert "announcement_event" not in codes_in_signals
-    assert {"sector_leader_diffusion", "opening_auction_continuation"} <= codes_in_signals
+    assert codes_in_signals == {
+        "announcement_event",
+        "sector_leader_diffusion",
+        "opening_auction_continuation",
+    }
+    assert res.detail["mutex_suppressed_trigger_codes"] == ["announcement_event"]
+    assert res.detail["selected_trigger_by_family"] == {
+        "event_like": "sector_leader_diffusion",
+        "opening_auction_continuation": "opening_auction_continuation",
+    }
+    # 聚合面：被淘汰者不进入归一化分母 → 0.55 而非 (0.9+0.2+0.4)/3=0.5
+    assert abs((res.hunt_score or 0.0) - 0.55) < 1e-9
+    # ``weighted_contributions`` 是**原始**贡献表（供归因重算用），保留全部 triggered
+    assert res.detail["weighted_contributions"] == {
+        "announcement_event": 0.4,
+        "sector_leader_diffusion": 0.9,
+        "opening_auction_continuation": 0.2,
+    }
+    assert res.detail["raw_triggered_hunt_count"] == 3
+    assert res.detail["independent_triggered_hunt_count"] == 2
+    assert res.detail["raw_triggered_hunt_count"] == res.detail[
+        "independent_triggered_hunt_count"
+    ] + len(res.detail["mutex_suppressed_trigger_codes"])
 
 
 def test_E2_mutex_group_does_not_affect_other_groups():
+    """mutex 只作用于上榜族；无 group 的策略与其它族不受影响。"""
     hunts = [
         _triggered("announcement_event", 0.3),
         _triggered("sector_leader_diffusion", 0.9),
@@ -379,15 +411,30 @@ def test_E2_mutex_group_does_not_affect_other_groups():
     }
     res = _aggregate(hunts, [], mutex_groups=mutex_groups)
     surviving = {r.strategy_code for r in res.hunt_signals}
+    # 审计面：四条全量保留（不因 mutex 移除）
+    assert surviving == {
+        "announcement_event",
+        "sector_leader_diffusion",
+        "opening_auction_continuation",
+        "hidden_accumulation",
+    }
     # price_only group 保留 opening_auction_continuation（0.9 > 0.1）
-    assert "opening_auction_continuation" in surviving
-    assert "hidden_accumulation" not in surviving
-    # 其它无 group 不受影响
-    assert "announcement_event" in surviving
-    assert "sector_leader_diffusion" in surviving
+    assert res.detail["mutex_suppressed_trigger_codes"] == ["hidden_accumulation"]
+    assert res.detail["selected_trigger_by_family"]["price_only"] == (
+        "opening_auction_continuation"
+    )
+    # 其它无 group 的策略各自成族
+    assert res.detail["independent_triggered_hunt_count"] == 3
 
 
-def test_E3_mutex_group_applies_to_avoids_too():
+def test_E3_mutex_group_is_hunt_only_not_applied_to_avoids():
+    """mutex 去重**只作用于 hunt**：avoid 不做同族淘汰。
+
+    依据：``aggregate_signals`` 的 Step 0 只对 ``raw_triggered_hunts`` 调用
+    ``_resolve_family_ensemble``；avoid 裁决只看「有无触发 + severity」，
+    多触发一个同族 avoid 不改变 verdict，无需去重。生产 group 4 的冻结成员里
+    也只有 3 个 hunt 配了 ``mutex_group=abr_tick``，没有任何 avoid 上榜。
+    """
     avoids = [
         _triggered("false_breakout_trap", 0.3),
         _triggered("high_distribution_divergence", 0.8),
@@ -398,9 +445,12 @@ def test_E3_mutex_group_applies_to_avoids_too():
     }
     res = _aggregate([], avoids, mutex_groups=mutex_groups)
     surviving = {r.strategy_code for r in res.avoid_hits}
-    # 保留 score 最高的
-    assert surviving == {"high_distribution_divergence"}
+    # 两个 avoid 都保留：avoid 不走 mutex 淘汰
+    assert surviving == {"false_breakout_trap", "high_distribution_divergence"}
     assert res.verdict == ActionVerdict.BLOCK_NEW_ENTRY
+    # hunt 侧没有触发 → 独立族字段保持全零（T2：key 不因分支漂移）
+    assert res.detail["mutex_suppressed_trigger_codes"] == []
+    assert res.detail["independent_triggered_hunt_count"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +506,7 @@ def test_G1_min_triggered_hunts_for_open_blocks_single_hunt_breakthrough():
     assert res.detail["triggered_hunt_count"] == 1
     assert res.detail["min_triggered_hunts_for_open"] == 2
     assert res.detail["open_ensemble_blocked"] is True
-    assert "最小触发数门槛" in (res.reason_summary or "")
+    assert "最小独立信号族门槛" in (res.reason_summary or "")
 
 
 def test_G2_min_triggered_hunts_for_open_releases_when_two_hunts_trigger():

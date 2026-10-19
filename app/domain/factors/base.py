@@ -110,6 +110,13 @@ class FactorContext:
     # - intraday 评估路径：由 paper_trading_intraday 填 now_cst；
     # - 其他离线/测试路径：None 即可，策略内应把 None 视为"未提供"而非"窗口外"。
     now: datetime | None = None
+    # 本次评估所用的事件源是否**已成功加载**（与"该标的当日无事件"区分开）。
+    # True：事件源可用 → 某标的 event_scores 为空只代表"当日无事件"（已确认的零值），
+    #       不得再报 MISSING_DATA，否则会把"无消息"误当"数据未知"，进而污染
+    #       聚合器的未评估判定（方案 §3.7 弱信号退出抑制）。
+    # False（默认）：无法区分，按未知处理（fail-closed，保持历史行为）。
+    # 见 review 规则第九条：禁止把"查询失败/未知"与"成功但为零值"压成同一个值。
+    event_source_loaded: bool = False
 
 
 @dataclass(frozen=True)

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -76,6 +77,45 @@ def _attach_orders_and_reconciler(facade):
     facade.orders = OrderPlacementService(facade)
     facade.reconciler = OrderReconcilerService(facade)
     return facade
+
+
+class _StubSlotGate:
+    """买方向重试所需的 EntrySlotGate 最小替身。
+
+    生产路径（``paper_trading_intraday._step_retry_rejected_orders``）会构造真实
+    ``EntrySlotGate`` 并先 ``strict_refresh()``；刷新失败时传 ``slot_gate=None`` +
+    ``skip_buys=True`` 实现 fail-closed。reconciler 侧 ``slot_gate is None`` 且为
+    买方向时直接跳过并记 ERROR（``retry buy skipped: missing slot gate``），
+    因此测试要覆盖「买方向重试成功」就必须显式传入该门。
+    """
+
+    def __init__(self, occupied=None, max_positions=10):
+        self.state = SimpleNamespace(
+            occupied=set(occupied or ()), max_positions=max_positions
+        )
+        self.sync_ok = True
+        self.notices: list = []
+        self.reserved: list[str] = []
+
+    def row_lock(self):
+        gate = self
+
+        class _Lock:
+            def __enter__(self_inner):
+                return True
+
+            def __exit__(self_inner, *exc):
+                return False
+
+        _ = gate
+        return _Lock()
+
+    def queue_order_notice(self, child):
+        self.notices.append(child)
+
+    def reserve(self, symbol):
+        self.reserved.append(symbol)
+        self.state.occupied.add(symbol)
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +197,9 @@ def test_retry_terminated_or_final_failed_skipped(make_session, make_trade):
     assert _is_retry_eligible_trade(trade) is False
 
 
-def test_is_retry_backoff_satisfied_respects_exponential_window(make_session, make_trade):
+def test_is_retry_backoff_satisfied_respects_exponential_window(
+    make_session, make_trade
+):
     s = make_session()
     trade = make_trade(session=s, direction="buy", order_status="rejected")
     base = datetime(2026, 5, 7, 9, 30, tzinfo=timezone.utc)
@@ -209,9 +251,7 @@ def test_should_block_same_day_sell_retry_skips_terminated_parent(
     assert _should_block_same_day_sell_retry(trade) is False
 
 
-def test_resolve_retry_root_trade_id_for_first_and_child(
-    make_session, make_trade
-):
+def test_resolve_retry_root_trade_id_for_first_and_child(make_session, make_trade):
     s = make_session()
     parent = make_trade(session=s, direction="buy", order_status="rejected")
     parent.extra = {"recommended_action": RECOMMENDED_ACTION_RETRY_LATER}
@@ -404,7 +444,10 @@ def test_retry_rejected_orders_triggers_buy_retry_for_retry_later(
 
     # now 远超 60s 退避（first attempt → next_attempt_n=1，需 60s）
     now = datetime.now(timezone.utc) + timedelta(hours=1)
-    results = facade.reconciler.retry_rejected_orders(s.id, "2026-05-07", now=now)
+    gate = _StubSlotGate()
+    results = facade.reconciler.retry_rejected_orders(
+        s.id, "2026-05-07", now=now, slot_gate=gate
+    )
 
     assert len(results) == 1
     assert results[0]["parent_trade_id"] == parent.id
@@ -413,7 +456,9 @@ def test_retry_rejected_orders_triggers_buy_retry_for_retry_later(
     assert results[0]["trigger_reason"] == RECOMMENDED_ACTION_RETRY_LATER
 
     in_memory_db.refresh(parent)
-    assert parent.extra.get(RETRY_TERMINATED_BY_CHILD_KEY) == results[0]["child_trade_id"]
+    assert (
+        parent.extra.get(RETRY_TERMINATED_BY_CHILD_KEY) == results[0]["child_trade_id"]
+    )
     assert RETRY_TERMINATED_AT_KEY in parent.extra
     # 父 trade 不再算入 effective order
     assert _counts_as_effective_order(parent) is False
@@ -543,7 +588,9 @@ def test_retry_rejected_orders_triggers_after_reconcile_mark_for_unknown(
     in_memory_db.commit()
 
     now = datetime.now(timezone.utc) + timedelta(hours=1)
-    results = facade.reconciler.retry_rejected_orders(s.id, "2026-05-07", now=now)
+    results = facade.reconciler.retry_rejected_orders(
+        s.id, "2026-05-07", now=now, slot_gate=_StubSlotGate()
+    )
     assert len(results) == 1
     assert results[0]["trigger_reason"] == ORDER_STATUS_SUBMISSION_UNKNOWN
     assert results[0]["direction"] == "buy"

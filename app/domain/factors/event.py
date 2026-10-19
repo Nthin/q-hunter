@@ -101,8 +101,20 @@ def compute_event_score(ctx: FactorContext) -> FactorResult:
     显式排除 ``event_type=index_rebalance``：调仓镜像分只服务
     ``index_rebalance_score``，不得抬升/拉低 announcement_event 或
     regulatory_risk_suppression 的通用情感分。
+
+    2026-10-19 修正（review 规则第九条）：``ctx.event_source_loaded=True`` 时，
+    空 ``event_scores`` 表示"事件源已成功加载，该标的当日无事件"——这是**已确认的
+    零值**，必须返回 0.0 而不是 ``missing``。此前一律报 MISSING_DATA，使"无消息"
+    被下游当作"数据未知"，让聚合器的未评估判定（方案 §3.7）几乎恒真。
+    仅当事件源本身未加载（默认 False）时才保持 ``missing``（fail-closed）。
     """
     if not ctx.event_scores:
+        if ctx.event_source_loaded:
+            return ok_result(
+                "event_score",
+                0.0,
+                {"count": 0, "note": "事件源已加载，该标的当日无事件"},
+            )
         return missing(
             "event_score", "无事件评分数据，事件 provider 返回空或 T3 骨架占位"
         )
@@ -202,8 +214,17 @@ def compute_risk_flag(ctx: FactorContext) -> FactorResult:
     依赖：event_scores
 
     排除 index_rebalance：镜像 remove 不得通过 risk_flag 误触监管规避。
+
+    2026-10-19 修正：与 ``compute_event_score`` 同口径——``event_source_loaded=True``
+    且该标的无事件时，风险标记是**已确认的 False**，不是未知。
     """
     if not ctx.event_scores:
+        if ctx.event_source_loaded:
+            return ok_result(
+                "risk_flag",
+                False,
+                {"count": 0, "note": "事件源已加载，该标的当日无事件"},
+            )
         return missing("risk_flag", "无事件评分数据")
     try:
         relevant = [

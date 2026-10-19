@@ -161,7 +161,7 @@ _SECTOR_INTRADAY_TTL = 15 * 60  # 秒
 
 _intraday_lane_registry = get_intraday_lane_registry()
 _event_lane_cache: IntradayLaneCache[
-    tuple[list["RawEventItem"], dict[str, "EventScoreResult"]]
+    tuple[list["RawEventItem"], dict[str, "EventScoreResult"], bool]
 ] = _intraday_lane_registry.cache("events", ttl_seconds=None)
 _event_lane_short_circuit: IntradayLaneShortCircuit = (
     _intraday_lane_registry.short_circuit("events")
@@ -500,6 +500,13 @@ class _IntradayTickState:
     requirements: Any = None
     day_events: list[Any] = field(default_factory=list)
     day_event_scores: dict[str, Any] = field(default_factory=dict)
+    # 事件源（市场级公告）本次是否真的拉取成功。与 day_events 非空不同：
+    # index_rebalance 镜像注入也会让 day_events 非空，但公告源可能同时是失败的。
+    # 该旗标用于把"无消息"与"数据未知"区分开（见 FactorContext.event_source_loaded）。
+    events_source_loaded: bool = False
+    # 本次市场级公告拉取实际覆盖的标的集合（``target_symbols``）。
+    # 不在集合内的标的是"从未查询"，不得当作"已确认无事件"（否则会静默丢信号）。
+    events_lane_target_symbols: set[str] = field(default_factory=set)
     events_by_symbol: dict[str, list[Any]] = field(default_factory=dict)
     scores_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     day_northbound: dict[str, float] = field(default_factory=dict)
@@ -1084,7 +1091,13 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     if state.need_events:
 
         def _fetch_events() -> (
-            tuple[list["RawEventItem"], dict[str, "EventScoreResult"]] | None
+            tuple[
+                list["RawEventItem"],
+                dict[str, "EventScoreResult"],
+                bool,
+                set[str],
+            ]
+            | None
         ):
             ep = service._get_event_provider()
             target_symbols = set(candidates) | set(local_positions.keys())
@@ -1125,7 +1138,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             if not market_ok and not evs:
                 # 公告不可用且无调仓镜像 → 视为 fetch failure，让短熔断累计
                 return None
-            return (evs, scores)
+            return (evs, scores, market_ok, target_symbols)
 
         events_lane_result = intraday_lane_call(
             lane="events",
@@ -1136,12 +1149,17 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             fetch=_fetch_events,
             is_timeout_result=_provider_result_timed_out,
             is_timeout_exception=_is_provider_timeout_error,
-            default=([], {}),
+            default=([], {}, False, set()),
         )
         if events_lane_result.provider_timed_out:
             state.provider_timeout_detected = True
         if events_lane_result.value is not None:
-            state.day_events, state.day_event_scores = events_lane_result.value
+            (
+                state.day_events,
+                state.day_event_scores,
+                state.events_source_loaded,
+                state.events_lane_target_symbols,
+            ) = events_lane_result.value
         if events_lane_result.source == "fresh":
             # 仅在新拉取时清理 symbol-level secondary cache（与 lane cache 形态一致）
             _symbol_event_view_cache.clear()
@@ -1599,6 +1617,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
 
         # 标的级事件视图（symbol-level 二级缓存）
         symbol_event_cache_key = (trade_date, symbol)
+        symbol_event_view_ok = False
         if not need_events:
             symbol_events = []
             symbol_event_scores = {}
@@ -1606,6 +1625,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             symbol_events, symbol_event_scores = _symbol_event_view_cache[
                 symbol_event_cache_key
             ]
+            # 仅构建成功才会入缓存；缓存命中 ⇒ 上一 tick 已成功确定
+            symbol_event_view_ok = True
         elif load_guard.should_enable_lane(
             "events",
             load_decision,
@@ -1628,6 +1649,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                         allow_llm_score=False,
                     )
                 )
+                symbol_event_view_ok = True
                 _symbol_event_view_cache[symbol_event_cache_key] = (
                     symbol_events,
                     symbol_event_scores,
@@ -1643,6 +1665,23 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         else:
             symbol_events = []
             symbol_event_scores = {}
+
+        # 该标的的事件评估是否**已确认完整**：
+        #   1) 市场级公告源加载成功（否则整条 lane 是未知）；
+        #   2) 该标的确实在本次公告拉取的覆盖集合内（否则是从未查询）；
+        #   3) 标的级视图构建成功（未命中 lane 开关或抛异常时为未知）；
+        #   4) 不存在"有事件但无评分"的缺口（评分异常会留下未评分事件）。
+        # 四项全满足时，空的 symbol_event_scores 才能读作"当日确实无事件"（已确认零值），
+        # 否则必须保持 MISSING_DATA，避免把未知静默压成零（review 规则第九条）。
+        unscored_event_fps = {e.event_fingerprint for e in symbol_events} - set(
+            symbol_event_scores
+        )
+        symbol_event_confirmed = (
+            state.events_source_loaded
+            and symbol in state.events_lane_target_symbols
+            and symbol_event_view_ok
+            and not unscored_event_fps
+        )
 
         # 板块数据：从预计算的 day_sector_stats 中提取该标的的板块信息
         sector_data = resolve_symbol_sector_data(
@@ -1702,6 +1741,9 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             allow_tick_fetch=allow_tick_fetch,
             mutex_groups=state.mutex_groups,
             expected_strategy_codes=state.expected_strategy_codes,
+            # 事件源已加载时，"该标的当日无事件"是已确认的零值而非未知，
+            # 避免 announcement_event 对无消息标的恒报 MISSING_DATA。
+            event_source_loaded=symbol_event_confirmed,
         )
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated

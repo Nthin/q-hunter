@@ -444,8 +444,9 @@ def aggregate_signals(
       * ``percentile_preferred`` 策略在 triggered 时，score_method 应落在 percentile_dynamic
         （样本 >=30）或 legacy_fallback（冷启动）；
       * ``rule_based_0_1`` 策略在 triggered 时应稳定落在 rule_based。
-    - 诊断字段仅出现在 hunt-triggered 分支的 detail 中；其它分支（avoid 短路 / 无触发 HOLD）
-      不产生 triggered hunts，故不需要口径审计。
+    - 诊断字段在**所有分支**（hunt-triggered / avoid 短路 / 无触发 HOLD）的 detail 中都存在，
+      无 triggered hunt 时取全零值。这是 T2「key 不因分支漂移」的刻意选择：下游审计
+      （A1 score 审计、决策快照读回）无需按分支判断键是否存在。
     """
     _weights = weights or {}
     _action_policy = action_policy or {}

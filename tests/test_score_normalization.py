@@ -197,10 +197,15 @@ class TestStrategyDetailScoreMethod:
         ctx = _build_ctx(
             factors={"event_score": 0.75, "risk_flag": False, "gap": 0.02},
         )
-        result = get_registry().get_instance("announcement_event").evaluate(ctx, _SYMBOL)
+        result = (
+            get_registry().get_instance("announcement_event").evaluate(ctx, _SYMBOL)
+        )
         assert result.status == StrategyResultStatus.TRIGGERED
         assert result.detail.get("score_method") == "event_score_0_1"
-        assert classify_score_method(result.detail["score_method"]) == SCORE_METHOD_CLASS_RULE_BASED
+        assert (
+            classify_score_method(result.detail["score_method"])
+            == SCORE_METHOD_CLASS_RULE_BASED
+        )
 
     def test_index_rebalance_triggered_emits_score_method(self):
         ctx = _build_ctx(
@@ -214,19 +219,33 @@ class TestStrategyDetailScoreMethod:
         assert result.status == StrategyResultStatus.TRIGGERED
         assert result.detail.get("score_method") == "rebalance_score_0_1"
         assert "rebalance_boost" in result.detail
-        assert classify_score_method(result.detail["score_method"]) == SCORE_METHOD_CLASS_RULE_BASED
+        assert (
+            classify_score_method(result.detail["score_method"])
+            == SCORE_METHOD_CLASS_RULE_BASED
+        )
 
     def test_regulatory_risk_triggered_by_flag_emits_score_method(self):
         """risk_flag 触发时必须写 rule_based_0_1。"""
         ctx = _build_ctx(factors={"risk_flag": True, "event_score": 0.1})
-        result = get_registry().get_instance("regulatory_risk_suppression").evaluate(ctx, _SYMBOL)
+        result = (
+            get_registry()
+            .get_instance("regulatory_risk_suppression")
+            .evaluate(ctx, _SYMBOL)
+        )
         assert result.status == StrategyResultStatus.TRIGGERED
         assert result.detail.get("score_method") == "rule_based_0_1"
-        assert classify_score_method(result.detail["score_method"]) == SCORE_METHOD_CLASS_RULE_BASED
+        assert (
+            classify_score_method(result.detail["score_method"])
+            == SCORE_METHOD_CLASS_RULE_BASED
+        )
 
     def test_regulatory_risk_triggered_by_event_score_emits_score_method(self):
         ctx = _build_ctx(factors={"risk_flag": False, "event_score": -0.9})
-        result = get_registry().get_instance("regulatory_risk_suppression").evaluate(ctx, _SYMBOL)
+        result = (
+            get_registry()
+            .get_instance("regulatory_risk_suppression")
+            .evaluate(ctx, _SYMBOL)
+        )
         assert result.status == StrategyResultStatus.TRIGGERED
         assert result.detail.get("score_method") == "rule_based_0_1"
 
@@ -236,13 +255,21 @@ class TestStrategyDetailScoreMethod:
             [
                 {
                     "trade_date": "2026-05-07",
-                    "open": 10.0, "high": 10.05, "low": 9.9, "close": 10.0,
-                    "volume": 1_000_000, "turnover_rate": 0.02,
+                    "open": 10.0,
+                    "high": 10.05,
+                    "low": 9.9,
+                    "close": 10.0,
+                    "volume": 1_000_000,
+                    "turnover_rate": 0.02,
                 },
                 {
                     "trade_date": _TRADE_DATE,
-                    "open": 10.3, "high": 10.4, "low": 10.2, "close": 10.35,
-                    "volume": 1_100_000, "turnover_rate": 0.025,
+                    "open": 10.3,
+                    "high": 10.4,
+                    "low": 10.2,
+                    "close": 10.35,
+                    "volume": 1_100_000,
+                    "turnover_rate": 0.025,
                 },
             ]
         )
@@ -250,7 +277,11 @@ class TestStrategyDetailScoreMethod:
             factors={"gap": 0.03, "ma_5": 10.2, "ma_20": 10.0},
             daily_bars=bars,
         )
-        result = get_registry().get_instance("opening_auction_continuation").evaluate(ctx, _SYMBOL)
+        result = (
+            get_registry()
+            .get_instance("opening_auction_continuation")
+            .evaluate(ctx, _SYMBOL)
+        )
         assert result.status == StrategyResultStatus.TRIGGERED
         assert result.detail.get("score_method") == "legacy_fallback"
         assert (
@@ -266,8 +297,14 @@ class TestStrategyDetailScoreMethod:
 
 class TestClassifyScoreMethod:
     def test_known_percentile_dynamic(self):
-        assert classify_score_method("rolling_pct_60d") == SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC
-        assert classify_score_method("cross_section_pct") == SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC
+        assert (
+            classify_score_method("rolling_pct_60d")
+            == SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC
+        )
+        assert (
+            classify_score_method("cross_section_pct")
+            == SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC
+        )
 
     def test_known_rule_based(self):
         for m in (
@@ -279,8 +316,14 @@ class TestClassifyScoreMethod:
             assert classify_score_method(m) == SCORE_METHOD_CLASS_RULE_BASED, m
 
     def test_known_legacy_fallback(self):
-        assert classify_score_method("legacy_fallback") == SCORE_METHOD_CLASS_LEGACY_FALLBACK
-        assert classify_score_method("legacy_no_cross_section") == SCORE_METHOD_CLASS_LEGACY_FALLBACK
+        assert (
+            classify_score_method("legacy_fallback")
+            == SCORE_METHOD_CLASS_LEGACY_FALLBACK
+        )
+        assert (
+            classify_score_method("legacy_no_cross_section")
+            == SCORE_METHOD_CLASS_LEGACY_FALLBACK
+        )
 
     def test_unknown_defaults_to_unknown(self):
         """未知 score_method 不抛异常 → unknown 类目。"""
@@ -300,13 +343,21 @@ class TestCollectScoreMethodDiagnostics:
         assert diag["score_method_legacy_fallback_ratio"] == 0.0
 
     def test_single_strategy_no_mix(self):
-        hunts = [_triggered("opening_auction_continuation", 0.8, score_method="rolling_pct_60d")]
+        hunts = [
+            _triggered(
+                "opening_auction_continuation", 0.8, score_method="rolling_pct_60d"
+            )
+        ]
         diag = _collect_score_method_diagnostics(hunts)
-        assert diag["score_methods"] == {"opening_auction_continuation": "rolling_pct_60d"}
+        assert diag["score_methods"] == {
+            "opening_auction_continuation": "rolling_pct_60d"
+        }
         assert diag["score_method_classes"] == {
             "opening_auction_continuation": SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC,
         }
-        assert diag["score_method_class_counts"] == {SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC: 1}
+        assert diag["score_method_class_counts"] == {
+            SCORE_METHOD_CLASS_PERCENTILE_DYNAMIC: 1
+        }
         assert diag["score_method_mixed"] is False
         assert diag["score_method_legacy_fallback_ratio"] == 0.0
 
@@ -321,13 +372,18 @@ class TestCollectScoreMethodDiagnostics:
             "dragon_tiger": "cross_section_pct",
             "opening_auction_continuation": None,
         }
-        assert diag["score_method_classes"]["opening_auction_continuation"] == SCORE_METHOD_CLASS_UNKNOWN
+        assert (
+            diag["score_method_classes"]["opening_auction_continuation"]
+            == SCORE_METHOD_CLASS_UNKNOWN
+        )
         # unknown 不计入 mixed 判定 → 只有 1 个 known class
         assert diag["score_method_mixed"] is False
 
     def test_mixed_percentile_and_rule_based(self):
         hunts = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("announcement_event", 0.9, score_method="event_score_0_1"),
         ]
         diag = _collect_score_method_diagnostics(hunts)
@@ -339,7 +395,9 @@ class TestCollectScoreMethodDiagnostics:
 
     def test_mixed_percentile_and_legacy_fallback(self):
         hunts = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("hidden_accumulation", 0.6, score_method="legacy_fallback"),
         ]
         diag = _collect_score_method_diagnostics(hunts)
@@ -348,7 +406,9 @@ class TestCollectScoreMethodDiagnostics:
 
     def test_all_legacy_fallback_high_ratio(self):
         hunts = [
-            _triggered("opening_auction_continuation", 0.5, score_method="legacy_fallback"),
+            _triggered(
+                "opening_auction_continuation", 0.5, score_method="legacy_fallback"
+            ),
             _triggered("hidden_accumulation", 0.6, score_method="legacy_fallback"),
             _triggered("northbound_flow", 0.7, score_method="legacy_no_cross_section"),
         ]
@@ -381,7 +441,9 @@ class TestAggregatorDiagnosticsIntegration:
 
     def test_hunt_triggered_branch_contains_all_diagnostic_keys(self):
         hunts = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("announcement_event", 0.8, score_method="event_score_0_1"),
         ]
         res = self._aggregate(hunts)
@@ -402,7 +464,9 @@ class TestAggregatorDiagnosticsIntegration:
 
     def test_not_mixed_when_all_percentile_dynamic(self):
         hunts = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("dragon_tiger", 0.6, score_method="cross_section_pct"),
         ]
         res = self._aggregate(hunts)
@@ -411,16 +475,25 @@ class TestAggregatorDiagnosticsIntegration:
         # 全部 percentile_dynamic → legacy_fallback_ratio=0
         assert res.detail["score_method_legacy_fallback_ratio"] == 0.0
 
-    def test_avoid_short_circuit_does_not_emit_diagnostics(self):
-        """avoid 短路时 triggered_hunts 不参与聚合 → detail 不需要评分审计字段。"""
+    def test_avoid_short_circuit_keeps_diagnostics_keys(self):
+        """avoid 短路时也要保留 ``score_method_*`` 键（全零值）。
+
+        2026-10-19 修正：T2「key 不因分支漂移」——所有分支都调用
+        ``_collect_score_method_diagnostics``，保证决策快照的 detail shape 稳定，
+        下游审计（A1）不需要按分支判断键是否存在。
+        """
         hunts = [
-            _triggered("opening_auction_continuation", 0.9, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.9, score_method="rolling_pct_60d"
+            ),
         ]
         avoids = [
             StrategyResult(
                 strategy_code="false_breakout_trap",
-                symbol=_SYMBOL, trade_date=_TRADE_DATE,
-                status=StrategyResultStatus.TRIGGERED, score=0.5,
+                symbol=_SYMBOL,
+                trade_date=_TRADE_DATE,
+                status=StrategyResultStatus.TRIGGERED,
+                score=0.5,
             ),
         ]
         res = aggregate_signals(
@@ -431,19 +504,32 @@ class TestAggregatorDiagnosticsIntegration:
             avoid_policy="block_only",
         )
         assert res.verdict == ActionVerdict.BLOCK_NEW_ENTRY
-        # avoid 分支不强制暴露诊断字段（triggered_hunts 未实际加权）
-        assert "score_method_mixed" not in res.detail
+        # avoid 分支不参与加权：诊断字段存在但为空集口径
+        assert res.detail["score_method_mixed"] is False
+        # avoid 分支的诊断只覆盖 triggered hunt（avoid 自身不参与 score_method 审计）
+        assert res.detail["score_methods"] == {
+            "opening_auction_continuation": "rolling_pct_60d"
+        }
+        assert res.detail["score_method_class_counts"] == {"percentile_dynamic": 1}
+        assert res.detail["score_method_legacy_fallback_ratio"] == 0.0
+        assert res.detail["score_method_audit_ok"] is True
 
-    def test_no_hunt_trigger_hold_does_not_emit_diagnostics(self):
-        """无 hunt 触发 → HOLD 分支不产出诊断字段。"""
+    def test_no_hunt_trigger_hold_keeps_diagnostics_keys(self):
+        """无 hunt 触发 → HOLD 分支同样保留全零诊断字段（key 不漂移）。"""
         res = self._aggregate([])  # 无 hunt 触发
         assert res.verdict == ActionVerdict.HOLD
-        assert "score_method_mixed" not in res.detail
+        assert res.detail["score_method_mixed"] is False
+        assert res.detail["score_methods"] == {}
+        assert res.detail["score_method_class_counts"] == {}
+        assert res.detail["score_method_unknown_count"] == 0
+        assert res.detail["score_method_audit_ok"] is True
 
     def test_missing_score_method_does_not_flip_mixed_flag(self):
         """hunt 未写 score_method（历史占位策略）→ unknown 不触发 mixed。"""
         hunts = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("hidden_accumulation", 0.6),  # 无 score_method
         ]
         res = self._aggregate(hunts)
@@ -463,7 +549,9 @@ class TestDiagnosticsNonIntrusion:
     def test_norm_score_identical_with_or_without_score_method(self):
         """有 / 无 score_method 时 hunt_score 完全一致。"""
         hunts_with = [
-            _triggered("opening_auction_continuation", 0.7, score_method="rolling_pct_60d"),
+            _triggered(
+                "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
+            ),
             _triggered("hidden_accumulation", 0.6, score_method="legacy_fallback"),
         ]
         hunts_without = [
@@ -471,13 +559,17 @@ class TestDiagnosticsNonIntrusion:
             _triggered("hidden_accumulation", 0.6),
         ]
         res_with = aggregate_signals(
-            symbol=_SYMBOL, trade_date=_TRADE_DATE,
-            hunt_results=hunts_with, avoid_results=[],
+            symbol=_SYMBOL,
+            trade_date=_TRADE_DATE,
+            hunt_results=hunts_with,
+            avoid_results=[],
             action_policy={"open_threshold": 0.5},
         )
         res_without = aggregate_signals(
-            symbol=_SYMBOL, trade_date=_TRADE_DATE,
-            hunt_results=hunts_without, avoid_results=[],
+            symbol=_SYMBOL,
+            trade_date=_TRADE_DATE,
+            hunt_results=hunts_without,
+            avoid_results=[],
             action_policy={"open_threshold": 0.5},
         )
         assert res_with.verdict == res_without.verdict == ActionVerdict.OPEN
@@ -486,12 +578,16 @@ class TestDiagnosticsNonIntrusion:
     def test_legacy_fallback_ratio_is_diagnostic_only_not_penalty(self):
         """100% legacy_fallback 不会降低 hunt_score（仅作为审计指标）。"""
         hunts = [
-            _triggered("opening_auction_continuation", 0.8, score_method="legacy_fallback"),
+            _triggered(
+                "opening_auction_continuation", 0.8, score_method="legacy_fallback"
+            ),
             _triggered("hidden_accumulation", 0.7, score_method="legacy_fallback"),
         ]
         res = aggregate_signals(
-            symbol=_SYMBOL, trade_date=_TRADE_DATE,
-            hunt_results=hunts, avoid_results=[],
+            symbol=_SYMBOL,
+            trade_date=_TRADE_DATE,
+            hunt_results=hunts,
+            avoid_results=[],
             action_policy={"open_threshold": 0.5},
         )
         assert res.verdict == ActionVerdict.OPEN
@@ -547,9 +643,7 @@ class TestEventLlmPathScoreMethodClassification:
 
     def test_classify_score_method_keyword_neutral_mapped_to_rule_based(self):
         # neutral 是"正确的无信号"，归 rule_based 不污染 legacy_fallback 比例
-        assert (
-            classify_score_method("keyword_neutral") == SCORE_METHOD_CLASS_RULE_BASED
-        )
+        assert classify_score_method("keyword_neutral") == SCORE_METHOD_CLASS_RULE_BASED
 
     def test_legacy_fallback_ratio_reflects_event_llm_health(self):
         """端到端：当 hunt triggered 里既有 event LLM disabled 又有 percentile，诊断字段能正确分类。"""
@@ -558,9 +652,7 @@ class TestEventLlmPathScoreMethodClassification:
         )
 
         hunts = [
-            _triggered(
-                "announcement_event", 0.8, score_method="llm_disabled_keyword"
-            ),
+            _triggered("announcement_event", 0.8, score_method="llm_disabled_keyword"),
             _triggered(
                 "opening_auction_continuation", 0.7, score_method="rolling_pct_60d"
             ),

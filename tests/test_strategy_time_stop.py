@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo
 
@@ -246,12 +246,47 @@ class TestResolveEntryInfo:
 # ===========================================================================
 
 
+class _TradeCalendarStub:
+    """工作日即交易日的日历替身（覆盖 2026 全年，忽略节假日）。"""
+
+    def __init__(self) -> None:
+        start = date_type(2026, 1, 1)
+        self.data = [
+            (start + timedelta(days=i)).isoformat()
+            for i in range(365)
+            if (start + timedelta(days=i)).weekday() < 5
+        ]
+        self.available = True
+        self.status = "ok"
+        self.query_info = {
+            "coverage_complete": True,
+            "calendar_source": "test_stub_weekday",
+            "actual_min_date": self.data[0],
+            "actual_max_date": self.data[-1],
+        }
+
+
 class TestDetectTimeStopExits:
     """覆盖 detect_time_stop_exits 对策略级 time_stop_days 的完整判定。"""
 
     @pytest.fixture()
     def svc(self, in_memory_db):
-        return PaperTradingService(in_memory_db)
+        """构造服务并挂上**交易日历 stub**。
+
+        2026-10-15 X2 之后 ``detect_time_stop_exits`` 改为按**交易日**计
+        ``holding_trading_days``（``count_holding_trading_days``），并且日历
+        不可用/覆盖不全时 fail-closed 直接返回 ``{}``（不退出任何持仓）。
+        旧测试没有 stub 日历，因此一直落在 fail-closed 分支上——本 fixture
+        显式提供一份「工作日即交易日」的日历，使这些用例真正走到阈值判定。
+
+        注：stub 忽略节假日（如 2026-05-01 劳动节），所以用例日期均避开节
+        假日区间；真实节假日在生产链路由 GM 日历提供。
+        """
+        service = PaperTradingService(in_memory_db)
+        service.provider.bars.get_trade_calendar = lambda start, end: (
+            _TradeCalendarStub()
+        )
+        return service
 
     @pytest.fixture()
     def _make_position(
@@ -311,14 +346,15 @@ class TestDetectTimeStopExits:
     ):
         """组级 time_stop=3；策略 opening_auction_continuation 的 meta 已设 1 天。
 
-        入场日 05-01，now 05-05 → holding_days=4 > meta 1d → 按 meta=1 触发。
+        入场 05-06，检查 05-08 → 交易日 holding=2（05-07/05-08）。
+        组级 3 天不会触发，策略级 meta=1 覆盖后才触发。
         """
         session = make_session()
         _make_position(
             session=session,
             symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",  # meta.time_stop_days=1
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
         local_positions = {
@@ -329,23 +365,28 @@ class TestDetectTimeStopExits:
             .first()
         }
 
-        # 组级 3 天，但策略级 1 天会覆盖 → 4 天持仓 >= 1 → 触发
+        # 组级 3 天，但策略级 1 天会覆盖 → 2 个交易日 >= 1 → 触发
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-05", time_stop_days=3
+            session.id, local_positions, "2026-05-08", time_stop_days=3
         )
         assert "SHSE.600001" in result
-        assert result["SHSE.600001"] == 4
+        assert result["SHSE.600001"] == 2
+        detail = svc.daily._last_time_stop_report["details"]["SHSE.600001"]
+        assert detail["effective_horizon_days"] == 1
+        assert detail["effective_horizon_source"] == "primary_trigger"
+        assert detail["holding_trading_days"] == 2
+        assert svc.daily._last_time_stop_report["calendar"]["skipped"] is False
 
     def test_strategy_override_shorter_than_group_still_triggers(
         self, svc, make_session, _make_position
     ):
-        """策略级 1 < 组级 10，且持仓 2 天 → 触发（1 天阈值生效）。"""
+        """策略级 1 < 组级 10，且持仓 2 个交易日 → 触发（1 天阈值生效）。"""
         session = make_session()
         _make_position(
             session=session,
             symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",  # meta=1
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
@@ -356,22 +397,22 @@ class TestDetectTimeStopExits:
             .first()
         }
 
-        # 持仓 2 天，组级 10（不会触发），策略级 1 → 触发
+        # 持仓 2 个交易日，组级 10（不会触发），策略级 1 → 触发
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-03", time_stop_days=10
+            session.id, local_positions, "2026-05-08", time_stop_days=10
         )
         assert "SHSE.600001" in result
 
     def test_strategy_override_longer_than_group_defers_exit(
         self, svc, make_session, _make_position
     ):
-        """策略级 10 > 组级 3，且持仓 5 天 → 不触发（策略级 10 覆盖组级 3）。"""
+        """策略级 10 > 组级 3，且持仓 5 个交易日 → 不触发（策略级 10 覆盖组级 3）。"""
         session = make_session()
         _make_position(
             session=session,
             symbol="SHSE.600001",
             trigger_code="hidden_accumulation",  # meta=10
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
@@ -382,11 +423,17 @@ class TestDetectTimeStopExits:
             .first()
         }
 
-        # 持仓 5 天，组级 3（按组级会触发），策略级 10 覆盖 → 不触发
+        # 持仓 5 个交易日，组级 3（按组级会触发），策略级 10 覆盖 → 不触发
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-06", time_stop_days=3
+            session.id, local_positions, "2026-05-13", time_stop_days=3
         )
         assert "SHSE.600001" not in result
+        assert (
+            svc.daily._last_time_stop_report["details"]["SHSE.600001"][
+                "holding_trading_days"
+            ]
+            == 5
+        )
 
     def test_group_zero_still_triggers_with_strategy_override(
         self, svc, make_session, _make_position
@@ -401,7 +448,7 @@ class TestDetectTimeStopExits:
             session=session,
             symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",  # meta=1
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
@@ -412,9 +459,9 @@ class TestDetectTimeStopExits:
             .first()
         }
 
-        # 组级 0；持仓 3 天；策略级 1 → 触发
+        # 组级 0；持仓 3 个交易日（05-07/05-08/05-11）；策略级 1 → 触发
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-04", time_stop_days=0
+            session.id, local_positions, "2026-05-11", time_stop_days=0
         )
         assert "SHSE.600001" in result
         assert result["SHSE.600001"] == 3
@@ -452,23 +499,23 @@ class TestDetectTimeStopExits:
     ):
         """多个持仓，不同 trigger_code → 各按自己的 meta.time_stop_days 独立判定。"""
         session = make_session()
-        # A：opening_auction_continuation meta=1，持仓 2 天 → 触发
+        # A：opening_auction_continuation meta=1，持仓 2 个交易日 → 触发
         _make_position(
             session=session,
             symbol="SHSE.600001",
             trigger_code="opening_auction_continuation",
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
-        # B：hidden_accumulation meta=10，持仓 5 天 → 不触发
+        # B：hidden_accumulation meta=10，持仓 4 个交易日 → 不触发
         _make_position(
             session=session,
             symbol="SHSE.600002",
             trigger_code="hidden_accumulation",
-            entry_date="2026-04-28",
+            entry_date="2026-05-04",
             qty=100,
         )
-        # C：announcement_event meta=5，持仓 6 天 → 触发
+        # C：announcement_event meta=5，持仓 9 个交易日 → 触发
         _make_position(
             session=session,
             symbol="SHSE.600003",
@@ -483,11 +530,11 @@ class TestDetectTimeStopExits:
         local_positions = {p.symbol: p for p in positions}
 
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-03", time_stop_days=0
+            session.id, local_positions, "2026-05-08", time_stop_days=0
         )
         assert "SHSE.600001" in result  # 2 >= 1
-        assert "SHSE.600002" not in result  # 5 < 10
-        assert "SHSE.600003" in result  # 6 >= 5
+        assert "SHSE.600002" not in result  # 4 < 10
+        assert "SHSE.600003" in result  # 9 >= 5
 
     def test_trigger_code_none_falls_back_to_group(
         self, svc, make_session, _make_position
@@ -498,7 +545,7 @@ class TestDetectTimeStopExits:
             session=session,
             symbol="SHSE.600001",
             trigger_code="",  # 未填
-            entry_date="2026-05-01",
+            entry_date="2026-05-06",
             qty=100,
         )
         from app.db.models import PaperPosition as _PP
@@ -509,9 +556,9 @@ class TestDetectTimeStopExits:
             .first()
         }
 
-        # 组级 2；持仓 3 天 → 按组级触发
+        # 组级 2；持仓 3 个交易日（05-07/05-08/05-11）→ 按组级触发
         result = svc.daily.detect_time_stop_exits(
-            session.id, local_positions, "2026-05-04", time_stop_days=2
+            session.id, local_positions, "2026-05-11", time_stop_days=2
         )
         assert "SHSE.600001" in result
         assert result["SHSE.600001"] == 3

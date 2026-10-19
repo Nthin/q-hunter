@@ -1030,6 +1030,9 @@ class DailyRunService(BasePaperSubService):
                         # execute_in_daily_flow=False 属设计性排除），传入后聚合器
                         # 可识别评估抛异常而缺位的 hunt 策略。
                         expected_strategy_codes=strategies.keys(),
+                        # 公告源抓取+评分成功时，"该标的当日无事件"是已确认的零值，
+                        # 不再报 MISSING_DATA（避免被 strict 策略升级成 avoid 触发）。
+                        event_source_loaded=market_events_ok,
                     )
             except Exception:
                 logger.error(

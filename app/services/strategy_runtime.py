@@ -1056,6 +1056,9 @@ def evaluate_symbol_strategies(
     # 方案 §3.7：本应参与本次评估的策略全集（未经过降载剖除）。调用方不传时
     # 视为「无未评估策略」，保持历史行为。
     expected_strategy_codes: Iterable[str] | None = None,
+    # 本次评估所用事件源是否已成功加载（见 ``FactorContext.event_source_loaded``）。
+    # 调用方不传时默认 False（无法区分「无事件」与「事件未知」），保持历史行为。
+    event_source_loaded: bool = False,
 ) -> StrategyEvaluationOutcome:
     extra = _with_money_flow_loader(dict(extra_context or {}), symbol, trade_date)
     # 仅当本批策略声明 tick_data 依赖时注入 loader，避免无消费方时误触发 MCP。
@@ -1085,6 +1088,7 @@ def evaluate_symbol_strategies(
         sector_data=sector_data,
         extra=extra,
         now=now,
+        event_source_loaded=event_source_loaded,
     )
     factor_cache = FactorCache()
     hunt_results: list[StrategyResult] = []
