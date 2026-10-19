@@ -1026,6 +1026,10 @@ class DailyRunService(BasePaperSubService):
                         ),
                         logger=logger,
                         mutex_groups=mutex_groups,
+                        # 方案 §3.7：daily 链路的 strategies 即全集（唯一排除项
+                        # execute_in_daily_flow=False 属设计性排除），传入后聚合器
+                        # 可识别评估抛异常而缺位的 hunt 策略。
+                        expected_strategy_codes=strategies.keys(),
                     )
             except Exception:
                 logger.error(

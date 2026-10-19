@@ -6,6 +6,7 @@ T7 阶段实现完整加权聚合算法，替换 T5 骨架。
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
@@ -370,6 +371,10 @@ def aggregate_signals(
     mutex_groups: dict[str, str] | None = None,
     hard_exit_avoid_codes: set[str] | frozenset[str] | None = None,
     non_escalatable_missing_avoid_codes: set[str] | frozenset[str] | None = None,
+    # 本应参与本次评估、但因降载剖除或评估异常而未产出结果的 hunt 策略代码。
+    # 与 ``missing_data_hunts`` 合并为「未评估集合」，用于在无触发分支上区分
+    # 「已评估但未触发」与「未评估」（方案 §3.7）。
+    unevaluated_hunt_codes: Collection[str] = (),
 ) -> AggregatedSignal:
     """
     将多个策略结果聚合为最终动作裁决。
@@ -399,9 +404,14 @@ def aggregate_signals(
     - 无持仓：norm_score >= open_threshold 且 triggered_count >= min_triggered_hunts_for_open → OPEN
     - 有持仓：
       - norm_score >= add_threshold 且 triggered_count >= min_triggered_hunts_for_add → ADD
+      - 无 hunt 触发且存在未评估策略（降载剖除 / 评估异常 / MISSING_DATA）→ HOLD
       - norm_score <= exit_threshold → EXIT
       - norm_score <= reduce_threshold → REDUCE
     - 无 hunt 触发 → HOLD
+
+    「未评估」不得当作「无信号」（方案 §3.7）：``triggered_relative`` 模式下无触发时
+    ``total_weight=0``，``norm_score=0.0`` 只是占位值。因此只要存在任一未评估 hunt
+    策略，无触发分支就不再派生 EXIT / REDUCE。
 
     Step 4: MISSING_DATA 处理（Phase B-17，差距报告 3.6 止血）
 
@@ -684,7 +694,19 @@ def aggregate_signals(
         # 无有效 hunt 触发，或权重为零。
         # 对已有持仓，允许按弱信号阈值触发 REDUCE / EXIT；无持仓保持 HOLD。
         norm_score = 0.0
-        if has_position and 0 <= exit_threshold and norm_score <= exit_threshold:
+        # 「未评估」不等于「无信号」（方案 §3.7）：只有全部 hunt 策略都真实产出
+        # 评估结果时，norm_score=0.0 才代表「评估了但都没触发」。存在任一未评估
+        # 策略时 0.0 只是占位值，不得作为退出依据。
+        unevaluated_codes = sorted(
+            {r.strategy_code for r in missing_data_hunts} | set(unevaluated_hunt_codes)
+        )
+        if has_position and unevaluated_codes:
+            verdict = ActionVerdict.HOLD
+            reason = (
+                f"评估不完整（未评估策略: {', '.join(unevaluated_codes)}），"
+                f"弱信号退出不适用"
+            )
+        elif has_position and 0 <= exit_threshold and norm_score <= exit_threshold:
             verdict = ActionVerdict.EXIT
             reason = f"无有效 hunt 触发，且得分 {norm_score:.4f} <= 退出阈值 {exit_threshold}"
         elif has_position and 0 <= reduce_threshold and norm_score <= reduce_threshold:
@@ -707,6 +729,7 @@ def aggregate_signals(
             reason_summary=reason,
             detail={
                 "hunt_missing_data": [r.strategy_code for r in missing_data_hunts],
+                "unevaluated_hunt_codes": unevaluated_codes,
                 "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
                 "weight_mode": weight_mode,
                 "missing_data_policy": missing_data_policy,

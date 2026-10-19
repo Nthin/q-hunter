@@ -1053,6 +1053,9 @@ def evaluate_symbol_strategies(
     # 独立信号族映射 {strategy_code: mutex_group}。同一族只保留加权贡献最高的
     # 一个 triggered 策略，避免同一信息源重复满足最小触发数门槛。
     mutex_groups: Mapping[str, str] | None = None,
+    # 方案 §3.7：本应参与本次评估的策略全集（未经过降载剖除）。调用方不传时
+    # 视为「无未评估策略」，保持历史行为。
+    expected_strategy_codes: Iterable[str] | None = None,
 ) -> StrategyEvaluationOutcome:
     extra = _with_money_flow_loader(dict(extra_context or {}), symbol, trade_date)
     # 仅当本批策略声明 tick_data 依赖时注入 loader，避免无消费方时误触发 MCP。
@@ -1126,6 +1129,18 @@ def evaluate_symbol_strategies(
         registry, avoid_results
     )
 
+    # 方案 §3.7：本应参与评估、但因降载剖除或评估异常（上方 ``except: continue``）
+    # 而未产出任何结果的 hunt 策略。这些策略不在 ``hunt_results`` 里，聚合器无法
+    # 自行感知，必须由调用方传入全集后做差集。
+    evaluated_hunt_codes = {r.strategy_code for r in hunt_results}
+    expected_hunt_codes = {
+        code
+        for code in (expected_strategy_codes or ())
+        if (meta := registry.get_meta(code)) is not None
+        and meta.category == StrategyCategory.HUNT
+    }
+    unevaluated_hunt_codes = sorted(expected_hunt_codes - evaluated_hunt_codes)
+
     aggregated = aggregate_signals(
         symbol=symbol,
         trade_date=trade_date,
@@ -1140,6 +1155,7 @@ def evaluate_symbol_strategies(
         hard_exit_avoid_codes=hard_exit_avoid_codes,
         non_escalatable_missing_avoid_codes=non_escalatable_missing,
         mutex_groups=dict(mutex_groups) if mutex_groups else None,
+        unevaluated_hunt_codes=unevaluated_hunt_codes,
     )
     return StrategyEvaluationOutcome(
         factor_cache=factor_cache,

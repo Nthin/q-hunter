@@ -470,6 +470,8 @@ class _IntradayTickState:
     strategies: dict[str, Any] = field(default_factory=dict)
     weights: dict[str, float] = field(default_factory=dict)
     params_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 方案 §3.7：降载剖除前的策略全集，供聚合器区分「未评估」与「已评估但未触发」。
+    expected_strategy_codes: frozenset[str] = frozenset()
     mutex_groups: dict[str, str] = field(default_factory=dict)
     entry_start: time_type | None = None
     entry_end: time_type | None = None
@@ -946,6 +948,9 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
             )
         except Exception:
             logger.debug("tick_data_coordinator.prefetch 失败", exc_info=True)
+    # 方案 §3.7：在降载剖除前捕获应参与评估的策略全集；剖除后这些策略不会进入
+    # hunt_results，聚合器无法自行感知，必须由调用方传入全集做差集。
+    state.expected_strategy_codes = frozenset(strategies.keys())
     load_shed_removed_strategies = _drop_strategies_for_disabled_lanes(
         service,
         strategies,
@@ -1696,6 +1701,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             now=now_cst,
             allow_tick_fetch=allow_tick_fetch,
             mutex_groups=state.mutex_groups,
+            expected_strategy_codes=state.expected_strategy_codes,
         )
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
@@ -2054,10 +2060,11 @@ def _step_execute_intraday_exits_and_reduces(
             )
             if symbol in time_stop_holding_days or sell_reason == "broker_query_failed":
                 logger.info(
-                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=no_sellable_qty holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
+                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                     session.id,
                     now_cst.isoformat(),
                     symbol,
+                    sell_reason,
                     time_stop_holding_days.get(symbol),
                     time_stop_days,
                     pos.quantity,
