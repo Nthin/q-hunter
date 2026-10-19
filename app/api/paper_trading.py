@@ -991,7 +991,7 @@ def list_positions(
                     quantity,
                     trade_date,
                     broker_sellable_qty=(
-                        int(live_position.get("sellable_quantity") or 0)
+                        int(live_position.get("sellable_quantity"))
                         if live_position
                         else None
                     ),

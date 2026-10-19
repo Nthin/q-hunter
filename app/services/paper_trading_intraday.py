@@ -2194,7 +2194,7 @@ def _step_execute_intraday_exits_and_reduces(
             if symbol in state.bridge_positions_by_symbol:
                 broker_position["sellable_quantity"] = max(
                     0,
-                    int(broker_position.get("sellable_quantity") or 0)
+                    int(broker_position.get("sellable_quantity"))
                     - int(trade.quantity or 0),
                 )
             state.exit_count += 1
@@ -2347,7 +2347,7 @@ def _step_execute_intraday_exits_and_reduces(
             if symbol in state.bridge_positions_by_symbol:
                 broker_position["sellable_quantity"] = max(
                     0,
-                    int(broker_position.get("sellable_quantity") or 0)
+                    int(broker_position.get("sellable_quantity"))
                     - int(trade.quantity or 0),
                 )
             state.exit_count += 1

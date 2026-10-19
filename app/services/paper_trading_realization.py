@@ -587,7 +587,7 @@ class RealizationExecutor:
                 continue
             qty = int(p.get("quantity") or 0)
             # 归一化后的 broker 可用数量规避 T+1
-            available_qty = int(p.get("sellable_quantity") or 0)
+            available_qty = int(p.get("sellable_quantity"))
             if available_qty <= 0:
                 available_qty = 0
             sellable = min(qty, available_qty) if available_qty > 0 else 0

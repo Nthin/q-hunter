@@ -289,7 +289,7 @@ class OrderReconcilerService(BasePaperSubService):
                 seen_symbols.add(symbol)
 
                 qty = int(float(bp.get("quantity") or 0))
-                sellable_qty = int(float(bp.get("sellable_quantity") or 0))
+                sellable_qty = int(float(bp.get("sellable_quantity")))
                 volume_today = int(float(bp.get("volume_today") or 0))
                 order_frozen = int(float(bp.get("order_frozen") or 0))
                 avg_cost = float(bp.get("avg_cost") or 0.0)
@@ -1128,7 +1128,7 @@ class OrderReconcilerService(BasePaperSubService):
                 return None
             quantity = min(
                 quantity,
-                max(0, int(broker_position.get("sellable_quantity") or 0)),
+                max(0, int(broker_position.get("sellable_quantity"))),
             )
             if quantity <= 0:
                 return None
@@ -1151,7 +1151,7 @@ class OrderReconcilerService(BasePaperSubService):
             if child_trade is not None and _counts_as_effective_order(child_trade):
                 broker_position["sellable_quantity"] = max(
                     0,
-                    int(broker_position.get("sellable_quantity") or 0)
+                    int(broker_position.get("sellable_quantity"))
                     - int(child_trade.quantity or 0),
                 )
             return child_trade
