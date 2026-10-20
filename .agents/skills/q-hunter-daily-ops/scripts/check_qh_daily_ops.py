@@ -441,6 +441,11 @@ eastmoney_client_snapshot = session_input_manifest.get("eastmoney_quote_client")
 daily_perf = session_input_manifest.get("daily_perf") or {}
 daily_perf_predownload = session_input_manifest.get("daily_perf_predownload") or {}
 
+# 盘中 tick 分阶段耗时回显（2026-10-20 部署镜像 20261020-155559-4b8c4fb 起）。
+# 部署前/未完成首个周期时为空，不判故障；盘中首个周期完成后应非空。
+intraday_perf_stats = session_input_manifest.get("intraday_perf") or {}
+minute_bars_cache_stats = session_input_manifest.get("minute_bars_cache") or {}
+
 
 def _perf_digest(payload):
     if not isinstance(payload, dict) or not payload:
@@ -688,6 +693,53 @@ runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
 
 # ---------------------------------------------------------------------------
+# 盘中分钟线 bucket 缓存与 tick 分阶段耗时（2026-10-20 部署镜像
+# 20261020-155559-4b8c4fb 新增回显）。
+# 判断逻辑：
+# - 部署后首个完成周期起 manifest 必须合 minute_bars_cache 与 intraday_perf；
+#   盘中已完成周期但两键任一缺失 → must_handle（回显链路未写入，规则第十条）。
+# - 分钟线缓存生效：misses ≈ 每 5 分钟桶数 × 活跃标的数；misses/(calls) > 30%
+#   且非首桶周期 → 缓存未生效或桶翻转异常，must_handle。
+# - intraday_perf 仅作分解回显（step1~step9 + loop.*），用于定位 per-symbol
+#   成本；不解帧不判故障，异常交由 R1 路径 3 专项（postmarket-review O1）。
+_mb_calls = int(minute_bars_cache_stats.get("calls") or 0)
+_mb_misses = int(minute_bars_cache_stats.get("misses") or 0)
+_mb_verdicts = []
+if active_trading_window and runtime_phase == "intraday_active":
+    if not minute_bars_cache_stats or not intraday_perf_stats:
+        _mb_verdicts.append(
+            "must_handle: 盘中周期已完成但 manifest 缺 minute_bars_cache/intraday_perf 回显"
+            "（部署 20261020-155559-4b8c4fb 后应存在；缺失即写入链路故障）"
+        )
+    elif _mb_calls > 0 and _mb_misses / _mb_calls > 0.30:
+        _mb_verdicts.append(
+            f"must_handle: 分钟线缓存命中率异常（misses/calls={_mb_misses}/{_mb_calls}".rstrip()
+            + f"={_mb_misses / _mb_calls:.0%}>30%）——桶缓存未生效或桶翻转异常"
+        )
+    elif _mb_calls > 0:
+        _mb_verdicts.append(
+            f"pass: 分钟线 bucket 缓存生效（calls={_mb_calls} hits="
+            f"{minute_bars_cache_stats.get('hits')} misses={_mb_misses}）"
+        )
+minute_bars_cache_effect = {
+    "scope": "上一完成盘中周期（input_manifest 快照）；部署 2026-10-20 后生效",
+    "stats": minute_bars_cache_stats,
+    "intraday_perf_digest": {
+        "steps": [
+            s for s in (intraday_perf_stats.get("steps") or []) if isinstance(s, dict)
+        ][:12],
+        "calls": {
+            k: v
+            for k, v in (intraday_perf_stats.get("calls") or {}).items()
+            if k.startswith("loop.")
+        },
+    }
+    if intraday_perf_stats
+    else None,
+    "verdicts": _mb_verdicts,
+}
+
+# ---------------------------------------------------------------------------
 # tick 预取生效性与周期预算挤压（2026-10-16 修复后专项，盘中必报）
 # 背景：预取调用点曾把已是 ISO 字符串的 state.trade_date 当 date 对象调 .isoformat()，
 # 抛 AttributeError 后被同层 except 静默吞掉，自 2026-08-13 接入起从未真正执行。
@@ -779,7 +831,14 @@ else:
             "must_handle: 本周期已触发降载（load_shed_applied=true）"
         )
     if session_input_manifest.get("partial_evaluation"):
-        _tk_verdicts.append("must_handle: 本周期 partial_evaluation=true，周期未跑完")
+        # 触发链说明（2026-10-20 实测）：partial_evaluation 的直接产物是
+        # intraday_load_reason=deadline_reserved_for_orders（候选循环被剩余时间截断），
+        # 与 deadline_ratio 超阈值是两条独立触发路径；deadline_ratio 未超阈不代表周期健康。
+        _tk_verdicts.append(
+            "must_handle: 本周期 partial_evaluation=true，候选循环被剩余时间截断"
+            f"（intraday_load_reason={session_input_manifest.get('intraday_load_reason')}）；"
+            "注意 deadline_ratio 正常不能否定此项（10-20 实测 ratio≈0.88 仍持续 partial）"
+        )
 
 # 负载守卫状态与预取是否执行无关，单独在链后追加，避免被上面的分支提前截断。
 _tk_load_state = session_input_manifest.get("intraday_load_state")
@@ -842,6 +901,7 @@ data_source_strategy_summary = {
     "tick": {
         "coordinator": tick_coordinator_stats,
         "prefetch_effect": tick_prefetch_effect,
+        "minute_bars_cache_effect": minute_bars_cache_effect,
         "disabled_by_load_guard": "tick_data" in disabled_data_lanes,
         "latest_hunt_status": {
             code: strategy_status_summary.get(code) for code in TICK_HUNT_STRATEGY_CODES
@@ -1038,6 +1098,14 @@ if tick_coordinator_stats:
             risks.append("tick 预取专项核查 " + _verdict)
         elif _verdict.startswith(("observe:", "unknown:")):
             suggestions.append("tick 预取专项核查 " + _verdict)
+
+# 分钟线 bucket 缓存回显专项（2026-10-20 部署后）：与预取专项同口径汇入。
+if minute_bars_cache_stats or intraday_perf_stats:
+    for _verdict in minute_bars_cache_effect.get("verdicts") or []:
+        if _verdict.startswith("must_handle:"):
+            risks.append("分钟线缓存专项核查 " + _verdict)
+        elif _verdict.startswith(("observe:", "unknown:")):
+            suggestions.append("分钟线缓存专项核查 " + _verdict)
 
 if provider_manifest:
     unavailable = sorted([key for key, value in provider_manifest.items() if value == "unavailable"])

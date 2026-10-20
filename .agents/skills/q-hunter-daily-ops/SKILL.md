@@ -38,6 +38,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 5. 无 active session 时，历史 closed session 的权益和持仓不得当作当前账户状态。
 6. 不检查或报告磁盘、Docker build cache、镜像 tag、容器大小等资源维度。
 7. 盘中运行（连续竞价时段）时必须额外执行「预取生效性与周期预算挤压」专项，并报 `data_source_quality.tick.prefetch_effect` 整块与 `verdicts` 结论。
+8. 盘中运行时同步报 `data_source_quality.tick.minute_bars_cache_effect`：分钟线 bucket 缓存（2026-10-20 部署后新增回显）与 `intraday_perf` 分阶段耗时。盘中周期已完成但 `minute_bars_cache`/`intraday_perf` 缺失 → 必须处理（回显写入链路故障）；misses/calls>30% → 缓存未生效。`partial_evaluation=true` 时注意 `intraday_load_reason=deadline_reserved_for_orders` 与 `deadline_ratio` 超阈是两条独立触发路径，ratio 正常不能否定 partial。
 
 ## 一、API 与服务连接
 
@@ -268,3 +269,5 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `prefetch_calls=0` 不等于调用点故障：若 `tick_lane_disabled=true`，预取按设计未进入，属降载现象。
 - `prefetch_hits` 低不代表预取失效；它低而评估阶段 `outcome_counts.cache` 高属正常（预取的目的就是让评估命中正缓存）。
 - 非盘中读到的是上一完成周期的 manifest 快照，不代表当前时刻状态。
+- 非盘中（或部署 2026-10-20 前的历史快照）缺 `minute_bars_cache`/`intraday_perf` 不判故障；只有「盘中周期已完成却缺失」才是回显链路故障。
+- `partial_evaluation=true` 且 `deadline_ratio` 未超阈不是矛盾：partial 的产物是 `intraday_load_reason=deadline_reserved_for_orders`（候选循环被剩余时间截断），与 overrun 阈值是两条独立触发路径（2026-10-20 实测 ratio≈0.88 仍持续 partial）。
