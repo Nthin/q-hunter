@@ -230,6 +230,9 @@ class DecisionSnapshotService(BasePaperSubService):
           ``merge_decision_snapshot_extra_for_linked_trade``；
         - 每个 key 在已有 dict 上做**浅 merge**（禁止覆盖已有 extra），
           嵌套非 dict 值直接替换；
+        - ``final_action`` 非 None 时**覆写**命中行的动作（R9/X1：真实下单的
+          退出派单把 HOLD/BLOCK_NEW_ENTRY 行改写为 exit/reduce，原值保存在
+          dispatch.original_final_action）；None 时保持原值；
         - 返回是否命中并写入。
         """
         if not patch or decision_time is None:
@@ -257,6 +260,8 @@ class DecisionSnapshotService(BasePaperSubService):
                 extra={},
             )
             self.db.add(decision)
+        elif final_action is not None:
+            decision.final_action = final_action
         current = decision.extra if isinstance(decision.extra, dict) else {}
         merged = dict(current)
         for key, value in patch.items():

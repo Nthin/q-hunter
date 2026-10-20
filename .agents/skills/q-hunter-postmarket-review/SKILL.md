@@ -393,28 +393,35 @@ broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+
 filled）；后续执行跳过本项。升级条件保留为通用规则：同类延迟重试再发生
 时按新观察项登记。
 
-### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增，P1 待裁决）
+### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增；同晚裁决落地路径 b，待部署验收）
 
 **背景**：X3 修复首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被
 `close_exit_dispatch`（按方案 §8.4 只链接 `final_action∈{exit,reduce}` 的行）合并进
 hold/block_new_entry 行，当日 10 笔卖单对应 0 条 exit/reduce 行，A2x 曾空集 PASS。
-检查脚本已补防空集（当日每笔卖单必须能经 `exit行 linked_trade_id ∪ 任意行
- detail.dispatch.trade_id` 追溯，否则 FAIL）；10-20/10-19 两日真实证据回放均 PASS。
-生产侧修复方向（改 aggregator / 改 close_exit_dispatch / 只扩展检查口径）
-**待用户裁决**，裁决前不改生产代码。
+**裁决已落地（2026-10-20 晚，路径 b）**：`close_exit_dispatch` 在真实下单
+（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 final_action 为
+action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocked outcome
+不改写。本地验证：四场景 FakeService 断言全过、全量 pytest 685 passed；
+检查侧 A2x 防空集反向追溯同步落地（10-20/10-19 回放均 PASS）。**未部署**。
 
-**采集**：每日 A2x 结果（脚本已自动覆盖）+ 若裁决选择生产侧修复，验收其首日。
+**采集**：部署后首个交易日（预期 10-21 或之后首个非交易时段部署后的交易日）：
+- 当日真实卖单对应行：`final_action∈{exit,reduce}`、`linked_trade_id`=卖单 id、
+  `dispatch.original_final_action` 非空（改写路径）或行本就是新建 exit 行；
+- blocked outcome（no_sellable_qty 等）仍保持 HOLD+dispatch、无链接；
+- A2x 常规通过（exit/reduce 行非零，不再依赖防空集追溯分支）。
 
-**关闭条件**：
-1. 用户裁决生产侧修复方向并实现验收 → 本项结案，转入正常检查；
-2. 用户裁决维持检查口径扩展（不动生产）→ 结案：脚本防空集已落地，行为符合
-   新契约（卖出派单可经 detail.dispatch.trade_id 唯一追溯）。
+**关闭条件**：部署后首个含真实卖单的交易日，上述三项全部属实 → 结案，
+新契约验收完成。
 
-**升级条件**：A2x 报「无可追溯派单的卖单>0」→ **P0 静默卖出**：卖单无决策行
-可追溯，立即上报（不待裁决）。
+**升级条件**：
+1. 部署后真实下单仍未改写 final_action 或未链接 → 部署未生效或逻辑回归，
+   **P0**；
+2. A2x 报「无可追溯派单的卖单>0」→ **P0 静默卖出**；
+3. blocked outcome 被误改写为 exit（不该下单的场景出现链接）→ 语义回归，
+   立即回滚并上报。
 
-**有效期**：至用户裁决日 + 裁决实现首日验收完成为止；最晚 2026-11-03 盘后
-未裁决则仅保留脚本防空集（已永久生效），不再每日提醒裁决。
+**有效期**：至部署后首个含真实卖单交易日验收完成为止；最晚 2026-11-03 盘后
+未部署则在本项标注阻塞原因并提醒用户。
 
 ### 执行纪律
 

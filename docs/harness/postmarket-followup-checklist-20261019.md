@@ -333,9 +333,9 @@ X3 为 `aggregate_signals` 新增了 `unevaluated_hunt_codes` 入参，为 `eval
 
 ---
 
-## R9 · 全部卖出决策不再带 `final_action=exit/reduce`（P1，可验证性/语义标注）—— 2026-10-20 新增，待裁决
+## R9 · 全部卖出决策不再带 `final_action=exit/reduce`（P1，可验证性/语义标注）—— 2026-10-20 新增；同晚裁决落地路径 b（未部署）
 
-> 结论：X3 修复（`6c61b8e`）首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被合并进 `hold` / `block_new_entry` 行，当日 10 笔卖单对应 **0 条** `final_action∈{exit,reduce}` 行，A2x 因此空集 PASS。卖单仍可经 `detail.dispatch.trade_id` 追溯，但 `linked_trade_id` 通道失效、`final_action` 与实际动作不符。**修复方向未定，需先更新方案 §8.4/§3.7 再实现。**
+> 结论：X3 修复（`6c61b8e`）首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被合并进 `hold` / `block_new_entry` 行，当日 10 笔卖单对应 **0 条** `final_action∈{exit,reduce}` 行，A2x 因此空集 PASS。**裁决（2026-10-20 晚，用户授权自主选择推荐项）：采纳路径 b** —— `close_exit_dispatch` 在真实下单（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 `final_action` 并链接卖单，dispatch 记录 `original_final_action`；blocked outcome 不改写；仍按精确 decision_time 命中（10-12 错链防护不变）。已实现并验证（`replay/r9-exit-dispatch-verify.py` 四场景 + 断言全过、全量 pytest 685 passed），**未部署**（待非交易时段部署）。检查侧防空集已同步落地（A2x 反向追溯，10-20/10-19 回放均 PASS）。
 
 ### 背景
 

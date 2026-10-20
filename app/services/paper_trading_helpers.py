@@ -1554,11 +1554,25 @@ def close_exit_dispatch(
             .order_by(DecisionSnapshot.id.desc())
             .first()
         )
+        promote_final_action: str | None = None
         if existing is not None and str(existing.final_action or "") not in {
             "exit",
             "reduce",
         }:
-            link_id = None
+            # R9/X1 契约修订（2026-10-20，方案 §8.4）：真实下单（ordered /
+            # submission_unknown）发生在非 exit/reduce 行上时，改写该行
+            # final_action 并链接卖单——X3 修复后 time-stop/avoid 退出派单落在
+            # HOLD/BLOCK_NEW_ENTRY 行，旧行为导致卖单零链接、A2x 空集通过。
+            # blocked outcome 不改写（不下单就不是退出决策）；仍按精确
+            # decision_time 命中，禁止跨行猜（10-12 型错链防护不变）。
+            if link_id is not None:
+                promote_final_action = action
+                payload = {
+                    **payload,
+                    "original_final_action": str(existing.final_action or ""),
+                }
+            else:
+                link_id = None
         return bool(
             service.snapshot.merge_decision_snapshot_extra(
                 session_id,
@@ -1566,7 +1580,7 @@ def close_exit_dispatch(
                 decision_time,
                 {"dispatch": payload},
                 create_if_missing=existing is None,
-                final_action=action if existing is None else None,
+                final_action=action if existing is None else promote_final_action,
                 linked_trade_id=link_id,
             )
         )
