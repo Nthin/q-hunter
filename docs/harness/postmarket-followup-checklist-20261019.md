@@ -8,9 +8,9 @@
 
 ---
 
-## R1 · 盘中 tick 降载根因与优化（P1，性能）—— 本轮分析完成（未改代码，性能修复需先进方案文档）
+## R1 · 盘中 tick 降载根因与优化（P1，性能）—— 根因已更正、缓存已实现，收敛待裁决
 
-> 结论：实测候选池 200 只时 `minute_bars(freq=5)` 无缓存、每 tick 全量重拉 26.2s，叠加策略评估。建议按 5 分钟 bar bucket 做 TTL 缓存，稳态每 tick 从 26.2s → ~0；语义漂移评估为可忽略（仅进行中 bar 的 volume 未改，tail_volume_ratio/vwap 中约抵消）。详见 `postmarket-evidence/checklist-20261019-conclusions.md`。
+> 结论（2026-10-20 修订）：触发熔断的是 **`partial_evaluation`**（候选循环被剩余时间截断），不是 overrun 阈值——10-20 生产日志 reason 全为 `deadline_reserved_for_orders`，而 `deadline_ratio` 仅 0.880~0.918（阈值 1.20 对应 72s，早前版本写的「deadline 约 45s」有误）。结构性问题：`min_candidate_budget=100` 使自适应预算无法收敛（估算 60 只被抬回 100），半开探测预算 200 > 闭合态预算，故熔断在 closed/open/half_open 间震荡。分钟线 10-20 复测仅 0.0438s/只（10-19 为 0.131s/只）；bucket 缓存已实现并通过计数验证（1000→200 次真实拉取），但**单独不足以**消除 partial（100 只仍 59.3~65.9s > 可用 49.3s）。另新增 `minute_bars_cache` / `intraday_perf` 运行态回显，用真实分阶段数据替代外推。详见方案 §3.8 与 `postmarket-evidence/checklist-20261019-conclusions.md`。
 
 ### 背景
 
@@ -33,7 +33,7 @@
 ### 未确认事项
 
 1. **盘中 tick 的阶段耗时分解未知**。日志只有 tick 总耗时，没有 `[intraday_perf]` 级别的分解。上面的「分钟线约 20s + 策略评估约 18s」是从日级单次成本外推的**估算**，不是实测。
-2. **deadline 的准确值未读**。`app/services/intraday_load_guard.py` 中 `deadline_ratio` 的计算依据（是 tick 间隔的固定比例，还是另有配置）尚未确认，`config.py` 中只找到 `load_overrun_ratio` 一个阈值。
+2. **deadline 的准确值**（2026-10-20 已确认）：`deadline_ratio = cycle_duration / interval`（`paper_trading_intraday.py:2561`），`interval=60s`，阈值 `load_overrun_ratio=1.20` → **72s**；且它并非 10-20 的实际触发项（触发项是 `partial_evaluation`）。
 3. **100 个候选中有多少真的需要分钟线**未统计。`state.need_minute` 由策略的 `intraday_required_lanes` 决定，若只有少数策略需要 minute_bars，则分钟线拉取量应远小于 100。
 4. **tick 级缓存的实际收益未量化**。`freq="5"` 意味着分钟线本身 5 分钟才更新一次，理论上可加 TTL 缓存，但未验证。
 

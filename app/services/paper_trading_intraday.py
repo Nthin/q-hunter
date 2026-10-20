@@ -56,6 +56,7 @@ from app.domain.factors.rolling import cross_section_percentile
 from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.domain.trading_constants import _LOT_SIZE
+from app.services import daily_perf_probe as _perf_probe
 from app.services.data.provider_base import ProviderStatus
 from app.services.intraday_cache import (
     IntradayLaneCache,
@@ -328,13 +329,18 @@ def execute_intraday(
     else:
         now_cst = now_cst.astimezone(_CST)
     try:
-        return _execute_intraday_impl(
-            service,
-            session_id,
-            now_cst,
-            force=force,
-            cycle_monotonic_start=cycle_monotonic_start,
-        )
+        with _perf_probe.activate(
+            "intraday_tick",
+            session_id=session_id,
+            trade_date=now_cst.date().isoformat(),
+        ):
+            return _execute_intraday_impl(
+                service,
+                session_id,
+                now_cst,
+                force=force,
+                cycle_monotonic_start=cycle_monotonic_start,
+            )
     except Exception as exc:
         _record_intraday_exception_tick(
             service,
@@ -612,25 +618,31 @@ def _execute_intraday_impl(
     _reset_intraday_day_caches_if_needed(state.trade_date)
 
     # Step 1: 会话 / 策略组 / 成员解析 + market-session 早退 + 止损预算
-    early_return = _step_resolve_tick_context(state)
+    with _perf_probe.step("step1.resolve"):
+        early_return = _step_resolve_tick_context(state)
     if early_return is not None:
         return early_return
 
     # Step 2: 首轮 reconcile / sync_positions / 拒单重试
-    _step_initial_reconcile(state)
+    with _perf_probe.step("step2.initial_reconcile"):
+        _step_initial_reconcile(state)
 
     # Step 3: 候选池加载 + load guard budget + 禁用 lane 剖除策略 + 初始 manifest
-    _step_load_intraday_candidates(state)
+    with _perf_probe.step("step3.candidates"):
+        _step_load_intraday_candidates(state)
 
     # Step 4: 4 条 lane 预热（events / northbound / dragon_tiger / sector）+
     #        xueqiu_hot_stock + 盘中日线批量缓存
-    _step_warmup_intraday_lanes(state)
+    with _perf_probe.step("step4.warmup_lanes"):
+        _step_warmup_intraday_lanes(state)
 
     # Step 5: 逐 symbol 评估，分类为 open / add / exit / reduce 四组
-    _step_evaluate_intraday_symbols(state)
+    with _perf_probe.step("step5.evaluate"):
+        _step_evaluate_intraday_symbols(state)
 
     # Step 6: time_stop_days 超时止损补丁
-    time_stop_holding_days = _step_apply_intraday_time_stop(state)
+    with _perf_probe.step("step6.time_stop"):
+        time_stop_holding_days = _step_apply_intraday_time_stop(state)
 
     # Step 7-8: 卖出 + 买入必须持有同一账户下单门（与 daily / Profit Sweep 同序）
     from app.services.paper_trading_order_gate import get_order_execution_gate
@@ -641,8 +653,10 @@ def _execute_intraday_impl(
         f"intraday:session={session_id}"
     ) as order_gate_acquired:
         if order_gate_acquired:
-            _step_retry_rejected_orders(state)
-            _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
+            with _perf_probe.step("step7.retry_rejected"):
+                _step_retry_rejected_orders(state)
+            with _perf_probe.step("step7.exits_and_reduces"):
+                _step_execute_intraday_exits_and_reduces(state, time_stop_holding_days)
         else:
             logger.error(
                 "exit dispatch blocked: order gate not acquired | session=%s",
@@ -664,10 +678,12 @@ def _execute_intraday_impl(
                     set(time_stop_holding_days),
                 )
             )
-        _step_execute_intraday_opens_and_adds(state)
+        with _perf_probe.step("step8.opens_and_adds"):
+            _step_execute_intraday_opens_and_adds(state)
 
     # Step 9: finalize（sync / reconcile / complete_tick / manifest / 返回 dict）
-    return _step_finalize_intraday_tick(state)
+    with _perf_probe.step("step9.finalize"):
+        return _step_finalize_intraday_tick(state)
 
 
 # ---------------------------------------------------------------------------
@@ -1570,11 +1586,14 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             load_decision.partial_evaluation = True
             load_decision.partial_evaluation_reason = state.partial_evaluation_reason
             break
+        _phase_t0 = _time_mod.perf_counter()
         snapshot = gateway.get_snapshot(
             symbol, include_bridge=symbol in local_positions
         )
+        _perf_probe.observe_call("loop.snapshot", _time_mod.perf_counter() - _phase_t0)
         if snapshot is None or snapshot.last_price is None:
             continue
+        _phase_t0 = _time_mod.perf_counter()
         daily_bars = _build_intraday_daily_bars(
             service,
             symbol,
@@ -1585,9 +1604,13 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             prev_trade_date=state.prev_trade_date,
             stats=state.intraday_bars_stats,
         )
+        _perf_probe.observe_call(
+            "loop.daily_bars", _time_mod.perf_counter() - _phase_t0
+        )
         if daily_bars is None or daily_bars.empty:
             continue
 
+        _phase_t0 = _time_mod.perf_counter()
         minute_bars = None
         if need_minute and load_guard.should_enable_lane(
             "minute_bars",
@@ -1614,8 +1637,12 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                     symbol,
                     exc_info=True,
                 )
+        _perf_probe.observe_call(
+            "loop.minute_bars", _time_mod.perf_counter() - _phase_t0
+        )
 
         # 标的级事件视图（symbol-level 二级缓存）
+        _phase_t0 = _time_mod.perf_counter()
         symbol_event_cache_key = (trade_date, symbol)
         symbol_event_view_ok = False
         if not need_events:
@@ -1665,6 +1692,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         else:
             symbol_events = []
             symbol_event_scores = {}
+        _perf_probe.observe_call("loop.events", _time_mod.perf_counter() - _phase_t0)
 
         # 该标的的事件评估是否**已确认完整**：
         #   1) 市场级公告源加载成功（否则整条 lane 是未知）；
@@ -1698,6 +1726,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             load_decision,
             _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
+        _phase_t0 = _time_mod.perf_counter()
         evaluation = evaluate_symbol_strategies(
             symbol=symbol,
             trade_date=trade_date,
@@ -1745,6 +1774,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             # 避免 announcement_event 对无消息标的恒报 MISSING_DATA。
             event_source_loaded=symbol_event_confirmed,
         )
+        _perf_probe.observe_call("loop.evaluate", _time_mod.perf_counter() - _phase_t0)
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
         trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
@@ -2632,6 +2662,13 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
             manifest["eastmoney_quote_client"] = get_eastmoney_quote_client().snapshot()
         except Exception:
             logger.debug("eastmoney_quote_client.snapshot 失败", exc_info=True)
+    # 分钟线 bucket 缓存回显（R1）：区分「缓存未生效」与「已生效且全命中」。
+    if state.gateway is not None:
+        manifest["minute_bars_cache"] = state.gateway.minute_bars_cache_stats()
+    # 盘中分阶段耗时回显（R1）：tick 耗时按阶段分解，供巡检按回显判读而非外推。
+    _tick_probe = _perf_probe.current()
+    if _tick_probe is not None and _tick_probe.has_data():
+        manifest["intraday_perf"] = _tick_probe.to_dict()
     manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
         state.original_runtime_candidate_count

@@ -21,6 +21,15 @@ from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
 logger = logging.getLogger("data.realtime_market")
 _gm_provider_instance = None
 _PREFETCH_TIME_BUDGET_SECONDS = 8.0
+# 分钟线按 5 分钟 bar bucket 复用：同一 bucket 内 bar 序列不会新增，只有进行中
+# bar 的 volume 在变（close/high/low 由 _patch_minute_bars 用实时快照重写）。
+_MINUTE_BARS_CACHE_BUCKET_SECONDS = 300
+
+
+def _minute_bars_bucket(now: float | None = None) -> int:
+    """当前 5 分钟 bar bucket 序号（epoch 对齐；CST=UTC+8 整小时，边界一致）。"""
+    stamp = time.time() if now is None else now
+    return int(stamp // _MINUTE_BARS_CACHE_BUCKET_SECONDS)
 
 
 def _get_gm_provider():
@@ -199,6 +208,17 @@ class RealtimeMarketDataProvider:
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
         self._pytdx_last_health_check_at = 0.0
+        # 分钟线 bucket 缓存（见 _take_minute_bars_cache / _put_minute_bars_cache）。
+        # 计数器暴露到盘中 manifest，用于区分「缓存未生效」与「已生效且全命中」。
+        self._minute_bars_cache: dict[tuple[str, str, str], Any] = {}
+        self._minute_bars_cache_bucket: int | None = None
+        self._minute_bars_cache_lock = threading.Lock()
+        self._minute_bars_cache_stats: dict[str, int] = {
+            "calls": 0,
+            "hits": 0,
+            "misses": 0,
+            "stores": 0,
+        }
 
     @staticmethod
     def _payload_has_last_price(payload: dict[str, Any] | None) -> bool:
@@ -365,7 +385,36 @@ class RealtimeMarketDataProvider:
     def get_minute_bars(
         self, symbol: str, trade_date: str, freq: str = "5"
     ) -> ProviderResult:
+        """盘中分钟线：同一 5 分钟 bar bucket 内复用，不再每 tick 全量重拉。
+
+        缓存只存成功结果，失败（MISSING_DATA/ERROR）不缓存，下一 tick 仍会重试；
+        bucket 翻转时整体失效，每 5 分钟首个调用向 bridge 重拉一次。
+        """
         code = str(symbol).strip().zfill(6)
+        key = (code, trade_date, freq)
+        bucket = _minute_bars_bucket()
+        cached = self._take_minute_bars_cache(key, bucket)
+        if cached is not None:
+            return ProviderResult(
+                status=ProviderStatus.OK,
+                data=cached,
+                query_info={
+                    "provider": "realtime_market",
+                    "symbol": code,
+                    "trade_date": trade_date,
+                    "freq": freq,
+                    "source": "minute_bars_cache",
+                    "rows": len(cached),
+                },
+            )
+        result = self._fetch_minute_bars(code, trade_date, freq)
+        if result.available and result.data is not None:
+            self._put_minute_bars_cache(key, bucket, result.data)
+        return result
+
+    def _fetch_minute_bars(
+        self, code: str, trade_date: str, freq: str
+    ) -> ProviderResult:
         # GM 前置：优先通过掘金 bridge 获取分钟线
         try:
             gm = _get_gm_provider()
@@ -392,3 +441,52 @@ class RealtimeMarketDataProvider:
             },
             degrade_reason="intraday skip baostock minute bars fallback",
         )
+
+    def _expire_minute_bars_cache_unlocked(self, bucket: int) -> bool:
+        """bucket 翻转即整体失效；返回 True 表示当前 bucket 的缓存可用。"""
+        if self._minute_bars_cache_bucket != bucket:
+            self._minute_bars_cache.clear()
+            self._minute_bars_cache_bucket = bucket
+            return False
+        return True
+
+    def _take_minute_bars_cache(
+        self, key: tuple[str, str, str], bucket: int
+    ) -> Any | None:
+        """命中则返回帧副本（避免调用方改写缓存帧）；未命中返回 None。"""
+        with self._minute_bars_cache_lock:
+            self._minute_bars_cache_stats["calls"] += 1
+            if not self._expire_minute_bars_cache_unlocked(bucket):
+                self._minute_bars_cache_stats["misses"] += 1
+                return None
+            frame = self._minute_bars_cache.get(key)
+            if frame is None:
+                self._minute_bars_cache_stats["misses"] += 1
+                return None
+            self._minute_bars_cache_stats["hits"] += 1
+        try:
+            return frame.copy()
+        except Exception:
+            return frame
+
+    def _put_minute_bars_cache(
+        self, key: tuple[str, str, str], bucket: int, data: Any
+    ) -> None:
+        try:
+            frame = data.copy()
+        except Exception:
+            return
+        with self._minute_bars_cache_lock:
+            self._expire_minute_bars_cache_unlocked(bucket)
+            self._minute_bars_cache[key] = frame
+            self._minute_bars_cache_stats["stores"] += 1
+
+    def minute_bars_cache_stats(self) -> dict[str, Any]:
+        """缓存运行态回显：供盘中 manifest / 巡检判断缓存是否真的生效。"""
+        with self._minute_bars_cache_lock:
+            return {
+                "bucket_seconds": _MINUTE_BARS_CACHE_BUCKET_SECONDS,
+                "bucket": self._minute_bars_cache_bucket,
+                "cache_size": len(self._minute_bars_cache),
+                **self._minute_bars_cache_stats,
+            }

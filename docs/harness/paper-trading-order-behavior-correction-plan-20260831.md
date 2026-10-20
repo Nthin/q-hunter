@@ -270,29 +270,80 @@ effective_horizon_source = "primary_trigger"
 
 用户 2026-10-19 裁决：接受现状（降载时信息不足则不动作），并把下面两个独立问题登记为待办，不作为本次阻塞项。
 
-**P1 · 降载根因：分钟线无缓存 + 每 tick 全量拉取。**
+**P1 · 降载根因：tick 耗时超出候选预算可完成量 → `partial_evaluation` → breaker 反复 open。**
 
-- `paper_trading_intraday.py:1580` 对每个候选、每个 tick 同步调用 `gateway.get_minute_bars`；
-- `realtime_market.get_minute_bars`（`app/services/data/realtime_market.py:365`）与 `gm_provider.get_minute_bars`（`app/services/data/gm_provider.py:296`）**均无任何缓存**，每次调用都是到 bridge 的 HTTP 请求（`bridge.get_market_history`）；
-- 10-19 日级 perf 实测：`minute_bars(n=1311, 541.4s)`、`minute_bars_gm(n=1311, 202.4s)`、`evaluate.strategies(n=1311, 235.9s)`；
-- 盘中 tick 预算 `sliced_to=100`，按上述单次成本推算分钟线约 20s、策略评估约 18s，与实测 tick 耗时中位数 **52.6s** 吐合；
-- 降载阈值 `paper_trading_intraday_load_overrun_ratio=1.20`（`app/core/config.py:232`），tick 间隔 60s，故 deadline 约 45s，52.6s 即逼近并经常越过阈值；
-- 加剧因素：PyTDX 连接失败 115 次（`Connection reset by peer`）、bridge read timeout（`get_trading_dates` 12 / `get_account_snapshot` 9 / `get_quote_snapshot` 4 等）；
-- 10-19 tick 耗时样本 34 条：min=0.796 / p50=52.634 / p90=55.206 / max=445.299。
+> 2026-10-20 修订：本节早前版本把触发条件写成「单 tick 稳超 deadline」，并给出「deadline 约 45s」与
+> 「分钟线 26.2s/tick 摊薄后 ~0.26s/tick」。三处均与代码/日志不符，已按 2026-10-20 实测更正。
 
-**2026-10-20 实测补充（容器内真实计时，非日级外推）**：
+**触发条件（代码事实，`app/services/intraday_load_guard.py:290-295`）**
 
-- 候选池实测 **200 只**（非 100；`sliced_to` 会随预算变化到 150/200）；
-- 仅 `minute_bars(freq=5)` 拉取全池：**26.2s / tick**（0.131s/只，rows/只=48），且**无缓存、每 tick 全量重拉**；
-- 叠加策略评估（实测 ~0.18s/只 → 200 只约 36s）+ 快照/日线/事件 → 单 tick 稳超 deadline，与 p50=52.6s 及反复 `load breaker open` 一致。
+- `should_fail = deadline_ratio > 1.20` **或** `cycle_lag_seconds > interval` **或** `partial_evaluation` **或** `provider_timeout`；
+  连续 `fail_max=3`（`config.py:237`）次 → `record_failure` → breaker open。
+- `deadline_ratio = cycle_duration / interval`（`paper_trading_intraday.py:2561`），`interval=60s`（`config.py:224`），
+  阈值 `load_overrun_ratio=1.20`（`config.py:232`）→ **deadline = 72s，不是 45s**。
+- `_reason_from_metrics`（`:489-505`）按 `provider_timeout > partial_evaluation > lag > deadline_ratio > ewma` 取首个命中，
+  故日志里的 reason 直接暴露真正的触发项。
 
-**设计（待非交易时段实现）· minute_bars 按 bar bucket 的 TTL 缓存**：
+**2026-10-20 实测（生产日志 + 运行态 manifest，非外推）**
 
-- cache key = `(symbol, trade_date, bucket_epoch = now_epoch // 300)`，bucket 内复用 frame；bar 边界翻转即换 key，每 5 分钟首个 tick 重拉一次；
-- 现有 `_patch_minute_bars` 每 tick 用快照重写最后一根 close/high/low，价格类因子不漂移；
-- 预期稳态：每 tick 分钟线成本 26.2s → ~0（bucket 首 tick 付 26.2s，平均分摊 ~0.26s/tick），tick 总时长下降约 26s → 多数 tick 回到 deadline 之下 → breaker 维持 closed → 8 lane / 9 策略不再被剖除；
-- 语义漂移评估：唯一未改写的是**进行中 bar 的 volume**；`tail_volume_ratio`（时间 mask >=14:30，tail 与 total 含同一根 stale bar → 比值约抵消）与 `vwap`（全序列求和，单根偏权 ~1/96）均无可感知漂移；`momentum`/`order_flow` 消费 daily_bars，不涉分钟线；
-- 边界：该改动属热路径行为变更，须在非交易时段落地并部署；不得在盘中修改或部署。
+- 熔断日志 reason 全部是 `deadline_reserved_for_orders`，而 `deadline_ratio` 只有 0.880~0.918：
+  `paper intraday load breaker open: session=5 reason=deadline_reserved_for_orders duration=52.791 deadline_ratio=0.880`
+  → 触发项是 **`partial_evaluation`**（候选循环被剩余时间截断），不是 overrun 阈值。
+- session 5 最近一个完成 tick 的 manifest（2026-10-20T06:01:06Z = 14:01 CST）：
+  `candidate_count_before_budget=1320`、`candidate_budget=100`、`candidate_count_after_budget=100`、
+  `cycle_duration_seconds=55.108`、`deadline_ratio=0.918`、`ewma_duration_seconds=50.467`、
+  `per_symbol_eval_ms=697.57`、`partial_evaluation=true`（reason `deadline_reserved_for_orders`）。
+- 代价：breaker open 时 `protective_exit_only` 只评估持仓（日志 `candidates=8`）；half-open 探测时
+  `removed_strategies=[13 个]`、`disabled_lanes=[8 条]`（`minute_bars`/`events`/`northbound`/`dragon_tiger`/`sector_data`/`tick_data`/…）
+  → X3 的 `unevaluated_hunt_codes` 恒非空 → 弱信号退出整体失效。
+- 10-20 日志显示熔断在 closed → open → half_open 之间震荡（约 03:00 / 03:13 / 03:28 UTC 各一轮），不是单次事件。
+
+**新发现的结构性问题：自适应预算无法收敛**
+
+- `min_candidate_budget=100`（`config.py:234`）是硬下限：`_estimated_candidate_budget()`（`:457-470`）按
+  `target_ratio=0.70` 算出 `42s / 0.698s ≈ 60` 只，但 `_clamp_budget`（`:472-480`）会抬回 100；
+  `_update_candidate_budget(failed=True)`（`:560-570`）折半 100→50，同样被抬回 100。
+- `_restore_ewma_from_manifest`（`:507-547`）在上一 tick `partial_evaluation=true` 时**丢弃** per-symbol EWMA 与
+  `next_candidate_budget`，即恰在故障态下丢掉自适应依据，退回下限 100。
+- 半开探测预算 `half_open_candidate_budget=200`（`config.py:235`）**大于**闭合态预算，探测必然再次 partial → 无法恢复闭合。
+- 结论：当前 per-symbol 成本（0.698s）下 100 只候选需 ~70s，而可用窗口仅 `60 - 10.698 ≈ 49.3s`，
+  **无论分钟线缓存是否生效，`partial_evaluation` 都会持续发生**。
+
+**分钟线成本复测（与 10-19 差异巨大）**
+
+- 10-19 容器实测：`minute_bars(freq=5)` **0.131s/只**（200 只 = 26.2s/tick）；
+- 10-20 盘中用同一探针复测（`replay/r1-tick-decompose.py`，12 只样本、未调 `prefetch_snapshots`）：
+  `snapshot 0.2677s/只`、`daily_bars 0.0714s/只`、`minute_bars 0.0438s/只`，单只合计 0.3829s；
+- 即 10-20 分钟线只占 **0.0438s/只 ≈ 4.4s/tick（100 只）**，不是 tick 耗时主项；生产 manifest 的 0.698s/只 与
+  上述 0.3829s/只 之间还有 ~0.32s/只 + 每 tick 固定开销未解释（原先只有 tick 总耗时，无任何分解埋点）；
+- 因此原「26.2s/tick → ~0」的预期**不成立**：该数字依赖 10-19 的分钟线成本，10-20 不可复现。
+
+**已实现（2026-10-20，本地提交，未部署）**
+
+1. **minute_bars 5 分钟 bucket 缓存**（`realtime_market.get_minute_bars`；全仓唯一调用点是盘中候选循环）：
+   - key = `(symbol, trade_date, freq)` + `bucket = epoch // 300`；bucket 翻转整体失效；只缓存成功结果（失败下一 tick 重试）；命中返回帧副本；
+   - 现有 `_patch_minute_bars` 每 tick 用快照重写最后一根 close/high/low，价格类因子不漂移；
+   - 语义漂移仅限**进行中 bar 的 volume**：`tail_volume_ratio`（时间 mask >=14:30，tail 与 total 含同一根 stale bar → 比值约抵消）
+     与 `vwap`（全序列求和，单根偏权 ~1/96）均无可感知漂移；`momentum`/`order_flow` 消费 daily_bars，不涉分钟线；
+   - 验证（`replay/r1-cache-verify.py`，计数桩替换网络边界）：同 bucket 5 次调用真实拉取 1 次（hits=4）；bucket 翻转重拉；
+     `MISSING_DATA` 不缓存（3 次调用 3 次重试）；命中返回副本（改写不污染缓存）；200 只 × 5 tick 真实拉取 1000 → 200 次
+     = 26.20s → **5.24s/tick**（按 10-19 的 0.131s/只口径）。
+2. **运行态回显**（review 规则第十条），manifest 新增：
+   - `minute_bars_cache`：`calls/hits/misses/stores/bucket/bucket_seconds/cache_size`；
+   - `intraday_perf`：`step1.resolve`~`step9.finalize` 分阶段耗时 + `loop.snapshot/daily_bars/minute_bars/events/evaluate`
+     的 count/seconds/avg_ms/outcomes（复用 `daily_perf_probe`，线程本地、无 probe 时全 no-op）；
+   目的是把 R1 的「tick 耗时分解」从容器探针外推改为**按运行态回显判读**。
+
+**待裁决 / 下一步**
+
+- 部署：2026-10-20 盘中仅本地提交，未部署（盘中禁止部署）。
+- 分钟线缓存单独**不足以**消除 `partial_evaluation`：按 10-19 口径 0.698 → 0.593s/只（100 只 59.3s）、
+  按 10-20 口径 0.698 → 0.659s/只（100 只 65.9s），两者都仍 > 可用 49.3s。
+- 因此 R1 收敛需在三条里取一（均改变业务口径，需用户裁决）：
+  1. 下调 `min_candidate_budget`（100 → ~60，让 `_estimated_candidate_budget` 的估算真正生效）；
+  2. 提高 `paper_trading_intraday_interval_seconds`（60 → 90）；
+  3. 继续压 per-symbol 成本（先部署 `intraday_perf`，按回显定位那 0.32s/只 与每 tick 固定开销的真实归属）。
+- 半开探测预算 200 > 闭合态预算属实现缺陷（探测必然失败、熔断无法恢复），是否一并修需裁决。
 
 **P2 · 盘中事件数据为空（2026-10-19 已修复，待部署）。**
 
@@ -970,3 +1021,5 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-10-19 | 后续核查清单（交付独立核查） | 见 `postmarket-followup-checklist-20261019.md`。汇总 8 项已发现但未解决的问题，每项含背景、已确认事实（文件行号 + 量化证据）、未确认事项、建议核查方法、验收标准与边界：**R1** 盘中 tick 降载根因与优化（P1）、**R2** 盘中事件数据为空（P2）、**R3** 弱信号退出与入场持有期口径冲突（P2）、**R4** 既有 6 个 pytest 失败（P2）、**R5** `sellable_quantity or 0` 残留清理（P3）、**R6** 历史证据目录 6 个不完整（P3）、**R7** X3 修复后长期影响（观察项）、**R8** tail replay 脚本未同步新参数（P3）。附「本轮已完成、无需重复核查」对照表（X1/X4 用户已确认、X2/X3 已修复部署、10-15 两个 P0 已验收、10-15 执行缺口已闭环、索引已重建）。 |
 
 | 2026-10-20 上午 | 盘后跟进核查清单 R1–R8 处置（R2/R4/R5/R8 修复，R1/R3/R6/R7 分析） | 见 `postmarket-evidence/checklist-20261019-conclusions.md` 与清单内各条「本轮结论」。**R2 已修复**（commit `c3ab0e5`）：`FactorContext.event_source_loaded` 区分「事件源失败」与「该标的当日无公告」，盘中按标的级四项全满足置位，日级以 `market_events_ok` 同口径；三层验证（因子层 missing→0.0 / 策略层 missing_data→not_triggered / 聚合层 unevaluated_hunt_codes 变空、verdict hold→exit）。**R4 已修复**：全量套件 22 failed / 663 passed → **685 passed**，逐条均为测试断言过期（E1/E2/E3/G1 mutex 旧契约、score_normalization key 分支、attribution status、retry EntrySlotGate、time_stop 交易日口径），`git archive HEAD~1` 干净基线同为 22 failed。**R5 已清理**（commit `6ae298c`）：9 处 `sellable_quantity or 0` 中 8 处消费点清理、保留 `helpers.py:920` 边界契约。**R8 已修复**（commit `7a872aa`）：tail 回放补传 `unevaluated_hunt_codes`，仍 `OBSERVATIONAL_ONLY`。**R1 分析完成**：容器实测候选池 200 只时 `minute_bars(freq=5)` 无缓存、每 tick 全量拉取 **26.2s**，设计按 5 分钟 bar bucket 的 TTL 缓存（稳态 26.2s→~0），语义漂移评估为可忽略；属热路径变更，须非交易时段实现（盘中未改代码）。**R3 建议维持现状**（两条路径语义互补，见 §3.7 复评建议），待用户裁决。**R7 分析完成**：扫描 27 个历史目录、共 4,881 条 exit/reduce，`raw_triggered_hunt_count > 0` 恒为 0。**R6 分析完成**（含 10-20 自我更正）：`trades.json` 实为**会话级累计快照**（10-19 目录的 1,253 条覆盖 08-03~10-19），B 组（10-08/10-09/10-16）sha 相同是补做时重导同一累计快照，非「错误单日副本」；历史交易未丢失、索引按 trade id 去重，聚合总量不受影响，仅「按目录日期分层归因」不可用，属取证可重现性问题。建议证据导出改为按日冻结，待用户裁决。本轮 R2/R4/R5/R8 仅本地提交，**未部署**（盘中禁止）。 |
+
+| 2026-10-20 盘中 | R1 根因更正 + 实现 minute_bars bucket 缓存与 tick 分阶段回显 | **根因更正**：10-20 生产日志熔断 reason 全为 `deadline_reserved_for_orders`、`deadline_ratio` 仅 0.880~0.918（阈值 1.20 = 72s），触发项是 `partial_evaluation` 而非 overrun；早前版本的「deadline 约 45s」「单 tick 稳超 deadline」「分钟线摊薄 0.26s/tick」均按实测更正。**新发现**：`min_candidate_budget=100` 使自适应预算无法收敛（估算 60 只被 `_clamp_budget` 抬回 100），`_restore_ewma_from_manifest` 在上一 tick partial 时丢弃自适应依据，半开探测预算 200 > 闭合态 100 → 熔断在 closed/open/half_open 间震荡。**已实现**：`realtime_market.get_minute_bars` 按 `epoch//300` bucket 缓存（只缓存成功结果、命中返回副本、bucket 翻转整体失效）；manifest 新增 `minute_bars_cache` 与 `intraday_perf`（step1~step9 + `loop.snapshot/daily_bars/minute_bars/events/evaluate`）。**验证**：`replay/r1-cache-verify.py`（同 bucket 5 次调用真实拉取 1 次；200 只 × 5 tick 真实拉取 1000→200 = 26.20s→5.24s/tick），全量测试 685 passed。**未部署**（盘中禁止部署）。**待裁决**：分钟线缓存单独不足以消除 partial（100 只仍 59.3~65.9s > 可用 49.3s），需在「下调 `min_candidate_budget`（100→~60）」「提高 `interval`（60→90s）」「先部署回显、按真实分阶段数据再压 per-symbol 成本」之间取一；半开探测预算大于闭合态预算是否一并修亦待裁决。 |
