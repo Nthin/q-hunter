@@ -292,9 +292,101 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 2. 计划 §10 只追加实际结论或简短运行摘要；不重复扩写正文，不另建重复工作日志。
 3. 本轮专项更新既有 `docs/harness/postmarket-optimization-analysis-20260923.md`，保留旧证据并注明被覆盖结论、修正结果与不可验证边界。后续新专项另行冻结窗口，决策变化先更新 Plan 再实现。
 
+## Phase 6 — 持续观察项（有限期，非每日永久项）
+
+本节登记跨日观察项。每项都有**关闭/升级条件**，达到即结案或升级，禁止把已过期项
+重复带入每日报告。执行方式：盘后验证时读当日运行态与持久状态，逐项对照条件；
+项目完结后在本节标注「已结案 YYYY-MM-DD + 证据」，不再重复检查。
+
+### O1 · R1 路径 3：按运行态回显分解 tick 耗时（部署 2026-10-20 镜像 `20261020-155559-4b8c4fb`）
+
+**背景**：盘中降载熔断的触发项是 `partial_evaluation`（非 overrun：10-20 日志
+reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）。生产
+`per_symbol_eval_ms=697.57`，容器探针单只合计仅 0.383s，差值 ~0.32s/只 + 每 tick
+固定开销归属不明。用户裁决（2026-10-20）：不改 `min_candidate_budget`/`interval`，
+以运行态回显定位真实成本后针对性压缩。
+
+**采集**（首个生效交易日，预期 2026-10-21）：读 session `input_manifest`：
+- `minute_bars_cache`（calls/hits/misses/stores/bucket/cache_size）：验证 bucket
+  缓存生效——稳态每标的每 5 分钟桶仅 1 次真实拉取，`misses ≈ 桶数 × 活跃标的数`，
+  命中后 tick 级 minute_bars 成本 ≈ 0；misses 占比高（>30%）说明缓存未生效或
+  桶翻转异常，需查 `_expire_minute_bars_cache_unlocked` 逻辑；
+- `intraday_perf`（step1~step9 + loop.snapshot/daily_bars/minute_bars/events/
+  evaluate 的 count/seconds/avg_ms）：用 avg_ms × 候选数定位 0.32s/只 差额归属，
+  重点看 `loop.evaluate` vs 探针 0.18s/只，及 step3/step4 的固定开销。
+
+**关闭条件**（满足其一）：
+1. 首个生效交易日回显齐全且分解完成，瓶颈归属写入方案 §3.8 并给出具体
+   压缩候选 → 结案，转入正常专项裁决流程；
+2. 回显齐全且当日无 `partial_evaluation`、无 breaker open，且 `per_symbol_eval_ms`
+   已降至预算内 → 直接结案（缓存已解决主要矛盾）。
+
+**升级条件**：
+1. 首个生效交易日（预期 10-21）回显仍为 null → **升级为 P0 数据缺失**：
+   `minute_bars_cache`/`intraday_perf` 未写入 manifest，属部署或写入链路失败，
+   立即上报（review 规则第十条：声明已生效的回显必须能在运行态读到）；
+2. 连续 2 个交易日（10-21、10-22）回显齐全但 `partial_evaluation=true` 持续、
+   per-symbol 成本仍 > 可用窗口（49.3s/100 只）→ 结案本项，把两项登记缺陷
+   （半开探测预算 200>闭合 100；`_restore_ewma_from_manifest` 在 partial 时
+   丢弃自适应依据）连同分解数据打包提交用户裁决预算改法。
+
+**有效期**：至 2026-10-22 盘后；无论关闭或升级，2026-10-23 起不再每日检查。
+
+### O2 · R7 路径：弱信号退出在非降载日的生效面（X3 修复后行为观察）
+
+**背景**：历史 27 日 4,881 条 exit/reduce 中「有触发但低分」子分支从未触发；
+弱信号退出实际生效面是「无触发占位 0.0」分支（占全部卖出 54.5%）。10-19 修复
+（无触发且存在未评估策略时降级 HOLD）后，弱信号退出被熔断降载整体抑制；
+需确认非降载日该路径正常工作。10-20 当日 0 条 exit/reduce（10 笔卖单均为
+10-19 `no_sellable_qty` 延迟退出重试，非新决策），不构成观测样本。
+
+**采集**：任一交易日当日出现新 exit/reduce 决策时，统计其分支构成
+（`detail.unevaluated_hunt_codes` 非空→应全部为 HOLD；为空且
+`raw_triggered_hunt_count=0`→无触发弱信号；`>0`→有触发低分）。
+
+**关闭条件**（满足其一）：
+1. 首个出现「当日新 exit 决策且无降载」的交易日：确认弱信号退出按预期生效
+   （降载日被抑制的仅是 unevaluated 集合非空的场景）→ 结案，结论写入
+   postmarket-verification-YYYYMMDD.md；
+2. 累计 5 个交易日（至 2026-10-27）仍无任何新 exit/reduce → 结案为
+   「样本未出现，无异常证据」——当日新开仓尚未到期时 0 退出属正常，
+   不是缺陷信号。
+
+**升级条件**：非降载日出现 exit 决策但 `detail.unevaluated_hunt_codes` 非空
+（按 X3 修复语义应降级 HOLD 却未降）→ **升级为 P0**：X3 修复回归，立即上报。
+
+**有效期**：至 2026-10-27 盘后；未升级则届时结案。
+
+### O3 · 延迟退出重试成交链路（10-19 `no_sellable_qty` 遗留）
+
+**背景**：10-19 有 175 条 exit 决策 `dispatch.outcome=no_sellable_qty`（收盘前
+broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+1 exit_signal），
+即重试链路工作。剩余未成交部分是否有遗留待观察。
+
+**采集**：读当日卖单的 `trigger_strategy_code` 与对应前日决策
+`extra.dispatch.outcome`，确认是否仍属延迟重试。
+
+**关闭条件**（满足其一）：
+1. 当日新卖单不再有可归因到 10-19 遗留决策的延迟重试 → 链路已清空，结案；
+2. 至 2026-10-21 盘后（10-19 遗留的最后窗口：延迟退出应在次日开盘重试完成），
+   若仍有未成交遗留 → 结案并报告残留量，由用户裁决是否人工处理。
+
+**升级条件**：延迟重试再次出现 `no_sellable_qty`（非首日搁置而是重试失败）
+→ 检查 bridge 持仓同步，报告差异。
+
+**有效期**：至 2026-10-21 盘后；属短周期项。
+
+### 执行纪律
+
+- 每日盘后按上述顺序逐项检查；项目结案后在 SKILL 本节标注结案日期与证据，
+  后续执行时跳过已结案项。
+- 新增观察项必须同时登记背景、采集方式、关闭/升级条件与有效期，禁止无期限项。
+- 各项结论引用运行态回显（manifest/日志/DB 持久状态），不引用代码推断。
+
 ## 参考资源
 
 - `references/api-cheatsheet.md` — API、字段语义及完整 DecisionSnapshot 只读导出说明。
 - `scripts/export_decision_snapshots.py` — 在 q_hunter_app 容器内运行的只读全决策导出器。
+- `scripts/export_daily_freeze.py` — 在容器内运行的按日冻结证据导出器（5.6 节）。
 - `scripts/postmarket_check.py` — P0 检查脚本；A2 完整 PASS 必须传 `--decisions-json`。
 - `docs/harness/paper-trading-order-behavior-correction-plan-20260831.md` — 验收矩阵、失败阻断、回滚与 §8 分析口径。
