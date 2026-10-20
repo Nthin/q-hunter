@@ -393,18 +393,25 @@ broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+
 filled）；后续执行跳过本项。升级条件保留为通用规则：同类延迟重试再发生
 时按新观察项登记。
 
-### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增；同晚裁决落地路径 b，待部署验收）
+### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增；同晚裁决落地路径 b，已部署待首个交易日验收）
 
 **背景**：X3 修复首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被
 `close_exit_dispatch`（按方案 §8.4 只链接 `final_action∈{exit,reduce}` 的行）合并进
 hold/block_new_entry 行，当日 10 笔卖单对应 0 条 exit/reduce 行，A2x 曾空集 PASS。
-**裁决已落地（2026-10-20 晚，路径 b）**：`close_exit_dispatch` 在真实下单
+**裁决已落地（2026-10-20 晚，路径 b，commit 9d47d8a）**：`close_exit_dispatch` 在真实下单
 （ordered/submission_unknown）落在非 exit/reduce 行时改写该行 final_action 为
 action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocked outcome
 不改写。本地验证：四场景 FakeService 断言全过、全量 pytest 685 passed；
-检查侧 A2x 防空集反向追溯同步落地（10-20/10-19 回放均 PASS）。**未部署**。
+检查侧 A2x 防空集反向追溯同步落地（10-20/10-19 回放均 PASS）。
+**部署验证（2026-10-20 19:15，镜像 `q-hunter:20261020-181538-9d47d8a`）**：
+`/health` ok；镜像内 `close_exit_dispatch` 含 promote/original 逻辑、
+`merge_decision_snapshot_extra` 含覆写分支（源码回读确认）；
+四场景验证脚本在容器内真实运行全部断言通过；启动日志无错误。
+注意：路径改写验证脚本时曾踩坑——`docker cp /dev/stdin` 生成指向
+`/proc/self/fd/0` 的悬空软链（0 字节，秒退 EXIT=0 假通过）；向容器传脚本
+必须经宿主 base64 文件 + `docker cp` + 容器内解码，且先用 `wc -c` 校验字节数。
 
-**采集**：部署后首个交易日（预期 10-21 或之后首个非交易时段部署后的交易日）：
+**采集**：部署后首个交易日（10-21）：
 - 当日真实卖单对应行：`final_action∈{exit,reduce}`、`linked_trade_id`=卖单 id、
   `dispatch.original_final_action` 非空（改写路径）或行本就是新建 exit 行；
 - blocked outcome（no_sellable_qty 等）仍保持 HOLD+dispatch、无链接；
@@ -420,8 +427,8 @@ action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocke
 3. blocked outcome 被误改写为 exit（不该下单的场景出现链接）→ 语义回归，
    立即回滚并上报。
 
-**有效期**：至部署后首个含真实卖单交易日验收完成为止；最晚 2026-11-03 盘后
-未部署则在本项标注阻塞原因并提醒用户。
+**有效期**：至部署后首个含真实卖单交易日（10-21）验收完成为止；最晚 2026-11-03
+盘后仍未出现真实卖单则在本项标注「样本未出现」并结案。
 
 ### 执行纪律
 
