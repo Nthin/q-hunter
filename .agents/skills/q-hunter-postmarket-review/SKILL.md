@@ -305,7 +305,11 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）。生产
 `per_symbol_eval_ms=697.57`，容器探针单只合计仅 0.383s，差值 ~0.32s/只 + 每 tick
 固定开销归属不明。用户裁决（2026-10-20）：不改 `min_candidate_budget`/`interval`，
-以运行态回显定位真实成本后针对性压缩。
+以运行态回显定位真实成本后针对性压缩。**10-20 盘后实测修正（X4）**：当日无降载
+（`load_shed_applied=false`、`intraday_load_state=closed`），partial 由
+`deadline_reserved_for_orders` 预算截断触发（1320→200，`cycle_duration=52.2s`、
+`deadline_ratio=0.871`）；预取链路当日正常（`prefetch_calls=1`、`prefetch_symbols=200`、
+`prefetch_hits=200`）。
 
 **采集**（首个生效交易日，预期 2026-10-21）：读 session `input_manifest`：
 - `minute_bars_cache`（calls/hits/misses/stores/bucket/cache_size）：验证 bucket
@@ -337,24 +341,33 @@ reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）
 
 **背景**：历史 27 日 4,881 条 exit/reduce 中「有触发但低分」子分支从未触发；
 弱信号退出实际生效面是「无触发占位 0.0」分支（占全部卖出 54.5%）。10-19 修复
-（无触发且存在未评估策略时降级 HOLD）后，弱信号退出被熔断降载整体抑制；
-需确认非降载日该路径正常工作。10-20 当日 0 条 exit/reduce（10 笔卖单均为
-10-19 `no_sellable_qty` 延迟退出重试，非新决策），不构成观测样本。
+（无触发且存在未评估策略时降级 HOLD）后弱信号退出被抑制。**10-20 实测修正**：
+当日无降载（`load_shed_applied=false`、`disabled_data_lanes=[]`）但弱信号退出仍为
+0——抑制源不是降载而是 `announcement_event` MISSING_DATA（11,949 条）使
+`unevaluated_hunt_codes` 恒非空（见 10-20 报告 X4）。R2 修复（`c3ab0e5`，
+`event_source_loaded` 语义）已含在 10-20 16:15 部署的镜像中，**10-21 起生效**：
+`unevaluated_hunt_codes` 将收窄，若某些 tick 未评估集合变空，「无触发占位
+0.0 → EXIT」分支会重新生效——这是本项的核心观察点（X2 交叉影响）。
 
-**采集**：任一交易日当日出现新 exit/reduce 决策时，统计其分支构成
-（`detail.unevaluated_hunt_codes` 非空→应全部为 HOLD；为空且
-`raw_triggered_hunt_count=0`→无触发弱信号；`>0`→有触发低分）。
+**采集**：首个生效交易日（10-21）起统计：
+- `hunt_missing_data` 中 `announcement_event` 计数（应从 ~11,949/日 显著下降）；
+- `unevaluated_hunt_codes` 非空的 tick 占比（应收窄）；
+- 当日新 exit/reduce 决策（若出现）：分支构成（`unevaluated` 非空→应 HOLD；
+  为空且 `raw_triggered_hunt_count=0`→无触发弱信号重新生效；`>0`→有触发低分）。
 
 **关闭条件**（满足其一）：
-1. 首个出现「当日新 exit 决策且无降载」的交易日：确认弱信号退出按预期生效
-   （降载日被抑制的仅是 unevaluated 集合非空的场景）→ 结案，结论写入
-   postmarket-verification-YYYYMMDD.md；
-2. 累计 5 个交易日（至 2026-10-27）仍无任何新 exit/reduce → 结案为
-   「样本未出现，无异常证据」——当日新开仓尚未到期时 0 退出属正常，
-   不是缺陷信号。
+1. 出现「当日新 exit 决策且 unevaluated 为空且无降载」：确认无触发弱信号分支
+   在 R2 生效后重新正常工作，且未重新引入 10-19 型误卖（对照 entry 决策的
+   horizon 与持有天数）→ 结案，结论写入 postmarket-verification-YYYYMMDD.md；
+2. 累计 5 个交易日（至 2026-10-27）仍无任何新 exit/reduce → 结案并报告
+   抑制源（区分 MISSING_DATA 残留 / 无持仓到期），不是无期限观察。
 
-**升级条件**：非降载日出现 exit 决策但 `detail.unevaluated_hunt_codes` 非空
-（按 X3 修复语义应降级 HOLD 却未降）→ **升级为 P0**：X3 修复回归，立即上报。
+**升级条件**：
+1. 非降载日且 `unevaluated_hunt_codes` 为空时出现 exit，但对应标的入场
+   horizon 未到且无 avoid/time-stop 触发 → **升级为 P0**：R2 与 X3 交叉后
+   重新引入 10-19 型「占位 0.0 → 误卖」，立即上报；
+2. 非降载日出现 exit 决策但 `detail.unevaluated_hunt_codes` 非空（按 X3 修复
+   语义应降级 HOLD 却未降）→ **升级为 P0**：X3 修复回归。
 
 **有效期**：至 2026-10-27 盘后；未升级则届时结案。
 
@@ -362,20 +375,23 @@ reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）
 
 **背景**：10-19 有 175 条 exit 决策 `dispatch.outcome=no_sellable_qty`（收盘前
 broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+1 exit_signal），
-即重试链路工作。剩余未成交部分是否有遗留待观察。
+即重试链路工作。10-20 盘后验证确认：A6 逐笔命中 10-19 买单 15554–15562，
+`holding_trading_days=1`、`horizon=1`，全部合法到期退出，遗留已清空。
 
 **采集**：读当日卖单的 `trigger_strategy_code` 与对应前日决策
 `extra.dispatch.outcome`，确认是否仍属延迟重试。
 
 **关闭条件**（满足其一）：
-1. 当日新卖单不再有可归因到 10-19 遗留决策的延迟重试 → 链路已清空，结案；
-2. 至 2026-10-21 盘后（10-19 遗留的最后窗口：延迟退出应在次日开盘重试完成），
-   若仍有未成交遗留 → 结案并报告残留量，由用户裁决是否人工处理。
+1. ~~当日新卖单不再有可归因到 10-19 遗留决策的延迟重试 → 链路已清空，结案~~
+   **已满足（10-20 盘后验收：10 笔全部成交且 A6 PASS，遗留清空）**；
+2. 若后续再出现延迟重试堆积 → 新开独立观察项，不在本项下延续。
 
 **升级条件**：延迟重试再次出现 `no_sellable_qty`（非首日搁置而是重试失败）
 → 检查 bridge 持仓同步，报告差异。
 
-**有效期**：至 2026-10-21 盘后；属短周期项。
+**有效期**：**已于 2026-10-20 结案**（10-20 盘后验证 A6 PASS + 10 笔全部
+filled）；后续执行跳过本项。升级条件保留为通用规则：同类延迟重试再发生
+时按新观察项登记。
 
 ### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增，P1 待裁决）
 
