@@ -345,6 +345,17 @@ effective_horizon_source = "primary_trigger"
   3. 继续压 per-symbol 成本（先部署 `intraday_perf`，按回显定位那 0.32s/只 与每 tick 固定开销的真实归属）。
 - 半开探测预算 200 > 闭合态预算属实现缺陷（探测必然失败、熔断无法恢复），是否一并修需裁决。
 
+**用户裁决（2026-10-20 16:2x，部署后）**：
+
+- **R1 取路径 3**：不改 `min_candidate_budget`、不改 `interval`；先以已部署的
+  `minute_bars_cache` / `intraday_perf` 运行态回显为数据源，按真实分阶段数据定位
+  per-symbol 0.698s 与探针 0.383s 之间约 0.32s/只 + 每 tick 固定开销的真实归属，
+  再针对性压成本；每步以回显数字（hits/misses、step 耗时）验收，不以外推。
+  半开探测预算 200 > 闭合 100 的缺陷与 `_restore_ewma_from_manifest` 丢弃自适应依据
+  两项**登记为后续修复项**，随路径 3 的实测数据一并裁决改法，不在本轮盲改。
+- 部署记录：镜像 `q-hunter:20261020-155559-4b8c4fb`（commit `4b8c4fb`），2026-10-20
+  16:1x 完成（盘后）；`/health` ok，容器内已加载 bucket 缓存模块与 perf 探针。
+
 **P2 · 盘中事件数据为空（2026-10-19 已修复，待部署）。**
 
 - 10-19 全量决策中 `announcement_event` 返回 `MISSING_DATA` 共 19,517 条，reason 全部为「event_score 不可用：无事件评分数据，事件 provider 返回空或 T3 骨架占位」；

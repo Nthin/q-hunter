@@ -51,6 +51,7 @@ ssh -f -N -L 44000:127.0.0.1:44000 qh
 1. 确认时间 ≥15:00、`GET /health` 正常，动态发现 active session 并读取 `input_manifest/group_snapshot`。
 2. 创建当日原始目录，保存以下 API 原始响应：
    - `session.json`、`trades.json`、`positions.json`；
+   - `daily-freeze.json`（按日冻结：当日 trades 切片 + 当日 decisions 聚合 + manifest 切片，见 5.6）；
    - `attribution-strategy_contribution.json`、`attribution-signal_family.json`、`attribution-entry_route.json`、`attribution-daily.json`；
    - `sweep-status.json`、`sweep-ledger.json`。
 3. 通过 qh 容器内 SQLAlchemy **只读**导出完整 DecisionSnapshot（包含 `linked_trade_id=NULL`）。该文件展开 `hunt_signals`/`avoid_hits` 后可达数百 MB（10-12 约 240 MB）；裸管道 300 s 曾留下约 111 MB 的**截断 JSON**。固定在 **qh 端先 gzip 再经 SSH 传输**（在本机 gzip 不会减少网络传输量），执行工具超时设为 **2,400,000 ms（40 分钟）**。远端启用 pipefail，全部校验后才落盘：
@@ -98,6 +99,19 @@ python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_inde
 索引进程非零退出时不得继续用旧索引宣称本次重建通过。`--fee-recovery-baseline-index` 用于读取重建前已验收的哈希登记：当前工作区原终端 CSV 不在场时，仅可沿用整文件哈希相同的恢复层，输出 `previously_verified_overlay` 和缺失源路径；不等于本轮重验原件。恢复层变动、现存源哈希不符或未登记仍硬失败；首建且原件齐全时可不传该参数。
 
 5.5 **补执行（往日）时必须冻结 manifest**：`entry_funnel.latest` / `signal_ensemble.*` / `entry_dispatch` 等均为「最近一次运行」口径，次日盘中 tick 会将其滚动覆盖。若在次日或之后补做往日验证，必须在采集完 `session.json` 后**立即**基于本地快照运行检查脚本，或让脚本优先读取本地 `session.json`；不得让脚本从实时 API 重读 manifest。否则 `latest.trade_date != --date`，A9 等依赖 `latest` 的检查会落入「缺少目标交易日 funnel」WARN，产生与当日真实状态不符的假象（09-15 补做于 09-16 的实测反例：实时 `latest` 已滚动为 2026-09-16，本地快照复跑则 A9 为 PASS）。此判定逻辑本身正确（防止用滚动后的 `latest` 冒充目标日），**不得因此修改脚本**，只修正采集时点。
+
+5.6 **按日期冻结证据（2026-10-20 裁决，R6）**：`trades.json` 是会话级累计快照、`session.json` 的 `input_manifest` 是最近一次运行口径，两者均不按日冻结（历史反例：10-08/10-09/10-16 三目录 trades.json sha 相同）。因此每日采集时**必须**追加导出按日冻结文件：
+
+```bash
+# DAY/SID 同上；与 Phase 0 其余采集同批执行
+ssh qh "docker exec -i q_hunter_app python - --date $DAY --session-id $SID" \
+  < .agents/skills/q-hunter-postmarket-review/scripts/export_daily_freeze.py \
+  > docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/daily-freeze.json
+```
+
+- 导出内容：当日 trades 切片（`created_at` 落在目标日 CST 窗口）、当日 decisions 按动作聚合、当前 manifest 关键键切片（显式标注 `read_at`，不冒充当日时点）。
+- 索引重建时区分「文件存在」与「按日冻结」：`trades-daily.total` 可直接与当日 `decisions_daily` 交叉核对，不再依赖累计文件重复计数；按日分层归因一律读 `daily-freeze.json`，累计归因才读 `trades.json`。
+- 幂等规则同第 4 步：同 date/session 重复导出先比对 SHA-256，不同则保留 `revision-N`。
 
 6. 运行检查脚本；必须传入完整决策文件和重建后的索引：
 
