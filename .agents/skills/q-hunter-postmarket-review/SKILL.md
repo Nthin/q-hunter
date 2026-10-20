@@ -135,6 +135,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 - 遍历完整 `decisions.json` 中所有 `final_action=open/add`，不是仅遍历 trades。
 - 每笔必须满足：链接到同 session/symbol 的真实 **buy**，或 `detail.dispatch.outcome` 属于合法收口枚举；任何错误链接另报 FAIL，不能靠卖单链接掩盖非法 outcome。
+- **A2x 防空集（2026-10-20 X1）**：退出侧不得因 `exit/reduce=0` 空集判 PASS——X3 修复后 time-stop/avoid 退出派单写在 hold/block_new_entry 行的 `detail.dispatch.action="exit"`。脚本已反向核对：当日每笔卖单必须能经 `exit 行 linked_trade_id ∪ 任意行 detail.dispatch.trade_id` 追溯，否则 FAIL。
 - 当日 outcome 分布写入证据；`pending_after_finalize=0`。
 - manifest 最近一次运行守恒：`actionable = ordered + submission_unknown + Σ blocked.values()`。
 
@@ -376,6 +377,29 @@ broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+
 
 **有效期**：至 2026-10-21 盘后；属短周期项。
 
+### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增，P1 待裁决）
+
+**背景**：X3 修复首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被
+`close_exit_dispatch`（按方案 §8.4 只链接 `final_action∈{exit,reduce}` 的行）合并进
+hold/block_new_entry 行，当日 10 笔卖单对应 0 条 exit/reduce 行，A2x 曾空集 PASS。
+检查脚本已补防空集（当日每笔卖单必须能经 `exit行 linked_trade_id ∪ 任意行
+ detail.dispatch.trade_id` 追溯，否则 FAIL）；10-20/10-19 两日真实证据回放均 PASS。
+生产侧修复方向（改 aggregator / 改 close_exit_dispatch / 只扩展检查口径）
+**待用户裁决**，裁决前不改生产代码。
+
+**采集**：每日 A2x 结果（脚本已自动覆盖）+ 若裁决选择生产侧修复，验收其首日。
+
+**关闭条件**：
+1. 用户裁决生产侧修复方向并实现验收 → 本项结案，转入正常检查；
+2. 用户裁决维持检查口径扩展（不动生产）→ 结案：脚本防空集已落地，行为符合
+   新契约（卖出派单可经 detail.dispatch.trade_id 唯一追溯）。
+
+**升级条件**：A2x 报「无可追溯派单的卖单>0」→ **P0 静默卖出**：卖单无决策行
+可追溯，立即上报（不待裁决）。
+
+**有效期**：至用户裁决日 + 裁决实现首日验收完成为止；最晚 2026-11-03 盘后
+未裁决则仅保留脚本防空集（已永久生效），不再每日提醒裁决。
+
 ### 执行纪律
 
 - 每日盘后按上述顺序逐项检查；项目结案后在 SKILL 本节标注结案日期与证据，
@@ -388,5 +412,5 @@ broker 无可售量）。10-20 开盘后 10 笔卖单重试成交（9 time_stop+
 - `references/api-cheatsheet.md` — API、字段语义及完整 DecisionSnapshot 只读导出说明。
 - `scripts/export_decision_snapshots.py` — 在 q_hunter_app 容器内运行的只读全决策导出器。
 - `scripts/export_daily_freeze.py` — 在容器内运行的按日冻结证据导出器（5.6 节）。
-- `scripts/postmarket_check.py` — P0 检查脚本；A2 完整 PASS 必须传 `--decisions-json`。
+- `scripts/postmarket_check.py` — P0 检查脚本；A2 完整 PASS 必须传 `--decisions-json`；A2x 含防空集反向追溯（X1）。
 - `docs/harness/paper-trading-order-behavior-correction-plan-20260831.md` — 验收矩阵、失败阻断、回滚与 §8 分析口径。

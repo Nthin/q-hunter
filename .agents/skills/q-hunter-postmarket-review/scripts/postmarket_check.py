@@ -384,11 +384,38 @@ def main() -> int:
                 exit_missing.append(
                     f"decision={snapshot.get('id')} symbol={snapshot.get('symbol')} outcome={outcome or 'missing'}"
                 )
+        # X1 防空集（2026-10-20 实测反例）：当日 10 笔卖单成交但 exit/reduce=0，
+        # A2x 空集 PASS。X3 修复后 time-stop/avoid 退出派单被合并进
+        # hold/block_new_entry 行（写往 detail.dispatch.action="exit"），
+        # final_action 不再标识退出。因此必须反向核对：当日每笔卖单要么被
+        # exit/reduce 行覆盖，要么能在全部决策的 detail.dispatch 里追溯到
+        # 自己的 trade_id；否则判 FAIL（空集不得作为退出侧收口的证据）。
+        # 注意范围限定 today_sells（当日提交的卖单），不是累计 trades（其中
+        # 含历史日期成交，不可能出现在当日决策里）。
+        unlinked_sells = []
+        if today_sells:
+            dispatch_trade_ids = set()
+            for snapshot in decision_snapshots:
+                dispatch = (snapshot.get("detail") or {}).get("dispatch")
+                if isinstance(dispatch, dict) and dispatch.get("trade_id") is not None:
+                    dispatch_trade_ids.add(int(dispatch["trade_id"]))
+            exit_row_linked = {
+                int(s.get("linked_trade_id"))
+                for s in exit_rows
+                if s.get("linked_trade_id") is not None
+            }
+            for trade in today_sells:
+                tid = int(trade.get("id"))
+                if tid not in dispatch_trade_ids and tid not in exit_row_linked:
+                    unlinked_sells.append(f"trade={tid} symbol={trade.get('symbol')}")
         record(
-            "FAIL" if exit_missing else "PASS",
+            "FAIL" if exit_missing or unlinked_sells else "PASS",
             "A2x EXIT/REDUCE 派单收口",
             f"exit/reduce={len(exit_rows)} outcomes={dict(exit_outcomes)}；"
-            f"未收口={len(exit_missing)}；样例={exit_missing[:5] or '无'}",
+            f"未收口={len(exit_missing)}；当日卖单={len(today_sells)}，"
+            f"无可追溯派单的卖单={len(unlinked_sells)}"
+            f"（样例={unlinked_sells[:5] or '无'}；追踪口径=exit行linked_trade_id"
+            f"∪任意行detail.dispatch.trade_id，X1 防空集）",
         )
     elif today_buys:
         record(
