@@ -246,6 +246,23 @@ effective_horizon_source = "primary_trigger"
 
 **未决**：弱信号退出不参考入场 `effective_horizon_days`（§3.5），与 time-stop 的持有期口径存在冲突。本轮不处理，单独评估。
 
+**2026-10-20 复评建议（待用户裁决）**：
+
+- 事实：弱信号退出（`aggregate_signals` 阈值分支 `norm_score <= exit_threshold → EXIT`）完全不读 `effective_horizon_days`；反例 600721/600354/002430（horizon=5 天，持有 1 日被弱信号卖出）。
+- 但 §3.8/R7 证据显示：该分支在 10-19 的 220 条 exit 中**全部来自「无触发占位 0.0」子分支**，而非「有触发但低分」；且扫描 27 个历史目录、共 4,881 条 exit/reduce，`raw_triggered_hunt_count > 0` **恒为 0**——即「有触发但低分」的真实弱信号路径历史从未触发。
+- 建议 **维持现状**：两条路径语义互补而非冲突。time-stop 是 thesis 的**最长持有上限**（到期必走）；弱信号退出是催化剂熄灭时的**提前止损**（不等 horizon）。`effective_horizon_days` 只约束「最晚」，不约束「最早」。若硬性统一，会把止损拖成「拿到底」，与控回撤目的相悖。
+- 若用户仍要统一，建议口径：弱信号退出在**无触发占位**子分支上也尊重 horizon 下限（`holding_trading_days < effective_horizon_days` 时降级 HOLD）；`effective_horizon_days` 缺失时回退冻结组级 `action_policy.time_stop_days`（与 §3.5 同规则，避免出现「无 horizon → 立即弱信号退出」）。
+- 风险提示：600721 这类「持有 1 日被弱信号卖出」在修复前会被「`unevaluated_hunt_codes` 非空」进一步放大（§3.8 P2）；P2 修复后需在同口径下重看该口径冲突的真实生效面。
+
+**2026-10-20 量化补充（只读冻结证据 + 真实日线反事实）**：
+
+- 退出路径构成（全部 13,477 笔卖出成交，按 `trigger_strategy_code`）：`intraday_exit_signal` 7,746（**57.5%**）、`intraday_time_stop` 5,459（40.5%）、`time_stop` 264、`exit_signal` 8。即弱信号退出**不是罕见路径，而是退出主路径**（R7 的“0 条”只指“有触发但低分”子分支，不等于弱信号退出整体未用）。
+- 391 个 CLOSED lot 按退出路径：`intraday_time_stop` 272（net -9,547.51）、`intraday_exit_signal` 119（net -6,519.63）。
+- 弱信号退出 lot 的持有期：**119 笔中有 93 笔持有 ≤1 自然日**；按入场 `entry_primary` 对应 horizon 判定，**111/119 笔早于入场 horizon 退出**（其中 dragon_tiger horizon=5 占 **65 笔**、净额 -6,868.34）。
+- **反事实（用真实 `daily_bars` hfq 收盘，按 `entry_notional` 缩放，不涉盘中路径）**：若这 111 笔改为持有到入场 horizon，反事实净额增量 **-19,624.64 元**（**更差**），其中 dragon_tiger **-17,406.34**；持有到期更优 40 笔 / **更差 71 笔**。
+- **结论强化**：数据方向明确——把弱信号退出改成“尊重 horizon 并持有到期”在真实样本上会**亏更多**（71/111 笔更差）。这支持 **维持现状**：弱信号退出的“催化剂熄灭提前止损”在实际盘面上是**有效控回撤**的，而非拍脑袋的早退。
+- 反事实局限（如实声明）：用日线收盘、假定持有到期（忽略途中其他退出路径）、未计双边费用与资金机会成本，属 `OBSERVATIONAL_ONLY` 近似；但 71:40 的胜负比与 -1.96 万的量级足以支撑方向性裁决。
+
 ### 3.8 降载与数据可用性（2026-10-19 排查结论）
 
 §3.7 落地后用 10-19 真实决策快照重放 220 条 exit/reduce，**全部由 `exit` 降为 `hold`**。原因是 220 条中**每一条**都至少有一个 hunt 策略被降载剖除（分布：1 个被剖除 + 1 个 MISSING_DATA 共 119 条，1+4 共 14 条，1+5 共 20 条，4+2 共 8 条，10+0 共 59 条）。即降载常态发生时，弱信号退出路径整体失效——这是 §3.7 的预期语义，不是实现缺陷。
@@ -262,13 +279,31 @@ effective_horizon_source = "primary_trigger"
 - 加剧因素：PyTDX 连接失败 115 次（`Connection reset by peer`）、bridge read timeout（`get_trading_dates` 12 / `get_account_snapshot` 9 / `get_quote_snapshot` 4 等）；
 - 10-19 tick 耗时样本 34 条：min=0.796 / p50=52.634 / p90=55.206 / max=445.299。
 
-**P2 · 盘中事件数据为空。**
+**2026-10-20 实测补充（容器内真实计时，非日级外推）**：
+
+- 候选池实测 **200 只**（非 100；`sliced_to` 会随预算变化到 150/200）；
+- 仅 `minute_bars(freq=5)` 拉取全池：**26.2s / tick**（0.131s/只，rows/只=48），且**无缓存、每 tick 全量重拉**；
+- 叠加策略评估（实测 ~0.18s/只 → 200 只约 36s）+ 快照/日线/事件 → 单 tick 稳超 deadline，与 p50=52.6s 及反复 `load breaker open` 一致。
+
+**设计（待非交易时段实现）· minute_bars 按 bar bucket 的 TTL 缓存**：
+
+- cache key = `(symbol, trade_date, bucket_epoch = now_epoch // 300)`，bucket 内复用 frame；bar 边界翻转即换 key，每 5 分钟首个 tick 重拉一次；
+- 现有 `_patch_minute_bars` 每 tick 用快照重写最后一根 close/high/low，价格类因子不漂移；
+- 预期稳态：每 tick 分钟线成本 26.2s → ~0（bucket 首 tick 付 26.2s，平均分摊 ~0.26s/tick），tick 总时长下降约 26s → 多数 tick 回到 deadline 之下 → breaker 维持 closed → 8 lane / 9 策略不再被剖除；
+- 语义漂移评估：唯一未改写的是**进行中 bar 的 volume**；`tail_volume_ratio`（时间 mask >=14:30，tail 与 total 含同一根 stale bar → 比值约抵消）与 `vwap`（全序列求和，单根偏权 ~1/96）均无可感知漂移；`momentum`/`order_flow` 消费 daily_bars，不涉分钟线；
+- 边界：该改动属热路径行为变更，须在非交易时段落地并部署；不得在盘中修改或部署。
+
+**P2 · 盘中事件数据为空（2026-10-19 已修复，待部署）。**
 
 - 10-19 全量决策中 `announcement_event` 返回 `MISSING_DATA` 共 19,517 条，reason 全部为「event_score 不可用：无事件评分数据，事件 provider 返回空或 T3 骨架占位」；
 - 盘中链路 `allow_cold_fetch=False`（`paper_trading_intraday.py:1623`），依赖 `state.events_by_symbol` 预热，而 `state.day_events` 来自 events lane 拉取结果（`_fetch_events`）；
 - 与降载无关：即使 events lane 未被禁用，数据仍为空。
 
-两个问题均待独立排查，本轮不修。
+**根因（2026-10-19 盘后确认）**：`compute_event_score`/`compute_risk_flag` 对空 `event_scores` 一律返回 `missing`，无法区分「事件源失败」与「该标的当日无公告」。实测 10-19 exit/reduce 220 条中，`hunt_missing_data` 恰为 `{announcement_event}` 的达 **119 条**，使 §3.7 的 `unevaluated_hunt_codes` 几乎恒非空 → 弱信号退出被大面积误抑制。
+
+**修复（2026-10-19，commit `c3ab0e5`）**：新增 `FactorContext.event_source_loaded`（默认 False=fail-closed）；盘中按标的级四项全满足才置位（①公告源加载成功；②该标的在本次拉取覆盖集合 `events_lane_target_symbols` 内；③标的级视图构建成功；④不存在「有事件但无评分」缺口）；日级以 `market_events_ok` 同口径接入。三层验证：因子层 `missing→0.0`、策略层 `missing_data→not_triggered`、聚合层 `unevaluated_hunt_codes` 由 `['announcement_event']` 变空、verdict 由 `hold` 恢复 `exit`。全量测试 685 passed。
+
+P1 为设计完成、待非交易时段实现；P2 为已修复、待部署。
 
 ---
 
@@ -932,3 +967,5 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-10-19 | 降载与盘中事件数据两个独立问题登记（用户裁决：接受现状，另查根因） | 见 §3.8。P1 降载根因：分钟线链路无缓存 + 每 tick 全量拉取（`realtime_market.get_minute_bars` 与 `gm_provider.get_minute_bars` 均无缓存，每次 HTTP 到 bridge）；10-19 tick 耗时 p50=52.6s / max=445.3s，逼近 `load_overrun_ratio=1.20` 对应 deadline。P2 盘中事件数据为空：`announcement_event` 返回 `MISSING_DATA` 19,517 条，reason 全部为「事件 provider 返回空」。两项均待独立排查，本轮不修，不作为阻塞项。 |
 | 2026-10-19 | 未决项登记：弱信号退出与入场持有期口径冲突 | 弱信号退出不参考入场 `effective_horizon_days`（§3.5），与 time-stop 的持有期口径相反。反例：600721 / 600354 / 002430 入场 thesis 均为 `effective_horizon_days=5`，time-stop 会等满 5 个交易日，而弱信号路径在持有 1 日时就卖出。用户裁决本轮不处理，单独评估。 |
 | 2026-10-19 | 后续核查清单（交付独立核查） | 见 `postmarket-followup-checklist-20261019.md`。汇总 8 项已发现但未解决的问题，每项含背景、已确认事实（文件行号 + 量化证据）、未确认事项、建议核查方法、验收标准与边界：**R1** 盘中 tick 降载根因与优化（P1）、**R2** 盘中事件数据为空（P2）、**R3** 弱信号退出与入场持有期口径冲突（P2）、**R4** 既有 6 个 pytest 失败（P2）、**R5** `sellable_quantity or 0` 残留清理（P3）、**R6** 历史证据目录 6 个不完整（P3）、**R7** X3 修复后长期影响（观察项）、**R8** tail replay 脚本未同步新参数（P3）。附「本轮已完成、无需重复核查」对照表（X1/X4 用户已确认、X2/X3 已修复部署、10-15 两个 P0 已验收、10-15 执行缺口已闭环、索引已重建）。 |
+
+| 2026-10-20 上午 | 盘后跟进核查清单 R1–R8 处置（R2/R4/R5/R8 修复，R1/R3/R6/R7 分析） | 见 `postmarket-evidence/checklist-20261019-conclusions.md` 与清单内各条「本轮结论」。**R2 已修复**（commit `c3ab0e5`）：`FactorContext.event_source_loaded` 区分「事件源失败」与「该标的当日无公告」，盘中按标的级四项全满足置位，日级以 `market_events_ok` 同口径；三层验证（因子层 missing→0.0 / 策略层 missing_data→not_triggered / 聚合层 unevaluated_hunt_codes 变空、verdict hold→exit）。**R4 已修复**：全量套件 22 failed / 663 passed → **685 passed**，逐条均为测试断言过期（E1/E2/E3/G1 mutex 旧契约、score_normalization key 分支、attribution status、retry EntrySlotGate、time_stop 交易日口径），`git archive HEAD~1` 干净基线同为 22 failed。**R5 已清理**（commit `6ae298c`）：9 处 `sellable_quantity or 0` 中 8 处消费点清理、保留 `helpers.py:920` 边界契约。**R8 已修复**（commit `7a872aa`）：tail 回放补传 `unevaluated_hunt_codes`，仍 `OBSERVATIONAL_ONLY`。**R1 分析完成**：容器实测候选池 200 只时 `minute_bars(freq=5)` 无缓存、每 tick 全量拉取 **26.2s**，设计按 5 分钟 bar bucket 的 TTL 缓存（稳态 26.2s→~0），语义漂移评估为可忽略；属热路径变更，须非交易时段实现（盘中未改代码）。**R3 建议维持现状**（两条路径语义互补，见 §3.7 复评建议），待用户裁决。**R7 分析完成**：扫描 27 个历史目录、共 4,881 条 exit/reduce，`raw_triggered_hunt_count > 0` 恒为 0。**R6 分析完成**：B 组（10-08/10-09/10-16）`trades.json` 为同一单日副本，按日分层结论对 6 个不完整日不可靠，建议 `input_manifest` 按日期持久化，待用户裁决。本轮 R2/R4/R5/R8 仅本地提交，**未部署**（盘中禁止）。 |
