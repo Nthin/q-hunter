@@ -58,6 +58,8 @@
 ## R2 · 盘中事件数据为空（P2，数据链路）—— 本轮已修复并验证 ✅
 
 > 结论：根因是 `announcement_event` 无法区分「事件源失败」与「该标的当日无公告」。已加 `FactorContext.event_source_loaded`，并按标的级四项全满足判定。三层验证通过（missing→0.0 / missing_data→not_triggered / unevaluated_hunt_codes 变空）；全量测试 685 passed。
+>
+> **生产状态更正（2026-10-20 盘后）**：该修复（`c3ab0e5`）**不在 10-20 盘中运行的镜像中**（当日镜像 tag `ca04c5b`，X3 修复在内的脏工作区构建）。10-20 生产决策中 `announcement_event` 仍为 `MISSING_DATA` **11,949 条**（10-19 为 14,212 条），`hunt_missing_data` 计数未变。修复已含在 10-20 16:15 部署的 `q-hunter:20261020-155559-4b8c4fb` 中，**生产回显待 10-21 验收**；其生效后 `unevaluated_hunt_codes` 收窄，会同步改变 X3 的 HOLD 降级触发面（见 R9）。
 
 ### 背景
 
@@ -328,3 +330,50 @@ X3 为 `aggregate_signals` 新增了 `unevaluated_hunt_codes` 入参，为 `eval
 | 10-15 X2/X3 两个 P0 缺陷 | 10-19 生产验收通过 | `postmarket-verification-20261019.md` |
 | 10-15 执行缺口（8 只到期持仓） | 10-16 全部正常卖出 | `postmarket-verification-20261016.md` |
 | 累计索引重建 | closed=391、eligible=168 | `index.json` 读回校验 |
+
+---
+
+## R9 · 全部卖出决策不再带 `final_action=exit/reduce`（P1，可验证性/语义标注）—— 2026-10-20 新增，待裁决
+
+> 结论：X3 修复（`6c61b8e`）首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被合并进 `hold` / `block_new_entry` 行，当日 10 笔卖单对应 **0 条** `final_action∈{exit,reduce}` 行，A2x 因此空集 PASS。卖单仍可经 `detail.dispatch.trade_id` 追溯，但 `linked_trade_id` 通道失效、`final_action` 与实际动作不符。**修复方向未定，需先更新方案 §8.4/§3.7 再实现。**
+
+### 背景
+
+10-20 是 X3 修复（`signal_aggregator.py` 无触发分支在存在未评估策略时降级 HOLD）首个完整生效日。当日 10 笔卖单全部成交，但检查脚本 A2x 报 `exit/reduce=0`。
+
+### 已确认事实
+
+- 当日 `decisions.json` 20,702 条，`final_action` 分布：`hold=13051`、`block_new_entry=5015`、`open=2378`、`add=258`，**exit/reduce=0**。
+- 当日真实卖出 10 笔（9 笔 `intraday_time_stop` + 1 笔 `intraday_exit_signal`，全部 filled）。
+- 228 条决策带 `detail.dispatch.action="exit"`；其中带 `trade_id` 的覆盖全部 10 个卖单 id（15563–15571、15581）。
+- 当日 `linked_trade_id` 非空的决策 10 条，全部为 open+buy（8 filled + 2 expired）；**10 笔卖单无一被链接**。
+- 对照 10-19（X3 未生效）：`exit=220`，其中 10 条带 `linked_trade_id`（即当日 10 笔卖单）。
+- 机制（逐段确认）：
+  - `app/domain/strategies/signal_aggregator.py:694-718`：`has_position` 且 `missing_data_hunts ∪ unevaluated_hunt_codes` 非空 → `verdict=HOLD`。
+  - `app/services/paper_trading_intraday.py:1917-1928`：`verdict==BLOCK_NEW_ENTRY 且 avoid_hits` 的持仓进入 `state.exit_signals`（10-20 的 `002531` 即 `liquidity_toxicity_alert`）；`:1971-1977`：time-stop 命中持仓补入 `exit_signals`。
+  - `:2056-2242`：卖出循环照常下单后调 `_close_intraday_sell_dispatch(..., action="exit", ...)`。
+  - `app/services/paper_trading_helpers.py:1546-1571`：`close_exit_dispatch` 按精确 `decision_time` 查已存在行；该行 `final_action ∉ {exit,reduce}` 时 `link_id=None`，且只 merge `dispatch`（`final_action` 传 None）；仅当该 decision_time 无任何行时才新建 exit/reduce 行。
+- 方案 §8.4（`paper-trading-order-behavior-correction-plan-20260831.md:938`）明文规定「只按精确 `decision_time` 链接到 `final_action` 为 exit/reduce 的行」——该前提在 X3 修复后于 time-stop / avoid 退出路径上不再成立。
+- 当日 `load_shed_applied=false`、`disabled_data_lanes=[]`，未评估集合全部来自 MISSING_DATA（`announcement_event` 11,949 条为首），不是降载。
+
+### 未确认事项
+
+1. 三条修复路径的副作用均未评估：(a) 让 aggregator 对 time-stop 命中项仍返回 EXIT；(b) 让 `close_exit_dispatch` 在真实下单（outcome=ordered/submission_unknown）时把该行 `final_action` 改写为 exit/reduce；(c) 只扩展检查脚本口径（A2x 改读 `detail.dispatch.action`），不动生产。
+2. 修复是否会重新引入 10-19 的「占位 0.0 → EXIT」误卖（X3 修复的初衷）。
+3. avoid 触发卖出（`BLOCK_NEW_ENTRY + avoid_hits` 且 `avoid_policy=block_only`）在语义上是否应为 exit 行——该路径在 10-19 之前即无 exit 标签，属既有行为而非本轮新增。
+4. `linked_trade_id` 失效是否影响 A6 以外的审计用途。A6 当日 PASS 是因为它读成交内嵌 `decision_snapshot.detail.time_stop`（`postmarket_check.py:189-215`），不依赖 `linked_trade_id`。
+
+### 建议核查方法
+
+- 先确认「退出决策必须有 exit/reduce 行」这一契约是否仍成立；若不成立，更新 §8.4 并说明新契约。
+- 若选 (b)，需评估改写 `final_action` 是否影响去重、归因、cooldown、`close_exit_dispatch` 的后续调用与 §5.3 的静默失败判定。
+- 用 10-19 与 10-20 两日真实决策做前后对照重放，确认无新增误卖。
+
+### 验收标准
+
+给出明确契约：卖出派单必须能在决策层被唯一追溯（`final_action` 或 `detail.dispatch.action` 二者之一，且写入方与校验方一致），并给出 A2x 在「有卖出、无 exit 行」时不得判 PASS 的规则。
+
+### 边界
+
+- 不得为通过检查而放宽静默失败定义。
+- 盘中禁止部署；任何改动先更新方案文档再实现。
