@@ -11,6 +11,8 @@
 ## R1 · 盘中 tick 降载根因与优化（P1，性能）—— 根因已更正、缓存已实现，收敛待裁决
 
 > 结论（2026-10-20 修订）：触发熔断的是 **`partial_evaluation`**（候选循环被剩余时间截断），不是 overrun 阈值——10-20 生产日志 reason 全为 `deadline_reserved_for_orders`，而 `deadline_ratio` 仅 0.880~0.918（阈值 1.20 对应 72s，早前版本写的「deadline 约 45s」有误）。结构性问题：`min_candidate_budget=100` 使自适应预算无法收敛（估算 60 只被抬回 100），半开探测预算 200 > 闭合态预算，故熔断在 closed/open/half_open 间震荡。分钟线 10-20 复测仅 0.0438s/只（10-19 为 0.131s/只）；bucket 缓存已实现并通过计数验证（1000→200 次真实拉取），但**单独不足以**消除 partial（100 只仍 59.3~65.9s > 可用 49.3s）。另新增 `minute_bars_cache` / `intraday_perf` 运行态回显，用真实分阶段数据替代外推。详见方案 §3.8 与 `postmarket-evidence/checklist-20261019-conclusions.md`。
+>
+> **2026-10-21 更正（盘中实测）**：上面「bucket 缓存已实现并通过计数验证（1000→200 次真实拉取）」**不成立**。那条验证在 5 个 tick 里复用了同一个 provider 实例，而生产每 tick 新建 `PaperTradingService`、provider 是实例级懒加载，缓存随之归零。现场 `minute_bars_cache`：同一 bucket 5975177 内 11:26 与 11:29 两个 tick 的 `calls` 都是 150、`hits` 都是 0、`cache_size` 都等于 `calls`。已改为进程级共享缓存并补上进行中 bar 的量回填（见方案 §3.8「2026-10-21 修正」），**未部署**；验收口径改为 `provider_instances>1` 且 `hits>0` 同时成立。
 
 ### 背景
 

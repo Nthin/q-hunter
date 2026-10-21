@@ -41,6 +41,117 @@ def _get_gm_provider():
     return _gm_provider_instance
 
 
+class _MinuteBarsBucketCache:
+    """进程级分钟线 bucket 缓存（跨 `RealtimeMarketDataProvider` 实例共享）。
+
+    缓存键 `(symbol, trade_date, freq)` 只描述市场数据，与调用方实例无关；
+    盘中每 tick 都会新建 `PaperTradingService`（进而新建 provider），缓存若挂在
+    provider 实例上则每 tick 归零，命中率恒为 0（2026-10-21 现场：同一 bucket 内
+    相邻两个 tick 的 `calls` 都不累加、`hits` 恒为 0）。这里把状态提升到进程级，
+    让 bucket 内跨 tick 真正复用。
+
+    命中返回的是 bucket 内首次拉取的快照。bucket 内已完成的 bar 不变，但**进行中
+    的最后一根 bar 的 volume/amount 仍在增长**（实测同一根 5 分钟 bar 内 65 秒
+    再增加 94000 股），所以命中结果必须由调用方用实时快照重写进行中 bar 的量，
+    否则 `vwap` / `tail_volume_ratio` 会拿到最多 5 分钟前的累计量（见
+    `paper_trading_intraday._patch_in_progress_bar_volume`）。
+
+    `provider_instances` 回显绕过缓存的 provider 实例创建次数：它不为 1 但仍能
+    `hits > 0`，才证明缓存的生命周期确实长于实例，避免再次出现「只在单实例
+    复用路径上验证命中率」的假通过。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frames: dict[tuple[str, str, str], Any] = {}
+        self._bucket: int | None = None
+        self._stats: dict[str, int] = {
+            "calls": 0,
+            "hits": 0,
+            "misses": 0,
+            "stores": 0,
+        }
+        self._provider_instances = 0
+        self._stats_since: str | None = None
+
+    def note_provider_instance(self) -> None:
+        with self._lock:
+            self._provider_instances += 1
+
+    def _expire_minute_bars_cache_unlocked(self, bucket: int) -> bool:
+        """bucket 翻转即整体失效；返回 True 表示当前 bucket 的缓存可用。"""
+        if self._bucket != bucket:
+            self._frames.clear()
+            self._bucket = bucket
+            return False
+        return True
+
+    def take(self, key: tuple[str, str, str], bucket: int) -> Any | None:
+        """命中则返回帧副本（避免调用方改写缓存帧）；未命中返回 None。"""
+        with self._lock:
+            self._stats["calls"] += 1
+            if self._stats_since is None:
+                from datetime import datetime
+
+                self._stats_since = datetime.now().isoformat(timespec="seconds")
+            if not self._expire_minute_bars_cache_unlocked(bucket):
+                self._stats["misses"] += 1
+                return None
+            frame = self._frames.get(key)
+            if frame is None:
+                self._stats["misses"] += 1
+                return None
+            self._stats["hits"] += 1
+        try:
+            return frame.copy()
+        except Exception:
+            return frame
+
+    def put(self, key: tuple[str, str, str], bucket: int, data: Any) -> None:
+        try:
+            frame = data.copy()
+        except Exception:
+            return
+        with self._lock:
+            self._expire_minute_bars_cache_unlocked(bucket)
+            self._frames[key] = frame
+            self._stats["stores"] += 1
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "scope": "process",
+                "bucket_seconds": _MINUTE_BARS_CACHE_BUCKET_SECONDS,
+                "bucket": self._bucket,
+                "cache_size": len(self._frames),
+                "provider_instances": self._provider_instances,
+                "stats_since": self._stats_since,
+                **self._stats,
+            }
+
+    def reset(self) -> None:
+        """测试用：清空帧与计数。"""
+        with self._lock:
+            self._frames.clear()
+            self._bucket = None
+            self._stats = {"calls": 0, "hits": 0, "misses": 0, "stores": 0}
+            self._stats_since = None
+
+
+_shared_minute_bars_cache: _MinuteBarsBucketCache | None = None
+_shared_minute_bars_cache_lock = threading.Lock()
+
+
+def get_shared_minute_bars_cache() -> _MinuteBarsBucketCache:
+    """进程级分钟线缓存单例（首次调用时创建）。"""
+    global _shared_minute_bars_cache
+    if _shared_minute_bars_cache is None:
+        with _shared_minute_bars_cache_lock:
+            if _shared_minute_bars_cache is None:
+                _shared_minute_bars_cache = _MinuteBarsBucketCache()
+    return _shared_minute_bars_cache
+
+
 class _SimpleCircuitBreaker:
     """通用熔断器。连续失败超阈值后进入冷却期，避免重复失败。"""
 
@@ -208,17 +319,10 @@ class RealtimeMarketDataProvider:
         self._pytdx_failure_count = 0
         self._pytdx_unhealthy = False
         self._pytdx_last_health_check_at = 0.0
-        # 分钟线 bucket 缓存（见 _take_minute_bars_cache / _put_minute_bars_cache）。
+        # 分钟线 bucket 缓存：进程级共享（跨 tick / 跨 provider 实例复用）。
         # 计数器暴露到盘中 manifest，用于区分「缓存未生效」与「已生效且全命中」。
-        self._minute_bars_cache: dict[tuple[str, str, str], Any] = {}
-        self._minute_bars_cache_bucket: int | None = None
-        self._minute_bars_cache_lock = threading.Lock()
-        self._minute_bars_cache_stats: dict[str, int] = {
-            "calls": 0,
-            "hits": 0,
-            "misses": 0,
-            "stores": 0,
-        }
+        self._minute_bars_store = get_shared_minute_bars_cache()
+        self._minute_bars_store.note_provider_instance()
 
     @staticmethod
     def _payload_has_last_price(payload: dict[str, Any] | None) -> bool:
@@ -442,51 +546,17 @@ class RealtimeMarketDataProvider:
             degrade_reason="intraday skip baostock minute bars fallback",
         )
 
-    def _expire_minute_bars_cache_unlocked(self, bucket: int) -> bool:
-        """bucket 翻转即整体失效；返回 True 表示当前 bucket 的缓存可用。"""
-        if self._minute_bars_cache_bucket != bucket:
-            self._minute_bars_cache.clear()
-            self._minute_bars_cache_bucket = bucket
-            return False
-        return True
-
     def _take_minute_bars_cache(
         self, key: tuple[str, str, str], bucket: int
     ) -> Any | None:
         """命中则返回帧副本（避免调用方改写缓存帧）；未命中返回 None。"""
-        with self._minute_bars_cache_lock:
-            self._minute_bars_cache_stats["calls"] += 1
-            if not self._expire_minute_bars_cache_unlocked(bucket):
-                self._minute_bars_cache_stats["misses"] += 1
-                return None
-            frame = self._minute_bars_cache.get(key)
-            if frame is None:
-                self._minute_bars_cache_stats["misses"] += 1
-                return None
-            self._minute_bars_cache_stats["hits"] += 1
-        try:
-            return frame.copy()
-        except Exception:
-            return frame
+        return self._minute_bars_store.take(key, bucket)
 
     def _put_minute_bars_cache(
         self, key: tuple[str, str, str], bucket: int, data: Any
     ) -> None:
-        try:
-            frame = data.copy()
-        except Exception:
-            return
-        with self._minute_bars_cache_lock:
-            self._expire_minute_bars_cache_unlocked(bucket)
-            self._minute_bars_cache[key] = frame
-            self._minute_bars_cache_stats["stores"] += 1
+        self._minute_bars_store.put(key, bucket, data)
 
     def minute_bars_cache_stats(self) -> dict[str, Any]:
         """缓存运行态回显：供盘中 manifest / 巡检判断缓存是否真的生效。"""
-        with self._minute_bars_cache_lock:
-            return {
-                "bucket_seconds": _MINUTE_BARS_CACHE_BUCKET_SECONDS,
-                "bucket": self._minute_bars_cache_bucket,
-                "cache_size": len(self._minute_bars_cache),
-                **self._minute_bars_cache_stats,
-            }
+        return self._minute_bars_store.stats()

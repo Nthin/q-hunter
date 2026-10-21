@@ -3034,7 +3034,38 @@ def _patch_minute_bars(minute_bars: Any, snapshot: Any) -> Any:
         last_low = df.at[df.index[-1], "low"]
         if pd.isna(last_low) or float(last_low) > snapshot.low_price:
             df.at[df.index[-1], "low"] = snapshot.low_price
+    _patch_in_progress_bar_volume(df, snapshot)
     return df
+
+
+def _patch_in_progress_bar_volume(df: Any, snapshot: Any) -> None:
+    """用实时快照的当日累计量回填进行中最后一根 bar 的 volume/amount。
+
+    分钟线按 bar 起始时间打标（14:35 那根覆盖 14:35~14:40），最后一根始终是进行中
+    bar，它的量在整个 bucket 内持续增长（实测同一根 bar 内 65 秒再增 94000 股）。
+    分钟线 bucket 缓存命中时拿到的是 bucket 首次拉取的帧，量最多落后 5 分钟，会让
+    `vwap` / `tail_volume_ratio` 用到过期累计量（review 规则第十一条：静默语义漂移）。
+
+    回填口径：进行中 bar 量 = 快照当日累计量 − 已完成 bar 量之和。GM 分钟线与新浪
+    快照实测同为「股 / 元」，且两者累计量已实测同量级（600227：快照 53364710 股 /
+    184980801 元，分钟线 53306910 股 / 184780763 元）。快照累计量小于已完成 bar 之和
+    （口径不同或快照不完整）时不动，保持缓存原值。
+    """
+    if snapshot.volume is None or "volume" not in df.columns:
+        return
+    try:
+        completed_volume = float(df["volume"].iloc[:-1].fillna(0.0).sum())
+        total_volume = float(snapshot.volume)
+        if total_volume < completed_volume:
+            return
+        df.at[df.index[-1], "volume"] = total_volume - completed_volume
+        if snapshot.amount is not None and "amount" in df.columns:
+            completed_amount = float(df["amount"].iloc[:-1].fillna(0.0).sum())
+            total_amount = float(snapshot.amount)
+            if total_amount >= completed_amount:
+                df.at[df.index[-1], "amount"] = total_amount - completed_amount
+    except Exception:
+        logger.debug("进行中 bar 量回填失败", exc_info=True)
 
 
 def _queue_intraday_decision_snapshot(

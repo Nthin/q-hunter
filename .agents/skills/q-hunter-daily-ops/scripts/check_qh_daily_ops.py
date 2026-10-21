@@ -694,16 +694,24 @@ active_trading_window = in_trading_window(now_cst)
 
 # ---------------------------------------------------------------------------
 # 盘中分钟线 bucket 缓存与 tick 分阶段耗时（2026-10-20 部署镜像
-# 20261020-155559-4b8c4fb 新增回显）。
+# 20261020-155559-4b8c4fb 新增回显；2026-10-21 修正验收口径）。
 # 判断逻辑：
-# - 部署后首个完成周期起 manifest 必须合 minute_bars_cache 与 intraday_perf；
-#   盘中已完成周期但两键任一缺失 → must_handle（回显链路未写入，规则第十条）。
-# - 分钟线缓存生效：misses ≈ 每 5 分钟桶数 × 活跃标的数；misses/(calls) > 30%
-#   且非首桶周期 → 缓存未生效或桶翻转异常，must_handle。
+# - 盘中已完成周期但 manifest 缺 minute_bars_cache/intraday_perf →
+#   must_handle（回显链路未写入，规则第十条）。
+# - 缓存是否跨实例生效：必须同时满足 provider_instances > 1 且 hits > 0。
+#   2026-10-21 现场教训：旧实现在单实例复用下 hits 很高，但生产每 tick 新建
+#   provider，缓存随实例归零 → hits 恒 0、cache_size 恒等于 calls。
+#   因此 provider_instances>1 且 hits==0 是「缓存未生效」的决定性证据（规则第十二条）。
+# - misses/calls 只作观察信号：stats 跨 bucket 累积，每桶首个 tick 必然全 miss，
+#   稳态期望值为 ~1/(每桶 tick 数)=20%；达到 30% 以上说明存在重复拉取，但不单独
+#   判故障，避免把桶边界误判为缓存失效。
 # - intraday_perf 仅作分解回显（step1~step9 + loop.*），用于定位 per-symbol
 #   成本；不解帧不判故障，异常交由 R1 路径 3 专项（postmarket-review O1）。
 _mb_calls = int(minute_bars_cache_stats.get("calls") or 0)
 _mb_misses = int(minute_bars_cache_stats.get("misses") or 0)
+_mb_hits = int(minute_bars_cache_stats.get("hits") or 0)
+_mb_instances = minute_bars_cache_stats.get("provider_instances")
+_mb_scope = minute_bars_cache_stats.get("scope")
 _mb_verdicts = []
 if active_trading_window and runtime_phase == "intraday_active":
     if not minute_bars_cache_stats or not intraday_perf_stats:
@@ -711,15 +719,37 @@ if active_trading_window and runtime_phase == "intraday_active":
             "must_handle: 盘中周期已完成但 manifest 缺 minute_bars_cache/intraday_perf 回显"
             "（部署 20261020-155559-4b8c4fb 后应存在；缺失即写入链路故障）"
         )
-    elif _mb_calls > 0 and _mb_misses / _mb_calls > 0.30:
+    elif _mb_instances is None:
         _mb_verdicts.append(
-            f"must_handle: 分钟线缓存命中率异常（misses/calls={_mb_misses}/{_mb_calls}".rstrip()
-            + f"={_mb_misses / _mb_calls:.0%}>30%）——桶缓存未生效或桶翻转异常"
+            "observe: minute_bars_cache 缺 provider_instances/scope 回显（旧镜像），"
+            "无法区分「缓存未生效」与「已生效且全命中」"
+        )
+    elif _mb_calls > 0 and _mb_hits == 0 and int(_mb_instances) > 1:
+        _mb_verdicts.append(
+            f"must_handle: 分钟线缓存跨实例未生效（provider_instances={_mb_instances}、"
+            f"calls={_mb_calls}、hits=0、cache_size={minute_bars_cache_stats.get('cache_size')}）"
+            "——缓存随 provider 实例重建，每 tick 归零"
+        )
+    elif _mb_calls > 0 and _mb_hits > 0 and int(_mb_instances) > 1:
+        _mb_verdicts.append(
+            f"pass: 分钟线 bucket 缓存跨实例生效（scope={_mb_scope} "
+            f"provider_instances={_mb_instances} calls={_mb_calls} hits={_mb_hits} "
+            f"misses={_mb_misses}）"
+        )
+        if _mb_misses / _mb_calls > 0.30:
+            _mb_verdicts.append(
+                f"observe: 分钟线 misses/calls={_mb_misses}/{_mb_calls}"
+                f"={_mb_misses / _mb_calls:.0%}>30%（稳态期望 ~20%）——疑似桶内重复拉取"
+            )
+    elif _mb_calls > 0 and _mb_hits > 0:
+        _mb_verdicts.append(
+            f"observe: 分钟线缓存 provider_instances={_mb_instances}（≤1）且 hits={_mb_hits}"
+            "—— 单实例复用下的命中不能证明跨实例生效，需下一 tick 重读"
         )
     elif _mb_calls > 0:
         _mb_verdicts.append(
-            f"pass: 分钟线 bucket 缓存生效（calls={_mb_calls} hits="
-            f"{minute_bars_cache_stats.get('hits')} misses={_mb_misses}）"
+            f"observe: 分钟线缓存 calls={_mb_calls} 但 hits=0 且 provider_instances="
+            f"{_mb_instances}（bucket 首个 tick 属正常）"
         )
 minute_bars_cache_effect = {
     "scope": "上一完成盘中周期（input_manifest 快照）；部署 2026-10-20 后生效",

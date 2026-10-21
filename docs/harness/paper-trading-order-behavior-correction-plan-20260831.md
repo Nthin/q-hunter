@@ -325,11 +325,16 @@ effective_horizon_source = "primary_trigger"
    - 现有 `_patch_minute_bars` 每 tick 用快照重写最后一根 close/high/low，价格类因子不漂移；
    - 语义漂移仅限**进行中 bar 的 volume**：`tail_volume_ratio`（时间 mask >=14:30，tail 与 total 含同一根 stale bar → 比值约抵消）
      与 `vwap`（全序列求和，单根偏权 ~1/96）均无可感知漂移；`momentum`/`order_flow` 消费 daily_bars，不涉分钟线；
+     （2026-10-21 补：原判断基于「比值约抵消 / 单根偏权小」的推演，但实测同一根 bar 内 65 秒量增 94000 股，
+     已改为用实时快照回填进行中 bar 的 volume/amount，不再依赖该推演。）
    - 验证（`replay/r1-cache-verify.py`，计数桩替换网络边界）：同 bucket 5 次调用真实拉取 1 次（hits=4）；bucket 翻转重拉；
      `MISSING_DATA` 不缓存（3 次调用 3 次重试）；命中返回副本（改写不污染缓存）；200 只 × 5 tick 真实拉取 1000 → 200 次
      = 26.20s → **5.24s/tick**（按 10-19 的 0.131s/只口径）。
+     **此验证作废（2026-10-21）**：它 5 个 tick 复用同一个 provider 实例，而生产每 tick 新建 `PaperTradingService`，
+     缓存挂在实例上 → 每 tick 归零，生产命中率恒为 0。见下方「2026-10-21 修正」。
 2. **运行态回显**（review 规则第十条），manifest 新增：
    - `minute_bars_cache`：`calls/hits/misses/stores/bucket/bucket_seconds/cache_size`；
+     2026-10-21 追加 `scope`/`provider_instances`/`stats_since`（见下方修正）；
    - `intraday_perf`：`step1.resolve`~`step9.finalize` 分阶段耗时 + `loop.snapshot/daily_bars/minute_bars/events/evaluate`
      的 count/seconds/avg_ms/outcomes（复用 `daily_perf_probe`，线程本地、无 probe 时全 no-op）；
    目的是把 R1 的「tick 耗时分解」从容器探针外推改为**按运行态回显判读**。
@@ -355,6 +360,43 @@ effective_horizon_source = "primary_trigger"
   两项**登记为后续修复项**，随路径 3 的实测数据一并裁决改法，不在本轮盲改。
 - 部署记录：镜像 `q-hunter:20261020-155559-4b8c4fb`（commit `4b8c4fb`），2026-10-20
   16:1x 完成（盘后）；`/health` ok，容器内已加载 bucket 缓存模块与 perf 探针。
+
+**2026-10-21 修正：bucket 缓存在生产路径上实测零命中（已修复，待部署）**
+
+现场证据（盘中巡检，session 5，`input_manifest.minute_bars_cache`）：
+
+| 周期完成时间 | bucket | calls | hits | misses | stores | cache_size |
+| --- | --- | --- | --- | --- | --- | --- |
+| 11:23:43 | 5975176 | 150 | 0 | 150 | 150 | 150 |
+| 11:24:58 | 5975176 | 168 | 0 | 168 | 168 | 168 |
+| 11:29:46 | 5975177 | 150 | 0 | 150 | 150 | 150 |
+
+同一 bucket 相邻两个 tick 的 `calls` 不累加、`cache_size` 恒等于 `calls`、`hits` 恒为 0。
+排除进程重启：容器 Up 17h，load guard 的 `ewma_duration_seconds` 连续演化 47.9 → 43.2。
+
+根因：`paper_trading_scheduler._execute_one_session_intraday`（`:597`）每个 tick 新建
+`PaperTradingService(db)`；`paper_trading_service._get_realtime_market_provider()`（`:124`）
+是实例级懒加载；缓存与计数器都在 `RealtimeMarketDataProvider` 实例上
+（`realtime_market.py:213-221`）→ 每 tick 归零。`r1-cache-verify.py` 在单实例上复用
+5 个 tick，正好绕开了生产调用路径，属规则第十二条描述的假通过。
+
+**已实现修正（2026-10-21，本地，未部署）**
+
+1. **缓存提升为进程级**：新增 `_MinuteBarsBucketCache` + `get_shared_minute_bars_cache()`，
+   键仍为 `(symbol, trade_date, freq)` + bucket，所有 provider 实例共享同一份帧与计数；
+   语义不变（bucket 翻转整体失效、失败不缓存、命中返回帧副本）。
+2. **回显新增 `scope`/`provider_instances`/`stats_since`**：`provider_instances` 是绕过缓存的
+   provider 实例创建次数。判别口径：`provider_instances>1` 且 `hits>0` 才证明缓存生命周期
+   长于实例；单实例复用下的高命中不再作为验收依据。
+3. **进行中 bar 补量**：`paper_trading_intraday._patch_in_progress_bar_volume` 用实时快照当日
+   累计量减已完成 bar 之和，回填最后一根 bar 的 `volume`/`amount`。实测依据：GM 分钟线按
+   bar 起始时间打标，最后一根为进行中 bar，同一根 bar 内 65 秒 volume 254400 → 348400
+   （+94000 股）；快照与分钟线同为股/元，600227 累计量 53364710 vs 53306910 同量级。
+   快照累计量小于已完成 bar 之和（口径不一致）时不动，保持缓存原值。
+
+复现证据（`replay/r1-cache-verify.py`，每 tick 新建 provider，与生产一致）：150 只 × 5 tick，
+`provider_instances=21`、`calls=750`、`hits=600`、`misses=150`，真实拉取 750 → 150 次，
+单 tick 成本 15.42s → 3.08s。
 
 **P2 · 盘中事件数据为空（2026-10-19 已修复，待部署）。**
 

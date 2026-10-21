@@ -312,13 +312,18 @@ reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）
 `prefetch_hits=200`）。
 
 **采集**（首个生效交易日，预期 2026-10-21）：读 session `input_manifest`：
-- `minute_bars_cache`（calls/hits/misses/stores/bucket/cache_size）：验证 bucket
-  缓存生效——稳态每标的每 5 分钟桶仅 1 次真实拉取，`misses ≈ 桶数 × 活跃标的数`，
-  命中后 tick 级 minute_bars 成本 ≈ 0；misses 占比高（>30%）说明缓存未生效或
-  桶翻转异常，需查 `_expire_minute_bars_cache_unlocked` 逻辑；
+- `minute_bars_cache`（calls/hits/misses/stores/bucket/cache_size/`scope`/
+  `provider_instances`）：验证 bucket 缓存**跨实例**生效。硬条件：`provider_instances>1`
+  且 `hits>0` 同时成立；只看 hits 不成立。**2026-10-21 已证实旧实现假通过**：
+  该验证在单实例复用下做（hits=4），但生产每 tick 新建 provider，现场命中恒 0、
+  `cache_size` 恒等于 `calls`。修后稳态：`misses/calls ≈ 1/(每桶 tick 数) ≈ 20%`。
 - `intraday_perf`（step1~step9 + loop.snapshot/daily_bars/minute_bars/events/
   evaluate 的 count/seconds/avg_ms）：用 avg_ms × 候选数定位 0.32s/只 差额归属，
   重点看 `loop.evaluate` vs 探针 0.18s/只，及 step3/step4 的固定开销。
+- 缓存命中不覆盖进行中 bar：`volume`/`amount` 由
+  `_patch_in_progress_bar_volume` 用实时快照回填（实测同一根 5 分钟 bar 内 65 秒
+  增 94000 股）；若 `vwap`/`tail_volume_ratio` 出现与快照量级不符的漂移，先查这个函数
+  是否被跳过。
 
 **关闭条件**（满足其一）：
 1. 首个生效交易日回显齐全且分解完成，瓶颈归属写入方案 §3.8 并给出具体
@@ -330,7 +335,11 @@ reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）
 1. 首个生效交易日（预期 10-21）回显仍为 null → **升级为 P0 数据缺失**：
    `minute_bars_cache`/`intraday_perf` 未写入 manifest，属部署或写入链路失败，
    立即上报（review 规则第十条：声明已生效的回显必须能在运行态读到）；
-2. 连续 2 个交易日（10-21、10-22）回显齐全但 `partial_evaluation=true` 持续、
+2. 回显齐全但 `provider_instances>1` 且 `hits=0` → **P0 缓存未生效**
+   （规则第十二条）：缓存生命周期未超过 provider 实例，每 tick 重建；
+   10-21 前属此形态，以 `paper_trading_scheduler._execute_one_session_intraday`
+   为判断起点查 provider 构造位置；
+3. 连续 2 个交易日（10-21、10-22）回显齐全但 `partial_evaluation=true` 持续、
    per-symbol 成本仍 > 可用窗口（49.3s/100 只）→ 结案本项，把两项登记缺陷
    （半开探测预算 200>闭合 100；`_restore_ewma_from_manifest` 在 partial 时
    丢弃自适应依据）连同分解数据打包提交用户裁决预算改法。
