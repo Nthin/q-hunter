@@ -204,9 +204,10 @@ class Settings(BaseSettings):
     paper_trading_daily_worker_timeout_max_seconds: int = 43200
 
     # ---------- 账户浮盈落袋（Profit Sweep）默认配置；启用时冻结写入台账行 ----------
-    # ratio=0.5 / trigger_pct=0.02 / step=1000（见 profit-sweep-design §9.1）
-    paper_trading_sweep_ratio: float = 0.5
-    paper_trading_sweep_trigger_pct: float = 0.02
+    # 2026-10-23：触发线与锁定比例已停用，结算不读这两个配置。保留字段是为了旧环境变量
+    # 不使启动失败；值固定为停用哨兵，不再表示 50% / 2% 门槛仍生效。
+    paper_trading_sweep_ratio: float = 1.0
+    paper_trading_sweep_trigger_pct: float = 0.0
     paper_trading_sweep_step: float = 1000.0
     # 背书缺口判定容差（元）
     paper_trading_sweep_backing_epsilon: float = 1.0

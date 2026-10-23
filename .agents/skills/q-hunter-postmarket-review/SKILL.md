@@ -301,6 +301,8 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 
 ### O1 · R1 路径 3：按运行态回显分解 tick 耗时（部署 2026-10-20 镜像 `20261020-155559-4b8c4fb`）
 
+**已升级，2026-10-23 起不再每日检查（2026-10-22 盘后）。** 运行镜像仍是 `q-hunter:20261020-181538-9d47d8a`（10-20 18:23 CST 启动），10-21 进程级缓存修正 `632f3b7` 未部署。10-22 最后一 tick 回显 `calls=150,hits=0,misses=150,stores=150,cache_size=150`，没有 `scope`/`provider_instances`/`stats_since`。这是旧实例级缓存的失败签名，不能按关闭条件 2 结案。当日 `partial_evaluation=false`、`per_symbol_eval_ms=213.94`，升级条件 3 未触发。P0「缓存未生效 / 修正未部署」保持开放，等用户决定是否在非交易时段部署。证据：`postmarket-verification-20261022.md`。
+
 **背景**：盘中降载熔断的触发项是 `partial_evaluation`（非 overrun：10-20 日志
 reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）。生产
 `per_symbol_eval_ms=697.57`，容器探针单只合计仅 0.383s，差值 ~0.32s/只 + 每 tick
@@ -347,6 +349,8 @@ reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）
 **有效期**：至 2026-10-22 盘后；无论关闭或升级，2026-10-23 起不再每日检查。
 
 ### O2 · R7 路径：弱信号退出在非降载日的生效面（X3 修复后行为观察）
+
+**已升级为 P0，不再按观察项每日重复（2026-10-22）。** 非降载日出现 177 条 `unevaluated_hunt_codes` 为空、`raw_triggered_hunt_count=0`、得分 0.0 的 exit。其中 165 条打在当日买入、horizon=1、持有 0 日、无 avoid/time-stop 的持仓上，被 `bought_today_t_plus_1`（162）和退出窗口（3）拦住，没有成交。升级条件 1 成立。升级条件 2 不成立：7 条 unevaluated 非空的 exit 是 time-stop 真实下单后从 hold 改写，聚合结论仍是 HOLD。10-21 没有这条占位退出。证据：`postmarket-verification-20261022.md`。
 
 **背景**：历史 27 日 4,881 条 exit/reduce 中「有触发但低分」子分支从未触发；
 弱信号退出实际生效面是「无触发占位 0.0」分支（占全部卖出 54.5%）。10-19 修复
@@ -403,6 +407,8 @@ filled）；后续执行跳过本项。升级条件保留为通用规则：同�
 时按新观察项登记。
 
 ### O4 · X1 退出派单可追溯性（R9，2026-10-20 新增；同晚裁决落地路径 b，已部署待首个交易日验收）
+
+**已结案 2026-10-22。** 部署后首个含真实卖单的交易日是 10-21（当日未冻结，10-22 盘后补导出）：8/8 卖单对应 exit 行，`linked_trade_id` 等于卖单，`original_final_action` 为 hold（time-stop）或 block_new_entry（avoid）。10-22 再确认 7/7。两日 A2x 均为无可追溯派单的卖单=0。blocked 弱信号退出没有链接，不是路径 b 误改写。后续执行跳过本项。
 
 **背景**：X3 修复首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被
 `close_exit_dispatch`（按方案 §8.4 只链接 `final_action∈{exit,reduce}` 的行）合并进

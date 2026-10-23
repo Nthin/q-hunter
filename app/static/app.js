@@ -1792,7 +1792,7 @@ function _renderSweepLedger(
 	);
 	_setText(
 		"sweep-config",
-		`${fmt(ledger.sweep_ratio)} / ${fmtCurrency(ledger.sweep_trigger)} / ${fmtCurrency(ledger.sweep_step)}`,
+		`全额 / 无触发线 / ${fmtCurrency(ledger.sweep_step)}`,
 	);
 	_setText("sweep-withdrawable", fmtCurrency(withdrawable));
 	_setText(

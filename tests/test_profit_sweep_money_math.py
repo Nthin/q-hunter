@@ -24,12 +24,23 @@ from app.services.paper_trading_realization import (
     estimate_net_proceeds,
     estimate_sell_fees,
 )
-from app.services.paper_trading_sweep import _floor_to_step
+from app.services.paper_trading_sweep import _floor_to_step, target_swept_amount
 
 
 # ---------------------------------------------------------------------------
 # 1. _floor_to_step：单向向下取整
 # ---------------------------------------------------------------------------
+
+
+def test_target_swept_amount_locks_full_profit_without_trigger_or_ratio():
+    step = Decimal("1000")
+    assert target_swept_amount(Decimal("0"), step) == Decimal("0.00")
+    assert target_swept_amount(Decimal("-1"), step) == Decimal("0.00")
+    assert target_swept_amount(Decimal("999.99"), step) == Decimal("0.00")
+    assert target_swept_amount(Decimal("1000"), step) == Decimal("1000.00")
+    # 2026-08-12 后卡住的现网高水位盈利。旧规则 50% 取整后是 6000，不得再回到这个数。
+    assert target_swept_amount(Decimal("13026.03"), step) == Decimal("13000.00")
+    assert target_swept_amount(Decimal("1999.99"), step) == Decimal("1000.00")
 
 
 def test_floor_to_step_rounds_down_and_never_up():
@@ -160,7 +171,9 @@ def test_capital_hold_also_shrinks_spendable_cash():
 
     仓位上限允许 2000 股，但现金侧被锁定额压到只够 500 股。
     """
-    result = _qty(capital_hold=5_000.0, portfolio_value=1_000_000.0, available_cash=10_000.0)
+    result = _qty(
+        capital_hold=5_000.0, portfolio_value=1_000_000.0, available_cash=10_000.0
+    )
     assert result["max_by_pct"] > result["max_by_cash"]
     # spendable_cash = 10_000 - 0 - 5_000 = 5_000 → 500 股
     assert result["max_by_cash"] == 500

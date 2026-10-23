@@ -113,6 +113,21 @@ def _floor_to_step(amount: Decimal, step: Decimal) -> Decimal:
     return (units * step).quantize(_MONEY, rounding=ROUND_DOWN)
 
 
+# 2026-10-23 起触发线与锁定比例停用。列仍保留，只允许这两个哨兵，结算不读取。
+RETIRED_SWEEP_RATIO = Decimal("1")
+RETIRED_SWEEP_TRIGGER = _ZERO
+
+
+def target_swept_amount(eligible_profit: Decimal, sweep_step: Decimal) -> Decimal:
+    """超过本金的高水位盈利按步进全额锁定。
+
+    不看触发线，也不乘锁定比例。不足一个步进为 0。
+    """
+    if eligible_profit <= 0 or sweep_step <= 0:
+        return _ZERO
+    return _floor_to_step(eligible_profit, sweep_step)
+
+
 def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
     return {
         "account_id": ledger.account_id,
@@ -714,14 +729,11 @@ class ProfitSweepService:
         if principal_d < 0:
             raise SweepError("principal 不能为负", status_code=400)
 
-        ratio = _d(settings.paper_trading_sweep_ratio)
-        trigger_pct = Decimal(str(settings.paper_trading_sweep_trigger_pct))
+        ratio = RETIRED_SWEEP_RATIO
+        trigger = RETIRED_SWEEP_TRIGGER
         step = _d(settings.paper_trading_sweep_step)
-        if ratio <= 0 or ratio > 1:
-            raise SweepError("paper_trading_sweep_ratio 须在 (0, 1]", status_code=500)
         if step <= 0:
             raise SweepError("paper_trading_sweep_step 须 > 0", status_code=500)
-        trigger = (principal_d * trigger_pct).quantize(_MONEY, rounding=ROUND_DOWN)
 
         if ledger is None:
             ledger = AccountSweepLedger(
@@ -836,13 +848,19 @@ class ProfitSweepService:
         }
         if sweep_ratio is not None:
             ratio = _d(sweep_ratio)
-            if ratio <= 0 or ratio > 1:
-                raise SweepError("sweep_ratio 须在 (0, 1]", status_code=400)
+            if ratio != RETIRED_SWEEP_RATIO:
+                raise SweepError(
+                    "sweep_ratio 已停用，结算不再读取，只能保持 1",
+                    status_code=400,
+                )
             ledger.sweep_ratio = ratio
         if sweep_trigger is not None:
             trigger = _d(sweep_trigger)
-            if trigger < 0:
-                raise SweepError("sweep_trigger 不能为负", status_code=400)
+            if trigger != RETIRED_SWEEP_TRIGGER:
+                raise SweepError(
+                    "sweep_trigger 已停用，结算不再读取，只能保持 0",
+                    status_code=400,
+                )
             ledger.sweep_trigger = trigger
         if sweep_step is not None:
             step = _d(sweep_step)
@@ -940,10 +958,9 @@ class ProfitSweepService:
         if principal_d < 0:
             raise SweepError("principal 不能为负", status_code=400)
 
-        ratio = _d(settings.paper_trading_sweep_ratio)
-        trigger_pct = Decimal(str(settings.paper_trading_sweep_trigger_pct))
+        ratio = RETIRED_SWEEP_RATIO
+        trigger = RETIRED_SWEEP_TRIGGER
         step = _d(settings.paper_trading_sweep_step)
-        trigger = (principal_d * trigger_pct).quantize(_MONEY, rounding=ROUND_DOWN)
 
         ledger.principal = principal_d
         ledger.profit_high_water = max(principal_d, total_assets)
@@ -1210,19 +1227,15 @@ class ProfitSweepService:
         eligible_profit = max(
             _ZERO, _d(ledger.profit_high_water) - _d(ledger.principal)
         )
-        sweep_ratio = _d(ledger.sweep_ratio)
         sweep_step = _d(ledger.sweep_step)
-        sweep_trigger = _d(ledger.sweep_trigger)
-
-        if eligible_profit >= sweep_trigger:
-            target_swept = _floor_to_step(eligible_profit * sweep_ratio, sweep_step)
-        else:
-            target_swept = _ZERO
+        # 触发线与锁定比例已停用，即使台账仍留着旧值也不参与计算。
+        target_swept = target_swept_amount(eligible_profit, sweep_step)
 
         ledger.target_swept_high_water = max(
             _d(ledger.target_swept_high_water), target_swept
         )
-        # §5.1：delta 用当日 target_swept，不用历史高水位；调低 ratio 次日不向旧目标补锁
+        # §5.1：delta 用当日 target_swept，不用已经抬高的 target_swept_high_water。
+        # 当日权益支撑不足时不补锁；高水位字段只升不降。
         delta = max(_ZERO, target_swept - _d(ledger.swept_total))
         current_profit = max(_ZERO, adj_equity - _d(ledger.principal))
         supportable_delta = max(_ZERO, current_profit - _d(ledger.swept_total))

@@ -4,8 +4,9 @@
 - 版本：v7.1 Final（在 v7 资金算法与硬约束不变前提下，按现网决策将 disabled 影子期由 ≥3 交易日缩短为 **≥1 交易日**，并明确快节奏上线顺序）
 - 状态：**已通过设计评审，可实施；现网按 §11.1 快节奏推进**
 - 评审通过依据（终审结论摘录）：账户级高水位/当前权益支撑/单调目标/统一现金池闭环，无横盘重复锁定或回撤锁本金；结算时窗+订单静默+严格查询+同日重试+告警事务分支，失败不误判成功；提现实体申请+六项护栏+真实出金确认+唯一活跃+超时保护；DB-first 与 `inflight → reserved → locked` 迁移保证资金占用连续；累计金额求差解决均价增量错误。
-- 已接受剩余风险（仅两项）：单次可能多变现不足一个 `sweep_step` 的持仓；锁定利润导致上行期跑输满复利。
+- 已接受剩余风险：单次可能多变现不足一个 `sweep_step` 的持仓；锁定利润导致上行期跑输满复利。2026-10-23 取消折扣后，后一项风险加强：超过本金且满一个步进的盈利不再参与复利。
 - 现网决策（2026-08-03）：影子期 **1 个交易日（当日）**；**下一交易日** `POST /api/paper-trading/sweep/enable` 启用 Phase 1；提现/背书路径与 Phase 2 仍按门禁顺序快节奏推进，不因缩短影子期而合并跳过。
+- 规则修订（2026-10-23）：取消触发线和锁定比例。超过本金的高水位盈利按 `sweep_step` 全额锁定。依据与生效边界见 §5.1、§9.1。
 
 ---
 
@@ -113,12 +114,18 @@ request_id UUIDv4 主键；时点 `requested_cash`/`requested_total_assets`/`pos
 
 ### 5.1 结算计算（统一资金池，前轮已通过，摘要保留关键代码）
 
+**2026-10-23 修订（取代触发线与 `sweep_ratio`）**：结算只问两件事：高水位盈利是否至少有一个 `sweep_step`，以及当日权益是否还支撑得住。不再要求先赚到触发线，也不再只锁一半。`sweep_trigger`、`sweep_ratio` 列保留，启用与重置时写入停用哨兵 `0` / `1`，结算与 sizing 均不读取。步进仍为 `1000`：不足一千元的来回仍留给交易，避免为零头触发变现卖出。
+
+现网依据（台账与结算事件，非推演）：2026-08-12 结算后目标锁定停在 6,000 并已全部提现。此后至 2026-10-23，每个结算日的高水位盈利都是 13,026.03，有效增量都是 0。旧规则要再锁 1,000，调整后权益必须新高到 114,000。同期账户曾在本金上方来回：2026-08-13 总资产 105,705.90（高出本金 5,705.90），2026-09-03 为 101,727.11，2026-09-08 为 100,537.19，随后跌破本金；2026-10-23 总资产 85,177.94。高出本金的那一段没有进可提现锁定。按新公式，8 月 13 日可支撑的新增锁定是 5,705.90，旧公式为 0。当天现金是否够锁满，结算事件没有留下，不把反事实说成已经落袋；缺现金的部分仍走待变现缺口。
+
+当前不会立刻产生可提现额：2026-10-23 调整后权益 91,177.94，低于本金，当日可支撑利润为 0。下一交易日结算只会把目标从 6,000 抬到 13,000，锁定增量仍为 0，不卖出、不新增提现。以后总资产回到 101,000（已提现 6,000 加回后为 107,000）且现金够一个步进时，才锁定下一个 1,000；现金不够则进入变现缺口。这不要求先创 113,026 以上的新高。已提现的 6,000 不追回，已经亏掉的本金不锁定。
+
 ```python
 adj_equity = snap.total_assets + ledger.withdrawn_total
 ledger.profit_high_water = max(ledger.profit_high_water, adj_equity)
 eligible_profit = max(0, ledger.profit_high_water - ledger.principal)
-target_swept = ((eligible_profit * sweep_ratio // sweep_step) * sweep_step
-                if eligible_profit >= sweep_trigger else Decimal(0))
+# 2026-10-23：不再乘 sweep_ratio，也不再看 sweep_trigger。
+target_swept = (eligible_profit // sweep_step) * sweep_step
 ledger.target_swept_high_water = max(ledger.target_swept_high_water, target_swept)
 delta = max(Decimal(0), target_swept - ledger.swept_total)
 current_profit    = max(Decimal(0), adj_equity - ledger.principal)
@@ -267,7 +274,7 @@ order.occupied_amount = 0
 
 ### 9.1 全局默认与冻结（不变）
 
-`ratio=0.5 / trigger_pct=0.02 / step=1000`；启用时冻结入台账行，结算只读台账列；不变量 `swept_total ≤ target_swept_high_water`（单调字段 + CHECK）对任何配置回调恒成立。
+`step=1000`。`sweep_ratio` / `sweep_trigger` 自 2026-10-23 起停用，冻结哨兵为 `1` / `0`，结算不读这两列。配置接口拒绝把它们改回非哨兵值，避免台账看起来仍在打五折。变更时窗仍按 §9.2。不变量 `swept_total ≤ target_swept_high_water`（单调字段 + CHECK）仍成立。抬高目标只增加未来可锁定上限，不在当日权益低于本金时补锁。
 
 ### 9.2 变更时窗（本轮明确，评审二选一，采用方案一）
 
@@ -281,7 +288,7 @@ order.occupied_amount = 0
 
 ## 10. 数值示例（算法示意）
 
-`principal = 100,000`，`ratio = 0.5`，`trigger = 2,000`，`step = 1,000`。**表中 995 / 1,791 等含费用金额仅为算法示意（终审硬约束 4）：实际验收期望值必须由最终 `estimate_sell_fees()` 实现计算得出，禁止在代码或验收脚本中硬编码本表金额**：
+下表是 2026-10-23 之前的算法示意，仍使用已停用的 `ratio = 0.5`、`trigger = 2,000`，**不再作为当前目标锁定公式**。当前公式见 §5.1。`principal = 100,000`，`step = 1,000`。**表中 995 / 1,791 等含费用金额仅为算法示意（终审硬约束 4）：实际验收期望值必须由最终 `estimate_sell_fees()` 实现计算得出，禁止在代码或验收脚本中硬编码本表金额**：
 
 | 日 | total_assets | 可用现金 | target | supportable | 动作 | swept | reserved | inflight | pending |
 |---|---|---|---|---|---|---|---|---|---|

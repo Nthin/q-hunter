@@ -1443,25 +1443,51 @@ else:
         actual_target = _dec(payload.get("target_swept"))
         lockable_total = _dec(payload.get("lockable_total"))
         expected_target = None
-        if eligible_profit is not None and trigger is not None and ratio is not None:
-            if eligible_profit >= trigger:
-                expected_target = _floor_step(eligible_profit * ratio, step)
+        if eligible_profit is not None and step is not None:
+            expected_target = _floor_step(max(eligible_profit, Decimal("0")), step)
+        snap = payload.get("before") if isinstance(payload.get("before"), dict) else {}
+        legacy_ratio = _dec(snap.get("sweep_ratio"))
+        if legacy_ratio is None:
+            legacy_ratio = ratio
+        legacy_trigger = _dec(snap.get("sweep_trigger"))
+        if legacy_trigger is None:
+            legacy_trigger = trigger
+        legacy_step = _dec(snap.get("sweep_step")) or step
+        legacy_expected = None
+        if (
+            eligible_profit is not None
+            and legacy_ratio is not None
+            and legacy_trigger is not None
+            and legacy_step is not None
+        ):
+            if eligible_profit >= legacy_trigger:
+                legacy_expected = _floor_step(eligible_profit * legacy_ratio, legacy_step)
             else:
-                expected_target = Decimal("0.00")
-        target_match = (
-            expected_target is not None
-            and actual_target is not None
-            and expected_target == actual_target.quantize(Decimal("0.01"))
+                legacy_expected = Decimal("0.00")
+        actual_q = (
+            actual_target.quantize(Decimal("0.01")) if actual_target is not None else None
+        )
+        target_match = expected_target is not None and actual_q == expected_target
+        legacy_match = (
+            not target_match
+            and legacy_expected is not None
+            and actual_q == legacy_expected.quantize(Decimal("0.01"))
         )
         verification = {
             "trade_date": latest_settlement.get("trade_date"),
             "eligible_profit": str(eligible_profit) if eligible_profit is not None else None,
             "actual_target_swept": str(actual_target) if actual_target is not None else None,
             "expected_target_swept": str(expected_target) if expected_target is not None else None,
-            "formula": "floor(eligible_profit * sweep_ratio / sweep_step) * sweep_step，未达 sweep_trigger 时为 0",
+            "formula": "floor(eligible_profit / sweep_step) * sweep_step；触发线与锁定比例已停用",
             "target_swept_match": target_match,
+            "legacy_formula_match": legacy_match,
             "lockable_total": str(lockable_total) if lockable_total is not None else None,
         }
+        if legacy_match:
+            verification["note"] = (
+                "最近一次结算仍按已停用的触发线/半额比例计算，不视为账实不符；"
+                "新规则自下一交易日结算生效，水下时锁定增量为 0"
+            )
         # sweep 事件金额必须等于当日 lockable_total
         same_day_sweep = settlement_sweeps.get(latest_settlement.get("trade_date"))
         if same_day_sweep is not None:
@@ -1483,10 +1509,10 @@ else:
             risks.append(
                 f"profit sweep 结算 lockable_total={lockable_total} 但缺少对应 sweep 事件，事件流不完整"
             )
-        if expected_target is not None and not target_match:
+        if expected_target is not None and not target_match and not legacy_match:
             risks.append(
                 f"profit sweep 锁定目标口径不符：实际 target_swept={actual_target}，"
-                f"按 floor({eligible_profit} × {ratio} / {step}) × {step} 应为 {expected_target}"
+                f"按 floor({eligible_profit} / {step}) × {step} 应为 {expected_target}"
             )
         sweep_summary["settlement_verification"] = verification
 
