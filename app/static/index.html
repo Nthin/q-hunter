@@ -9,7 +9,7 @@
     <link href="https://fonts.googleapis.com" rel="preconnect"/>
     <link crossorigin href="https://fonts.gstatic.com" rel="preconnect"/>
     <link
-            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,500&family=Space+Grotesk:wght@400;500;600;700&display=swap"
             rel="stylesheet"
     />
     <link href="/static/styles.css" rel="stylesheet"/>
@@ -27,66 +27,94 @@
 </div>
 
 <div class="app-layout">
+    <!-- ═══ 移动端侧栏遮罩 ═══ -->
+    <div class="mobile-sidebar-backdrop" id="mobile-sidebar-backdrop" aria-hidden="true"></div>
+
     <!-- ═══ 指挥轨（侧边导航） ═══ -->
     <aside class="app-sidebar" id="app-sidebar">
         <div class="sidebar-brand">
             <span class="sidebar-brand-mark"><i data-lucide="crosshair"></i></span>
             <div class="sidebar-brand-text">
                 <strong>Q·HUNTER</strong>
-                <small>猎手终端</small>
+                <small>猎手终端 · 量化指挥台</small>
             </div>
+            <button class="drawer-close-btn sidebar-mobile-close" id="mobile-sidebar-close" type="button" title="收起导航" aria-label="收起导航">
+                <i data-lucide="x"></i>
+            </button>
         </div>
+        <div class="sidebar-section-label">COMMAND DECK // 01–07</div>
         <nav aria-label="主导航" class="sidebar-nav">
-            <button class="sidebar-item is-active" data-page-target="overview" title="总览" type="button">
+            <button class="sidebar-item is-active" data-page-target="overview" title="总览 (快捷键 1)" type="button">
                 <span class="sidebar-item-index">01</span>
                 <i class="sidebar-icon" data-lucide="gauge"></i>
                 <span>总览</span>
+                <kbd class="sidebar-kbd">1</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="strategies" title="策略库" type="button">
+            <button class="sidebar-item" data-page-target="strategies" title="策略库 (快捷键 2)" type="button">
                 <span class="sidebar-item-index">02</span>
                 <i class="sidebar-icon" data-lucide="crosshair"></i>
                 <span>策略库</span>
+                <kbd class="sidebar-kbd">2</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="strategy-groups" title="策略组" type="button">
+            <button class="sidebar-item" data-page-target="strategy-groups" title="策略组 (快捷键 3)" type="button">
                 <span class="sidebar-item-index">03</span>
                 <i class="sidebar-icon" data-lucide="layers"></i>
                 <span>策略组</span>
+                <kbd class="sidebar-kbd">3</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="paper-trading" title="模拟交易" type="button">
+            <button class="sidebar-item" data-page-target="paper-trading" title="模拟交易 (快捷键 4)" type="button">
                 <span class="sidebar-item-index">04</span>
                 <i class="sidebar-icon" data-lucide="arrow-right-left"></i>
                 <span>模拟交易</span>
+                <kbd class="sidebar-kbd">4</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="comparison" title="多组对比" type="button">
+            <button class="sidebar-item" data-page-target="comparison" title="多组对比 (快捷键 5)" type="button">
                 <span class="sidebar-item-index">05</span>
                 <i class="sidebar-icon" data-lucide="git-compare"></i>
                 <span>多组对比</span>
+                <kbd class="sidebar-kbd">5</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="profit-sweep" title="浮盈落袋" type="button">
+            <button class="sidebar-item" data-page-target="profit-sweep" title="浮盈落袋 (快捷键 6)" type="button">
                 <span class="sidebar-item-index">06</span>
                 <i class="sidebar-icon" data-lucide="banknote"></i>
                 <span>浮盈落袋</span>
+                <kbd class="sidebar-kbd">6</kbd>
             </button>
-            <button class="sidebar-item" data-page-target="settings" title="系统接入" type="button">
+            <button class="sidebar-item" data-page-target="settings" title="系统接入 (快捷键 7)" type="button">
                 <span class="sidebar-item-index">07</span>
                 <i class="sidebar-icon" data-lucide="server"></i>
                 <span>系统接入</span>
+                <kbd class="sidebar-kbd">7</kbd>
             </button>
         </nav>
         <div class="sidebar-footer">
-            <span class="sidebar-footer-tag">A-SHARE · GMT+8</span>
-            <span class="sidebar-version" id="sidebar-version">Q Hunter v-</span>
+            <div class="sidebar-footer-meta">
+                <span class="sidebar-footer-tag">A-SHARE · GMT+8</span>
+                <span class="sidebar-market-pill" id="sidebar-market-pill">待机观测</span>
+            </div>
+            <div class="sidebar-footer-row">
+                <span class="sidebar-version" id="sidebar-version">Q Hunter v-</span>
+                <span class="sidebar-shortcut-hint" title="使用数字键 1-7 快速切页，按 / 或 ⌘K 唤起指令台">1–7 · ⌘K</span>
+            </div>
         </div>
     </aside>
 
     <!-- ═══ 顶部栏 ═══ -->
     <header class="app-topbar">
         <div class="app-topbar-context">
-            <span class="topbar-crumb">控制台</span>
+            <button class="topbar-menu-btn" id="mobile-nav-toggle" type="button" title="打开导航菜单" aria-label="打开导航菜单">
+                <i data-lucide="menu"></i>
+            </button>
+            <span class="topbar-crumb">Q·HUNTER // 控制台</span>
             <i class="topbar-crumb-sep" data-lucide="chevron-right"></i>
             <span class="topbar-page-label" id="topbar-page-label">总览</span>
         </div>
         <div class="app-topbar-status">
+            <button class="topbar-cmd-trigger" id="btn-command-palette" type="button" title="快速跳转与全局检索 (快捷键 ⌘K 或 /)">
+                <i data-lucide="search"></i>
+                <span>快速检索 / 跳转</span>
+                <kbd>⌘K</kbd>
+            </button>
             <span class="health-pill" id="health-pill">
                 <span class="status-dot" id="health-dot"></span>
                 <span id="health-text">应用与主链：检查中</span>
@@ -102,14 +130,48 @@
              页面 01：总览 (Overview)
              ────────────────────────────────────────────── -->
         <section class="page-view page-view--active" data-page-name="overview" id="page-overview">
-            <!-- Hero：生成式行情波谱 + 雷达扫描 -->
+            <!-- Hero：生成式行情波谱 + 雷达扫描 + 终端遥测 HUD -->
             <div class="hero" id="ov-hero">
                 <canvas class="hero-canvas" id="hero-canvas" aria-hidden="true"></canvas>
                 <div class="hero-vignette" aria-hidden="true"></div>
-                <div class="hero-inner">
-                    <p class="hero-kicker"><i data-lucide="radar"></i><span>A-SHARE QUANT HUNTING CONSOLE</span></p>
-                    <h2 class="hero-title">在噪声中<em>锁定信号</em></h2>
-                    <p class="hero-sub">Hunt 寻机与 Avoid 规避双层架构 · 策略评估、模拟盘监控、利润锁定一屏直达。</p>
+                <div class="hero-layout">
+                    <div class="hero-inner">
+                        <div class="hero-kicker-row">
+                            <p class="hero-kicker"><i data-lucide="radar"></i><span>A-SHARE QUANT HUNTING CONSOLE</span></p>
+                            <span class="hero-coord-tag">SH / SZ · MAIN BOARD</span>
+                        </div>
+                        <h2 class="hero-title">在噪声中<em>锁定信号</em></h2>
+                        <p class="hero-sub">Hunt 寻机与 Avoid 规避双层架构 · 策略评估、模拟盘监控、利润锁定一屏直达。</p>
+                        <div class="hero-pill-strip">
+                            <span class="hero-arch-pill hero-arch-pill--hunt"><i data-lucide="crosshair"></i>11 Hunt 寻机因子</span>
+                            <span class="hero-arch-pill hero-arch-pill--avoid"><i data-lucide="shield-alert"></i>6 Avoid 规避护栏</span>
+                            <span class="hero-arch-pill"><i data-lucide="clock"></i>5s 盘中高频同步</span>
+                        </div>
+                    </div>
+                    <aside class="hero-hud" aria-label="终端架构遥测">
+                        <div class="hero-hud-head">
+                            <span class="hero-hud-code">TELEMETRY // HUD-01</span>
+                            <span class="hero-hud-live" id="hero-hud-phase">SYNCING</span>
+                        </div>
+                        <div class="hero-hud-grid">
+                            <div class="hero-hud-cell">
+                                <span>双层信号引擎</span>
+                                <strong>HUNT × AVOID</strong>
+                            </div>
+                            <div class="hero-hud-cell">
+                                <span>标的池边界</span>
+                                <strong>沪深主板 · 非ST</strong>
+                            </div>
+                            <div class="hero-hud-cell">
+                                <span>模拟盘轮询</span>
+                                <strong>盘中 5s / 待机 30s</strong>
+                            </div>
+                            <div class="hero-hud-cell">
+                                <span>利润锁定机制</span>
+                                <strong>高水位全额落袋</strong>
+                            </div>
+                        </div>
+                    </aside>
                 </div>
                 <div class="hero-frame" aria-hidden="true">
                     <span class="hero-frame-corner hero-frame-corner--tl"></span>
@@ -122,7 +184,10 @@
             <!-- KPI 卡片行（可点击跳转对应页） -->
             <div class="kpi-strip">
                 <article class="kpi-card kpi-card--link" data-page-target="strategy-groups" role="link" tabindex="0" title="进入策略组页">
-                    <span class="kpi-label"><i data-lucide="layers"></i>策略组</span>
+                    <div class="kpi-card-top">
+                        <span class="kpi-label"><i data-lucide="layers"></i>策略组</span>
+                        <span class="kpi-index">01 // GROUPS</span>
+                    </div>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-group-total">-</strong>
@@ -136,7 +201,10 @@
                     <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
                 <article class="kpi-card kpi-card--link" data-page-target="paper-trading" role="link" tabindex="0" title="进入模拟交易页">
-                    <span class="kpi-label"><i data-lucide="arrow-right-left"></i>模拟交易</span>
+                    <div class="kpi-card-top">
+                        <span class="kpi-label"><i data-lucide="arrow-right-left"></i>模拟交易</span>
+                        <span class="kpi-index">02 // SESSIONS</span>
+                    </div>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-paper-active">-</strong>
@@ -150,7 +218,10 @@
                     <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
                 <article class="kpi-card kpi-card--link" data-page-target="settings" role="link" tabindex="0" title="进入系统接入页">
-                    <span class="kpi-label"><i data-lucide="activity"></i>系统</span>
+                    <div class="kpi-card-top">
+                        <span class="kpi-label"><i data-lucide="activity"></i>系统</span>
+                        <span class="kpi-index">03 // SYSTEM</span>
+                    </div>
                     <div class="kpi-dual">
                         <div>
                             <strong id="ov-health-status">-</strong>
@@ -164,47 +235,50 @@
                     <i class="kpi-link-arrow" data-lucide="arrow-up-right"></i>
                 </article>
             </div>
-            <p class="risk-line">
+            <p class="risk-line" id="ov-risk-banner">
                 <i data-lucide="shield-alert"></i><span id="ov-primary-risk">最重要风险：检查中</span>
             </p>
 
-            <!-- 晨检行动区：聚合主链风险 / 暂停会话 / 陈旧快照 / 调度异常 -->
-            <section class="panel action-panel" id="ov-action-panel">
-                <div class="detail-section-header">
-                    <div>
-                        <p class="section-kicker">晨检</p>
-                        <h4>需要注意</h4>
+            <!-- 双栏 Bento：晨检行动区 + 快速创建向导 -->
+            <div class="overview-bento-grid">
+                <!-- 晨检行动区：聚合主链风险 / 暂停会话 / 陈旧快照 / 调度异常 -->
+                <section class="panel action-panel" id="ov-action-panel">
+                    <div class="detail-section-header">
+                        <div>
+                            <p class="section-kicker">晨检</p>
+                            <h4>需要注意</h4>
+                        </div>
+                        <span class="section-tag" id="ov-action-count">检查中</span>
                     </div>
-                    <span class="section-tag" id="ov-action-count">检查中</span>
-                </div>
-                <div class="action-list" id="ov-action-list">
-                    <div class="empty-state">正在汇总各链路待办…</div>
-                </div>
-            </section>
+                    <div class="action-list" id="ov-action-list">
+                        <div class="empty-state">正在汇总各链路待办…</div>
+                    </div>
+                </section>
 
-            <!-- 快速操作：创建策略组向导 -->
-            <section class="panel overview-wizard-panel">
-                <div class="detail-section-header">
-                    <div>
-                        <p class="section-kicker">快速启动</p>
-                        <h4>创建新策略组</h4>
+                <!-- 快速操作：创建策略组向导 -->
+                <section class="panel overview-wizard-panel">
+                    <div class="detail-section-header">
+                        <div>
+                            <p class="section-kicker">快速启动</p>
+                            <h4>创建新策略组</h4>
+                        </div>
+                        <span class="section-tag">WIZARD</span>
                     </div>
-                    <span class="section-tag">WIZARD</span>
-                </div>
-                <p class="detail-copy compact">通过 4 步向导快速构建策略组：定义身份 → 挑选策略 → 配置参数 →
-                    验证发布。</p>
-                <ol class="wizard-teaser">
-                    <li><i data-lucide="fingerprint"></i><span>定义身份</span></li>
-                    <li><i data-lucide="crosshair"></i><span>挑选策略</span></li>
-                    <li><i data-lucide="sliders-horizontal"></i><span>配置参数</span></li>
-                    <li><i data-lucide="rocket"></i><span>验证发布</span></li>
-                </ol>
-                <div class="button-row">
-                    <button class="primary-button" id="btn-start-wizard" type="button">
-                        <i data-lucide="wand-sparkles"></i>开始创建策略组
-                    </button>
-                </div>
-            </section>
+                    <p class="detail-copy compact">通过 4 步向导快速构建策略组：定义身份 → 挑选策略 → 配置参数 →
+                        验证发布。</p>
+                    <ol class="wizard-teaser">
+                        <li><i data-lucide="fingerprint"></i><span>定义身份</span></li>
+                        <li><i data-lucide="crosshair"></i><span>挑选策略</span></li>
+                        <li><i data-lucide="sliders-horizontal"></i><span>配置参数</span></li>
+                        <li><i data-lucide="rocket"></i><span>验证发布</span></li>
+                    </ol>
+                    <div class="button-row">
+                        <button class="primary-button" id="btn-start-wizard" type="button">
+                            <i data-lucide="wand-sparkles"></i>开始创建策略组
+                        </button>
+                    </div>
+                </section>
+            </div>
 
             <!-- 活跃模拟交易 -->
             <section class="panel panel-collapsible">
@@ -265,6 +339,10 @@
                     <button class="strategy-tab" data-filter="avoid" type="button">Avoid 规避</button>
                     <button class="strategy-tab" data-filter="enabled" type="button">可用</button>
                     <button class="strategy-tab" data-filter="experimental" type="button">暂不可用</button>
+                </div>
+                <div class="strategy-search-box">
+                    <i data-lucide="search"></i>
+                    <input id="strategy-search-input" type="search" placeholder="检索策略名称、代码、因子…" autocomplete="off"/>
                 </div>
             </div>
 
@@ -541,54 +619,82 @@
                     </div>
                     <span class="badge" id="sweep-status-badge">-</span>
                 </div>
-                <div class="metric-grid metric-grid--four" id="sweep-ledger-grid">
-                    <div class="metric-box"><span>账户 ID</span><strong class="mono" id="sweep-account-id">-</strong><small>账户级，非加总</small></div>
-                    <div class="metric-box"><span>Bridge 账户资产</span><strong class="mono" id="sweep-account-assets">-</strong><small id="sweep-account-source">来源时间未知</small></div>
-                    <div class="metric-box"><span>Bridge 可用现金</span><strong class="mono" id="sweep-account-cash">-</strong><small>账户实时快照</small></div>
-                    <div class="metric-box"><span>本金</span><strong class="mono" id="sweep-principal">-</strong><small>启用时冻结</small></div>
-                    <div class="metric-box"><span>利润高水位</span><strong class="mono" id="sweep-high-water">-</strong><small>截至最近结算日</small></div>
-                    <div class="metric-box"><span>最近结算日</span><strong class="mono" id="sweep-last-settled">-</strong><small>last_settled_trade_date</small></div>
-                    <div class="metric-box"><span>今日 settle</span><strong class="mono" id="sweep-settle-status">-</strong><small id="sweep-settle-source">来源时间未知</small></div>
-                    <div class="metric-box"><span>在账锁定额</span><strong class="mono" id="sweep-locked">-</strong><small>swept − withdrawn</small></div>
-                    <div class="metric-box"><span>sizing 扣减</span><strong class="mono" id="sweep-capital-hold">-</strong><small>capital_hold</small></div>
-                    <div class="metric-box"><span>现金背书要求</span><strong class="mono" id="sweep-backing-required">-</strong><small>backing_required</small></div>
-                    <div class="metric-box"><span>自由现金</span><strong class="mono" id="sweep-free-cash">-</strong><small>可用现金，不可直接提现 · available_cash − backing_required</small></div>
-                    <div class="metric-box"><span>在途提现</span><strong class="mono" id="sweep-pending-withdrawal">-</strong><small>pending_withdrawal</small></div>
-                    <div class="metric-box"><span>累计已提现</span><strong class="mono" id="sweep-withdrawn-total">-</strong><small>withdrawn_total</small></div>
-                    <div class="metric-box"><span>待变现缺口</span><strong class="mono" id="sweep-pending-realization">-</strong><small>Phase 2</small></div>
-                    <div class="metric-box"><span>变现在途占用</span><strong class="mono" id="sweep-realization-inflight">-</strong><small>realization_inflight</small></div>
-                    <div class="metric-box"><span>锁定规则</span><strong class="mono" id="sweep-config">-</strong><small>全额锁定，无触发线；步进仍冻结在台账</small></div>
-                    <div class="metric-box"><span>可提现锁定利润</span><strong class="mono" id="sweep-withdrawable">-</strong><small>locked − pending</small></div>
-                    <div class="metric-box"><span>提现确认截止</span><strong class="mono" id="sweep-confirm-deadline">-</strong><small>活跃申请的服务器时限</small></div>
-                    <div class="metric-box"><span>台账更新时间</span><strong class="mono" id="sweep-ledger-updated">-</strong><small>ledger.updated_at</small></div>
-                </div>
-            </section>
-
-            <section class="panel">
-                <div class="detail-section-header">
-                    <div>
-                        <p class="section-kicker">提现护栏</p>
-                        <h4>申请前条件检查</h4>
+                <div class="sweep-ledger-sections" id="sweep-ledger-grid">
+                    <div class="sweep-ledger-group">
+                        <div class="sweep-ledger-group-head">
+                            <span class="sweep-ledger-group-index">01 // ACCOUNT &amp; SETTLEMENT</span>
+                            <h5>账户与结算基准</h5>
+                        </div>
+                        <div class="metric-grid metric-grid--four">
+                            <div class="metric-box"><span>账户 ID</span><strong class="mono" id="sweep-account-id">-</strong><small>账户级，非加总</small></div>
+                            <div class="metric-box"><span>Bridge 账户资产</span><strong class="mono" id="sweep-account-assets">-</strong><small id="sweep-account-source">来源时间未知</small></div>
+                            <div class="metric-box"><span>Bridge 可用现金</span><strong class="mono" id="sweep-account-cash">-</strong><small>账户实时快照</small></div>
+                            <div class="metric-box"><span>本金</span><strong class="mono" id="sweep-principal">-</strong><small>启用时冻结</small></div>
+                            <div class="metric-box"><span>利润高水位</span><strong class="mono" id="sweep-high-water">-</strong><small>截至最近结算日</small></div>
+                            <div class="metric-box"><span>最近结算日</span><strong class="mono" id="sweep-last-settled">-</strong><small>last_settled_trade_date</small></div>
+                            <div class="metric-box"><span>今日 settle</span><strong class="mono" id="sweep-settle-status">-</strong><small id="sweep-settle-source">来源时间未知</small></div>
+                            <div class="metric-box"><span>台账更新时间</span><strong class="mono" id="sweep-ledger-updated">-</strong><small>ledger.updated_at</small></div>
+                        </div>
                     </div>
-                    <span class="section-tag" id="sweep-guard-summary">检查中…</span>
+
+                    <div class="sweep-ledger-group">
+                        <div class="sweep-ledger-group-head">
+                            <span class="sweep-ledger-group-index">02 // LOCK &amp; CASH BACKING</span>
+                            <h5>利润锁定与现金背书</h5>
+                        </div>
+                        <div class="metric-grid metric-grid--three">
+                            <div class="metric-box metric-box--accent"><span>在账锁定额</span><strong class="mono" id="sweep-locked">-</strong><small>swept − withdrawn</small></div>
+                            <div class="metric-box metric-box--accent"><span>可提现锁定利润</span><strong class="mono" id="sweep-withdrawable">-</strong><small>locked − pending</small></div>
+                            <div class="metric-box"><span>自由现金</span><strong class="mono" id="sweep-free-cash">-</strong><small>可用现金，不可直接提现 · available_cash − backing_required</small></div>
+                            <div class="metric-box"><span>现金背书要求</span><strong class="mono" id="sweep-backing-required">-</strong><small>backing_required</small></div>
+                            <div class="metric-box"><span>sizing 扣减</span><strong class="mono" id="sweep-capital-hold">-</strong><small>capital_hold</small></div>
+                            <div class="metric-box"><span>锁定规则</span><strong class="mono" id="sweep-config">-</strong><small>全额锁定，无触发线；步进仍冻结在台账</small></div>
+                        </div>
+                    </div>
+
+                    <div class="sweep-ledger-group">
+                        <div class="sweep-ledger-group-head">
+                            <span class="sweep-ledger-group-index">03 // WITHDRAWAL &amp; REALIZATION</span>
+                            <h5>提现核销与 Phase 2 变现</h5>
+                        </div>
+                        <div class="metric-grid metric-grid--five">
+                            <div class="metric-box"><span>在途提现</span><strong class="mono" id="sweep-pending-withdrawal">-</strong><small>pending_withdrawal</small></div>
+                            <div class="metric-box"><span>累计已提现</span><strong class="mono" id="sweep-withdrawn-total">-</strong><small>withdrawn_total</small></div>
+                            <div class="metric-box"><span>提现确认截止</span><strong class="mono" id="sweep-confirm-deadline">-</strong><small>活跃申请的服务器时限</small></div>
+                            <div class="metric-box"><span>待变现缺口</span><strong class="mono" id="sweep-pending-realization">-</strong><small>Phase 2</small></div>
+                            <div class="metric-box"><span>变现在途占用</span><strong class="mono" id="sweep-realization-inflight">-</strong><small>realization_inflight</small></div>
+                        </div>
+                    </div>
                 </div>
-                <ul class="sweep-guard-list" id="sweep-guard-list">
-                    <li class="empty-row">加载中…</li>
-                </ul>
-                <p class="section-copy sweep-guard-note">
-                    此处直接展示后台 request_gate 裁决；页面不使用浏览器时钟，也不复制业务护栏。
-                </p>
             </section>
 
-            <section class="panel">
-                <div class="detail-section-header">
-                    <div><p class="section-kicker">Phase 2</p><h4>稳定性清单</h4></div>
-                    <span class="section-tag" id="sweep-phase2-summary">检查中…</span>
-                </div>
-                <ul class="sweep-guard-list" id="sweep-phase2-list">
-                    <li class="empty-row">加载中…</li>
-                </ul>
-            </section>
+            <div class="sweep-diagnostics-grid">
+                <section class="panel">
+                    <div class="detail-section-header">
+                        <div>
+                            <p class="section-kicker">提现护栏</p>
+                            <h4>申请前条件检查</h4>
+                        </div>
+                        <span class="section-tag" id="sweep-guard-summary">检查中…</span>
+                    </div>
+                    <ul class="sweep-guard-list" id="sweep-guard-list">
+                        <li class="empty-row">加载中…</li>
+                    </ul>
+                    <p class="section-copy sweep-guard-note">
+                        此处直接展示后台 request_gate 裁决；页面不使用浏览器时钟，也不复制业务护栏。
+                    </p>
+                </section>
+
+                <section class="panel">
+                    <div class="detail-section-header">
+                        <div><p class="section-kicker">Phase 2</p><h4>稳定性清单</h4></div>
+                        <span class="section-tag" id="sweep-phase2-summary">检查中…</span>
+                    </div>
+                    <ul class="sweep-guard-list" id="sweep-phase2-list">
+                        <li class="empty-row">加载中…</li>
+                    </ul>
+                </section>
+            </div>
 
             <section class="panel">
                 <div class="detail-section-header">
@@ -600,7 +706,14 @@
                 </div>
                 <div class="sweep-withdraw-form">
                     <label class="sweep-field">
-                        <span>申请金额（元）</span>
+                        <span class="sweep-field-label-row">
+                            <span>申请金额（元）</span>
+                            <span class="sweep-quick-chips">
+                                <button class="sweep-quick-chip" data-sweep-fill-pct="0.25" type="button">25%</button>
+                                <button class="sweep-quick-chip" data-sweep-fill-pct="0.5" type="button">50%</button>
+                                <button class="sweep-quick-chip" data-sweep-fill-pct="1" type="button">最大可提</button>
+                            </span>
+                        </span>
                         <input id="sweep-withdraw-amount" type="number" min="0" step="100" placeholder="例如 1000"/>
                     </label>
                     <label class="sweep-field sweep-field--wide">
@@ -1143,6 +1256,71 @@
         <div class="dialog-footer">
             <button class="secondary-button" id="pt-dialog-cancel" type="button">取消</button>
             <button class="primary-button" id="pt-dialog-submit" type="button"><i data-lucide="check"></i>创建会话</button>
+        </div>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════
+     移动端底部指挥栏 (<= 768px)
+     ═══════════════════════════════════════════════════ -->
+<nav class="mobile-bottom-dock" aria-label="移动端快速导航">
+    <button class="mobile-dock-item is-active" data-page-target="overview" type="button">
+        <i data-lucide="gauge"></i><span>总览</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="strategies" type="button">
+        <i data-lucide="crosshair"></i><span>策略库</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="strategy-groups" type="button">
+        <i data-lucide="layers"></i><span>策略组</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="paper-trading" type="button">
+        <i data-lucide="arrow-right-left"></i><span>模拟盘</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="comparison" type="button">
+        <i data-lucide="git-compare"></i><span>对比</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="profit-sweep" type="button">
+        <i data-lucide="banknote"></i><span>落袋</span>
+    </button>
+    <button class="mobile-dock-item" data-page-target="settings" type="button">
+        <i data-lucide="server"></i><span>接入</span>
+    </button>
+</nav>
+
+<!-- ═══════════════════════════════════════════════════
+     全局指令与快速跳转面板 (Command Palette · ⌘K / /)
+     ═══════════════════════════════════════════════════ -->
+<div class="dialog-backdrop" id="command-palette-backdrop" style="display:none"></div>
+<div class="command-palette" id="command-palette" role="dialog" aria-modal="true" aria-label="全局快速检索与跳转" style="display:none">
+    <div class="command-palette-input-wrap">
+        <i data-lucide="terminal"></i>
+        <input id="command-palette-input" type="text" placeholder="输入页面、策略名称、策略代码或会话 ID 快速跳转…" autocomplete="off"/>
+        <kbd class="command-palette-esc" id="command-palette-close">ESC</kbd>
+    </div>
+    <div class="command-palette-list" id="command-palette-list"></div>
+    <div class="command-palette-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+        <span><kbd>Enter</kbd> 执行跳转</span>
+        <span><kbd>1</kbd>–<kbd>7</kbd> 页面直达</span>
+    </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════
+     工业级确认对话框 (替代原生 window.confirm)
+     ═══════════════════════════════════════════════════ -->
+<div class="dialog-backdrop" id="confirm-dialog-backdrop" style="display:none"></div>
+<div class="dialog-shell confirm-dialog-shell" id="confirm-dialog" role="alertdialog" aria-modal="true" style="display:none">
+    <div class="dialog-panel">
+        <div class="dialog-header">
+            <h3 id="confirm-dialog-title"><i data-lucide="shield-alert"></i>操作确认</h3>
+            <button class="drawer-close-btn" id="confirm-dialog-close" type="button" title="关闭"><i data-lucide="x"></i></button>
+        </div>
+        <div class="dialog-body">
+            <p class="confirm-dialog-message" id="confirm-dialog-message">-</p>
+        </div>
+        <div class="dialog-footer">
+            <button class="secondary-button" id="confirm-dialog-cancel" type="button">取消</button>
+            <button class="primary-button" id="confirm-dialog-ok" type="button">确认执行</button>
         </div>
     </div>
 </div>

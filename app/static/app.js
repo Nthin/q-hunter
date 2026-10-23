@@ -956,9 +956,13 @@ function navigateTo(page) {
 		el.classList.toggle("hidden", el.dataset.pageName !== page);
 		el.classList.toggle("page-view--active", el.dataset.pageName === page);
 	});
-	document.querySelectorAll(".sidebar-item").forEach((el) => {
-		el.classList.toggle("is-active", el.dataset.pageTarget === page);
-	});
+	document
+		.querySelectorAll(".sidebar-item, .mobile-dock-item")
+		.forEach((el) => {
+			el.classList.toggle("is-active", el.dataset.pageTarget === page);
+		});
+	closeMobileSidebar();
+	syncMarketSessionPill();
 	// Load page data on first visit
 	let pending;
 	switch (page) {
@@ -1157,6 +1161,14 @@ async function loadOverview() {
 				);
 				const risk = dashboardResult.value.risks?.[0];
 				const observation = dashboardResult.value.observations?.[0];
+				const riskBanner = document.getElementById("ov-risk-banner");
+				if (riskBanner) {
+					riskBanner.classList.toggle("is-danger", Boolean(risk));
+					riskBanner.classList.toggle(
+						"is-ok",
+						!risk && !observation && dashboardResult.value.status === "ok",
+					);
+				}
 				_setText(
 					"ov-primary-risk",
 					risk
@@ -1189,11 +1201,11 @@ async function loadOverview() {
 								? (s.current_equity - s.baseline_equity) / s.baseline_equity
 								: null;
 						return `
-          <tr>
-            <td>${fmt(s.group_name || `Group #${s.group_id}`)}</td>
-            <td>${fmtCurrency(s.baseline_equity)}</td>
-            <td>${fmtCurrency(s.current_equity)}</td>
-            <td data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
+          <tr class="is-clickable-row" title="点击打开该会话详情" onclick="navigateTo('paper-trading').then(() => showSessionDetail(${s.id}))">
+            <td><strong>${fmt(s.group_name || `Group #${s.group_id}`)}</strong></td>
+            <td class="mono">${fmtCurrency(s.baseline_equity)}</td>
+            <td class="mono">${fmtCurrency(s.current_equity)}</td>
+            <td class="mono" data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
             <td><span class="badge badge--active">运行中</span></td>
             <td>${fmtDateTime(s.last_intraday_tick_at)}<br><small>会话 tick 来源时间</small></td>
           </tr>
@@ -1402,7 +1414,15 @@ function renderComparisonChecklist(sessions) {
 				const checked = state.comparisonSelectedSessionIds.includes(s.id)
 					? "checked"
 					: "";
-				const statusBadge = `<span class="badge badge--${s.status}">${s.status}</span>`;
+				const statusLabel =
+					s.status === "active"
+						? "进行中"
+						: s.status === "paused"
+							? "已暂停"
+							: s.status === "closed"
+								? "已关闭"
+								: fmt(s.status);
+				const statusBadge = `<span class="badge badge--${s.status}">${statusLabel}</span>`;
 				const ret =
 					s.baseline_equity > 0 && s.current_equity != null
 						? (s.current_equity - s.baseline_equity) / s.baseline_equity
@@ -2084,10 +2104,13 @@ async function submitSweepWithdrawRequest() {
 		return;
 	}
 	if (
-		!window.confirm(
-			`确认提交提现申请 ${fmtCurrency(amount)}？\n` +
+		!(await askConfirm({
+			title: "提交提现申请",
+			message:
+				`确认提交提现申请 ${fmtCurrency(amount)}？\n` +
 				"申请成功后，请到掘金仿真/终端「出入金」减同等现金，再在次日 09:30 前点确认。",
-		)
+			confirmText: "确认提交",
+		}))
 	) {
 		return;
 	}
@@ -2110,10 +2133,13 @@ async function submitSweepWithdrawRequest() {
 
 async function confirmSweepWithdrawal(requestId) {
 	if (
-		!window.confirm(
-			"确认前请确保已在掘金侧完成真实出金，且申请后无新增订单。\n" +
+		!(await askConfirm({
+			title: "确认提现核销",
+			message:
+				"确认前请确保已在掘金侧完成真实出金，且申请后无新增订单。\n" +
 				"系统将校验现金差 ≈ 申请金额。是否继续？",
-		)
+			confirmText: "确认核销",
+		}))
 	) {
 		return;
 	}
@@ -2130,7 +2156,15 @@ async function confirmSweepWithdrawal(requestId) {
 }
 
 async function cancelSweepWithdrawal(requestId) {
-	if (!window.confirm("确认取消该提现申请？锁定额将回到可提现池。")) return;
+	if (
+		!(await askConfirm({
+			title: "取消提现申请",
+			message: "确认取消该提现申请？锁定额将回到可提现池。",
+			confirmText: "确认取消",
+			danger: true,
+		}))
+	)
+		return;
 	try {
 		await API.post("/paper-trading/sweep/withdraw/cancel", {
 			request_id: requestId,
@@ -2243,6 +2277,13 @@ function renderComparisonKpiTable(resp) {
 	}
 	const sortKey = state.comparisonSortKey;
 	const ascending = state.comparisonSortAsc;
+	document
+		.querySelectorAll(".comparison-kpi-table thead th[data-sort-key]")
+		.forEach((th) => {
+			const active = th.dataset.sortKey === sortKey;
+			th.classList.toggle("is-sorted", active);
+			th.classList.toggle("is-sorted-asc", active && ascending);
+		});
 	rows.sort((a, b) => {
 		const va = a[sortKey];
 		const vb = b[sortKey];
@@ -2316,7 +2357,8 @@ async function loadStrategies() {
 	try {
 		const data = await API.get("/strategies");
 		state.strategies = data.items || [];
-		renderStrategyCards(state.strategies);
+		updateFilterTabCounts();
+		applyStrategyFilterAndSearch();
 	} catch (err) {
 		console.error("Strategies load error:", err);
 		document.getElementById("strategy-cards-grid").innerHTML =
@@ -2327,15 +2369,23 @@ async function loadStrategies() {
 function renderStrategyCards(strategies) {
 	const grid = document.getElementById("strategy-cards-grid");
 	if (strategies.length === 0) {
-		grid.innerHTML = '<div class="empty-state">暂无策略</div>';
+		grid.innerHTML = '<div class="empty-state">暂无匹配策略</div>';
 		return;
 	}
 	grid.innerHTML = strategies
-		.map(
-			(s) => `
-    <div class="strategy-card" onclick="showStrategyDetail('${s.code}')">
+		.map((s) => {
+			const holdText =
+				(typeof HOLDING_PERIOD_LABELS !== "undefined" &&
+					HOLDING_PERIOD_LABELS[s.holding_period]) ||
+				s.holding_period ||
+				"-";
+			return `
+    <div class="strategy-card" data-category="${escapeHtml(s.category || "")}" onclick="showStrategyDetail('${s.code}')">
       <div class="strategy-card-header">
-        <h4>${fmt(s.name)}</h4>
+        <div>
+          <h4>${fmt(s.name)}</h4>
+          <span class="strategy-card-code">${escapeHtml(s.code || "")}</span>
+        </div>
         <div class="strategy-card-meta">
           <span class="badge badge--${s.category}"><i data-lucide="${s.category === "hunt" ? "crosshair" : "shield-alert"}"></i>${s.category === "hunt" ? "Hunt" : "Avoid"}</span>
           <span class="badge badge--${s.status === "enabled" ? "enabled" : "experimental"}">${s.status === "enabled" ? "可用" : "暂不可用"}</span>
@@ -2343,12 +2393,12 @@ function renderStrategyCards(strategies) {
       </div>
       <p class="strategy-card-desc">${fmt(s.description)}</p>
       <div class="strategy-card-foot">
-        <span><i data-lucide="timer"></i>周期 ${fmt(s.holding_period)}</span>
+        <span><i data-lucide="timer"></i>周期 ${fmt(holdText)}</span>
         <span><i data-lucide="sigma"></i>因子 ${(s.factor_dependencies || []).length}</span>
       </div>
     </div>
-  `,
-		)
+  `;
+		})
 		.join("");
 	refreshIcons();
 }
@@ -2376,6 +2426,7 @@ async function loadStrategyGroups(options = {}) {
 		}
 		setResourceState("strategyGroups", "ok");
 		ensureStrategyGroupPollTimer();
+		updateFilterTabCounts();
 		renderGroupCards(state.strategyGroups);
 	} catch (err) {
 		console.error("Groups load error:", err);
@@ -2463,6 +2514,7 @@ async function loadSessions() {
 						sessionsComponent.status || "unknown",
 						sessionsComponent.error,
 					);
+					updateFilterTabCounts();
 					renderSessionList(state.sessions);
 				} else {
 					setResourceState(
@@ -2638,15 +2690,23 @@ function renderSessionList(sessions) {
 					: s.status === "paused"
 						? "paused"
 						: "closed";
+			const statusLabel =
+				s.status === "active"
+					? "进行中"
+					: s.status === "paused"
+						? "已暂停"
+						: s.status === "closed"
+							? "已关闭"
+							: fmt(s.status);
 			return `
-      <tr>
-        <td>${fmt(s.group_name || `Group #${s.group_id}`)}</td>
-        <td>${fmtCurrency(s.baseline_equity)}</td>
-        <td>${fmtCurrency(s.current_equity)}</td>
-        <td data-tone="${(s.floating_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(s.floating_pnl)}</td>
-        <td data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
-        <td><span class="badge badge--${statusClass}">${fmt(s.status)}</span></td>
-        <td>
+      <tr class="is-clickable-row" onclick="showSessionDetail(${s.id})">
+        <td><strong>${fmt(s.group_name || `Group #${s.group_id}`)}</strong></td>
+        <td class="mono">${fmtCurrency(s.baseline_equity)}</td>
+        <td class="mono">${fmtCurrency(s.current_equity)}</td>
+        <td class="mono" data-tone="${(s.floating_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(s.floating_pnl)}</td>
+        <td class="mono" data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
+        <td><span class="badge badge--${statusClass}">${statusLabel}</span></td>
+        <td onclick="event.stopPropagation()">
           <button class="secondary-button comparison-jump-btn" onclick="showSessionDetail(${s.id})">详情<i data-lucide="arrow-up-right"></i></button>
         </td>
       </tr>
@@ -2698,7 +2758,9 @@ async function loadSettings() {
 	const renderComponentCard = (badgeId, descId, item, extraLine = null) => {
 		const badge = document.getElementById(badgeId);
 		const desc = document.getElementById(descId);
+		const card = badge?.closest(".health-card");
 		if (!item) {
+			if (card) card.dataset.healthTone = "neutral";
 			applyBadgeState(badge, "未知 (unknown)", "neutral");
 			if (desc) {
 				desc.textContent = dashboard
@@ -2708,11 +2770,9 @@ async function loadSettings() {
 			return;
 		}
 		const meta = getStatusMeta(item.status);
-		applyBadgeState(
-			badge,
-			`${meta.label} (${item.status})`,
-			toneOf(item.status),
-		);
+		const tone = toneOf(item.status);
+		if (card) card.dataset.healthTone = tone;
+		applyBadgeState(badge, `${meta.label} (${item.status})`, tone);
 		if (desc) {
 			const base = extraLine
 				? `${extraLine}；${statusDetailText(item)}`
@@ -4965,7 +5025,8 @@ function wizardNext() {
 			.getElementById("wiz-desc")
 			.value.trim();
 		if (!state.wizardData.name) {
-			alert("请输入策略组名称");
+			showToast("请输入策略组名称", "error");
+			document.getElementById("wiz-name")?.focus();
 			return;
 		}
 	}
@@ -4989,7 +5050,7 @@ function wizardNext() {
 			memberParams[parsed.code][parsed.key] = parsed.value;
 		});
 		if (memberParams.__error) {
-			alert(memberParams.__error);
+			showToast(memberParams.__error, "error");
 			return;
 		}
 		state.wizardData.memberParams = memberParams;
@@ -5046,8 +5107,9 @@ async function wizardSubmit() {
 			state.strategies.find((s) => s.code === code)?.status !== "enabled",
 	);
 	if (invalidSelections.length > 0) {
-		alert(
+		showToast(
 			`以下策略当前未启用，不能加入策略组: ${invalidSelections.join(", ")}`,
+			"error",
 		);
 		return;
 	}
@@ -5124,7 +5186,7 @@ async function submitSession() {
 		parseFloat(document.getElementById("pt-max-loss-budget").value) || 0;
 
 	if (!groupId) {
-		alert("请选择策略组");
+		showToast("请选择策略组", "error");
 		return;
 	}
 
@@ -5134,10 +5196,11 @@ async function submitSession() {
 			max_loss_budget: maxLossBudget,
 		});
 		closeSessionDialog();
+		showToast("模拟交易会话已创建", "success");
 		loadSessions();
 		loadOverview();
 	} catch (err) {
-		alert("会话创建失败: " + err.message);
+		showToast("会话创建失败: " + err.message, "error");
 	}
 }
 
@@ -5526,13 +5589,22 @@ async function showGroupDetail(groupId) {
 // Group Delete
 // ═══════════════════════════════════════════════════════════
 async function deleteGroup(groupId) {
-	if (!confirm("确定删除此策略组？此操作不可撤销。")) return;
+	if (
+		!(await askConfirm({
+			title: "删除策略组",
+			message: "确定删除此策略组？此操作不可撤销。",
+			confirmText: "确认删除",
+			danger: true,
+		}))
+	)
+		return;
 	try {
 		await API.delete(`/strategy-groups/${groupId}`);
+		showToast("策略组已删除", "success");
 		loadStrategyGroups();
 		loadOverview();
 	} catch (err) {
-		alert("删除失败: " + err.message);
+		showToast("删除失败: " + err.message, "error");
 	}
 }
 
@@ -5542,30 +5614,41 @@ async function deleteGroup(groupId) {
 async function pauseSession(sessionId) {
 	try {
 		await API.post(`/paper-trading/sessions/${sessionId}/pause`);
+		showToast("会话已暂停", "info");
 		showSessionDetail(sessionId);
 		loadSessions();
 	} catch (err) {
-		alert("暂停失败: " + err.message);
+		showToast("暂停失败: " + err.message, "error");
 	}
 }
 async function resumeSession(sessionId) {
 	try {
 		await API.post(`/paper-trading/sessions/${sessionId}/resume`);
+		showToast("会话已恢复运行", "success");
 		showSessionDetail(sessionId);
 		loadSessions();
 	} catch (err) {
-		alert("恢复失败: " + err.message);
+		showToast("恢复失败: " + err.message, "error");
 	}
 }
 async function closeSession(sessionId) {
-	if (!confirm("确定关闭此会话？")) return;
+	if (
+		!(await askConfirm({
+			title: "关闭模拟会话",
+			message: "确定关闭此模拟交易会话？关闭后将停止盘中与日终自动信号调度。",
+			confirmText: "确认关闭",
+			danger: true,
+		}))
+	)
+		return;
 	try {
 		await API.post(`/paper-trading/sessions/${sessionId}/close`);
 		clearSessionPollTimer();
 		closeSlideout("session-detail-panel", "pt-slideout-backdrop");
+		showToast("模拟交易会话已关闭", "info");
 		loadSessions();
 	} catch (err) {
-		alert("关闭失败: " + err.message);
+		showToast("关闭失败: " + err.message, "error");
 	}
 }
 
@@ -5627,10 +5710,333 @@ async function checkHealth() {
 }
 
 // ═══════════════════════════════════════════════════════════
-// Filter Handlers
+// Filter & Search Helpers + Interactive UI Enhancements
 // ═══════════════════════════════════════════════════════════
+function setTabButtonCount(btn, baseLabel, count) {
+	if (!btn) return;
+	if (!btn.dataset.baseLabel) {
+		btn.dataset.baseLabel = baseLabel || btn.textContent.trim();
+	}
+	const label = btn.dataset.baseLabel;
+	if (count == null || Number.isNaN(Number(count))) {
+		btn.textContent = label;
+		return;
+	}
+	btn.innerHTML = `${escapeHtml(label)}<span class="strategy-tab-count">${Number(count)}</span>`;
+}
+
+function updateFilterTabCounts() {
+	if (Array.isArray(state.strategies) && state.strategies.length > 0) {
+		const counts = {
+			all: state.strategies.length,
+			hunt: state.strategies.filter((s) => s.category === "hunt").length,
+			avoid: state.strategies.filter((s) => s.category === "avoid").length,
+			enabled: state.strategies.filter((s) => s.status === "enabled").length,
+			experimental: state.strategies.filter((s) => s.status === "experimental")
+				.length,
+		};
+		document.querySelectorAll("[data-filter]").forEach((btn) => {
+			const key = btn.dataset.filter;
+			if (key in counts) setTabButtonCount(btn, null, counts[key]);
+		});
+	}
+	if (Array.isArray(state.strategyGroups)) {
+		const tradingCount = state.strategyGroups.filter((g) =>
+			(state.sessions || []).some(
+				(s) => s.group_id === g.id && s.status === "active",
+			),
+		).length;
+		document.querySelectorAll("[data-group-filter]").forEach((btn) => {
+			const key = btn.dataset.groupFilter;
+			if (key === "all")
+				setTabButtonCount(btn, null, state.strategyGroups.length);
+			else if (key === "trading") setTabButtonCount(btn, null, tradingCount);
+		});
+	}
+	if (Array.isArray(state.sessions)) {
+		const sCounts = {
+			all: state.sessions.length,
+			active: state.sessions.filter((s) => s.status === "active").length,
+			paused: state.sessions.filter((s) => s.status === "paused").length,
+			closed: state.sessions.filter((s) => s.status === "closed").length,
+		};
+		document.querySelectorAll("[data-session-filter]").forEach((btn) => {
+			const key = btn.dataset.sessionFilter;
+			if (key in sCounts) setTabButtonCount(btn, null, sCounts[key]);
+		});
+	}
+}
+
+function applyStrategyFilterAndSearch() {
+	const activeBtn = document.querySelector("[data-filter].is-active");
+	const filter = activeBtn?.dataset.filter || "all";
+	const q = (document.getElementById("strategy-search-input")?.value || "")
+		.trim()
+		.toLowerCase();
+	let filtered = state.strategies || [];
+	if (filter === "hunt")
+		filtered = filtered.filter((s) => s.category === "hunt");
+	else if (filter === "avoid")
+		filtered = filtered.filter((s) => s.category === "avoid");
+	else if (filter === "enabled")
+		filtered = filtered.filter((s) => s.status === "enabled");
+	else if (filter === "experimental")
+		filtered = filtered.filter((s) => s.status === "experimental");
+
+	if (q) {
+		filtered = filtered.filter((s) => {
+			const hay = [
+				s.name,
+				s.code,
+				s.description,
+				...(s.factor_dependencies || []),
+			]
+				.filter(Boolean)
+				.join(" ")
+				.toLowerCase();
+			return hay.includes(q);
+		});
+	}
+	renderStrategyCards(filtered);
+}
+
+function syncMarketSessionPill() {
+	const live = isMarketSessionNow();
+	const pill = document.getElementById("sidebar-market-pill");
+	if (pill) {
+		pill.textContent = live ? "盘中交易窗" : "待机观测";
+		pill.classList.toggle("is-live", live);
+	}
+	const hudPhase = document.getElementById("hero-hud-phase");
+	if (hudPhase) {
+		hudPhase.textContent = live ? "INTRADAY · 5S" : "STANDBY · 30S";
+	}
+}
+
+function openMobileSidebar() {
+	document.getElementById("app-sidebar")?.classList.add("is-mobile-open");
+	document.getElementById("mobile-sidebar-backdrop")?.classList.add("is-open");
+}
+
+function closeMobileSidebar() {
+	document.getElementById("app-sidebar")?.classList.remove("is-mobile-open");
+	document
+		.getElementById("mobile-sidebar-backdrop")
+		?.classList.remove("is-open");
+}
+
+// 工业级非阻塞确认对话框（替代 window.confirm）
+let _confirmResolver = null;
+function askConfirm({
+	title = "操作确认",
+	message = "是否确认继续？",
+	confirmText = "确认执行",
+	danger = false,
+} = {}) {
+	const dialog = document.getElementById("confirm-dialog");
+	const backdrop = document.getElementById("confirm-dialog-backdrop");
+	const titleEl = document.getElementById("confirm-dialog-title");
+	const msgEl = document.getElementById("confirm-dialog-message");
+	const okBtn = document.getElementById("confirm-dialog-ok");
+	if (!dialog || !backdrop || !okBtn) {
+		return Promise.resolve(window.confirm(message));
+	}
+	if (titleEl) {
+		titleEl.innerHTML = `<i data-lucide="${danger ? "triangle-alert" : "shield-alert"}"></i>${escapeHtml(title)}`;
+	}
+	if (msgEl) msgEl.textContent = message;
+	okBtn.textContent = confirmText;
+	okBtn.classList.toggle("primary-button--danger", Boolean(danger));
+	dialog.style.display = "";
+	backdrop.style.display = "";
+	refreshIcons();
+	requestAnimationFrame(() => okBtn.focus());
+	return new Promise((resolve) => {
+		_confirmResolver = resolve;
+	});
+}
+
+function resolveConfirmDialog(result) {
+	const dialog = document.getElementById("confirm-dialog");
+	const backdrop = document.getElementById("confirm-dialog-backdrop");
+	if (dialog) dialog.style.display = "none";
+	if (backdrop) backdrop.style.display = "none";
+	if (_confirmResolver) {
+		const fn = _confirmResolver;
+		_confirmResolver = null;
+		fn(Boolean(result));
+	}
+}
+
+// 全局指令面板 (Command Palette · ⌘K / /)
+let _cmdItems = [];
+let _cmdActiveIdx = 0;
+
+function isCommandPaletteOpen() {
+	const el = document.getElementById("command-palette");
+	return Boolean(el && el.style.display !== "none");
+}
+
+function buildCommandPaletteItems(query = "") {
+	const q = query.trim().toLowerCase();
+	const items = [];
+	const pages = [
+		{
+			id: "overview",
+			label: "01 · 总览",
+			sub: "Page · 快捷键 1",
+			icon: "gauge",
+		},
+		{
+			id: "strategies",
+			label: "02 · 策略库",
+			sub: "Page · 快捷键 2",
+			icon: "crosshair",
+		},
+		{
+			id: "strategy-groups",
+			label: "03 · 策略组管理",
+			sub: "Page · 快捷键 3",
+			icon: "layers",
+		},
+		{
+			id: "paper-trading",
+			label: "04 · 模拟实盘监控",
+			sub: "Page · 快捷键 4",
+			icon: "arrow-right-left",
+		},
+		{
+			id: "comparison",
+			label: "05 · 多策略组对比",
+			sub: "Page · 快捷键 5",
+			icon: "git-compare",
+		},
+		{
+			id: "profit-sweep",
+			label: "06 · 浮盈落袋",
+			sub: "Page · 快捷键 6",
+			icon: "banknote",
+		},
+		{
+			id: "settings",
+			label: "07 · 系统接入与健康总览",
+			sub: "Page · 快捷键 7",
+			icon: "server",
+		},
+	];
+	pages.forEach((p) => {
+		if (!q || `${p.label} ${p.id}`.toLowerCase().includes(q)) {
+			items.push({
+				group: "导航页面",
+				label: p.label,
+				sub: p.sub,
+				icon: p.icon,
+				run: () => navigateTo(p.id),
+			});
+		}
+	});
+	(state.strategyGroups || []).forEach((g) => {
+		const text = `${g.name || ""} #${g.id} ${g.description || ""}`;
+		if (!q || text.toLowerCase().includes(q)) {
+			items.push({
+				group: "策略组",
+				label: g.name || `Group #${g.id}`,
+				sub: `策略组 #${g.id}`,
+				icon: "layers",
+				run: () =>
+					navigateTo("strategy-groups").then(() => showGroupDetail(g.id)),
+			});
+		}
+	});
+	(state.sessions || []).forEach((s) => {
+		const text = `${s.group_name || ""} session #${s.id} ${s.status || ""}`;
+		if (!q || text.toLowerCase().includes(q)) {
+			items.push({
+				group: "模拟交易会话",
+				label: `${s.group_name || `Group #${s.group_id}`} · 会话 #${s.id}`,
+				sub: `${s.status || "-"} · ${fmtCurrency(s.current_equity)}`,
+				icon: "arrow-right-left",
+				run: () =>
+					navigateTo("paper-trading").then(() => showSessionDetail(s.id)),
+			});
+		}
+	});
+	(state.strategies || []).forEach((s) => {
+		const text = `${s.name || ""} ${s.code || ""} ${s.category || ""}`;
+		if (!q || text.toLowerCase().includes(q)) {
+			items.push({
+				group: "内置量化策略",
+				label: s.name || s.code,
+				sub: `${s.category === "hunt" ? "Hunt" : "Avoid"} · ${s.code}`,
+				icon: s.category === "hunt" ? "crosshair" : "shield-alert",
+				run: () =>
+					navigateTo("strategies").then(() => showStrategyDetail(s.code)),
+			});
+		}
+	});
+	return items.slice(0, 24);
+}
+
+function renderCommandPaletteList() {
+	const listEl = document.getElementById("command-palette-list");
+	const inputEl = document.getElementById("command-palette-input");
+	if (!listEl) return;
+	_cmdItems = buildCommandPaletteItems(inputEl?.value || "");
+	if (_cmdActiveIdx >= _cmdItems.length) _cmdActiveIdx = 0;
+	if (_cmdItems.length === 0) {
+		listEl.innerHTML = '<div class="empty-state">无匹配页面、策略或会话</div>';
+		return;
+	}
+	let currentGroup = "";
+	const html = [];
+	_cmdItems.forEach((it, idx) => {
+		if (it.group !== currentGroup) {
+			currentGroup = it.group;
+			html.push(
+				`<div class="command-palette-group-label">${escapeHtml(currentGroup)}</div>`,
+			);
+		}
+		html.push(`
+			<button type="button" class="command-palette-item${idx === _cmdActiveIdx ? " is-selected" : ""}" data-cmd-idx="${idx}">
+				<span class="command-palette-item-main">
+					<i data-lucide="${escapeHtml(it.icon)}"></i>
+					<span>${escapeHtml(it.label)}</span>
+				</span>
+				<span class="command-palette-item-sub">${escapeHtml(it.sub)}</span>
+			</button>
+		`);
+	});
+	listEl.innerHTML = html.join("");
+	refreshIcons();
+}
+
+async function openCommandPalette() {
+	const el = document.getElementById("command-palette");
+	const backdrop = document.getElementById("command-palette-backdrop");
+	const input = document.getElementById("command-palette-input");
+	if (!el || !backdrop) return;
+	if (!state.strategies.length) {
+		ensureStrategiesLoaded().then(() => {
+			if (isCommandPaletteOpen()) renderCommandPaletteList();
+		});
+	}
+	_cmdActiveIdx = 0;
+	if (input) input.value = "";
+	renderCommandPaletteList();
+	el.style.display = "";
+	backdrop.style.display = "";
+	requestAnimationFrame(() => input?.focus());
+}
+
+function closeCommandPalette() {
+	const el = document.getElementById("command-palette");
+	const backdrop = document.getElementById("command-palette-backdrop");
+	if (el) el.style.display = "none";
+	if (backdrop) backdrop.style.display = "none";
+}
+
 function setupFilters() {
-	// Strategy filters
+	// Strategy filters + live search
 	document.querySelectorAll("[data-filter]").forEach((btn) => {
 		btn.addEventListener("click", () => {
 			document.querySelectorAll("[data-filter]").forEach((b) => {
@@ -5639,18 +6045,14 @@ function setupFilters() {
 			btn.classList.add("is-active");
 			const filter = btn.dataset.filter;
 			persistFilter("data-filter", filter);
-			let filtered = state.strategies;
-			if (filter === "hunt")
-				filtered = state.strategies.filter((s) => s.category === "hunt");
-			else if (filter === "avoid")
-				filtered = state.strategies.filter((s) => s.category === "avoid");
-			else if (filter === "enabled")
-				filtered = state.strategies.filter((s) => s.status === "enabled");
-			else if (filter === "experimental")
-				filtered = state.strategies.filter((s) => s.status === "experimental");
-			renderStrategyCards(filtered);
+			applyStrategyFilterAndSearch();
 		});
 	});
+	document
+		.getElementById("strategy-search-input")
+		?.addEventListener("input", () => {
+			applyStrategyFilterAndSearch();
+		});
 
 	// Group filters
 	document.querySelectorAll("[data-group-filter]").forEach((btn) => {
@@ -5794,7 +6196,7 @@ function initHeroCanvas() {
 			ctx.lineTo(cx + Math.cos(a0) * R, cy + Math.sin(a0) * R);
 			ctx.stroke();
 		}
-		// 目标光点：扫描经过时增亮
+		// 目标光点：扫描经过时增亮 + 精确锁定准星框
 		for (const b of blips) {
 			const ang = b.a + Math.sin(time * 0.1 + b.p) * 0.15;
 			const bx = cx + Math.cos(ang) * R * b.r;
@@ -5804,10 +6206,29 @@ function initHeroCanvas() {
 			const flash = Math.max(0, 1 - diff * 1.6);
 			const glow = 0.22 + flash * 0.7;
 			ctx.globalAlpha = glow;
-			ctx.fillStyle = flash > 0.4 ? "#C2962B" : "#A67C1A";
+			ctx.fillStyle = flash > 0.4 ? "#C19226" : "#9E7313";
 			ctx.beginPath();
 			ctx.arc(bx, by, 2 + flash * 2.2, 0, Math.PI * 2);
 			ctx.fill();
+			if (flash > 0.25) {
+				const s = 6 + (1 - flash) * 4;
+				ctx.strokeStyle = "rgba(158,115,19,0.75)";
+				ctx.lineWidth = 1;
+				ctx.beginPath();
+				ctx.moveTo(bx - s, by - s + 3);
+				ctx.lineTo(bx - s, by - s);
+				ctx.lineTo(bx - s + 3, by - s);
+				ctx.moveTo(bx + s - 3, by - s);
+				ctx.lineTo(bx + s, by - s);
+				ctx.lineTo(bx + s, by - s + 3);
+				ctx.moveTo(bx - s, by + s - 3);
+				ctx.lineTo(bx - s, by + s);
+				ctx.lineTo(bx - s + 3, by + s);
+				ctx.moveTo(bx + s - 3, by + s);
+				ctx.lineTo(bx + s, by + s);
+				ctx.lineTo(bx + s, by + s - 3);
+				ctx.stroke();
+			}
 		}
 		ctx.restore();
 	}
@@ -5820,9 +6241,9 @@ function initHeroCanvas() {
 		ctx.save();
 		ctx.translate(px, py);
 		// 三层波谱
-		drawWave(time, h * 0.66, 26, 12, 0.0075, 0.021, 0.7, "#A67C1A", 0.52);
-		drawWave(time, h * 0.74, 20, 9, 0.006, 0.017, 0.5, "#E5484D", 0.3);
-		drawWave(time, h * 0.58, 30, 14, 0.005, 0.013, 0.42, "#0C9B72", 0.26);
+		drawWave(time, h * 0.66, 26, 12, 0.0075, 0.021, 0.7, "#9E7313", 0.52);
+		drawWave(time, h * 0.74, 20, 9, 0.006, 0.017, 0.5, "#D9383E", 0.28);
+		drawWave(time, h * 0.58, 30, 14, 0.005, 0.013, 0.42, "#0A8A62", 0.25);
 		// 金色主波下面积分渐变
 		ctx.beginPath();
 		for (let x = -4; x <= w + 4; x += 5) {
@@ -5837,8 +6258,8 @@ function initHeroCanvas() {
 		ctx.lineTo(-4, h + 4);
 		ctx.closePath();
 		const grad = ctx.createLinearGradient(0, h * 0.5, 0, h);
-		grad.addColorStop(0, "rgba(166,124,26,0.14)");
-		grad.addColorStop(1, "rgba(166,124,26,0)");
+		grad.addColorStop(0, "rgba(158,115,19,0.14)");
+		grad.addColorStop(1, "rgba(158,115,19,0)");
 		ctx.fillStyle = grad;
 		ctx.fill();
 		// 漂浮粒子
@@ -5847,17 +6268,18 @@ function initHeroCanvas() {
 			const yy = (driftY < 0 ? driftY + 1 : driftY) * h;
 			const tw = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(time * 1.4 + p.p));
 			ctx.globalAlpha = tw * 0.5;
-			ctx.fillStyle = "#A67C1A";
+			ctx.fillStyle = "#9E7313";
 			ctx.beginPath();
 			ctx.arc(p.x * w, yy, p.r, 0, Math.PI * 2);
 			ctx.fill();
 		}
 		ctx.globalAlpha = 1;
 		ctx.restore();
-		// 雷达（右侧，随视差轻移）
+		// 雷达（位于标题与右侧 HUD 之间的视觉走廊）
+		const radarX = w > 960 ? w * 0.61 : w * 0.82;
 		drawRadar(
-			w * 0.84 + px * 0.5,
-			h * 0.4 + py * 0.5,
+			radarX + px * 0.5,
+			h * 0.44 + py * 0.5,
 			Math.min(w, h) * 0.34,
 			time,
 		);
@@ -6007,11 +6429,88 @@ document.addEventListener("DOMContentLoaded", async () => {
 		.getElementById("snapshot-drawer-backdrop")
 		?.addEventListener("click", closeSnapshotDrawer);
 	document.addEventListener("keydown", (event) => {
-		if (event.key === "Escape" && state.decisionDrawerOpen) {
-			closeSnapshotDrawer();
+		// Cmd/Ctrl + K 打开或关闭全局指令面板
+		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+			event.preventDefault();
+			if (isCommandPaletteOpen()) closeCommandPalette();
+			else openCommandPalette();
 			return;
 		}
-		// 快捷键 1-7 切页（输入控件聚焦或修饰键按下时豁免）
+		if (isCommandPaletteOpen()) {
+			if (event.key === "Escape") {
+				event.preventDefault();
+				closeCommandPalette();
+				return;
+			}
+			if (event.key === "ArrowDown") {
+				event.preventDefault();
+				if (_cmdItems.length) {
+					_cmdActiveIdx = (_cmdActiveIdx + 1) % _cmdItems.length;
+					renderCommandPaletteList();
+				}
+				return;
+			}
+			if (event.key === "ArrowUp") {
+				event.preventDefault();
+				if (_cmdItems.length) {
+					_cmdActiveIdx =
+						(_cmdActiveIdx - 1 + _cmdItems.length) % _cmdItems.length;
+					renderCommandPaletteList();
+				}
+				return;
+			}
+			if (event.key === "Enter" && _cmdItems[_cmdActiveIdx]) {
+				event.preventDefault();
+				const item = _cmdItems[_cmdActiveIdx];
+				closeCommandPalette();
+				item.run();
+				return;
+			}
+		}
+		if (event.key === "Escape") {
+			if (_confirmResolver) {
+				resolveConfirmDialog(false);
+				return;
+			}
+			if (state.decisionDrawerOpen || state.snapshotOpen) {
+				closeSnapshotDrawer();
+				return;
+			}
+			const wiz = document.getElementById("wizard-dialog");
+			if (wiz && wiz.style.display !== "none") {
+				closeWizard();
+				return;
+			}
+			const sessDlg = document.getElementById("session-dialog");
+			if (sessDlg && sessDlg.style.display !== "none") {
+				closeSessionDialog();
+				return;
+			}
+			for (const [panelId, backdropId] of [
+				["strategy-detail-panel", "strategy-slideout-backdrop"],
+				["group-detail-panel", "group-slideout-backdrop"],
+				["session-detail-panel", "pt-slideout-backdrop"],
+			]) {
+				const p = document.getElementById(panelId);
+				if (p?.classList.contains("is-open")) {
+					if (panelId === "session-detail-panel") {
+						clearSessionPollTimer();
+						state.activeSessionId = null;
+					}
+					closeSlideout(panelId, backdropId);
+					return;
+				}
+			}
+			if (
+				document
+					.getElementById("app-sidebar")
+					?.classList.contains("is-mobile-open")
+			) {
+				closeMobileSidebar();
+				return;
+			}
+		}
+		// 快捷键 1-7 切页 & / 唤起全局指令面板（输入控件聚焦或修饰键按下时豁免）
 		const tag = (event.target?.tagName || "").toLowerCase();
 		if (
 			tag === "input" ||
@@ -6023,6 +6522,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 		}
 		if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
 			return;
+		if (event.key === "/") {
+			event.preventDefault();
+			openCommandPalette();
+			return;
+		}
 		const pageKeys = [
 			"overview",
 			"strategies",
@@ -6071,6 +6575,122 @@ document.addEventListener("DOMContentLoaded", async () => {
 
 	// Filters
 	setupFilters();
+
+	// 移动端导航抽屉
+	document
+		.getElementById("mobile-nav-toggle")
+		?.addEventListener("click", openMobileSidebar);
+	document
+		.getElementById("mobile-sidebar-close")
+		?.addEventListener("click", closeMobileSidebar);
+	document
+		.getElementById("mobile-sidebar-backdrop")
+		?.addEventListener("click", closeMobileSidebar);
+
+	// 全局指令面板 (⌘K)
+	document
+		.getElementById("btn-command-palette")
+		?.addEventListener("click", openCommandPalette);
+	document
+		.getElementById("command-palette-close")
+		?.addEventListener("click", closeCommandPalette);
+	document
+		.getElementById("command-palette-backdrop")
+		?.addEventListener("click", closeCommandPalette);
+	document
+		.getElementById("command-palette-input")
+		?.addEventListener("input", () => {
+			_cmdActiveIdx = 0;
+			renderCommandPaletteList();
+		});
+	document
+		.getElementById("command-palette-list")
+		?.addEventListener("click", (ev) => {
+			const btn = ev.target.closest("[data-cmd-idx]");
+			if (!btn) return;
+			const item = _cmdItems[Number(btn.dataset.cmdIdx)];
+			if (item) {
+				closeCommandPalette();
+				item.run();
+			}
+		});
+
+	// 工业级确认弹窗按钮
+	document
+		.getElementById("confirm-dialog-ok")
+		?.addEventListener("click", () => resolveConfirmDialog(true));
+	document
+		.getElementById("confirm-dialog-cancel")
+		?.addEventListener("click", () => resolveConfirmDialog(false));
+	document
+		.getElementById("confirm-dialog-close")
+		?.addEventListener("click", () => resolveConfirmDialog(false));
+	document
+		.getElementById("confirm-dialog-backdrop")
+		?.addEventListener("click", () => resolveConfirmDialog(false));
+
+	// 浮盈落袋：快捷填入可提现比例按钮 (25% / 50% / 100%)
+	document.querySelectorAll("[data-sweep-fill-pct]").forEach((btn) => {
+		btn.addEventListener("click", (ev) => {
+			ev.preventDefault();
+			const pct = Number(btn.dataset.sweepFillPct || 0);
+			const withdrawable = Number(
+				state.sweepPage?.request_gate?.withdrawable_amount ??
+					Math.max(
+						0,
+						_sweepMoney(
+							state.sweepPage?.components?.ledger?.data?.locked_in_account,
+						) -
+							_sweepMoney(
+								state.sweepPage?.components?.ledger?.data?.pending_withdrawal,
+							),
+					),
+			);
+			const input = document.getElementById("sweep-withdraw-amount");
+			if (!input) return;
+			if (!Number.isFinite(withdrawable) || withdrawable <= 0) {
+				showToast("当前无可用可提现锁定利润", "info");
+				return;
+			}
+			const raw =
+				pct >= 1
+					? Math.floor(withdrawable)
+					: Math.floor((withdrawable * pct) / 100) * 100;
+			input.value = String(Math.max(0, raw || Math.floor(withdrawable * pct)));
+			input.focus();
+		});
+	});
+
+	// KPI 卡片回车/空格无障碍跳转 + 卡片聚光灯跟随
+	document
+		.querySelectorAll(".kpi-card--link[data-page-target]")
+		.forEach((card) => {
+			card.addEventListener("keydown", (ev) => {
+				if (ev.key === "Enter" || ev.key === " ") {
+					ev.preventDefault();
+					navigateTo(card.dataset.pageTarget);
+				}
+			});
+		});
+	document.addEventListener(
+		"pointermove",
+		(ev) => {
+			const card = ev.target.closest?.(
+				".kpi-card, .strategy-card, .health-card, .pt-candidate-card",
+			);
+			if (!card) return;
+			const rect = card.getBoundingClientRect();
+			card.style.setProperty(
+				"--spot-x",
+				`${Math.round(ev.clientX - rect.left)}px`,
+			);
+			card.style.setProperty(
+				"--spot-y",
+				`${Math.round(ev.clientY - rect.top)}px`,
+			);
+		},
+		{ passive: true },
+	);
 
 	// 会话列表表头排序（浮动盈亏 / 收益率）
 	document.querySelectorAll("th[data-session-sort]").forEach((th) => {
