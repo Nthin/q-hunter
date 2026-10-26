@@ -10,13 +10,13 @@
 
 ## 2026-10-26状态订正
 
-方案§3.9覆盖与其冲突的历史结论。R3已于10-20由用户裁决维持现状，不再待确认；10-22/26报告“未满horizon即P0”已撤销。R1缓存修正到10-26已上线、17153/26179命中，负载预算保持用户原裁决；不得把旧“未部署”或理想miss率当成当前故障。本地基础数据里程碑另修字段补全/复权、源错误、核查和版本证据，生产部署未授权，不以本地通过冒充现网生效。
+方案§3.9覆盖与其冲突的历史结论。R3已于10-20由用户裁决维持现状，不再待确认；10-22/26报告“未满horizon即P0”已撤销。R1缓存修正到10-26已上线、17153/26179命中，负载预算保持用户原裁决；不得把旧“未部署”或理想miss率当成当前故障。基础数据里程碑另修字段补全/复权、源错误、核查和版本证据，用户授权后23:38 CST已部署1719dcd；即时真实行情/资金守恒验收完成，750项本地回归通过，完整自然盘中周期尚待验收，不以独立进程实测冒充主调度已跑完。
 
 ## R1 · 盘中 tick 降载根因与优化（P1，性能）—— 缓存已部署，预算保持原裁决
 
 > 结论（2026-10-20 修订）：触发熔断的是 **`partial_evaluation`**（候选循环被剩余时间截断），不是 overrun 阈值——10-20 生产日志 reason 全为 `deadline_reserved_for_orders`，而 `deadline_ratio` 仅 0.880~0.918（阈值 1.20 对应 72s，早前版本写的「deadline 约 45s」有误）。结构性问题：`min_candidate_budget=100` 使自适应预算无法收敛（估算 60 只被抬回 100），半开探测预算 200 > 闭合态预算，故熔断在 closed/open/half_open 间震荡。分钟线 10-20 复测仅 0.0438s/只（10-19 为 0.131s/只）；bucket 缓存已实现并通过计数验证（1000→200 次真实拉取），但**单独不足以**消除 partial（100 只仍 59.3~65.9s > 可用 49.3s）。另新增 `minute_bars_cache` / `intraday_perf` 运行态回显，用真实分阶段数据替代外推。详见方案 §3.8 与 `postmarket-evidence/checklist-20261019-conclusions.md`。
 >
-> **2026-10-21 更正（盘中实测）**：上面「bucket 缓存已实现并通过计数验证（1000→200 次真实拉取）」**不成立**。那条验证在 5 个 tick 里复用了同一个 provider 实例，而生产每 tick 新建 `PaperTradingService`、provider 是实例级懒加载，缓存随之归零。现场 `minute_bars_cache`：同一 bucket 5975177 内 11:26 与 11:29 两个 tick 的 `calls` 都是 150、`hits` 都是 0、`cache_size` 都等于 `calls`。已改为进程级共享缓存并补上进行中 bar 的量回填（见方案 §3.8「2026-10-21 修正」），**未部署**；验收口径改为 `provider_instances>1` 且 `hits>0` 同时成立。
+> **2026-10-21 更正（盘中实测）**：上面「bucket 缓存已实现并通过计数验证（1000→200 次真实拉取）」**不成立**。那条验证在 5 个 tick 里复用了同一个 provider 实例，而生产每 tick 新建 `PaperTradingService`、provider 是实例级懒加载，缓存随之归零。现场 `minute_bars_cache`：同一 bucket 5975177 内 11:26 与 11:29 两个 tick 的 `calls` 都是 150、`hits` 都是 0、`cache_size` 都等于 `calls`。已改为进程级共享缓存并补上进行中 bar 的量回填（见方案 §3.8「2026-10-21 修正」），当时未部署、10-26已确认上线；旧口径 `provider_instances>1 && hits>0`为间接证据，本轮增加直接 `cross_instance_hits`，自然周期待读回。
 
 ### 背景
 
@@ -339,9 +339,9 @@ X3 为 `aggregate_signals` 新增了 `unevaluated_hunt_codes` 入参，为 `eval
 
 ---
 
-## R9 · 全部卖出决策不再带 `final_action=exit/reduce`（P1，可验证性/语义标注）—— 2026-10-20 新增；同晚裁决落地路径 b（未部署）
+## R9 · 全部卖出决策不再带 `final_action=exit/reduce`（P1，可验证性/语义标注）—— 2026-10-20新增并裁决路径b；10-26已验证运行分支
 
-> 结论：X3 修复（`6c61b8e`）首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被合并进 `hold` / `block_new_entry` 行，当日 10 笔卖单对应 **0 条** `final_action∈{exit,reduce}` 行，A2x 因此空集 PASS。**裁决（2026-10-20 晚，用户授权自主选择推荐项）：采纳路径 b** —— `close_exit_dispatch` 在真实下单（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 `final_action` 并链接卖单，dispatch 记录 `original_final_action`；blocked outcome 不改写；仍按精确 decision_time 命中（10-12 错链防护不变）。已实现并验证（`replay/r9-exit-dispatch-verify.py` 四场景 + 断言全过、全量 pytest 685 passed），**未部署**（待非交易时段部署）。检查侧防空集已同步落地（A2x 反向追溯，10-20/10-19 回放均 PASS）。
+> 结论：X3 修复（`6c61b8e`）首个生效日（10-20）起，time-stop 与 avoid 触发的卖出派单被合并进 `hold` / `block_new_entry` 行，当日 10 笔卖单对应 **0 条** `final_action∈{exit,reduce}` 行，A2x 因此空集 PASS。**裁决（2026-10-20 晚，用户授权自主选择推荐项）：采纳路径 b** —— `close_exit_dispatch` 在真实下单（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 `final_action` 并链接卖单，dispatch 记录 `original_final_action`；blocked outcome 不改写；仍按精确 decision_time 命中（10-12 错链防护不变）。已实现并验证（`replay/r9-exit-dispatch-verify.py` 四场景 + 断言全过、全量 pytest 685 passed），当时未部署，10-23真实time-stop决策已能读回原HOLD改写EXIT的该分支；不再列作当前未部署。检查侧防空集已同步落地（A2x 反向追溯，10-20/10-19 回放均 PASS）。
 
 ### 背景
 

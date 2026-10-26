@@ -95,7 +95,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 ### 东方财富直连
 
 - 当前允许的 push 行情 host 仅为 `push2test` / `push2delay`；其他 push2 系 host 不得恢复。
-- `last_errors` 命中 `RemoteDisconnected`、`ConnectionReset` 或 `RST`：核对是否当前持续故障、实际请求及备用host；需要开关/部署变更时另行授权，不凭历史错误文本自动建议关闭总闸。
+- `last_errors` 命中 `RemoteDisconnected`、`ConnectionReset` 或 `RST`，以及累计http_error：仅作为带原周期完成时点的历史观察，不直接加入blocked/must_handle。它们不证明当前仍失败，也不证明已被备用host/熔断吸收。当前HTTP不可用、调度异常和周期有效数据按各自证据独立判读；需要开关/部署变更另行授权。
 - 普通 SSL/超时类 `http_error` 由 host failover 与按域熔断吸收，进入观察；同时报告备用 host 命中和 breaker 状态。
 - `empty_rows`、`data_missing` 不属于 RST 杀闸条件。
 - tick 的过期拒绝比例较高：核对原始成交时间、查询窗口和实际影响；不能据此自动关闭tick数据源或把缓存跳过算成外部延迟。

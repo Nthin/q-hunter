@@ -590,3 +590,86 @@ def test_postmarket_cli_string_path_reaches_hash_audit(monkeypatch, tmp_path, ca
     output = capsys.readouterr().out
     assert "A9x" in output
     assert hashlib.sha256(source.read_bytes()).hexdigest() in output
+
+
+def test_ops_historical_source_error_never_blocks_current_service():
+    import ast
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    snapshot = {
+        "last_errors": {"tick": "RemoteDisconnected: ConnectionReset RST"},
+        "counters": {"tick": {"http_error": 154}},
+    }
+    manifest = {"last_intraday_tick_completed_at": "2026-10-26T06:59:45+00:00"}
+    result = mod.assess_source_error_history(snapshot, manifest)
+    assert result["must_handle"] == []
+    assert result["current_failure_proven"] is False
+    assert result["connection_reset_recorded"] is True
+    assert result["cycle_completed_at"] == manifest["last_intraday_tick_completed_at"]
+    assert result["observations"] and "历史" in result["observations"][0]
+    assert "已由" not in result["observations"][0]  # 也不得反向伪称已经恢复
+    unknown = mod.assess_source_error_history({}, {})
+    assert unknown["http_error_count_recorded"] is None
+    assert unknown["connection_reset_recorded"] is None
+
+    tree = ast.parse(mod.build_remote_script(12, 5))
+    nodes = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("assess_")
+    ]
+    scope = {}
+    exec(  # noqa: S102 — 执行仓库内实际判断函数
+        compile(
+            ast.Module(body=nodes, type_ignores=[]), "actual_remote_helpers", "exec"
+        ),
+        scope,
+    )
+    assert scope["assess_source_error_history"](snapshot, manifest) == result
+    # 检查实际远程汇总调用，防止helper已改而常见主路径仍把历史文本加入risks。
+    history = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "eastmoney_error_history"
+    )
+    append = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Attribute)
+        and node.value.func.attr == "extend"
+        and isinstance(node.value.func.value, ast.Name)
+        and node.value.func.value.id == "suggestions"
+        and "eastmoney_error_history" in ast.unparse(node)
+    )
+    scope.update(
+        eastmoney_client_snapshot=snapshot,
+        session_input_manifest=manifest,
+        risks=[],
+        suggestions=[],
+    )
+    exec(  # noqa: S102 — 执行仓库内实际汇总路径
+        compile(
+            ast.Module(body=[history, append], type_ignores=[]),
+            "actual_remote_history_path",
+            "exec",
+        ),
+        scope,
+    )
+    assert scope["risks"] == []
+    assert scope["suggestions"] == result["observations"]
+    # 最终JSON也须回显同一个结构化裁决，不只写中间变量或提示文案。
+    assert any(
+        isinstance(node, ast.Dict)
+        and any(
+            isinstance(key, ast.Constant)
+            and key.value == "error_history"
+            and isinstance(value, ast.Name)
+            and value.id == "eastmoney_error_history"
+            for key, value in zip(node.keys, node.values, strict=True)
+        )
+        for node in ast.walk(tree)
+    )

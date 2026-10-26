@@ -236,6 +236,50 @@ def assess_tick_prefetch(
     }
 
 
+def assess_source_error_history(snapshot: dict, manifest: dict) -> dict:
+    """last_errors保留历史值，累计错误计数也不证明本周期或当前仍失败。"""
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    errors = snapshot.get("last_errors")
+    counters = snapshot.get("counters")
+    http_errors = (
+        sum(
+            value.get("http_error", 0)
+            for value in counters.values()
+            if isinstance(value, dict) and isinstance(value.get("http_error", 0), int)
+        )
+        if isinstance(counters, dict)
+        else None
+    )
+    reset_seen = (
+        any(
+            any(
+                token in str(message)
+                for token in ("RemoteDisconnected", "ConnectionReset", "RST")
+            )
+            for message in errors.values()
+        )
+        if isinstance(errors, dict)
+        else None
+    )
+    observations = []
+    completed_at = manifest.get("last_intraday_tick_completed_at")
+    if reset_seen or http_errors:
+        observations.append(
+            f"东财历史错误快照（周期完成于 {completed_at or '未知'}）："
+            f"连接重置记录={reset_seen}，累计http_error={http_errors}；"
+            "last_errors/累计计数不能证明当前持续故障，须结合对应周期有效数据、HTTP结果及原始时点；不自动开关数据源"
+        )
+    return {
+        "scope": "cumulative_error_history_in_last_completed_cycle",
+        "cycle_completed_at": completed_at,
+        "connection_reset_recorded": reset_seen,
+        "http_error_count_recorded": http_errors,
+        "current_failure_proven": False,
+        "must_handle": [],
+        "observations": observations,
+    }
+
+
 def build_remote_script(timeout: int, session_id: int | None) -> str:
     session_expr = "None" if session_id is None else str(session_id)
     template = r"""
@@ -886,28 +930,9 @@ if not stockdb_share_batch.get("ok"):
 elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"].get("seconds", 0) and float(stockdb_probe_summary["share_info_batch"].get("seconds") or 0) > 8:
     suggestions.append(f"StockDB share-info/batch 探针耗时 {stockdb_probe_summary['share_info_batch'].get('seconds')} 秒，需观察批量补源性能")
 
-# 东方财富源错误仅作事实分类；变更开关须另行授权，不凭历史文本杀闸。
-# 其余 http_error 由 host failover 与按域熔断吸收，进入观察项。
-_em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
-_em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
-_em_http_error_total = 0
-for _d, _c in _em_counters.items():
-    if isinstance(_c, dict):
-        _em_http_error_total += int(_c.get("http_error") or 0)
-_em_rst_hit = any(
-    _msg and ("RemoteDisconnected" in str(_msg) or "ConnectionReset" in str(_msg) or "RST" in str(_msg))
-    for _msg in _em_last_errors.values()
-)
-if _em_rst_hit:
-    risks.append(
-        "东财兜底客户端 last_errors 命中 RemoteDisconnected/ConnectionReset/RST；"
-        "核对当前失败时段、备用 host 和策略覆盖；不自动开关数据源"
-    )
-elif _em_http_error_total > 0:
-    suggestions.append(
-        f"东财兜底客户端 http_error={_em_http_error_total}（非 RST，已由 host failover/熔断吸收）；"
-        "观察备用 host 命中率与 breaker 状态"
-    )
+# 错误文本和累计计数只能证明历史发生过，不直接加入阻塞汇总，也不声称已被吸收。
+eastmoney_error_history = assess_source_error_history(eastmoney_client_snapshot, session_input_manifest)
+suggestions.extend(eastmoney_error_history["observations"])
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
@@ -1795,6 +1820,7 @@ result = {
         "main_money_flow": data_source_strategy_summary.get("main_money_flow"),
         "eastmoney": {
             "client_snapshot": eastmoney_client_snapshot,
+            "error_history": eastmoney_error_history,
             "snapshot_scope": "active session 完成盘中周期后写入；非盘中为空不代表故障",
         },
         "db_probe": data_source_strategy_summary.get("db_probe"),
@@ -1837,7 +1863,9 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
             "__ASSESSMENTS__",
             inspect.getsource(assess_minute_bars_cache)
             + "\n"
-            + inspect.getsource(assess_tick_prefetch),
+            + inspect.getsource(assess_tick_prefetch)
+            + "\n"
+            + inspect.getsource(assess_source_error_history),
         )
     )
 
