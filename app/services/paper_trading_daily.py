@@ -1240,6 +1240,20 @@ class DailyRunService(BasePaperSubService):
                 trade_date,
             )
 
+        # 卖单 stale 撤单（§8.5）：限价被盘口抛开的挂单会永久堵住退出，
+        # 也让当日 Profit Sweep 静默检查失败。先撤单再评估。
+        cancelled_stale_sells = self._service.reconciler.cancel_stale_open_sells(
+            session.id
+        )
+        if cancelled_stale_sells:
+            perf.incr("stale_sell_cancelled", cancelled_stale_sells)
+            logger.warning(
+                "daily cancelled stale open sell orders: session=%s trade_date=%s count=%s",
+                session.id,
+                trade_date,
+                cancelled_stale_sells,
+            )
+
         def _close(
             symbol: str,
             action: str,

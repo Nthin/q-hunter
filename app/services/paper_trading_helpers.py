@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 from threading import Lock
@@ -128,6 +129,21 @@ _LIMIT_UP_BUY_HOLD_KEY = "limit_up_buy_hold"
 _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY = "open_buy_cancel_limit_up_hold_at"
 _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON = "limit_up_buy_hold"
 
+# ---- 卖单 stale 撤单（2026-10-26，§8.5）-------------------------------------
+# 卖单挂出去后价格反向走高会让限价永远落在盘口之外：订单既不成也不报错，
+# 每个 tick 都被 ``open_sell_exists`` 挡住退出，收盘又挡住 Profit Sweep 结算。
+# 买单已有 stale 撤单，卖单此前没有，2026-10-22（000823）与 10-26（002912）
+# 两次因此丢了整段退出窗口。
+_OPEN_SELL_CANCEL_MIN_AGE = timedelta(minutes=15)
+_OPEN_SELL_CANCEL_RETRY_COOLDOWN = timedelta(minutes=10)
+_OPEN_SELL_CANCEL_LAST_ATTEMPT_AT_KEY = "open_sell_cancel_last_attempt_at"
+_OPEN_SELL_CANCEL_REQUESTED_AT_KEY = "open_sell_cancel_requested_at"
+_OPEN_SELL_CANCEL_REASON_KEY = "open_sell_cancel_reason"
+_OPEN_SELL_CANCEL_ERROR_KEY = "open_sell_cancel_error"
+_OPEN_SELL_CANCEL_ERROR_CODE_KEY = "open_sell_cancel_error_code"
+_OPEN_SELL_CANCEL_SUBMISSION_STATUS_KEY = "open_sell_cancel_submission_status"
+_OPEN_SELL_CANCEL_REASON_STALE = "stale_open_sell_order"
+
 
 # ---------------------------------------------------------------------------
 # 拒单自动重试常量
@@ -218,6 +234,19 @@ def _to_normalized_text(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip().lower()
+
+
+def _to_optional_float(value: Any) -> float | None:
+    """宽松转 float；缺失/非法/布尔/NaN 一律返回 ``None``，不当成 0。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def _contains_any(text: str, hints: set[str]) -> bool:
@@ -515,6 +544,26 @@ def _is_limit_up_buy_price(
         return False
     upper = round(prev_close * (1 + _get_price_limit_ratio(symbol, name)), 2)
     return round(price, 2) == upper
+
+
+def _is_stale_open_sell_price(
+    limit_price: Any,
+    best_ask_price: Any,
+) -> bool:
+    """卖单限价是否已高于当前卖一（挂单失去成交可能）。
+
+    卖单成交需要买盘抬到限价。限价高于当前卖一时，最优卖价已经在自己的
+    价格下方，自己的卖单排在盘口上方，只能等价格涨上去才可能成交。
+    任一价格缺失、非法或非正时返回 ``False``：行情不可读不得促成撤单
+    这类不可逆动作。
+    """
+    limit = _to_optional_float(limit_price)
+    best_ask = _to_optional_float(best_ask_price)
+    if limit is None or best_ask is None:
+        return False
+    if limit <= 0 or best_ask <= 0:
+        return False
+    return round(limit, 2) > round(best_ask, 2)
 
 
 def _validate_price_limit(

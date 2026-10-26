@@ -984,6 +984,31 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 **2026-10-20 R9/X1 契约修订（路径 b，用户授权采纳）**：X3 修复后 time-stop/avoid 退出派单落在 hold/block_new_entry 行（同 decision_time 已有行且非 exit/reduce → 只 merge dispatch、不链接），当日 10 笔卖单 0 条 exit/reduce 行，A2x 空集通过。新契约：`close_exit_dispatch` 在 outcome ∈ {ordered, submission_unknown}（真实下单）且既有行 `final_action ∉ {exit,reduce}` 时，**改写该行 final_action 为本次 action 并写 linked_trade_id**；dispatch payload 增加 `original_final_action` 供审计还原。blocked outcome（no_sellable_qty/window_blocked/position_sync_failed 等）保持 HOLD+dispatch 形态不变（不下单就不是退出决策）；无既有行时仍按 action 新建。仍按精确 decision_time 命中同 symbol 同 tick 行，禁止跨行猜（10-12 型错链防护初衷不变）。否决 (a)：aggregator 对 time-stop 命中返回 EXIT 会与 X3 的 HOLD 降级分支冲突、把期限规则伪装成聚合结论；否决纯 (c)：只改检查口径会保留生产侧语义债（final_action 与实际动作长期不符）。历史数据不回填；10-20 起新卖单适用新契约。
 - 不改 OPEN/ADD 收口枚举，不改费用、槽位、time-stop 期限。不部署，不改生产数据。
 
+### 8.5 2026-10-26 卖单 stale 撤单（用户已授权实现，不部署）
+
+10-26 盘中实证：002912 的 `intraday_time_stop` 卖单 15640 于 09:41:43 以限价 26.38 提交（当时贴合买一），随后价格回落至 25.38，订单既未成交也未报错，bridge `/orders/query` 持续返回 `order_status=1`（submitted）、`filled_volume=0`、`ord_rej_reason=0`。本地 `paper_trades_v2.id=15640` 同为 `submitted`。从 11:14 到 13:39 共 132 个 tick 在 `_step_execute_intraday_exits_and_reduces` 命中 `open_sell_trade_map` 后记 `open_sell_exists` 跳过退出，仓位无法了结；该未终态订单同时使 `check_order_silence` 返回 `local_open_orders`，`settle()` 会在 15:35 直接 `skipped`。人工撤单后下一 tick 重挂 15655，25.28 成交 300 股，静默恢复。
+
+同型先例：`postmarket-verification-20261022.md` 记录 000823 的 time-stop 卖单 15606 过期、持仓仍在，被 `open_sell_exists` 挡住 12 条。两次都不是偶发，而是缺一条分支：stale 撤单只对买单实现。
+
+**冻结口径（2026-10-26 裁决）：**
+
+- 覆盖对象：仅 `direction=sell`、`order_status` 属于 `_OPEN_SELL_ORDER_STATUSES` 且带 `bridge_order_id` 的订单。不处理 `price_rejected`（从未到达 broker）与 `submission_unknown`/`bridge_error`（提交结果不确定，必须保持冻结，交由既有 uncertain 冻结与 reconcile 反查处理）。
+- 报价守卫：必须先取到当前快照。撤单条件为 `best_ask > 限价`（卖单已失去成交可能）。行情取不到、或快照缺价格字段时**不撤单**，只记 debug 日志，避免用缺失数据促成不可逆动作。
+- 时长门槛：`submitted_at` 起 ≥ 15 分钟才可撤。15 分钟覆盖三个盘中 tick 周期（60s），足以区分“行情把限价甩开”与“下一 tick 就开始反弹”，又不会把一次正常的短线震荡当成挂空。
+- 频控：同一笔订单两次撤单尝试间隔 ≥ 10 分钟，`extra.open_sell_cancel_last_attempt_at` 记录尝试时间，`extra.open_sell_cancel_reason` 记录原因。
+- 撤单成功（`submission_status=accepted`）：订单转 `pending_cancel`，由既有 `reconcile_orders` 的 pending_cancel 路径收敛（bridge 侧终态 5/6 归一到 `cancelled`/`partially_cancelled`，超过 4 小时未收敛则本地自动关单）。本改动不新增终态写法。
+- 撤单失败/不支持：只写审计字段与 warning 日志，不改 `order_status`，下一周期重试受频控约束。
+- 不引入改价重挂：卖出价格由下一次 EXIT/REDUCE 派单按当时盘口重新计算，避免在同一 tick 内制造撤-挂循环。
+- 不改 `open_sell_exists` 阻塞语义本身：只要仍有未终态卖单在，退出仍被挡。改的是让这类挂单不再无限期滞留。
+
+**附带语义（有意选择，不是缺陷）：**
+
+- 撤单成功后 1 个 tick 内退出仍被 `open_sell_exists` 挡住：`pending_cancel` 仍在 `_OPEN_SELL_ORDER_STATUSES` 里。下一 tick 的 `step2.initial_reconcile` 把 bridge 终态读回为 `cancelled`（status=5/6）后，step7 才能重挂。这与 10-26 人工撤单后 13:55 tick 重挂 15655 的现场行为一致，也是不造双重卖出的代价。
+- 重挂与否取决于该 tick 是否有退出信号。time-stop 持仓每 tick 重算到期，会自然重挂；`intraday_exit_signal` 若当 tick 不再触发，持仓继续持有，等下一次退出决策。这个差异属有意取舍：挂单等待旧限价回升可能在“价格永不回”的形态下永远不成交（即 10-26 的事故），而重挂拿的是当期盘口。
+- 日级路径也调用同一入口（在 15:35 Profit Sweep 静默检查之前）。当日盘中挂出的未成交卖单为日单，收盘即失效；被撤也不会损失次日成交机会，反而是重新以收盘价挂出。
+
+**不做的事：** 不改买单 stale 逻辑（T8 涨停保持语义不变）、不改 time-stop 期限、不改费用、不改槽位、不改 `_OPEN_SELL_ORDER_STATUSES` 集合、不写历史数据。本轮不部署。
+
 ---
 
 ## 9. 任务状态表
@@ -1003,6 +1028,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T10b | 反事实卖单状态与持仓后续决策覆盖审计 | §8.2.1 | VERIFIED：新进程全窗口完成；零持仓不成交/收费，缺退出输入明确不可验证 |
 | T10c | 冻结窗口新进程复评、持久结果读回与结论修正 | T10a、T10b | VERIFIED：15日原窗口复评已落盘；193笔基线不变；不可恢复历史输入不再阻塞工具修正 |
 | T10d | 日常守卫/专项复评双模式 skill | T10c | VERIFIED：独立进程日常默认命令重建同87笔，A11 PASS；不每日六问、不自动调参 |
+| T11 | 卖单 stale 撤单（§8.5） | 10-22 / 10-26 两次实证 | IMPLEMENTED：未部署、未在真实盘中触发 |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -1086,3 +1112,5 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | 2026-10-20 晚 | R9/X1 裁决落地（路径 b，未部署） | 用户授权自主选择推荐项。**采纳路径 b**：`close_exit_dispatch` 真实下单（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 `final_action` 并写 `linked_trade_id`，dispatch 记录 `original_final_action`；blocked outcome 不改写；精确 decision_time 命中不变（10-12 错链防护不变）。否决 (a)（aggregator 对 time-stop 返回 EXIT 会与 X3 HOLD 降级分支冲突、把期限规则伪装成聚合结论）与纯 (c)（只改检查口径保留生产语义债）。改动：`paper_trading_helpers.close_exit_dispatch`（改写+链接+original）、`paper_trading_snapshot.merge_decision_snapshot_extra`（final_action 非 None 时覆写命中行）。验证：`replay/r9-exit-dispatch-verify.py` 四场景断言全过（hold+ordered→改写链接；blocked→不改写不链接；无行→新建；已是 exit→只补链接）；全量 pytest 685 passed。配套：A2x 防空集反向追溯已落地（10-20/10-19 回放 PASS）；SKILL O4 更新为部署后首日验收。**未部署**（待非交易时段）。历史数据不回填；10-20 起新卖单适用新契约。 |
 | 2026-10-21（补做于 10-22） | P0 后第二十七个完整交易日盘后验证 | 见 `postmarket-verification-20261021.md`。决策路径检查 PASS；A9 WARN 是补做时 manifest 已滚动的预期结果，不是当日生产故障。实时槽位/权益读数不能当成 10-21 收盘状态。8 笔卖单全部追溯到 exit 行并带 `original_final_action`，O4 首日契约成立。当日没有占位 0.0 弱信号退出。未改参数、未部署、未迁移。 |
 | 2026-10-22 | P0 后第二十八个完整交易日盘后验证 | 见 `postmarket-verification-20261022.md`。脚本 PASS=25 / FAIL=0 / WARN=1。O1 升级：进程级分钟缓存修正仍未部署，最后一 tick 命中=0。O2 升级为 P0：165 条占位 0.0 退出打在当日买入、期限未到的持仓上，被 T+1 拦住，无成交。O4 结案。未改参数、未部署、未迁移。 |
+| 2026-10-26 | 人工撤单与 002912 time-stop 卖单收口 | 盘中 002912 卖单 15640（限价 26.38）在价格回落至 25.43 后持续未成交，132 个 tick 被 `open_sell_exists` 挡住退出；该未终态订单同时会让 15:35 的 Profit Sweep 结算因 `local_open_orders` 被跳过。用户授权后 POST bridge `/orders/cancel`：bridge `order_status` 由 1 → 5，本地 15640 → `cancelled`；下一 tick 重挂 15655，25.28 成交 300 股，`net_pnl=597.82`，持仓 10→9，`order-silence` 由 `local_open_orders` 恢复 `silent=true`。本轮不部署。 |
+| 2026-10-26 | T11 卖单 stale 撤单编码落地（§8.5，未部署） | 新增 `_OPEN_SELL_CANCEL_*` 常量、`_is_stale_open_sell_price`、`_to_optional_float`（helpers），新增 `OrderReconcilerService.cancel_stale_open_sells` / `_maybe_cancel_stale_open_sell` / `_current_best_ask` 与 `_align_datetime_axis`（reconciler），在 intraday `step7.exits_and_reduces` 与 daily `_step_execute_exits_and_reduces` 入口调用。守卫：仅未终态卖单、排除 `submission_unknown`/`bridge_error`、`pending_cancel` 不重入、≥15 分钟、同单 10 分钟频控、行情取不到不撤、仅当限价高于当前卖一才撤；撤单成功只置 `pending_cancel` 交给既有 reconcile 收敛。回显：time-stop manifest 新增 `stale_sell_cancel{cancelled_count,min_age_seconds,retry_cooldown_seconds}`，daily perf 新增 `stale_sell_cancelled`。验证：新增 `tests/test_stale_open_sell_cancel.py` 36 项（含撤单 → pending_cancel → reconcile 收敛 → open map 清空的端到端链路），全套 722 PASS；`tests/test_paper_service_layering.py` 18 PASS。未部署、未在真实盘中验证。 |

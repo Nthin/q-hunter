@@ -97,6 +97,8 @@ from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
     DISPATCH_OUTCOME_WINDOW_BLOCKED,
     SIGNAL_AUDIT_COUNTER_KEYS,
+    _OPEN_SELL_CANCEL_MIN_AGE,
+    _OPEN_SELL_CANCEL_RETRY_COOLDOWN,
     _coerce_initial_size_fraction,
     _counts_as_effective_order,
     _is_open_buy_order_status,
@@ -560,6 +562,8 @@ class _IntradayTickState:
     # --- execute phase 共享状态 ---
     exit_count: int = 0
     open_count: int = 0
+    # 本 tick 被撤的 stale 卖单笔数（§8.5），写入 manifest 供巡检回溯
+    stale_sell_cancelled: int = 0
     available_cash: float = 0.0
     open_buy_trade_map: dict[str, list[Any]] = field(default_factory=dict)
 
@@ -2050,8 +2054,18 @@ def _step_execute_intraday_exits_and_reduces(
 
     time_stop_days = int((group.action_policy or {}).get("time_stop_days", 0))
     sell_reject_cooldown_cache: dict[tuple[str, str], bool] = {}
-    open_sell_trade_map = service.reconciler.get_open_sell_trade_map(session_id)
     uncertain_sell_cache: dict[str, bool] = {}
+    # 卖单 stale 撤单（§8.5）：限价被盘口抛开的挂单会永久堵住退出；
+    # 放在本步可让同一 tick 的 step7 重新派单。
+    cancelled_stale_sells = service.reconciler.cancel_stale_open_sells(session_id)
+    state.stale_sell_cancelled += cancelled_stale_sells
+    if cancelled_stale_sells:
+        logger.warning(
+            "intraday cancelled stale open sell orders: session=%s count=%s",
+            session_id,
+            cancelled_stale_sells,
+        )
+    open_sell_trade_map = service.reconciler.get_open_sell_trade_map(session_id)
 
     for symbol, snapshot in state.exit_signals:
         pos = local_positions.get(symbol)
@@ -2649,6 +2663,12 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     # P6：盘中日线构建降级计数（turnover T-1 回退 / 尾行校验重拉）与
     # P2 快照写入统计，暴露到 manifest 供健康面板 / 巡检消费。
     manifest["intraday_bars_stats"] = dict(state.intraday_bars_stats)
+    # §8.5 卖单 stale 撤单回显：0 表示本 tick 无挂空卖单，与大干 0 严格区分。
+    manifest["stale_sell_cancel"] = {
+        "cancelled_count": int(state.stale_sell_cancelled),
+        "min_age_seconds": int(_OPEN_SELL_CANCEL_MIN_AGE.total_seconds()),
+        "retry_cooldown_seconds": int(_OPEN_SELL_CANCEL_RETRY_COOLDOWN.total_seconds()),
+    }
     manifest["decision_rows_written"] = state.decision_rows_written
     manifest["decision_rows_deduped"] = state.decision_rows_deduped
     manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)

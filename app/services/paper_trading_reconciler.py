@@ -57,6 +57,15 @@ from app.services.paper_trading_helpers import (
     _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY,
     _LIMIT_UP_BUY_HOLD_KEY,
     _OPEN_BUY_ORDER_STATUSES,
+    _OPEN_SELL_CANCEL_ERROR_CODE_KEY,
+    _OPEN_SELL_CANCEL_ERROR_KEY,
+    _OPEN_SELL_CANCEL_LAST_ATTEMPT_AT_KEY,
+    _OPEN_SELL_CANCEL_MIN_AGE,
+    _OPEN_SELL_CANCEL_REASON_KEY,
+    _OPEN_SELL_CANCEL_REASON_STALE,
+    _OPEN_SELL_CANCEL_REQUESTED_AT_KEY,
+    _OPEN_SELL_CANCEL_RETRY_COOLDOWN,
+    _OPEN_SELL_CANCEL_SUBMISSION_STATUS_KEY,
     _OPEN_SELL_ORDER_STATUSES,
     _RECONCILABLE_ORDER_STATUSES,
     _RECONCILE_MISSING_ORDER_AUTO_CLOSED_AT_KEY,
@@ -74,6 +83,7 @@ from app.services.paper_trading_helpers import (
     _counts_as_effective_order,
     _is_open_buy_order_status,
     _is_open_sell_order_status,
+    _is_stale_open_sell_price,
     _is_retry_backoff_satisfied,
     _is_submission_uncertain_trade,
     _parse_optional_datetime,
@@ -85,6 +95,7 @@ from app.services.paper_trading_helpers import (
     _resolve_retry_trigger_reason,
     _should_auto_close_missing_uncertain_trade,
     _to_normalized_text,
+    _to_optional_float,
     _utc_now,
     classify_trade_submission_result,
     derive_trade_pnl_from_snapshot,
@@ -97,6 +108,20 @@ _LEGACY_PENDING_NEW_RECOVERY_ATTEMPTED_AT_KEY = (
     "legacy_pending_new_recovery_attempted_at"
 )
 _LEGACY_PENDING_NEW_RECOVERY_RETRY_COOLDOWN = timedelta(minutes=30)
+
+
+def _align_datetime_axis(now: datetime, other: datetime) -> tuple[datetime, datetime]:
+    """把两个 datetime 对齐到同一时间轴，避免 tz 混用导致比较抛 TypeError。
+
+    生产 PG 的 `DateTime(timezone=True)` 返回 tz-aware，而本地 SQLite 与部分旧行
+    返回 naive。直接相减会抛 "can't subtract offset-naive and offset-aware"。
+    这里只对齐时区标记，不改变实际时刻语义：naive 一侧按另一侧的时区补齐。
+    """
+    if (now.tzinfo is None) == (other.tzinfo is None):
+        return now, other
+    if now.tzinfo is None:
+        return now.replace(tzinfo=other.tzinfo), other
+    return now, other.replace(tzinfo=now.tzinfo)
 
 
 class OrderReconcilerService(BasePaperSubService):
@@ -691,6 +716,194 @@ class OrderReconcilerService(BasePaperSubService):
 
         self.db.commit()
         return updated
+
+    # ---- stale sell 撤单（2026-10-26，§8.5）--------------------------------
+
+    def cancel_stale_open_sells(self, session_id: int) -> int:
+        """撤掉本会话中已失去成交可能的卖单，返回实际发出撤单的笔数。
+
+        行情按 symbol 缓存，同一 tick 内多笔同标的订单只拉一次。仅在真的
+        发生变更时提交，避免无意义的 flush。
+        """
+        try:
+            trades = self.get_open_sell_trades(session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "stale sell cancel skipped: local query failed | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return 0
+        if not trades:
+            return 0
+
+        quote_cache: dict[str, float | None] = {}
+        cancelled = 0
+        changed = False
+        for trade in trades:
+            try:
+                touched = self._maybe_cancel_stale_open_sell(
+                    trade, quote_cache=quote_cache
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "stale sell cancel failed: trade_id=%s symbol=%s err=%s",
+                    trade.id,
+                    trade.symbol,
+                    exc,
+                    exc_info=True,
+                )
+                continue
+            if not touched:
+                continue
+            changed = True
+            if trade.order_status == "pending_cancel":
+                cancelled += 1
+        if changed:
+            self.db.commit()
+        return cancelled
+
+    def _current_best_ask(
+        self, symbol: str, cache: dict[str, float | None] | None = None
+    ) -> float | None:
+        """取当前卖一价；取不到返回 ``None``（调用方不得据此撤单）。"""
+        key = str(symbol or "").strip()
+        if not key:
+            return None
+        if cache is not None and key in cache:
+            return cache[key]
+        payload = None
+        try:
+            payload = self._service.bridge.get_quote_snapshot(key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "stale sell cancel quote fetch failed: symbol=%s err=%s", key, exc
+            )
+        best_ask: float | None = None
+        if isinstance(payload, dict):
+            for field in ("best_ask_price", "ask_px_1"):
+                best_ask = _to_optional_float(payload.get(field))
+                if best_ask is not None:
+                    break
+        if cache is not None:
+            cache[key] = best_ask
+        return best_ask
+
+    def _maybe_cancel_stale_open_sell(
+        self,
+        trade: PaperTrade,
+        *,
+        quote_cache: dict[str, float | None] | None = None,
+    ) -> bool:
+        """价格反向走高后卖单永远吸不到撮合时，主动撤单解除 open_sell 阻塞。
+
+        背景：卖单只能 stale 滞留。订单既不成也不报错，每个 tick 都被
+        ``open_sell_exists`` 挡住退出，收盘又挡住 Profit Sweep 静默检查。
+
+        保守边界：
+        - 只处理 ``_OPEN_SELL_ORDER_STATUSES`` 且带 ``bridge_order_id`` 的卖单；
+          提交结果不确定（``submission_unknown`` / ``bridge_error``）保持冻结。
+        - 行情取不到时不撤单；必须能确认当前卖一高于限价才动作。
+        - 撤单成功只置 ``pending_cancel``，终态交给既有 reconcile 路径收敛。
+        - 同单两次尝试至少隔 ``_OPEN_SELL_CANCEL_RETRY_COOLDOWN``。
+        """
+        if (
+            trade.direction != "sell"
+            or not trade.bridge_order_id
+            or not _is_open_sell_order_status(trade.order_status)
+        ):
+            return False
+        if _is_submission_uncertain_trade(trade):
+            return False
+        if trade.order_status == "pending_cancel":
+            # 已在撤单途中，交给既有 pending_cancel 超时路径收口。
+            return False
+
+        remaining_qty = max(
+            0, int(trade.quantity or 0) - int(trade.filled_quantity or 0)
+        )
+        if remaining_qty <= 0:
+            return False
+
+        now = _utc_now()
+        submitted_at = trade.submitted_at or trade.created_at or now
+        # 统一到同一时间轴：生产 PG 返回 tz-aware，本地 SQLite 与旧行可能返回
+        # naive。「can't subtract offset-naive and offset-aware」不能当成「不需撤单」。
+        now, submitted_at = _align_datetime_axis(now, submitted_at)
+        if now - submitted_at < _OPEN_SELL_CANCEL_MIN_AGE:
+            return False
+
+        old_extra = trade.extra if isinstance(trade.extra, dict) else {}
+        extra = old_extra.copy()
+        last_attempt_at = _parse_optional_datetime(
+            extra.get(_OPEN_SELL_CANCEL_LAST_ATTEMPT_AT_KEY)
+        )
+        if last_attempt_at is not None:
+            aligned_now, aligned_attempt = _align_datetime_axis(now, last_attempt_at)
+            if aligned_now - aligned_attempt < _OPEN_SELL_CANCEL_RETRY_COOLDOWN:
+                return False
+
+        best_ask = self._current_best_ask(trade.symbol, quote_cache)
+        if not _is_stale_open_sell_price(trade.submitted_price, best_ask):
+            return False
+
+        cancel_resp = self._service.bridge.cancel_order(trade.bridge_order_id)
+        cancel_submission_status = _to_normalized_text(
+            cancel_resp.get("submission_status")
+        )
+        extra[_OPEN_SELL_CANCEL_LAST_ATTEMPT_AT_KEY] = now.isoformat()
+        extra[_OPEN_SELL_CANCEL_REASON_KEY] = _OPEN_SELL_CANCEL_REASON_STALE
+        extra[_OPEN_SELL_CANCEL_SUBMISSION_STATUS_KEY] = (
+            cancel_submission_status or "unknown"
+        )
+        extra[_OPEN_SELL_CANCEL_ERROR_KEY] = cancel_resp.get(
+            "error"
+        ) or cancel_resp.get("message")
+        extra[_OPEN_SELL_CANCEL_ERROR_CODE_KEY] = cancel_resp.get("error_code")
+        extra["stale_sell_best_ask_at_cancel"] = best_ask
+
+        if cancel_submission_status == "accepted":
+            trade.order_status = str(
+                cancel_resp.get("order_status") or "pending_cancel"
+            )
+            extra[_OPEN_SELL_CANCEL_REQUESTED_AT_KEY] = now.isoformat()
+            logger.warning(
+                "requested cancel for stale open sell order: trade_id=%s bridge_order_id=%s symbol=%s limit_price=%s best_ask=%s age_seconds=%s remaining_qty=%s status=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                trade.submitted_price,
+                best_ask,
+                round((now - submitted_at).total_seconds(), 1),
+                remaining_qty,
+                trade.order_status,
+            )
+        elif cancel_submission_status == "unsupported":
+            logger.warning(
+                "bridge cancel unsupported for stale open sell order: trade_id=%s bridge_order_id=%s symbol=%s limit_price=%s best_ask=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                trade.submitted_price,
+                best_ask,
+            )
+        else:
+            logger.warning(
+                "bridge cancel failed for stale open sell order: trade_id=%s bridge_order_id=%s symbol=%s limit_price=%s best_ask=%s submission_status=%s error=%s",
+                trade.id,
+                trade.bridge_order_id,
+                trade.symbol,
+                trade.submitted_price,
+                best_ask,
+                cancel_submission_status or "unknown",
+                cancel_resp.get("error") or cancel_resp.get("message"),
+            )
+
+        extra["order_status"] = trade.order_status
+        if extra != old_extra:
+            trade.extra = extra
+        return True
 
     # ---- 单笔交易 PnL 回填（被 orders / reconciler 共用） -------------------
 
