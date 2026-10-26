@@ -686,3 +686,44 @@ def test_G9_detail_exposes_ensemble_diagnostics_in_all_verdicts():
         },
     )
     assert res_blocked.detail["open_ensemble_blocked"] is True
+
+
+def test_evaluation_audit_present_even_on_avoid_and_ensemble_shortcuts():
+    for avoid in ([], [_result("risk", StrategyResultStatus.TRIGGERED)]):
+        result = aggregate_signals(
+            symbol="600000",
+            trade_date="2026-10-26",
+            hunt_results=[_result("hunt", StrategyResultStatus.TRIGGERED, score=0.9)],
+            avoid_results=avoid,
+            action_policy={"min_triggered_hunts_for_open": 2},
+            unevaluated_hunt_codes=["dropped"],
+        )
+        assert result.detail["unevaluated_hunt_codes"] == ["dropped"]
+        assert result.detail["hunt_evaluation_complete"] is False
+        assert result.detail["aggregate_action"] == result.verdict.value
+        assert result.detail["decision_branch"] == ("avoid" if avoid else "scored_hunt")
+
+
+def test_approved_weak_exit_policy_is_unchanged_by_audit_fix():
+    common = {
+        "symbol": "600000",
+        "trade_date": "2026-10-26",
+        "avoid_results": [],
+        "has_position": True,
+        "action_policy": {"exit_threshold": 0.18},
+    }
+    complete = aggregate_signals(
+        **common, hunt_results=[_result("a", StrategyResultStatus.NOT_TRIGGERED)]
+    )
+    missing = aggregate_signals(
+        **common, hunt_results=[_result("a", StrategyResultStatus.MISSING_DATA)]
+    )
+    dropped = aggregate_signals(
+        **common,
+        hunt_results=[_result("a", StrategyResultStatus.NOT_TRIGGERED)],
+        unevaluated_hunt_codes=["b"],
+    )
+    assert complete.verdict == ActionVerdict.EXIT
+    assert complete.detail["hunt_evaluation_complete"] is True
+    assert missing.verdict == dropped.verdict == ActionVerdict.HOLD
+    assert missing.detail["decision_branch"] == "no_effective_hunt"

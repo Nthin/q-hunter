@@ -177,11 +177,11 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### A10 · 行为配置代际
 
 - session 与每条 actionable 决策必须读回 `config_generation`（SHA-256、原值配置、行为版本、生效时间）。
-- generation 缺失为数据 FAIL；同日多代际或跨代持仓不得混入同质样本，只按 generation 分层并保留旧代未平仓 lot。
+- schema v2 将配置指纹、行为源码、数据源码、部署标识分别冻结；源码参与 generation，单纯部署标识不切代。v2缺实现指纹是契约FAIL；旧行没有实现版本标为unknown/WARN，不反填当前版本、不暂停交易。仅 generation 标签相同不能证明行为同质；跨代持仓保留旧lot与实费。
 
 ### A11 · 索引一致性
 
-- 只接受 `rebuild_postmarket_index.py` 重建的 schema v4 索引：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒。金额容差按口径建模，不取固定值：费用残差 ≤0.01 元；毛利/净额容差 = `0.00005 × 数量 + 0.005`（成本基准快照 `round(avg_cost,4)` 的舍入上界）与 `+0.01`（净额另含费用分摊）。**不得用固定 0.01 元比较全精度 FIFO 重算结果**：数量越大残差越大（2026-10-14 实例：卖单 15498/700 股残差 0.019966 元被判硬失败，而生产侧 89/89 卖单的 `gross=(filled_price-round(avg_cost,4))*qty` 与 `net=gross-fee` 精确自洽）。
+- 只接受 `rebuild_postmarket_index.py` 重建的 schema v5 索引（v4仍保留其费用/历史收益证据，但实现同质性未验证，不以方法升级清空收益数据）：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒。金额容差按口径建模，不取固定值：费用残差 ≤0.01 元；毛利/净额容差 = `0.00005 × 数量 + 0.005`（成本基准快照 `round(avg_cost,4)` 的舍入上界）与 `+0.01`（净额另含费用分摊）。**不得用固定 0.01 元比较全精度 FIFO 重算结果**：数量越大残差越大（2026-10-14 实例：卖单 15498/700 股残差 0.019966 元被判硬失败，而生产侧 89/89 卖单的 `gross=(filled_price-round(avg_cost,4))*qty` 与 `net=gross-fee` 精确自洽）。
 - 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
 
 ### E1 · 经济结果
@@ -293,96 +293,44 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 2. 计划 §10 只追加实际结论或简短运行摘要；不重复扩写正文，不另建重复工作日志。
 3. 本轮专项更新既有 `docs/harness/postmarket-optimization-analysis-20260923.md`，保留旧证据并注明被覆盖结论、修正结果与不可验证边界。后续新专项另行冻结窗口，决策变化先更新 Plan 再实现。
 
+## 核查结论分级与数据契约（基础数据里程碑）
+
+- 实现违约、输入错误、策略政策优化、证据不足四类分开。任何 FAIL/P0 都要写明违反的已批准契约、真实实体与运行版本；亏损、旧字段缺失、数据源暂不可用不能自动等同生产阻断。
+- 行情必须核对关键字段、源、时间与单位；`last_price`存在或因子`ok`不证明价格可用。新版本决策 `market_data_quality` 保存 raw→hfq 转换依据；缺依据时不混拼。转换失败看 manifest `intraday_bars_stats.price_alignment_missing`，独立持仓保护仍运行。
+- 源质量分别统计调用尝试、真实HTTP请求、成功有效结果和策略实际覆盖；`remote_fetches`是旧名的provider尝试数。HTTP计数未知必须保留None，熔断跳过不算网络失败。
+- 价格/因子修复不能直接声明避免某笔亏损。反事实须恢复完整入场、持仓、退出和费用路径；单一未来价格只能作为机会proxy。
+- 报告输出须标注“本地验证/待部署/已部署/运行验收”；不再用一个“已解决”覆盖不同状态。计划§3.9为本阶段事实来源，不新建冲突方案。
+
 ## Phase 6 — 持续观察项（有限期，非每日永久项）
 
 本节登记跨日观察项。每项都有**关闭/升级条件**，达到即结案或升级，禁止把已过期项
 重复带入每日报告。执行方式：盘后验证时读当日运行态与持久状态，逐项对照条件；
 项目完结后在本节标注「已结案 YYYY-MM-DD + 证据」，不再重复检查。
 
-### O1 · R1 路径 3：按运行态回显分解 tick 耗时（部署 2026-10-20 镜像 `20261020-155559-4b8c4fb`）
+### O1 · 分钟线跨实例缓存与盘中成本（2026-10-26 修订）
 
-**已升级，2026-10-23 起不再每日检查（2026-10-22 盘后）。** 运行镜像仍是 `q-hunter:20261020-181538-9d47d8a`（10-20 18:23 CST 启动），10-21 进程级缓存修正 `632f3b7` 未部署。10-22 最后一 tick 回显 `calls=150,hits=0,misses=150,stores=150,cache_size=150`，没有 `scope`/`provider_instances`/`stats_since`。这是旧实例级缓存的失败签名，不能按关闭条件 2 结案。当日 `partial_evaluation=false`、`per_symbol_eval_ms=213.94`，升级条件 3 未触发。P0「缓存未生效 / 修正未部署」保持开放，等用户决定是否在非交易时段部署。证据：`postmarket-verification-20261022.md`。
+**缓存修正已在 10-26 运行态证明有效**：`scope=process`、`calls=26179/hits=17153`，不能再沿用 10-22“修正未部署”的当前结论。该结论不代表盘中负载已解决。10-22 的旧实例级失败证据仍是历史事实。
 
-**背景**：盘中降载熔断的触发项是 `partial_evaluation`（非 overrun：10-20 日志
-reason 全为 `deadline_reserved_for_orders`，`deadline_ratio` 仅 0.88~0.92）。生产
-`per_symbol_eval_ms=697.57`，容器探针单只合计仅 0.383s，差值 ~0.32s/只 + 每 tick
-固定开销归属不明。用户裁决（2026-10-20）：不改 `min_candidate_budget`/`interval`，
-以运行态回显定位真实成本后针对性压缩。**10-20 盘后实测修正（X4）**：当日无降载
-（`load_shed_applied=false`、`intraday_load_state=closed`），partial 由
-`deadline_reserved_for_orders` 预算截断触发（1320→200，`cycle_duration=52.2s`、
-`deadline_ratio=0.871`）；预取链路当日正常（`prefetch_calls=1`、`prefetch_symbols=200`、
-`prefetch_hits=200`）。
+- 新里程碑用 `cross_instance_hits` 直接计数“另一 provider 实例写入、本实例读回”，配合独立实例完整调用序列验收；只有 `provider_instances>1 && hits>0` 仍是间接证据。
+- 没有命中不能单独证明失效；必须先确认同标的、同桶存在重复请求。废止固定 20%/30% miss 基线，候选轮换、周期缺失、失败重试、统计窗口会改变分母。
+- `minute_bars_cache`/`intraday_perf` 缺失先标未知并核对完成周期和部署版本，不直接判生产 P0。已部署且实际调用路径漏写才按证据处理。
+- 性能问题按真实阶段耗时、`partial_evaluation`、`load_shed_applied` 与 deadline 原因分析，不用行情缓存已命中推导“全部性能已修好”，也不反向否认缓存收益。
+- 本项不再有过期的 10-21/10-22 自动升级日期；负载参数维持用户原裁决，独立的预算优化须另行验证。
 
-**采集**（首个生效交易日，预期 2026-10-21）：读 session `input_manifest`：
-- `minute_bars_cache`（calls/hits/misses/stores/bucket/cache_size/`scope`/
-  `provider_instances`）：验证 bucket 缓存**跨实例**生效。硬条件：`provider_instances>1`
-  且 `hits>0` 同时成立；只看 hits 不成立。**2026-10-21 已证实旧实现假通过**：
-  该验证在单实例复用下做（hits=4），但生产每 tick 新建 provider，现场命中恒 0、
-  `cache_size` 恒等于 `calls`。修后稳态：`misses/calls ≈ 1/(每桶 tick 数) ≈ 20%`。
-- `intraday_perf`（step1~step9 + loop.snapshot/daily_bars/minute_bars/events/
-  evaluate 的 count/seconds/avg_ms）：用 avg_ms × 候选数定位 0.32s/只 差额归属，
-  重点看 `loop.evaluate` vs 探针 0.18s/只，及 step3/step4 的固定开销。
-- 缓存命中不覆盖进行中 bar：`volume`/`amount` 由
-  `_patch_in_progress_bar_volume` 用实时快照回填（实测同一根 5 分钟 bar 内 65 秒
-  增 94000 股）；若 `vwap`/`tail_volume_ratio` 出现与快照量级不符的漂移，先查这个函数
-  是否被跳过。
+### O2 · 弱信号退出政策与原误报撤销（2026-10-26）
 
-**关闭条件**（满足其一）：
-1. 首个生效交易日回显齐全且分解完成，瓶颈归属写入方案 §3.8 并给出具体
-   压缩候选 → 结案，转入正常专项裁决流程；
-2. 回显齐全且当日无 `partial_evaluation`、无 breaker open，且 `per_symbol_eval_ms`
-   已降至预算内 → 直接结案（缓存已解决主要矛盾）。
+**撤销原“horizon 未到即 P0”和“原修复回归”的定性。** 用户 10-20 R3 裁决维持现状（原会话 `01a157d0-5240-7488-881f-e73d0d1c3ae2` 第266行）。期限是 time-stop 依据，不是最低持有期。10-22 的165条退出意图、10-23卖单15626及实费亏损661.98元均保留为事实，不能仅凭这些事实认定违反批准政策。
 
-**升级条件**：
-1. 首个生效交易日（预期 10-21）回显仍为 null → **升级为 P0 数据缺失**：
-   `minute_bars_cache`/`intraday_perf` 未写入 manifest，属部署或写入链路失败，
-   立即上报（review 规则第十条：声明已生效的回显必须能在运行态读到）；
-2. 回显齐全但 `provider_instances>1` 且 `hits=0` → **P0 缓存未生效**
-   （规则第十二条）：缓存生命周期未超过 provider 实例，每 tick 重建；
-   10-21 前属此形态，以 `paper_trading_scheduler._execute_one_session_intraday`
-   为判断起点查 provider 构造位置；
-3. 连续 2 个交易日（10-21、10-22）回显齐全但 `partial_evaluation=true` 持续、
-   per-symbol 成本仍 > 可用窗口（49.3s/100 只）→ 结案本项，把两项登记缺陷
-   （半开探测预算 200>闭合 100；`_restore_ewma_from_manifest` 在 partial 时
-   丢弃自适应依据）连同分解数据打包提交用户裁决预算改法。
+批准行为：全部已评估且无触发允许原弱信号 EXIT；存在未评估且无触发应 HOLD。若改变这一策略设计，先做新的业务裁决，不能当作修bug落地。
 
-**有效期**：至 2026-10-22 盘后；无论关闭或升级，2026-10-23 起不再每日检查。
+核查方式：
+- 必须区分 `unevaluated_hunt_codes` 缺失、空列表、非空列表。新版本各返回分支都输出 `hunt_evaluation_complete`、`decision_branch`、`aggregate_action`，旧行不反填猜测。
+- 退出派单可能把原HOLD改写为EXIT。用 `aggregate_action`（旧数据回退 `dispatch.original_final_action`）、精确关联卖单的 `trigger_strategy_code` 与退出审计区别弱信号/avoid/time-stop。最终EXIT本身不是弱信号保护失效。
+- A9x 按完整决策集分别报告决策行、唯一盘中时点、含任一未评估的时点、未知审计时点；“未评估周期比例”不是调度 partial 比例。
+- 真正回归须证明：无有效触发且有未评估 → 聚合动作EXIT，并追到同实体的真实派单/成交；不能凭字段缺失或合并后的动作外推。
+- 10-26发现的原始/后复权混拼是真实输入错误；修正输入后是否改变15626退出或改善收益尚未证明。只作为输入修复验收，不能伪称策略增益。
 
-### O2 · R7 路径：弱信号退出在非降载日的生效面（X3 修复后行为观察）
-
-**已升级为 P0，不再按观察项每日重复（2026-10-22）。** 非降载日出现 177 条 `unevaluated_hunt_codes` 为空、`raw_triggered_hunt_count=0`、得分 0.0 的 exit。其中 165 条打在当日买入、horizon=1、持有 0 日、无 avoid/time-stop 的持仓上，被 `bought_today_t_plus_1`（162）和退出窗口（3）拦住，没有成交。升级条件 1 成立。升级条件 2 不成立：7 条 unevaluated 非空的 exit 是 time-stop 真实下单后从 hold 改写，聚合结论仍是 HOLD。10-21 没有这条占位退出。证据：`postmarket-verification-20261022.md`。
-
-**背景**：历史 27 日 4,881 条 exit/reduce 中「有触发但低分」子分支从未触发；
-弱信号退出实际生效面是「无触发占位 0.0」分支（占全部卖出 54.5%）。10-19 修复
-（无触发且存在未评估策略时降级 HOLD）后弱信号退出被抑制。**10-20 实测修正**：
-当日无降载（`load_shed_applied=false`、`disabled_data_lanes=[]`）但弱信号退出仍为
-0——抑制源不是降载而是 `announcement_event` MISSING_DATA（11,949 条）使
-`unevaluated_hunt_codes` 恒非空（见 10-20 报告 X4）。R2 修复（`c3ab0e5`，
-`event_source_loaded` 语义）已含在 10-20 16:15 部署的镜像中，**10-21 起生效**：
-`unevaluated_hunt_codes` 将收窄，若某些 tick 未评估集合变空，「无触发占位
-0.0 → EXIT」分支会重新生效——这是本项的核心观察点（X2 交叉影响）。
-
-**采集**：首个生效交易日（10-21）起统计：
-- `hunt_missing_data` 中 `announcement_event` 计数（应从 ~11,949/日 显著下降）；
-- `unevaluated_hunt_codes` 非空的 tick 占比（应收窄）；
-- 当日新 exit/reduce 决策（若出现）：分支构成（`unevaluated` 非空→应 HOLD；
-  为空且 `raw_triggered_hunt_count=0`→无触发弱信号重新生效；`>0`→有触发低分）。
-
-**关闭条件**（满足其一）：
-1. 出现「当日新 exit 决策且 unevaluated 为空且无降载」：确认无触发弱信号分支
-   在 R2 生效后重新正常工作，且未重新引入 10-19 型误卖（对照 entry 决策的
-   horizon 与持有天数）→ 结案，结论写入 postmarket-verification-YYYYMMDD.md；
-2. 累计 5 个交易日（至 2026-10-27）仍无任何新 exit/reduce → 结案并报告
-   抑制源（区分 MISSING_DATA 残留 / 无持仓到期），不是无期限观察。
-
-**升级条件**：
-1. 非降载日且 `unevaluated_hunt_codes` 为空时出现 exit，但对应标的入场
-   horizon 未到且无 avoid/time-stop 触发 → **升级为 P0**：R2 与 X3 交叉后
-   重新引入 10-19 型「占位 0.0 → 误卖」，立即上报；
-2. 非降载日出现 exit 决策但 `detail.unevaluated_hunt_codes` 非空（按 X3 修复
-   语义应降级 HOLD 却未降）→ **升级为 P0**：X3 修复回归。
-
-**有效期**：至 2026-10-27 盘后；未升级则届时结案。
+本项方法纠偏完成后不再每日重放。若出现违反上述已批准语义的新实体证据，再开对应故障项。
 
 ### O3 · 延迟退出重试成交链路（10-19 `no_sellable_qty` 遗留）
 

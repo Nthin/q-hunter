@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import subprocess
 import sys
@@ -18,6 +19,223 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def assess_minute_bars_cache(stats: dict, perf: dict, *, active: bool) -> dict:
+    verdicts = []
+    if active and (not stats or not perf):
+        verdicts.append(
+            "unknown: 缺缓存/分阶段回显，先核对是否已有完成周期及部署版本，不推断缓存故障"
+        )
+    elif stats:
+        cross = stats.get("cross_instance_hits")
+        if isinstance(cross, int) and cross > 0:
+            verdicts.append(f"pass: 已记录 {cross} 次读取其他 provider 实例写入的缓存")
+        else:
+            verdicts.append(
+                "observe: 尚无直接跨实例命中证据；结合相同标的/时间桶重复请求核验，不按零命中判失效"
+            )
+    return {
+        "scope": "上一完成盘中周期；计数从 stats_since 累积，不是全天独立请求数",
+        "stats": stats,
+        "intraday_perf_digest": {
+            "steps": [s for s in (perf.get("steps") or []) if isinstance(s, dict)][:12],
+            "calls": {
+                k: v
+                for k, v in (perf.get("calls") or {}).items()
+                if k.startswith("loop.")
+            },
+        }
+        if perf
+        else None,
+        "verdicts": verdicts,
+        "miss_ratio_baseline": "无固定基线；候选轮换、频率、失败重试和统计窗口必须一致",
+    }
+
+
+def assess_tick_prefetch(
+    stats: dict,
+    manifest: dict,
+    *,
+    interval: int = 60,
+    overrun: float = 1.2,
+    expected: bool = True,
+) -> dict:
+    """调用、数据、预算、负载四维独立判断；未知不能压成健康零值。"""
+    import math
+
+    def number(value):
+        try:
+            return (
+                float(value)
+                if value is not None and math.isfinite(float(value))
+                else None
+            )
+        except (TypeError, ValueError):
+            return None
+
+    calls = number(stats.get("prefetch_calls"))
+    symbols = number(stats.get("prefetch_symbols"))
+    hits = number(stats.get("prefetch_hits"))
+    outcomes = stats.get("outcome_counts")
+    disabled = "tick_data" in (manifest.get("disabled_data_lanes") or [])
+    verdicts = []
+    invocation = "unknown"
+    if disabled or not expected:
+        invocation = "disabled" if disabled else "not_applicable"
+        verdicts.append(
+            "observe: tick 通道被降载禁用，当前策略能力受限"
+            if disabled
+            else "not_applicable: 未启用 tick 策略"
+        )
+    elif calls is None:
+        verdicts.append("unknown: 缺 prefetch_calls，不能判定调用已生效")
+    elif calls == 0 and manifest.get("candidate_count_after_budget") == 0:
+        invocation = "no_targets"
+        verdicts.append(
+            "not_applicable: 本周期没有候选目标，无需预取；负载状态仍独立判断"
+        )
+    elif calls == 0:
+        invocation = "not_called"
+        verdicts.append("must_handle: 预取未调用，核对本周期是否有目标标的及调用点异常")
+    else:
+        invocation = "executed"
+
+    usable = None
+    if isinstance(outcomes, dict):
+        fresh, cached = (
+            number(outcomes.get("fresh", 0)),
+            number(outcomes.get("cache", 0)),
+        )
+        if fresh is not None and cached is not None:
+            usable = fresh + cached
+    data_status = "unknown"
+    if disabled or not expected or invocation == "no_targets":
+        data_status = "not_applicable"
+    elif (usable is not None and usable > 0) or (hits is not None and hits > 0):
+        failed = sum(
+            number(v) or 0
+            for k, v in (outcomes or {}).items()
+            if k not in {"fresh", "cache"}
+        )
+        data_status = "partial" if failed > 0 else "available"
+        if failed > 0:
+            verdicts.append(
+                "observe: tick 存在有效数据但也有缺失/跳过，按 outcome 和策略覆盖分开核对"
+            )
+    elif symbols is not None and symbols > 0 and (usable == 0 or hits == 0):
+        data_status = "unavailable"
+        verdicts.append(
+            "observe: 预取已尝试但没有有效 tick 数据；负缓存/源熔断不等于成功命中"
+        )
+    else:
+        verdicts.append("unknown: 缺有效 tick 结果证据，不能仅凭调用计数判通过")
+
+    budget = number(stats.get("budget_seconds"))
+    elapsed = number(stats.get("fetch_elapsed_seconds"))
+    budget_status = "unknown"
+    if (
+        budget is not None
+        and budget > 0
+        and elapsed is not None
+        and isinstance(outcomes, dict)
+    ):
+        exhausted = sum(
+            number(outcomes.get(k, 0)) or 0
+            for k in ("budget_exhausted", "day_budget_exhausted", "prefetch_skipped")
+        )
+        budget_status = "exhausted" if exhausted > 0 or elapsed >= budget else "within"
+        if budget_status == "exhausted":
+            verdicts.append(
+                "observe: tick 预算耗尽或预取收手；需区分预取与评估阶段，不能直接归因于预取挤压"
+            )
+    else:
+        verdicts.append("unknown: 预算/实际耗时/outcome 回显不完整")
+
+    # 不嵌套在预取分支：禁用、未调用、缺字段均不能屏蔽调度 partial。
+    load_keys = ("partial_evaluation", "load_shed_applied", "intraday_load_state")
+    load_status = "complete" if all(k in manifest for k in load_keys) else "unknown"
+    if (
+        manifest.get("partial_evaluation")
+        or manifest.get("load_shed_applied")
+        or manifest.get("intraday_load_state") in {"open", "half_open"}
+    ):
+        load_status = "degraded"
+        verdicts.append(
+            "must_handle: 本周期降载/评估不完整，reason="
+            + str(manifest.get("intraday_load_reason"))
+        )
+    elif load_status == "unknown":
+        verdicts.append("unknown: 缺负载/评估完整性回显")
+    ratio = number(manifest.get("deadline_ratio"))
+    if ratio is not None and ratio > overrun:
+        load_status = "degraded"
+        verdicts.append(f"must_handle: deadline_ratio={ratio:.3f} 超 overrun={overrun}")
+    duration = number(manifest.get("cycle_duration_seconds"))
+    if duration is not None and duration >= 0.85 * interval:
+        verdicts.append(
+            "observe: 周期耗时偏高；0.85×interval 仅观察线，不是负载守卫实际熔断条件"
+        )
+    if (
+        invocation == "executed"
+        and data_status == "available"
+        and budget_status == "within"
+        and load_status == "complete"
+        and not verdicts
+    ):
+        verdicts.append(
+            "pass: 本周期调用、有效数据、预算及评估完整性均有证据；不代表全天或收益验收"
+        )
+    return {
+        "scope": "上一完成盘中周期，不代表当前/全天；以 cycle_id 和 manifest 时点定位",
+        "cycle_id": stats.get("cycle_id"),
+        "invocation": invocation,
+        "data_availability": data_status,
+        "budget_status": budget_status,
+        "load_status": load_status,
+        "prefetch_calls": calls,
+        "prefetch_symbols": symbols,
+        "prefetch_hits": hits,
+        "prefetch_elapsed_seconds": stats.get("prefetch_elapsed_seconds"),
+        "outcome_counts": outcomes,
+        "usable_outcomes": usable,
+        "budget_seconds": budget,
+        "fetch_elapsed_seconds": elapsed,
+        "cycle_duration_seconds": duration,
+        "interval_seconds": interval,
+        "deadline_ratio": ratio,
+        "overrun_ratio_threshold": overrun,
+        "tick_lane_disabled": disabled,
+        **{
+            k: manifest.get(k)
+            for k in (
+                "candidate_count_before_budget",
+                "candidate_count_after_budget",
+                "candidate_budget",
+                "next_candidate_budget",
+                "intraday_load_state",
+                "intraday_load_reason",
+                "partial_evaluation",
+                "load_shed_applied",
+                "ewma_duration_seconds",
+            )
+        },
+        **{
+            k: stats.get(k)
+            for k in (
+                "fetch_attempts",
+                "remote_fetches",
+                "remote_fetches_semantics",
+                "http_requests",
+                "http_requests_observed",
+                "http_request_unknown_attempts",
+                "provider_error_counts",
+                "day_remote_fetches",
+                "max_fetches_per_day",
+            )
+        },
+        "verdicts": verdicts,
+    }
+
+
 def build_remote_script(timeout: int, session_id: int | None) -> str:
     session_expr = "None" if session_id is None else str(session_id)
     template = r"""
@@ -31,6 +249,8 @@ import time
 import urllib.parse
 import urllib.request
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
+
+__ASSESSMENTS__
 
 TIMEOUT = __TIMEOUT__
 SESSION_ID = __SESSION_ID__
@@ -666,7 +886,7 @@ if not stockdb_share_batch.get("ok"):
 elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"].get("seconds", 0) and float(stockdb_probe_summary["share_info_batch"].get("seconds") or 0) > 8:
     suggestions.append(f"StockDB share-info/batch 探针耗时 {stockdb_probe_summary['share_info_batch'].get('seconds')} 秒，需观察批量补源性能")
 
-# 东方财富直连兜底护栏：杀闸只认 RemoteDisconnected/ConnectionReset/RST；
+# 东方财富源错误仅作事实分类；变更开关须另行授权，不凭历史文本杀闸。
 # 其余 http_error 由 host failover 与按域熔断吸收，进入观察项。
 _em_counters = (eastmoney_client_snapshot.get("counters") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
 _em_last_errors = (eastmoney_client_snapshot.get("last_errors") or {}) if isinstance(eastmoney_client_snapshot, dict) else {}
@@ -681,7 +901,7 @@ _em_rst_hit = any(
 if _em_rst_hit:
     risks.append(
         "东财兜底客户端 last_errors 命中 RemoteDisconnected/ConnectionReset/RST；"
-        "立刻关 eastmoney_fallback_enabled 总闸"
+        "核对当前失败时段、备用 host 和策略覆盖；不自动开关数据源"
     )
 elif _em_http_error_total > 0:
     suggestions.append(
@@ -692,230 +912,19 @@ elif _em_http_error_total > 0:
 runtime_phase = config_data.get("paper_trading_runtime_phase")
 active_trading_window = in_trading_window(now_cst)
 
-# ---------------------------------------------------------------------------
-# 盘中分钟线 bucket 缓存与 tick 分阶段耗时（2026-10-20 部署镜像
-# 20261020-155559-4b8c4fb 新增回显；2026-10-21 修正验收口径）。
-# 判断逻辑：
-# - 盘中已完成周期但 manifest 缺 minute_bars_cache/intraday_perf →
-#   must_handle（回显链路未写入，规则第十条）。
-# - 缓存是否跨实例生效：必须同时满足 provider_instances > 1 且 hits > 0。
-#   2026-10-21 现场教训：旧实现在单实例复用下 hits 很高，但生产每 tick 新建
-#   provider，缓存随实例归零 → hits 恒 0、cache_size 恒等于 calls。
-#   因此 provider_instances>1 且 hits==0 是「缓存未生效」的决定性证据（规则第十二条）。
-# - misses/calls 只作观察信号：stats 跨 bucket 累积，每桶首个 tick 必然全 miss，
-#   稳态期望值为 ~1/(每桶 tick 数)=20%；达到 30% 以上说明存在重复拉取，但不单独
-#   判故障，避免把桶边界误判为缓存失效。
-# - intraday_perf 仅作分解回显（step1~step9 + loop.*），用于定位 per-symbol
-#   成本；不解帧不判故障，异常交由 R1 路径 3 专项（postmarket-review O1）。
-_mb_calls = int(minute_bars_cache_stats.get("calls") or 0)
-_mb_misses = int(minute_bars_cache_stats.get("misses") or 0)
-_mb_hits = int(minute_bars_cache_stats.get("hits") or 0)
-_mb_instances = minute_bars_cache_stats.get("provider_instances")
-_mb_scope = minute_bars_cache_stats.get("scope")
-_mb_verdicts = []
-if active_trading_window and runtime_phase == "intraday_active":
-    if not minute_bars_cache_stats or not intraday_perf_stats:
-        _mb_verdicts.append(
-            "must_handle: 盘中周期已完成但 manifest 缺 minute_bars_cache/intraday_perf 回显"
-            "（部署 20261020-155559-4b8c4fb 后应存在；缺失即写入链路故障）"
-        )
-    elif _mb_instances is None:
-        _mb_verdicts.append(
-            "observe: minute_bars_cache 缺 provider_instances/scope 回显（旧镜像），"
-            "无法区分「缓存未生效」与「已生效且全命中」"
-        )
-    elif _mb_calls > 0 and _mb_hits == 0 and int(_mb_instances) > 1:
-        _mb_verdicts.append(
-            f"must_handle: 分钟线缓存跨实例未生效（provider_instances={_mb_instances}、"
-            f"calls={_mb_calls}、hits=0、cache_size={minute_bars_cache_stats.get('cache_size')}）"
-            "——缓存随 provider 实例重建，每 tick 归零"
-        )
-    elif _mb_calls > 0 and _mb_hits > 0 and int(_mb_instances) > 1:
-        _mb_verdicts.append(
-            f"pass: 分钟线 bucket 缓存跨实例生效（scope={_mb_scope} "
-            f"provider_instances={_mb_instances} calls={_mb_calls} hits={_mb_hits} "
-            f"misses={_mb_misses}）"
-        )
-        if _mb_misses / _mb_calls > 0.30:
-            _mb_verdicts.append(
-                f"observe: 分钟线 misses/calls={_mb_misses}/{_mb_calls}"
-                f"={_mb_misses / _mb_calls:.0%}>30%（稳态期望 ~20%）——疑似桶内重复拉取"
-            )
-    elif _mb_calls > 0 and _mb_hits > 0:
-        _mb_verdicts.append(
-            f"observe: 分钟线缓存 provider_instances={_mb_instances}（≤1）且 hits={_mb_hits}"
-            "—— 单实例复用下的命中不能证明跨实例生效，需下一 tick 重读"
-        )
-    elif _mb_calls > 0:
-        _mb_verdicts.append(
-            f"observe: 分钟线缓存 calls={_mb_calls} 但 hits=0 且 provider_instances="
-            f"{_mb_instances}（bucket 首个 tick 属正常）"
-        )
-minute_bars_cache_effect = {
-    "scope": "上一完成盘中周期（input_manifest 快照）；部署 2026-10-20 后生效",
-    "stats": minute_bars_cache_stats,
-    "intraday_perf_digest": {
-        "steps": [
-            s for s in (intraday_perf_stats.get("steps") or []) if isinstance(s, dict)
-        ][:12],
-        "calls": {
-            k: v
-            for k, v in (intraday_perf_stats.get("calls") or {}).items()
-            if k.startswith("loop.")
-        },
-    }
-    if intraday_perf_stats
-    else None,
-    "verdicts": _mb_verdicts,
-}
-
-# ---------------------------------------------------------------------------
-# tick 预取生效性与周期预算挤压（2026-10-16 修复后专项，盘中必报）
-# 背景：预取调用点曾把已是 ISO 字符串的 state.trade_date 当 date 对象调 .isoformat()，
-# 抛 AttributeError 后被同层 except 静默吞掉，自 2026-08-13 接入起从未真正执行。
-# 修复后必须确认两件事：(a) 预取真的被调用；(b) 它没有挤压策略评估阶段的取数预算。
-# 注意：预取与评估共享同一周期远程墙钟预算（budget_seconds）与每周期取数额度
-# （max_fetches_per_cycle），因此预取耗时必然计入评估阶段可用窗口。
-# ---------------------------------------------------------------------------
-_tk_interval = int(
-    runtime_data.get("interval_seconds")
-    or config_data.get("paper_trading_intraday_interval_seconds")
-    or 60
+# 判断函数与本地回归测试共用；远端嵌入同一实现，不维护第二份口径。
+minute_bars_cache_effect = assess_minute_bars_cache(
+    minute_bars_cache_stats, intraday_perf_stats,
+    active=active_trading_window and runtime_phase == "intraday_active",
 )
-_tk_budget = float(tick_coordinator_stats.get("budget_seconds") or 0.0)
-_tk_fetch_elapsed = float(tick_coordinator_stats.get("fetch_elapsed_seconds") or 0.0)
-_tk_pf_calls = tick_coordinator_stats.get("prefetch_calls")
-_tk_pf_symbols = int(tick_coordinator_stats.get("prefetch_symbols") or 0)
-_tk_pf_hits = int(tick_coordinator_stats.get("prefetch_hits") or 0)
-_tk_pf_elapsed = float(tick_coordinator_stats.get("prefetch_elapsed_seconds") or 0.0)
-_tk_outcome_counts = tick_coordinator_stats.get("outcome_counts") or {}
-_tk_budget_exhausted = int(_tk_outcome_counts.get("budget_exhausted") or 0)
-_tk_prefetch_skipped = int(_tk_outcome_counts.get("prefetch_skipped") or 0)
-_tk_cycle_duration = float(
-    session_input_manifest.get("cycle_duration_seconds")
-    or tick_coordinator_stats.get("cycle_duration_seconds")
-    or 0.0
+tick_prefetch_effect = assess_tick_prefetch(
+    tick_coordinator_stats, session_input_manifest,
+    interval=int(runtime_data.get("interval_seconds") or config_data.get("paper_trading_intraday_interval_seconds") or 60),
+    overrun=float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2),
+    expected=bool(tick_enabled_members),
 )
-_tk_deadline_ratio = float(session_input_manifest.get("deadline_ratio") or 0.0)
-_tk_ewma_duration = float(session_input_manifest.get("ewma_duration_seconds") or 0.0)
-_tk_candidate_before = int(session_input_manifest.get("candidate_count_before_budget") or 0)
-_tk_candidate_after = int(session_input_manifest.get("candidate_count_after_budget") or 0)
-_tk_slow_threshold = 0.85 * _tk_interval
-_tk_overrun_ratio = float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2)
-_tk_overrun_ratio_source = (
-    "runtime_config"
-    if config_data.get("paper_trading_intraday_load_overrun_ratio") is not None
-    else "script_default（/api/system/config 未暴露该阈值，仅作比较基线）"
-)
-_tk_prefetch_coverage = (
-    _tk_pf_symbols / _tk_candidate_after
-    if (_tk_candidate_after > 0 and _tk_pf_calls is not None)
-    else None
-)
-_tk_prefetch_hit_ratio = _tk_pf_hits / _tk_pf_symbols if _tk_pf_symbols > 0 else None
-_tk_verdicts = []
-if _tk_pf_calls is None:
-    _tk_verdicts.append("unknown: manifest 缺 prefetch_calls，无法区分「未调用」与「全命中缓存」")
-elif "tick_data" in disabled_data_lanes:
-    _tk_verdicts.append("not_applicable: 本周期 tick_data lane 被负载守卫禁用，预取按设计未进入")
-elif int(_tk_pf_calls) == 0:
-    _tk_verdicts.append(
-        "must_handle: 预取未被调用（prefetch_calls=0）——检查预取调用点是否抛异常被 except 静默吞掉"
-    )
-else:
-    if _tk_prefetch_coverage is not None and _tk_prefetch_coverage < 0.5:
-        _tk_verdicts.append(
-            f"observe: 预取覆盖 {_tk_pf_symbols}/{_tk_candidate_after}"
-            f"（{_tk_prefetch_coverage:.1%}）低于切片候选数 50%，预取未跑满运行池"
-        )
-    if _tk_budget > 0 and _tk_pf_elapsed >= _tk_budget * 0.9:
-        _tk_verdicts.append(
-            f"observe: 预取耗时 {_tk_pf_elapsed:.2f}s 接近周期远程预算 {_tk_budget:.1f}s，"
-            "评估阶段可用取数窗口被压缩"
-        )
-    if _tk_budget_exhausted > 0:
-        _tk_verdicts.append(
-            f"observe: budget_exhausted={_tk_budget_exhausted}，须区分「预取自身按预算收手」"
-            "与「评估阶段取数被拒」，后者表现为 tick 策略 MISSING_DATA 上升"
-        )
-    if _tk_prefetch_skipped > 0:
-        _tk_verdicts.append(
-            f"observe: prefetch_skipped={_tk_prefetch_skipped}，预取已因预算耗尽收手并取消剩余预取"
-        )
-    if _tk_fetch_elapsed >= _tk_budget > 0:
-        _tk_verdicts.append(
-            f"observe: fetch_elapsed_seconds={_tk_fetch_elapsed:.2f} 已达预算 {_tk_budget:.1f}s，"
-            "本周期后续取数将被 budget_exhausted 拒绝"
-        )
-    if _tk_cycle_duration >= _tk_slow_threshold:
-        _tk_verdicts.append(
-            f"must_handle: 周期耗时 {_tk_cycle_duration:.2f}s 达到慢 tick 阈值 "
-            f"{_tk_slow_threshold:.1f}s（0.85×{_tk_interval}s），负载守卫将累积降载"
-        )
-    if _tk_deadline_ratio > _tk_overrun_ratio:
-        _tk_verdicts.append(
-            f"must_handle: deadline_ratio={_tk_deadline_ratio:.3f} 超 overrun 阈值 {_tk_overrun_ratio}"
-        )
-    if session_input_manifest.get("load_shed_applied"):
-        _tk_verdicts.append(
-            "must_handle: 本周期已触发降载（load_shed_applied=true）"
-        )
-    if session_input_manifest.get("partial_evaluation"):
-        # 触发链说明（2026-10-20 实测）：partial_evaluation 的直接产物是
-        # intraday_load_reason=deadline_reserved_for_orders（候选循环被剩余时间截断），
-        # 与 deadline_ratio 超阈值是两条独立触发路径；deadline_ratio 未超阈不代表周期健康。
-        _tk_verdicts.append(
-            "must_handle: 本周期 partial_evaluation=true，候选循环被剩余时间截断"
-            f"（intraday_load_reason={session_input_manifest.get('intraday_load_reason')}）；"
-            "注意 deadline_ratio 正常不能否定此项（10-20 实测 ratio≈0.88 仍持续 partial）"
-        )
-
-# 负载守卫状态与预取是否执行无关，单独在链后追加，避免被上面的分支提前截断。
-_tk_load_state = session_input_manifest.get("intraday_load_state")
-if _tk_load_state and _tk_load_state != "closed":
-    _tk_verdicts.append(
-        f"must_handle: 负载守卫非闭合（intraday_load_state={_tk_load_state}，"
-        f"reason={session_input_manifest.get('intraday_load_reason')}）；"
-        "half_open 为保护性限流、open 时只平仓"
-    )
-if not _tk_verdicts:
-    _tk_verdicts.append("pass: 预取已执行且未观测到预算挤压信号")
-tick_prefetch_effect = {
-    "scope": "上一完成盘中周期（input_manifest 快照）；非盘中读数可能滞后于最近周期",
-    "interval_seconds": _tk_interval,
-    "prefetch_calls": _tk_pf_calls,
-    "prefetch_symbols": _tk_pf_symbols,
-    "prefetch_hits": _tk_pf_hits,
-    "prefetch_elapsed_seconds": _tk_pf_elapsed,
-    "prefetch_hit_ratio": (
-        round(_tk_prefetch_hit_ratio, 4) if _tk_prefetch_hit_ratio is not None else None
-    ),
-    "prefetch_coverage_of_sliced_candidates": (
-        round(_tk_prefetch_coverage, 4) if _tk_prefetch_coverage is not None else None
-    ),
-    "budget_seconds": _tk_budget,
-    "fetch_elapsed_seconds": _tk_fetch_elapsed,
-    "cycle_duration_seconds": _tk_cycle_duration,
-    "deadline_ratio": _tk_deadline_ratio,
-    "ewma_duration_seconds": _tk_ewma_duration,
-    "slow_tick_threshold_seconds": round(_tk_slow_threshold, 1),
-    "overrun_ratio_threshold": _tk_overrun_ratio,
-    "overrun_ratio_threshold_source": _tk_overrun_ratio_source,
-    "candidate_count_before_budget": _tk_candidate_before,
-    "candidate_count_after_budget": _tk_candidate_after,
-    "candidate_budget": session_input_manifest.get("candidate_budget"),
-    "next_candidate_budget": session_input_manifest.get("next_candidate_budget"),
-    "intraday_load_state": session_input_manifest.get("intraday_load_state"),
-    "intraday_load_reason": session_input_manifest.get("intraday_load_reason"),
-    "load_shed_applied": session_input_manifest.get("load_shed_applied"),
-    "partial_evaluation": session_input_manifest.get("partial_evaluation"),
-    "tick_lane_disabled": "tick_data" in disabled_data_lanes,
-    "budget_exhausted": _tk_budget_exhausted,
-    "prefetch_skipped": _tk_prefetch_skipped,
-    "day_remote_fetches": tick_coordinator_stats.get("day_remote_fetches"),
-    "max_fetches_per_day": tick_coordinator_stats.get("max_fetches_per_day"),
-    "verdicts": _tk_verdicts,
-}
+_mb_verdicts = minute_bars_cache_effect["verdicts"]
+_tk_verdicts = tick_prefetch_effect["verdicts"]
 index_event_db = (
     strategy_data_db_probe.get("index_events")
     if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("index_events"), dict)
@@ -968,6 +977,18 @@ invalid_index_actions = int(index_event_db.get("invalid_action_count") or 0)
 if invalid_index_actions > 0:
     risks.append(f"index_constituent_events 存在 {invalid_index_actions} 条非法 action")
 if selected_session_is_active:
+    if active_trading_window and session_input_manifest:
+        for verdict in _mb_verdicts + _tk_verdicts:
+            if verdict.startswith("must_handle:"):
+                risks.append(verdict.removeprefix("must_handle:").strip())
+            elif not verdict.startswith(("pass:", "not_applicable:")):
+                suggestions.append(verdict)
+        alignment_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("price_alignment_missing")
+        if isinstance(alignment_missing, int) and alignment_missing > 0:
+            risks.append(f"{alignment_missing} 个标的缺价格转换依据，已拒绝混拼 raw/hfq；核对关键行情字段")
+        quote_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("quote_price_fields_missing")
+        if isinstance(quote_missing, int) and quote_missing > 0:
+            risks.append(f"{quote_missing} 个标的缺必需报价字段，未用昨收伪造OHLC；独立持仓保护不受此检查阻断")
     if active_trading_window and missing_tick_session_members:
         message = "active session 缺少 tick 策略成员：" + ",".join(missing_tick_session_members)
         if len(missing_tick_session_members) == len(TICK_STRATEGY_CODES):
@@ -992,16 +1013,11 @@ if selected_session_is_active:
         _tk_stale = int(_outcome_counts.get("stale_rejected") or 0)
         _tk_remote = int(tick_coordinator_stats.get("remote_fetches") or 0)
         if _tk_remote > 0 and _tk_fresh == 0:
-            suggestions.append("tick outcome_counts.fresh=0 但有远程取数，tick 链可能未通")
+            suggestions.append("tick fresh=0 但存在 provider 调用尝试；不代表发生了 HTTP 请求，核对 http_requests/provider_error_counts")
         if (_tk_fresh + _tk_stale) > 0 and _tk_stale / (_tk_fresh + _tk_stale) > 0.5:
             risks.append(
                 f"tick stale_rejected 占比 {_tk_stale / (_tk_fresh + _tk_stale):.1%} > 50%；"
-                "东财盘中延迟超 15 分钟，立刻关 eastmoney_tick_enabled"
-            )
-        _budget_s = float(tick_coordinator_stats.get("budget_seconds") or 0.0)
-        if _budget_s > 0 and abs(_budget_s - 25.0) > 0.01:
-            risks.append(
-                f"tick budget_seconds={_budget_s} 不是当前固定值 25，远程窗口预算配置异常"
+                "返回数据被拒绝为过期；核对原始时间与来源，不自动开关数据源"
             )
         if tick_coordinator_stats and tick_coordinator_stats.get("cycle_holders") is None:
             suggestions.append(
@@ -1784,6 +1800,9 @@ result = {
         "db_probe": data_source_strategy_summary.get("db_probe"),
     },
     "strategy_health": {
+        "runtime_versions": session_input_manifest.get("runtime_versions"),
+        "config_generation": session_input_manifest.get("config_generation"),
+        "intraday_bars_stats": session_input_manifest.get("intraday_bars_stats"),
         "session_members": data_source_strategy_summary.get("session_members"),
         "latest_strategy_status": strategy_status_summary,
         "runtime_health": runtime_health,
@@ -1811,8 +1830,15 @@ result = {
 
 print(json.dumps(result, ensure_ascii=False, indent=2))
 """
-    return template.replace("__TIMEOUT__", str(timeout)).replace(
-        "__SESSION_ID__", session_expr
+    return (
+        template.replace("__TIMEOUT__", str(timeout))
+        .replace("__SESSION_ID__", session_expr)
+        .replace(
+            "__ASSESSMENTS__",
+            inspect.getsource(assess_minute_bars_cache)
+            + "\n"
+            + inspect.getsource(assess_tick_prefetch),
+        )
     )
 
 

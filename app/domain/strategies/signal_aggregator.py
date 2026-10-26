@@ -407,7 +407,7 @@ def aggregate_signals(
       - 无 hunt 触发且存在未评估策略（降载剖除 / 评估异常 / MISSING_DATA）→ HOLD
       - norm_score <= exit_threshold → EXIT
       - norm_score <= reduce_threshold → REDUCE
-    - 无 hunt 触发 → HOLD
+    - 无持仓且无 hunt 触发 → HOLD
 
     「未评估」不得当作「无信号」（方案 §3.7）：``triggered_relative`` 模式下无触发时
     ``total_weight=0``，``norm_score=0.0`` 只是占位值。因此只要存在任一未评估 hunt
@@ -515,6 +515,19 @@ def aggregate_signals(
         _action_policy.get("missing_data_policy")
     )
 
+    # 审计先于任何短路返回构建；字段缺失不能被核查端误当成空集合。
+    missing_data_hunts = [
+        r for r in hunt_results if r.status == StrategyResultStatus.MISSING_DATA
+    ]
+    unevaluated_codes = sorted(
+        {r.strategy_code for r in missing_data_hunts} | set(unevaluated_hunt_codes)
+    )
+    evaluation_audit = {
+        "hunt_missing_data": [r.strategy_code for r in missing_data_hunts],
+        "unevaluated_hunt_codes": unevaluated_codes,
+        "hunt_evaluation_complete": not unevaluated_codes,
+    }
+
     # ------------------------------------------------------------------
     # Step 1: Avoid 阶段
     # ------------------------------------------------------------------
@@ -603,6 +616,9 @@ def aggregate_signals(
             hunt_signals=hunt_results,
             reason_summary="; ".join(reason_parts),
             detail={
+                **evaluation_audit,
+                "aggregate_action": verdict.value,
+                "decision_branch": "avoid",
                 "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
                 "avoid_missing_data_escalated": [
                     r.strategy_code for r in missing_avoids_escalated
@@ -634,10 +650,6 @@ def aggregate_signals(
     # ------------------------------------------------------------------
     # Step 2: Hunt 加权评分
     # ------------------------------------------------------------------
-    # 分离 MISSING_DATA 的 hunt 结果（默认不参与计分；strict / weighted_penalty 另行处理）
-    missing_data_hunts = [
-        r for r in hunt_results if r.status == StrategyResultStatus.MISSING_DATA
-    ]
     # triggered 的 hunt 结果（score 不为 None 才参与计分）
     triggered_hunts = [
         r
@@ -698,9 +710,6 @@ def aggregate_signals(
         # 「未评估」不等于「无信号」（方案 §3.7）：只有全部 hunt 策略都真实产出
         # 评估结果时，norm_score=0.0 才代表「评估了但都没触发」。存在任一未评估
         # 策略时 0.0 只是占位值，不得作为退出依据。
-        unevaluated_codes = sorted(
-            {r.strategy_code for r in missing_data_hunts} | set(unevaluated_hunt_codes)
-        )
         if has_position and unevaluated_codes:
             verdict = ActionVerdict.HOLD
             reason = (
@@ -729,8 +738,9 @@ def aggregate_signals(
             avoid_hits=[],
             reason_summary=reason,
             detail={
-                "hunt_missing_data": [r.strategy_code for r in missing_data_hunts],
-                "unevaluated_hunt_codes": unevaluated_codes,
+                **evaluation_audit,
+                "aggregate_action": verdict.value,
+                "decision_branch": "no_effective_hunt",
                 "avoid_missing_data": [r.strategy_code for r in missing_data_avoids],
                 "weight_mode": weight_mode,
                 "missing_data_policy": missing_data_policy,
@@ -871,6 +881,9 @@ def aggregate_signals(
         avoid_hits=[],
         reason_summary=reason,
         detail={
+            **evaluation_audit,
+            "aggregate_action": verdict.value,
+            "decision_branch": "scored_hunt",
             "weighted_sum": weighted_sum,
             "total_weight": total_weight,
             "norm_score": norm_score,

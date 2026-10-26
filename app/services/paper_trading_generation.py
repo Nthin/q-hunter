@@ -10,9 +10,11 @@ import hashlib
 import json
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
-GENERATION_SCHEMA_VERSION = 1
+GENERATION_SCHEMA_VERSION = 2
 BEHAVIOR_VERSION = "paper_trading_behavior_v1"
 UNKNOWN_GENERATION_ID = "generation_unknown"
 
@@ -53,6 +55,63 @@ def _canonical_json(value: Any) -> str:
     )
 
 
+@lru_cache(maxsize=1)
+def runtime_versions() -> dict[str, Any]:
+    """每个独立进程从实际源码计算一次；不依赖手填环境变量或手动版本号。
+
+    不散列展示/API/文档。交易行为、数据计算分别留证；部署标识不参与行为
+    指纹（仅重建镜像不应把同一实现伪装成策略变化）。源码变化后必须重启进程。
+    """
+    root = Path(__file__).resolve().parents[2]
+    scopes = {
+        "behavior_source": (
+            "app/domain/strategies/**/*.py",
+            "app/domain/trading_constants.py",
+            "app/core/config.py",
+            "app/services/paper_trading*.py",
+            "app/services/strategy_runtime.py",
+            "app/services/intraday_load_guard.py",
+            "app/services/intraday_cache.py",
+        ),
+        "data_source": (
+            "app/domain/factors/**/*.py",
+            "app/services/data/**/*.py",
+            "app/services/bridge_adapter.py",
+            "app/services/event*.py",
+            "app/services/market_data*.py",
+            "app/services/stock_selection*.py",
+        ),
+    }
+    implementation: dict[str, Any] = {}
+    for name, patterns in scopes.items():
+        files = sorted(
+            {p for pattern in patterns for p in root.glob(pattern) if p.is_file()}
+        )
+        digest = hashlib.sha256()
+        errors = []
+        for path in files:
+            try:
+                digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            except OSError:
+                errors.append(path.relative_to(root).as_posix())
+        implementation[name] = {
+            "sha256": digest.hexdigest() if files and not errors else None,
+            "file_count": len(files),
+            "unreadable_files": errors,
+        }
+    implementation["status"] = (
+        "known" if all(implementation[k]["sha256"] for k in scopes) else "unknown"
+    )
+    try:
+        deployment = json.loads((root / "app/build_metadata.json").read_text())
+        if not isinstance(deployment, dict):
+            deployment = {"status": "unknown"}
+    except (OSError, ValueError):
+        deployment = {"status": "unknown", "reason": "build_metadata_not_available"}
+    return {"implementation": implementation, "deployment": deployment}
+
+
 def build_behavior_config_payload(
     *,
     group_snapshot: dict[str, Any] | None,
@@ -71,6 +130,7 @@ def build_behavior_config_payload(
     # snapshot 同时保留 action_policy，也保留独立副本以便审计来源。
     return {
         "behavior_version": behavior_version,
+        "implementation": deepcopy(runtime_versions()["implementation"]),
         "group": selected_group,
         "action_policy_snapshot": deepcopy(
             action_policy_snapshot if isinstance(action_policy_snapshot, dict) else {}
@@ -121,6 +181,11 @@ def build_generation(
         "sequence": sequence,
         "fingerprint_algorithm": "sha256",
         "fingerprint": fingerprint,
+        "config_fingerprint": fingerprint_behavior_config(
+            {k: v for k, v in payload.items() if k != "implementation"}
+        ),
+        "implementation": deepcopy(payload.get("implementation")),
+        "deployment": deepcopy(runtime_versions()["deployment"]),
         "behavior_version": payload.get("behavior_version", BEHAVIOR_VERSION),
         "effective_from": _now_iso(effective_from),
         "source": "session_frozen_snapshot",
@@ -164,6 +229,9 @@ def ensure_session_config_generation(
     同质样本。调用方负责在自己的事务中 commit。
     """
     manifest = dict(getattr(session, "input_manifest", None) or {})
+    versions = runtime_versions()
+    versions_changed = manifest.get("runtime_versions") != versions
+    manifest["runtime_versions"] = deepcopy(versions)
     payload = build_behavior_config_payload(
         group_snapshot=getattr(session, "group_snapshot", None),
         strategy_fingerprints=getattr(session, "strategy_fingerprints", None),
@@ -178,7 +246,9 @@ def ensure_session_config_generation(
         and current.get("fingerprint") == fingerprint
         and current.get("config") == payload
     ):
-        return current, False
+        if versions_changed:
+            session.input_manifest = manifest
+        return current, versions_changed
 
     history = [
         item
@@ -221,7 +291,12 @@ def get_session_generation(session: Any) -> dict[str, Any]:
         manifest.get("config_generation") if isinstance(manifest, dict) else None
     )
     if isinstance(generation, dict) and generation.get("generation_id"):
-        return deepcopy(generation)
+        result = deepcopy(generation)
+        # 同一源码重部署不切代，但每次决策应冻结当时的部署标识。
+        versions = manifest.get("runtime_versions") or {}
+        if versions.get("deployment"):
+            result["deployment"] = deepcopy(versions["deployment"])
+        return result
     return {
         "schema_version": GENERATION_SCHEMA_VERSION,
         "generation_id": UNKNOWN_GENERATION_ID,
@@ -247,4 +322,5 @@ __all__ = [
     "fingerprint_behavior_config",
     "generation_patch",
     "get_session_generation",
+    "runtime_versions",
 ]

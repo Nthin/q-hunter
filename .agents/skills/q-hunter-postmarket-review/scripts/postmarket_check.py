@@ -10,20 +10,22 @@
     python postmarket_check.py --date 2026-09-02 --base-url http://127.0.0.1:44000 \
         --session-id 5 --decisions-json decisions.json
 
-退出码：0=全部通过或正常跳过；1=存在 FAIL（P0 阻断项）；2=环境/网络错误。
+退出码：0=无 FAIL（仍可能有 WARN/未知项，不等于全项验收）；1=存在结构契约失败，需核对实体证据后定级；2=环境/网络错误。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from math import isfinite
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 DEFAULT_BASE = "http://192.168.100.2:44000"
 ABR_CODES = (
@@ -145,6 +147,122 @@ def decision_generation(snapshot: dict) -> dict:
     return generation if isinstance(generation, dict) else {}
 
 
+def implementation_known(generation: dict) -> bool:
+    impl = generation.get("implementation") or {}
+    hashes = [
+        (impl.get(k) or {}).get("sha256") for k in ("behavior_source", "data_source")
+    ]
+    return impl.get("status") == "known" and all(
+        isinstance(h, str) and len(h) == 64 and set(h) <= set("0123456789abcdef")
+        for h in hashes
+    )
+
+
+def decision_audit_summary(rows: list[dict]) -> dict:
+    """按决策实体/唯一时点分别统计；字段缺失不转为空，结果与调度 partial 不混同。"""
+    unique = {r.get("id"): r for r in rows if r.get("id") is not None}
+    field_states = Counter()
+    strategy_states = defaultdict(Counter)
+    ticks, unevaluated_ticks, field_unknown_ticks = set(), set(), set()
+    unevaluated_rows = 0
+    intraday_rows = 0
+    incomplete_weak_exits = []
+    for row in unique.values():
+        detail = row.get("detail") or {}
+        un = detail.get("unevaluated_hunt_codes")
+        state = (
+            "missing"
+            if "unevaluated_hunt_codes" not in detail
+            else "invalid"
+            if not isinstance(un, list)
+            else "nonempty"
+            if un
+            else "empty"
+        )
+        field_states[state] += 1
+        for h in row.get("hunt_signals") or detail.get("hunt_signals") or []:
+            strategy_states[h.get("strategy_code", "unknown")][
+                h.get("status", "unknown")
+            ] += 1
+        try:
+            dt = datetime.fromisoformat(str(row["decision_time"]))
+            if dt.tzinfo is None:
+                continue
+            local = dt.astimezone(ZoneInfo("Asia/Shanghai"))
+        except (KeyError, ValueError):
+            continue
+        hm = local.hour * 60 + local.minute
+        if not (570 <= hm < 690 or 780 <= hm < 900):
+            continue
+        tick = dt.astimezone(UTC).isoformat()
+        ticks.add(tick)
+        intraday_rows += 1
+        if state in {"missing", "invalid"}:
+            field_unknown_ticks.add(tick)
+        elif un:
+            unevaluated_rows += 1
+            unevaluated_ticks.add(tick)
+        dispatch = detail.get("dispatch") or {}
+        aggregate_action = (
+            detail.get("aggregate_action")
+            or dispatch.get("original_final_action")
+            or row.get("final_action")
+        )
+        no_signal = detail.get("decision_branch") == "no_effective_hunt" or str(
+            row.get("reason_summary") or ""
+        ).startswith("无有效 hunt 触发")
+        if un and no_signal and aggregate_action in {"exit", "reduce"}:
+            incomplete_weak_exits.append(row.get("id"))
+    return {
+        "rows": len(rows),
+        "unique_decisions": len(unique),
+        "duplicate_or_unidentified_rows": len(rows) - len(unique),
+        "unevaluated_field_states": dict(field_states),
+        "intraday_decision_rows": intraday_rows,
+        "intraday_rows_with_unevaluated": unevaluated_rows,
+        "unique_intraday_ticks": len(ticks),
+        "ticks_with_any_unevaluated": len(unevaluated_ticks),
+        "ticks_with_unknown_audit": len(field_unknown_ticks),
+        "ticks_with_any_unevaluated_ratio": len(unevaluated_ticks) / len(ticks)
+        if ticks
+        else None,
+        "scheduling_partial": "unknown_from_decisions; use cycle manifest/logs",
+        "strategy_status_counts": {
+            k: dict(v) for k, v in sorted(strategy_states.items())
+        },
+        "incomplete_weak_exit_candidates": incomplete_weak_exits,
+        "policy": "全部已评估但无触发仍允许既定弱信号退出；horizon不是最低持有期；最终EXIT须核对原动作和真实卖单",
+    }
+
+
+def verify_raw_hashes(index: dict, raw_root: Path) -> dict:
+    """读回实际字节再比较，哈希字段存在不等于证据匹配。"""
+    recorded = (index.get("evidence") or {}).get("raw_sha256")
+    checked, errors = 0, []
+    if not isinstance(recorded, dict) or not recorded:
+        return {"ok": False, "checked": 0, "errors": ["raw_sha256 missing or empty"]}
+    for key, files in recorded.items():
+        try:
+            day, session = key.split("/")
+            directory = raw_root / (day.replace("-", "") + "-" + session)
+            if not isinstance(files, dict) or not files:
+                errors.append(f"{key}: no recorded hashes")
+                continue
+            for name, expected in files.items():
+                path = directory / name
+                try:
+                    with path.open("rb") as f:
+                        digest = hashlib.file_digest(f, "sha256").hexdigest()
+                    checked += 1
+                    if digest != expected:
+                        errors.append(f"{key}/{name}: sha256 mismatch")
+                except OSError as exc:
+                    errors.append(f"{key}/{name}: {type(exc).__name__}")
+        except (ValueError, TypeError):
+            errors.append(f"{key}: invalid source mapping")
+    return {"ok": checked > 0 and not errors, "checked": checked, "errors": errors}
+
+
 def fee_status(trade: dict) -> str:
     fees = trade.get("execution_fees")
     return str(fees.get("status") or "missing") if isinstance(fees, dict) else "missing"
@@ -233,6 +351,12 @@ def main() -> int:
         "--index-json",
         default=None,
         help="由 rebuild_postmarket_index.py 重建的累计索引；缺失时 A11 不得 PASS",
+    )
+    parser.add_argument(
+        "--raw-root",
+        type=Path,
+        default=Path("docs/harness/postmarket-evidence/raw"),
+        help="A11逐文件读回原始证据的目录",
     )
     args = parser.parse_args()
 
@@ -786,6 +910,22 @@ def main() -> int:
             f"unique_opportunity={latest_funnel.get('unique_opportunity_count')}/{len(unique_opportunities)}",
         )
 
+    if full_decision_source:
+        audit = decision_audit_summary(decision_snapshots)
+        if args.decisions_json:
+            with Path(args.decisions_json).open("rb") as source:
+                audit["source_sha256"] = hashlib.file_digest(
+                    source, "sha256"
+                ).hexdigest()
+        record(
+            "WARN"
+            if audit["duplicate_or_unidentified_rows"]
+            or audit["incomplete_weak_exit_candidates"]
+            else "PASS",
+            "A9x 决策行/唯一周期/评估覆盖分开统计",
+            json.dumps(audit, ensure_ascii=False),
+        )
+
     # ---- A10: 行为配置代际 ----
     manifest_generation = manifest.get("config_generation")
     manifest_generation_ok = (
@@ -800,12 +940,25 @@ def main() -> int:
         f"generation_id={(manifest_generation or {}).get('generation_id') if isinstance(manifest_generation, dict) else None} "
         f"fingerprint={(manifest_generation or {}).get('fingerprint') if isinstance(manifest_generation, dict) else None}",
     )
+    if isinstance(manifest_generation, dict):
+        known = implementation_known(manifest_generation)
+        record(
+            "PASS"
+            if known
+            else "FAIL"
+            if int(manifest_generation.get("schema_version") or 0) >= 2
+            else "WARN",
+            "A10 行为与数据源码可追溯",
+            f"implementation_known={known} deployment={manifest_generation.get('deployment')}；旧代际只能证明配置标签相同，禁止反填当前版本",
+        )
     if full_decision_source:
         generations = Counter()
         unknown = []
+        implementation_unknown = 0
         for snapshot in actionable_decisions:
             generation = decision_generation(snapshot)
             generation_id = generation.get("generation_id")
+            implementation_unknown += not implementation_known(generation)
             if not generation_id:
                 unknown.append(snapshot.get("id"))
             else:
@@ -814,6 +967,11 @@ def main() -> int:
             "FAIL" if unknown else "PASS",
             "A10 actionable 决策代际可追溯",
             f"generations={dict(generations)} unknown_decision_ids={unknown or '无'}",
+        )
+        record(
+            "WARN" if implementation_unknown else "PASS",
+            "A10 actionable 实现版本冻结",
+            f"implementation_unknown={implementation_unknown}；未知样本保留费用/历史收益，不归入实现同质样本",
         )
         if len(generations) > 1:
             record(
@@ -837,7 +995,7 @@ def main() -> int:
             consistency = index.get("index_consistency") or {}
             round_trips = index.get("round_trips") or {}
             lots = index.get("closed_lot_evidence")
-            schema_ok = int(index.get("schema_version") or 0) >= 4
+            schema_ok = int(index.get("schema_version") or 0) >= 5
             counts_ok = (
                 isinstance(lots, list)
                 and len(lots) == round_trips.get("closed_lots")
@@ -850,18 +1008,19 @@ def main() -> int:
                 and consistency.get("score_quartile_eligible_sum")
                 == round_trips.get("eligible_closed_lots")
             )
-            hashes_ok = isinstance(
-                (index.get("evidence") or {}).get("raw_sha256"), dict
-            )
+            hash_audit = verify_raw_hashes(index, args.raw_root)
+            hashes_ok = hash_audit["ok"]
             record(
-                "PASS" if schema_ok and counts_ok and hashes_ok else "FAIL",
+                ("PASS" if schema_ok else "WARN")
+                if counts_ok and hashes_ok
+                else "FAIL",
                 "A11 累计索引一致性",
                 f"schema={index.get('schema_version')} closed={round_trips.get('closed_lots')} "
                 f"eligible={round_trips.get('eligible_closed_lots')} bucket_sum={consistency.get('score_bucket_eligible_sum')} "
                 f"bucket_match={consistency.get('score_bucket_matches_eligible_closed')} "
                 f"quartile_sum={consistency.get('score_quartile_eligible_sum')} "
                 f"quartile_match={consistency.get('score_quartile_matches_eligible_closed')} "
-                f"lot_accounting={consistency.get('lot_accounting_matches_persisted_sells')} hashes={hashes_ok}",
+                f"lot_accounting={consistency.get('lot_accounting_matches_persisted_sells')} hash_audit={hash_audit}",
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             record("FAIL", "A11 累计索引一致性", f"读取失败: {exc}")
@@ -941,7 +1100,7 @@ def main() -> int:
     )
     if summary["FAIL"]:
         print(
-            "\n存在 FAIL 项：按计划 §5.3 失败即阻断处理，收集证据（trade id / manifest 计数）后上报。"
+            "\n存在结构契约 FAIL：核对版本、实体和批准政策后定级；不要把未知、收益亏损或未到 horizon 自动升级为生产阻塞。"
         )
         return 1
     return 0

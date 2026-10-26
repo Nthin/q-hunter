@@ -28,7 +28,6 @@ from app.services.paper_trading_comparison import (
     compute_win_day_rate,
 )
 
-
 # ---------------------------------------------------------------------------
 # 1. 纯函数 KPI 数值
 # ---------------------------------------------------------------------------
@@ -162,7 +161,9 @@ def test_compare_sessions_relative_normalization_and_alignment(
     assert resp.normalize == "relative"
 
 
-def test_compare_sessions_kpis_match_manual(in_memory_db, make_session, make_daily_snapshots):
+def test_compare_sessions_kpis_match_manual(
+    in_memory_db, make_session, make_daily_snapshots
+):
     s = make_session(initial_cash=100_000.0)
     make_daily_snapshots(
         s,
@@ -265,9 +266,7 @@ def test_include_closed_default_excludes_and_warns(
         status="closed",
         started_at=datetime(2026, 1, 5, tzinfo=timezone.utc),
     )
-    make_daily_snapshots(
-        s_closed, [("2026-01-05", 100_000), ("2026-01-06", 99_000)]
-    )
+    make_daily_snapshots(s_closed, [("2026-01-05", 100_000), ("2026-01-06", 99_000)])
 
     svc = _service_with_db(in_memory_db)
     # 默认 include_closed=False → closed 被排除
@@ -277,9 +276,7 @@ def test_include_closed_default_excludes_and_warns(
     assert any("closed" in w for w in resp.warnings)
 
     # 开启后纳入
-    resp2 = svc.compare_sessions(
-        [s_active.id, s_closed.id], include_closed=True
-    )
+    resp2 = svc.compare_sessions([s_active.id, s_closed.id], include_closed=True)
     assert {ser.session_id for ser in resp2.series} == {s_active.id, s_closed.id}
     assert resp2.excluded_session_ids == []
 
@@ -331,3 +328,117 @@ def test_all_closed_with_default_raises(
     svc = _service_with_db(in_memory_db)
     with pytest.raises(ValueError):
         svc.compare_sessions([s.id])
+
+
+# 可比较样本必须冻结实际实现，不仅是配置标签。
+def test_generation_separates_configuration_implementation_and_deployment(
+    monkeypatch, in_memory_db, make_session
+):
+    from copy import deepcopy
+
+    import app.services.paper_trading_generation as generation
+
+    versions = {
+        "implementation": {
+            "status": "known",
+            "behavior_source": {"sha256": "a" * 64},
+            "data_source": {"sha256": "b" * 64},
+        },
+        "deployment": {"status": "known", "revision": "build-one"},
+    }
+    monkeypatch.setattr(generation, "runtime_versions", lambda: deepcopy(versions))
+    session = make_session()
+    first, changed = generation.ensure_session_config_generation(session)
+    assert changed and first["schema_version"] == 2
+    in_memory_db.commit()
+    in_memory_db.expire_all()
+    assert (
+        generation.get_session_generation(session)["implementation"]
+        == versions["implementation"]
+    )
+    assert generation.ensure_session_config_generation(session)[1] is False
+    versions["deployment"]["revision"] = "build-two"
+    same, _ = generation.ensure_session_config_generation(session)
+    assert same["generation_id"] == first["generation_id"]
+    assert (
+        generation.generation_patch(session)["config_generation"]["deployment"][
+            "revision"
+        ]
+        == "build-two"
+    )
+    versions["implementation"]["data_source"]["sha256"] = "c" * 64
+    newer, changed = generation.ensure_session_config_generation(session)
+    assert changed and newer["generation_id"] != first["generation_id"]
+    assert newer["config_fingerprint"] == first["config_fingerprint"]
+    in_memory_db.commit()
+    in_memory_db.expire_all()
+    assert (
+        generation.get_session_generation(session)["fingerprint"]
+        == newer["fingerprint"]
+    )
+
+
+def test_runtime_source_fingerprint_stable_across_independent_processes():
+    import json
+    import subprocess
+    import sys
+
+    code = "import json; from app.services.paper_trading_generation import runtime_versions; print(json.dumps(runtime_versions()['implementation'], sort_keys=True))"
+    first = json.loads(subprocess.check_output([sys.executable, "-c", code], text=True))
+    second = json.loads(
+        subprocess.check_output([sys.executable, "-c", code], text=True)
+    )
+    assert first == second
+    assert first["status"] == "known"
+    assert first["behavior_source"]["file_count"] > 0
+    assert first["data_source"]["file_count"] > 0
+
+
+def test_runtime_versions_hashes_real_sources_and_reads_build_metadata(
+    monkeypatch, tmp_path
+):
+    import json
+
+    import app.services.paper_trading_generation as generation
+
+    services = tmp_path / "app/services"
+    data = services / "data"
+    data.mkdir(parents=True)
+    behavior = services / "paper_trading_intraday.py"
+    behavior.write_text("behavior_v1 = True\n")
+    data_file = data / "realtime_market.py"
+    data_file.write_text("data_v1 = True\n")
+    metadata = tmp_path / "app/build_metadata.json"
+    metadata.write_text(
+        json.dumps({"status": "known", "revision": "build-one", "dirty": False})
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            generation, "__file__", str(services / "paper_trading_generation.py")
+        )
+        generation.runtime_versions.cache_clear()
+        try:
+            first = generation.runtime_versions()
+            assert first["implementation"]["status"] == "known"
+            assert first["deployment"]["revision"] == "build-one"
+            data_file.write_text("data_v2 = True\n")
+            assert generation.runtime_versions() == first  # 单进程代码版本不随热改漂移
+            generation.runtime_versions.cache_clear()  # 模拟重新初始化
+            second = generation.runtime_versions()
+            assert (
+                first["implementation"]["behavior_source"]
+                == second["implementation"]["behavior_source"]
+            )
+            assert (
+                first["implementation"]["data_source"]
+                != second["implementation"]["data_source"]
+            )
+            metadata.write_text(
+                json.dumps({"status": "known", "revision": "build-two"})
+            )
+            generation.runtime_versions.cache_clear()
+            third = generation.runtime_versions()
+            assert third["implementation"] == second["implementation"]
+            assert third["deployment"]["revision"] == "build-two"
+        finally:
+            generation.runtime_versions.cache_clear()

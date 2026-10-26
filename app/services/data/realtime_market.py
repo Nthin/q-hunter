@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -64,29 +65,35 @@ class _MinuteBarsBucketCache:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._frames: dict[tuple[str, str, str], Any] = {}
+        self._frame_owners: dict[tuple[str, str, str], int | None] = {}
         self._bucket: int | None = None
         self._stats: dict[str, int] = {
             "calls": 0,
             "hits": 0,
             "misses": 0,
             "stores": 0,
+            "cross_instance_hits": 0,
         }
         self._provider_instances = 0
         self._stats_since: str | None = None
 
-    def note_provider_instance(self) -> None:
+    def note_provider_instance(self) -> int:
         with self._lock:
             self._provider_instances += 1
+            return self._provider_instances
 
     def _expire_minute_bars_cache_unlocked(self, bucket: int) -> bool:
         """bucket 翻转即整体失效；返回 True 表示当前 bucket 的缓存可用。"""
         if self._bucket != bucket:
             self._frames.clear()
+            self._frame_owners.clear()
             self._bucket = bucket
             return False
         return True
 
-    def take(self, key: tuple[str, str, str], bucket: int) -> Any | None:
+    def take(
+        self, key: tuple[str, str, str], bucket: int, provider_id: int | None = None
+    ) -> Any | None:
         """命中则返回帧副本（避免调用方改写缓存帧）；未命中返回 None。"""
         with self._lock:
             self._stats["calls"] += 1
@@ -102,12 +109,21 @@ class _MinuteBarsBucketCache:
                 self._stats["misses"] += 1
                 return None
             self._stats["hits"] += 1
+            owner = self._frame_owners.get(key)
+            if owner is not None and provider_id is not None and owner != provider_id:
+                self._stats["cross_instance_hits"] += 1
         try:
             return frame.copy()
         except Exception:
             return frame
 
-    def put(self, key: tuple[str, str, str], bucket: int, data: Any) -> None:
+    def put(
+        self,
+        key: tuple[str, str, str],
+        bucket: int,
+        data: Any,
+        provider_id: int | None = None,
+    ) -> None:
         try:
             frame = data.copy()
         except Exception:
@@ -115,6 +131,7 @@ class _MinuteBarsBucketCache:
         with self._lock:
             self._expire_minute_bars_cache_unlocked(bucket)
             self._frames[key] = frame
+            self._frame_owners[key] = provider_id
             self._stats["stores"] += 1
 
     def stats(self) -> dict[str, Any]:
@@ -134,7 +151,14 @@ class _MinuteBarsBucketCache:
         with self._lock:
             self._frames.clear()
             self._bucket = None
-            self._stats = {"calls": 0, "hits": 0, "misses": 0, "stores": 0}
+            self._frame_owners.clear()
+            self._stats = {
+                "calls": 0,
+                "hits": 0,
+                "misses": 0,
+                "stores": 0,
+                "cross_instance_hits": 0,
+            }
             self._stats_since = None
 
 
@@ -220,7 +244,8 @@ def _coerce_float(value: Any) -> float | None:
             return None
         value = text.replace(",", "")
     try:
-        return float(value)
+        number = float(value)
+        return number if math.isfinite(number) else None
     except (TypeError, ValueError):
         return None
 
@@ -245,10 +270,26 @@ class RealtimeMarketSnapshot:
     lower_limit_price: float | None = None
     quote_ts: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    field_sources: dict[str, str] = field(default_factory=dict)
 
     @property
     def available(self) -> bool:
-        return self.last_price is not None
+        return self.last_price is not None and self.last_price > 0
+
+    @property
+    def missing_price_fields(self) -> list[str]:
+        """原始报价拼接到复权日线需要这些字段；不影响仅需最新价的订单路径。"""
+        return [
+            name
+            for name in (
+                "last_price",
+                "prev_close",
+                "open_price",
+                "high_price",
+                "low_price",
+            )
+            if (value := _coerce_float(getattr(self, name))) is None or value <= 0
+        ]
 
     def merge(self, payload: dict[str, Any] | None, source: str) -> None:
         if not payload:
@@ -282,14 +323,19 @@ class RealtimeMarketSnapshot:
                 if attr == "quote_ts":
                     if value is not None:
                         setattr(self, attr, str(value))
+                        self.field_sources[attr] = source
                         break
                     continue
                 float_value = _coerce_float(value)
-                if float_value is None:
+                if float_value is None or float_value < 0:
                     continue
-                if attr == "turnover_rate" and float_value > 1:
-                    float_value /= 100.0
+                if (
+                    attr.endswith("price") or attr == "prev_close"
+                ) and float_value == 0:
+                    continue
+                # Provider 输出换手率统一为小数比例；不得按 >1 猜测上游单位。
                 setattr(self, attr, float_value)
+                self.field_sources[attr] = source
                 break
         self.extra.update({f"{source}.{k}": v for k, v in payload.items()})
 
@@ -322,13 +368,13 @@ class RealtimeMarketDataProvider:
         # 分钟线 bucket 缓存：进程级共享（跨 tick / 跨 provider 实例复用）。
         # 计数器暴露到盘中 manifest，用于区分「缓存未生效」与「已生效且全命中」。
         self._minute_bars_store = get_shared_minute_bars_cache()
-        self._minute_bars_store.note_provider_instance()
+        self._minute_bars_provider_id = self._minute_bars_store.note_provider_instance()
 
     @staticmethod
-    def _payload_has_last_price(payload: dict[str, Any] | None) -> bool:
-        if not isinstance(payload, dict):
-            return False
-        return _coerce_float(payload.get("last_price")) is not None
+    def _payload_has_daily_prices(payload: dict[str, Any] | None) -> bool:
+        snapshot = RealtimeMarketSnapshot(symbol="")
+        snapshot.merge(payload, "probe")
+        return not snapshot.missing_price_fields
 
     def _can_attempt_pytdx(self) -> bool:
         if not self._pytdx.is_enabled():
@@ -396,7 +442,7 @@ class RealtimeMarketDataProvider:
         missing_codes = [
             code
             for code in codes
-            if not self._payload_has_last_price(self._sina_cache.get(code))
+            if not self._payload_has_daily_prices(self._sina_cache.get(code))
         ]
         if missing_codes:
             self._tencent_cache = self._tencent.batch_get_quote_snapshots(missing_codes)
@@ -463,27 +509,30 @@ class RealtimeMarketDataProvider:
                     else None,
                 )
                 if raw_float_shares is not None and raw_float_shares > 0:
-                    tr = snapshot.volume / raw_float_shares * 100.0
-                    snapshot.turnover_rate = round(tr, 4)
+                    snapshot.turnover_rate = snapshot.volume / raw_float_shares
+                    snapshot.field_sources["turnover_rate"] = (
+                        "volume/pytdx_cached_float_shares"
+                    )
 
-        if snapshot.last_price is None:
-            sina_payload = self._sina_cache.get(code)
-            if sina_payload:
-                snapshot.merge(sina_payload, "sina")
-            if snapshot.last_price is None and code not in self._prefetched_codes:
-                sina_result = self._sina.get_quote_snapshot(code)
-                if sina_result.available and isinstance(sina_result.data, dict):
-                    snapshot.merge(sina_result.data, "sina")
+        # 先消费本周期已有缓存，只补缺项，不覆盖 bridge/PyTDX 的有效值。
+        # bridge 有 last_price 但无 prev_close 是常见路径，不能因此跳过备用源。
+        snapshot.merge(self._sina_cache.get(code), "sina")
+        if snapshot.missing_price_fields and code not in self._prefetched_codes:
+            sina_result = self._sina.get_quote_snapshot(code)
+            if sina_result.available and isinstance(sina_result.data, dict):
+                snapshot.merge(sina_result.data, "sina")
+        snapshot.merge(self._tencent_cache.get(code), "tencent")
+        if snapshot.missing_price_fields and code not in self._prefetched_codes:
+            tencent_result = self._tencent.get_quote_snapshot(code)
+            if tencent_result.available and isinstance(tencent_result.data, dict):
+                snapshot.merge(tencent_result.data, "tencent")
 
-        if snapshot.last_price is None:
-            tencent_payload = self._tencent_cache.get(code)
-            if tencent_payload:
-                snapshot.merge(tencent_payload, "tencent")
-            if snapshot.last_price is None and code not in self._prefetched_codes:
-                tencent_result = self._tencent.get_quote_snapshot(code)
-                if tencent_result.available and isinstance(tencent_result.data, dict):
-                    snapshot.merge(tencent_result.data, "tencent")
-
+        snapshot.extra["price_contract"] = {
+            "price_basis": "raw",
+            "turnover_rate_unit": "decimal_ratio",
+            "missing_fields": snapshot.missing_price_fields,
+            "field_sources": dict(snapshot.field_sources),
+        }
         return snapshot if snapshot.available else None
 
     def get_minute_bars(
@@ -550,12 +599,12 @@ class RealtimeMarketDataProvider:
         self, key: tuple[str, str, str], bucket: int
     ) -> Any | None:
         """命中则返回帧副本（避免调用方改写缓存帧）；未命中返回 None。"""
-        return self._minute_bars_store.take(key, bucket)
+        return self._minute_bars_store.take(key, bucket, self._minute_bars_provider_id)
 
     def _put_minute_bars_cache(
         self, key: tuple[str, str, str], bucket: int, data: Any
     ) -> None:
-        self._minute_bars_store.put(key, bucket, data)
+        self._minute_bars_store.put(key, bucket, data, self._minute_bars_provider_id)
 
     def minute_bars_cache_stats(self) -> dict[str, Any]:
         """缓存运行态回显：供盘中 manifest / 巡检判断缓存是否真的生效。"""

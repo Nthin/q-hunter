@@ -53,6 +53,7 @@ check_prerequisites() {
     require_cmd scp
     require_cmd tar
     require_cmd uv
+    require_cmd python3
 
     if [[ ! -f "$LOCAL_ENV_FILE" ]]; then
         fail "本地 .env 不存在: $LOCAL_ENV_FILE"
@@ -69,6 +70,25 @@ prepare_build_context() {
     mkdir -p "$build_dir"
     cp "$ROOT_DIR/Dockerfile" "$build_dir/Dockerfile"
     cp -R "$ROOT_DIR/app" "$build_dir/app"
+    # 构建元数据自动生成在临时上下文中，不修改工作区、不要求手填配置。
+    python3 - "$ROOT_DIR" "$build_dir/app/build_metadata.json" <<'PY'
+import json, pathlib, subprocess, sys
+from datetime import datetime, timezone
+root, output = sys.argv[1:]
+def git(*args):
+    try:
+        return subprocess.check_output(["git", "-C", root, *args], text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+revision = git("rev-parse", "HEAD")
+status = git("status", "--porcelain", "--", "app", "Dockerfile", "deploy_remote.sh", "uv.lock")
+pathlib.Path(output).write_text(json.dumps({
+    "status": "known" if revision and status is not None else "unknown",
+    "revision": revision,
+    "dirty": bool(status) if status is not None else None,
+    "built_at": datetime.now(timezone.utc).isoformat(),
+}, ensure_ascii=False))
+PY
     uv export --frozen --no-dev --output-file "$build_dir/requirements.deploy.txt" >/dev/null
 }
 

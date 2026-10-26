@@ -80,6 +80,9 @@ class TickDataCoordinator:
         self._cycle_id: str | None = None
         self._cycle_seq: int = 0
         self._cycle_fetch_count: int = 0
+        self._cycle_http_requests = 0
+        self._cycle_http_unknown_attempts = 0
+        self._cycle_provider_error_counts: dict[str, int] = {}
         self._cycle_timeouts: int = 0
         self._cycle_rr_deferred: int = 0
         self._day_key: str | None = None
@@ -136,6 +139,9 @@ class TickDataCoordinator:
             self._prefetch_closed = False
             self._cycle_seq += 1
             self._cycle_fetch_count = 0
+            self._cycle_http_requests = 0
+            self._cycle_http_unknown_attempts = 0
+            self._cycle_provider_error_counts = {}
             self._cycle_timeouts = 0
             self._cycle_rr_deferred = 0
             self._cycle_outcome_counts = {}
@@ -177,6 +183,7 @@ class TickDataCoordinator:
             stats = {
                 "cycle_id": self._cycle_id,
                 "remote_fetches": self._cycle_fetch_count,
+                **self._transport_snapshot_unlocked(),
                 "timeouts": self._cycle_timeouts,
                 "rr_deferred": self._cycle_rr_deferred,
                 "rr_pass_id": self._pass_id,
@@ -405,7 +412,12 @@ class TickDataCoordinator:
                 trade_date,
                 exc,
             )
-            info = {"exception": type(exc).__name__}
+            info = {
+                "exception": type(exc).__name__,
+                "upstream_error_type": type(exc).__name__,
+                "upstream_error": str(exc)[:300],
+            }
+            self._record_transport(info)
             self._store_negative(key, info, reason=str(exc)[:200])
             outcome = TickFetchOutcome(
                 data=None,
@@ -418,6 +430,7 @@ class TickDataCoordinator:
             return outcome
 
         info = dict(result.query_info or {})
+        self._record_transport(info)
         reason = result.degrade_reason or result.error_message or ""
         timed_out = self._result_indicates_timeout(result)
         if timed_out:
@@ -565,6 +578,9 @@ class TickDataCoordinator:
         with self._lock:
             self._cache.clear()
             self._cycle_fetch_count = 0
+            self._cycle_http_requests = 0
+            self._cycle_http_unknown_attempts = 0
+            self._cycle_provider_error_counts = {}
             self._cycle_timeouts = 0
             self._day_fetch_count = 0
             self._registered.clear()
@@ -589,11 +605,43 @@ class TickDataCoordinator:
                 "day_remote_fetches": self._day_fetch_count,
                 "max_fetches_per_day": self.max_fetches_per_day,
                 "cycle_remote_fetches": self._cycle_fetch_count,
+                **self._transport_snapshot_unlocked(),
                 "max_fetches_per_cycle": self.max_fetches_per_cycle,
                 "outcome_counts": dict(self._cycle_outcome_counts),
             }
 
     # ------------------------------------------------------------------
+
+    def _transport_snapshot_unlocked(self) -> dict[str, Any]:
+        return {
+            "fetch_attempts": self._cycle_fetch_count,
+            "remote_fetches_semantics": "provider_attempts_not_http_requests",
+            "http_requests": self._cycle_http_requests
+            if self._cycle_http_unknown_attempts == 0
+            else None,
+            "http_requests_observed": self._cycle_http_requests,
+            "http_request_unknown_attempts": self._cycle_http_unknown_attempts,
+            "provider_error_counts": dict(self._cycle_provider_error_counts),
+        }
+
+    def _record_transport(self, info: dict[str, Any]) -> None:
+        with self._lock:
+            count = info.get("http_requests")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                self._cycle_http_requests += count
+            else:
+                self._cycle_http_unknown_attempts += 1
+            error_type = info.get("upstream_error_type")
+            if error_type:
+                key = str(error_type)
+                self._cycle_provider_error_counts[key] = (
+                    self._cycle_provider_error_counts.get(key, 0) + 1
+                )
+                self._last_upstream_error_type = key
+                self._last_upstream_error_message = str(
+                    info.get("upstream_error") or ""
+                )[:500]
+                self._last_upstream_failure_at = time.time()
 
     def _fetch_elapsed_unlocked(self, now: float) -> float:
         elapsed = float(self._cycle_fetch_elapsed_seconds)
@@ -668,8 +716,10 @@ class TickDataCoordinator:
             seconds = float(ra) if ra is not None else 0.0
         except (TypeError, ValueError):
             seconds = 0.0
-        if seconds <= 0:
-            seconds = 1800.0
+        if ra is None:
+            seconds = 1800.0  # 仅旧 provider 未提供冷却时沿用原默认值
+        else:
+            seconds = max(0.0, seconds)  # 不把已到期的上游冷却延长为 30 分钟
         message = (
             info.get("upstream_error")
             or info.get("last_error_message")
@@ -774,6 +824,8 @@ class TickDataCoordinator:
         ]
         info = getattr(result, "query_info", None) or {}
         if isinstance(info, dict):
+            if info.get("upstream_error_type") in {"timeout", "rate_limit_timeout"}:
+                return True
             texts.append(str(info.get("upstream_error") or ""))
             texts.append(str(info.get("last_upstream_error") or ""))
         return cls._is_timeout_text(" ".join(texts))

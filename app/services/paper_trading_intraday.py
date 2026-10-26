@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time as _time_mod
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_type, timedelta
@@ -1781,6 +1782,10 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
         _perf_probe.observe_call("loop.evaluate", _time_mod.perf_counter() - _phase_t0)
         hunt_results = evaluation.hunt_results
         aggregated = evaluation.aggregated
+        aggregated.detail["market_data_quality"] = {
+            "quote_price_contract": (snapshot.extra or {}).get("price_contract"),
+            "daily_price_alignment": daily_bars.attrs.get("price_alignment"),
+        }
         trigger_code = str(aggregated.detail.get("top_hunt_code", ""))
         open_dispatch_allowed = _is_strategy_open_dispatch_allowed(
             service=service,
@@ -2068,6 +2073,13 @@ def _step_execute_intraday_exits_and_reduces(
     open_sell_trade_map = service.reconciler.get_open_sell_trade_map(session_id)
 
     for symbol, snapshot in state.exit_signals:
+        time_stop_detail = (
+            (getattr(service.daily, "_last_time_stop_report", None) or {}).get(
+                "details"
+            )
+            or {}
+        ).get(symbol) or {}
+        effective_horizon_days = time_stop_detail.get("effective_horizon_days")
         pos = local_positions.get(symbol)
         if pos is None or pos.quantity <= 0:
             _close_intraday_sell_dispatch(
@@ -2146,12 +2158,13 @@ def _step_execute_intraday_exits_and_reduces(
             )
             if symbol in time_stop_holding_days or sell_reason == "broker_query_failed":
                 logger.info(
-                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=%s holding_days=%s threshold=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
+                    "paper intraday time_stop skipped: session=%s tick=%s symbol=%s reason=%s holding_days=%s effective_horizon_days=%s group_time_stop_days=%s position_qty=%s sellable_qty=%s detail_reason=%s broker_sellable_qty=%s broker_volume_today=%s bought_today=%s sold_today=%s open_sell_frozen=%s uncertain_sell_frozen=%s",
                     session.id,
                     now_cst.isoformat(),
                     symbol,
                     sell_reason,
                     time_stop_holding_days.get(symbol),
+                    effective_horizon_days,
                     time_stop_days,
                     pos.quantity,
                     sellable_qty,
@@ -2195,11 +2208,12 @@ def _step_execute_intraday_exits_and_reduces(
         )
         if symbol in time_stop_holding_days:
             logger.info(
-                "time_stop: session=%s tick=%s symbol=%s holding_days=%s >= %s sellable_qty=%s, 准备退出",
+                "time_stop: session=%s tick=%s symbol=%s holding_days=%s effective_horizon_days=%s group_time_stop_days=%s sellable_qty=%s, 准备退出",
                 session.id,
                 now_cst.isoformat(),
                 symbol,
                 time_stop_holding_days[symbol],
+                effective_horizon_days,
                 time_stop_days,
                 sellable_qty,
             )
@@ -2869,16 +2883,51 @@ def _build_intraday_daily_bars(
     if "date" not in df.columns:
         return None
     df["date"] = df["date"].astype(str).str[:10]
-    hfq_prev_close = df.iloc[-1]["close"] if "close" in df.columns else None
+    # 缓存若意外包含今日行，也只能用上一日收盘建立 raw→hfq 的比例。
+    # 不用今日旧 close 反复缩放，更不能在缺昨收时默认为 1 混拼两种量纲。
+    df = df.loc[df["date"] < trade_date].sort_values("date").copy()
+    hfq_prev_close = df.iloc[-1].get("close") if not df.empty else None
     raw_prev_close = snapshot.prev_close
-    adj_factor = 1.0
-    if (
-        hfq_prev_close is not None
-        and raw_prev_close is not None
-        and hfq_prev_close > 0
-        and raw_prev_close > 0
-    ):
-        adj_factor = hfq_prev_close / raw_prev_close
+    try:
+        hfq_prev_close = float(hfq_prev_close)
+        raw_prev_close = float(raw_prev_close)
+        aligned = (
+            math.isfinite(hfq_prev_close)
+            and hfq_prev_close > 0
+            and math.isfinite(raw_prev_close)
+            and raw_prev_close > 0
+        )
+    except (TypeError, ValueError):
+        aligned = False
+    if not aligned:
+        if stats is not None:
+            stats["price_alignment_missing"] = (
+                stats.get("price_alignment_missing", 0) + 1
+            )
+        logger.warning(
+            "intraday daily bars unavailable: symbol=%s date=%s reason=missing_price_alignment raw_prev_close=%s hfq_prev_close=%s",
+            symbol,
+            trade_date,
+            raw_prev_close,
+            hfq_prev_close,
+        )
+        return None
+    missing_fields = snapshot.missing_price_fields
+    if missing_fields:
+        if stats is not None:
+            stats["quote_price_fields_missing"] = (
+                stats.get("quote_price_fields_missing", 0) + 1
+            )
+        logger.warning(
+            "intraday daily bars unavailable: symbol=%s date=%s reason=missing_quote_fields fields=%s",
+            symbol,
+            trade_date,
+            missing_fields,
+        )
+        return None  # 不用昨收伪造开/高/低；最新价仍可供独立退出和订单路径使用
+    adj_factor = hfq_prev_close / raw_prev_close
+    if stats is not None:
+        stats["price_alignment_ok"] = stats.get("price_alignment_ok", 0) + 1
     # P6：turnover_rate 回退 T-1 时计数，暴露到 manifest 便于观测静默降级面。
     turnover_fallback = (
         snapshot.turnover_rate is None
@@ -2919,6 +2968,15 @@ def _build_intraday_daily_bars(
                 (snapshot.last_price - snapshot.prev_close) / snapshot.prev_close,
             )
         df = pd.concat([df, pd.DataFrame([quote_row])], ignore_index=True)
+    df.attrs["price_alignment"] = {
+        "status": "ok",
+        "history_basis": "hfq",
+        "quote_basis": "raw",
+        "factor": adj_factor,
+        "raw_prev_close": raw_prev_close,
+        "hfq_prev_close": hfq_prev_close,
+        "quote_field_sources": dict(getattr(snapshot, "field_sources", {}) or {}),
+    }
     return df
 
 

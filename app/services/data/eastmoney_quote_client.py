@@ -102,7 +102,18 @@ class EastmoneyDataMissing(Exception):
 
 
 class EastmoneyUnavailable(Exception):
-    """全部可用 host 均失败/无该能力，调用方按 provider 失败处理。"""
+    """结构化失败；保留错误类型与实际剩余冷却，不靠错误文案猜语义。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str = "unavailable",
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
 
 
 def to_secid(symbol: str) -> str:
@@ -219,13 +230,23 @@ class EastmoneyQuoteClient:
         hosts: tuple[str, ...],
         payload_key: str,
         timeout: float | None = None,
+        request_info: dict[str, Any] | None = None,
     ) -> tuple[list[str], str]:
         """按 host 顺序取数据；空数组换 host，``data=None`` 立即判定无数据。"""
         domain = self._domain_for_payload(payload_key)
+        info = request_info if request_info is not None else {}
+        info.update(http_requests=0, failure_domain=domain)
         empty_ok = domain in {"tick", "money_flow"}
         if self._breaker_open(domain):
-            raise EastmoneyUnavailable("breaker_open")
+            raise EastmoneyUnavailable(
+                "breaker_open",
+                reason="breaker_open",
+                retry_after_seconds=float(
+                    self._breakers[domain].snapshot()["cooldown_remaining_seconds"]
+                ),
+            )
         errors: list[str] = []
+        error_types: list[str] = []
         empty_rows_only = True
         for host in hosts:
             if not self._bucket.acquire(timeout=10.0):
@@ -234,8 +255,11 @@ class EastmoneyQuoteClient:
                 )
                 if domain != "tick":
                     self._breakers[domain].record_failure()
-                raise EastmoneyUnavailable("东财客户端本地限速等待超时（10s）")
+                raise EastmoneyUnavailable(
+                    "东财客户端本地限速等待超时（10s）", reason="rate_limit_timeout"
+                )
             try:
+                info["http_requests"] += 1
                 response = self._session.get(
                     f"https://{host}{path}",
                     params=params,
@@ -247,6 +271,9 @@ class EastmoneyQuoteClient:
                 message = f"{host}: {type(exc).__name__}: {exc}"[:200]
                 empty_rows_only = False
                 errors.append(message)
+                error_types.append(
+                    "timeout" if isinstance(exc, requests.Timeout) else "http_error"
+                )
                 self._count(
                     domain,
                     "rate_limit_timeout"
@@ -271,14 +298,20 @@ class EastmoneyQuoteClient:
                 continue
             self._breakers[domain].record_success()
             self._count(domain, "ok")
+            info["source_host"] = host
             return [str(item) for item in rows], host
         message = "; ".join(errors) or "无可用 host"
         if empty_ok and empty_rows_only:
             if domain == "money_flow":
                 raise EastmoneyDataMissing(message, reason="empty_rows")
-            raise EastmoneyUnavailable(message)
+            raise EastmoneyUnavailable(message, reason="empty_rows")
         self._record_failure(domain, message)
-        raise EastmoneyUnavailable(message)
+        raise EastmoneyUnavailable(
+            message,
+            reason="timeout"
+            if error_types and all(t == "timeout" for t in error_types)
+            else "http_error",
+        )
 
     def _record_host_hit(self, host: str) -> None:
         with self._stats_lock:
@@ -489,6 +522,7 @@ class EastmoneyQuoteClient:
         trade_date: str,
         count: int | None = None,
         timeout: float | None = None,
+        request_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """当日逐笔成交（**仅当日**，该接口无历史）。
 
@@ -519,6 +553,7 @@ class EastmoneyQuoteClient:
             hosts=HISTORY_HOSTS,
             payload_key="details",
             timeout=timeout,
+            request_info=request_info,
         )
         day = _iso_day(trade_date)
         out: list[dict[str, Any]] = []
@@ -543,7 +578,9 @@ class EastmoneyQuoteClient:
                 }
             )
         if not out:
-            raise EastmoneyUnavailable(f"{symbol} details 解析后无有效行")
+            raise EastmoneyUnavailable(
+                f"{symbol} details 解析后无有效行", reason="invalid_rows"
+            )
         return out
 
 

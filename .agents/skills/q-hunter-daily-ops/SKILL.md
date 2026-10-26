@@ -36,9 +36,12 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 3. 正常等待、已启用开关、预期 fail-closed 等状态不得写成动作项。
 4. 行情可用不能替代交易账户可用；必须同时看 bridge、gm-api agent、账户快照和命令队列。
 5. 无 active session 时，历史 closed session 的权益和持仓不得当作当前账户状态。
-6. 不检查或报告磁盘、Docker build cache、镜像 tag、容器大小等资源维度。
+6. 不检查磁盘、Docker build cache、容器大小等资源维度；为确认代码生效可以读部署版本、镜像标识与启动时间，不能把标签当作行为一致性证明。
 7. 盘中运行（连续竞价时段）时必须额外执行「预取生效性与周期预算挤压」专项，并报 `data_source_quality.tick.prefetch_effect` 整块与 `verdicts` 结论。
-8. 盘中运行时同步报 `data_source_quality.tick.minute_bars_cache_effect`：分钟线 bucket 缓存（2026-10-20 新增回显，2026-10-21 修正验收口径）与 `intraday_perf` 分阶段耗时。盘中周期已完成但 `minute_bars_cache`/`intraday_perf` 缺失 → 必须处理（回显写入链路故障）。**缓存生效必须同时满足 `provider_instances>1` 且 `hits>0`**：2026-10-21 现场已证实旧实现下 `hits` 恒为 0、`cache_size` 恒等于 `calls`（缓存随 provider 实例每 tick 重建）。单实例复用下的高命中不能判通过；`provider_instances` 缺失视为观察（旧镜像无法区分两种语义）。`misses/calls>30%` 只作观察（stats 跨 bucket 累积，稳态期望 ~20%）。`partial_evaluation=true` 时注意 `intraday_load_reason=deadline_reserved_for_orders` 与 `deadline_ratio` 超阈是两条独立触发路径，ratio 正常不能否定 partial。
+8. 盘中同步报 `minute_bars_cache_effect` 和分阶段耗时。缺回显先标未知并核对部署/完成周期；跨实例生效以 `cross_instance_hits` 和真实独立实例调用序列为证。旧 `provider_instances>1 && hits>0` 只是间接线索。废止固定20%/30% miss阈值，必须匹配标的、桶、调用频率及统计窗口。ratio正常不能否定partial。
+
+9. 必须区分实现违约、输入错误、策略优化和证据不足；沿用批准政策，不把亏损或未满horizon自动判误卖。新的政策变更先写现有方案。
+10. 新版本读 `runtime_versions` / `config_generation`：配置、行为源码、数据源码、部署分别核对；旧数据源码未知不反填当前版本。行情有最新价不证明昨收/复权正确，检查 `intraday_bars_stats.price_alignment_missing` 和决策 `market_data_quality`。
 
 ## 一、API 与服务连接
 
@@ -92,18 +95,18 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 ### 东方财富直连
 
 - 当前允许的 push 行情 host 仅为 `push2test` / `push2delay`；其他 push2 系 host 不得恢复。
-- `last_errors` 命中 `RemoteDisconnected`、`ConnectionReset` 或 `RST`：必须处理，并明确关闭 `eastmoney_fallback_enabled` 总闸。
+- `last_errors` 命中 `RemoteDisconnected`、`ConnectionReset` 或 `RST`：核对是否当前持续故障、实际请求及备用host；需要开关/部署变更时另行授权，不凭历史错误文本自动建议关闭总闸。
 - 普通 SSL/超时类 `http_error` 由 host failover 与按域熔断吸收，进入观察；同时报告备用 host 命中和 breaker 状态。
 - `empty_rows`、`data_missing` 不属于 RST 杀闸条件。
-- tick 的 `stale_rejected/(fresh+stale_rejected)>50%`：必须处理，并明确关闭 `eastmoney_tick_enabled`。
+- tick 的过期拒绝比例较高：核对原始成交时间、查询窗口和实际影响；不能据此自动关闭tick数据源或把缓存跳过算成外部延迟。
 
 ### Tick 数据
 
 - active session 必须真实包含四个 tick 策略成员；缺失时说明当前未进入运行链路。
 - 协调器固定契约：每周期 300、每日 72000。正缓存 / 负缓存 TTL、远程窗口预算、预取线程数一律以 manifest 实际回显值为准（2026-10-16 实测 90s / 120s / 25s / 4），不得仅凭本文件或文档声明推定；不一致时报实际值并进入观察。
 - 必报 `cache_ttl_seconds`、`negative_cache_ttl_seconds`、`prefetch_workers`、`budget_seconds`、`cycle_holders`、`day_remote_fetches`、timeouts、轮转字段、cache_size 与 outcome_counts。
-- 必报 `prefetch_calls` / `prefetch_symbols`：`prefetch_calls=0` 表示本周期预取**未被调用**（典型成因是调用点异常被 `except` 静默吞掉）；与「已调用但全部命中缓存（`prefetch_calls>0`、`prefetch_hits` 可能为 0）」严格区分，前者属需要处理项。
-- `remote_fetches=0` 可能是正/负缓存命中，不得单独判故障。
+- 必报 `prefetch_calls` / `prefetch_symbols` / `prefetch_hits`，区分未调用、没有目标、通道禁用、成功数据和全失败；不能把调用过等同有效。
+- `fetch_attempts`（旧`remote_fetches`）是provider尝试，不是真实HTTP请求。必报 `http_requests`、`http_request_unknown_attempts`、`provider_error_counts`及源冷却剩余时间；未知不是0。熔断`breaker_open`可同时出现尝试1、HTTP0，属于源保护跳过。
 - 三类 hunt 样本至少 5 且 MISSING_DATA ≥80% 时进入观察；不扩大为模拟盘主链故障。
 - `liquidity_toxicity_alert` 的非触发 MISSING_DATA 不写快照，不能伪造完整缺数率。
 
@@ -123,37 +126,21 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 负载上下文：`candidate_count_before_budget`、`candidate_count_after_budget`、`candidate_budget`、`next_candidate_budget`、`intraday_load_state`、`intraday_load_reason`、`load_shed_applied`、`partial_evaluation`、`tick_lane_disabled`。
 - 预算消耗：`budget_exhausted`、`prefetch_skipped`、`day_remote_fetches` / `max_fetches_per_day`。
 
-判断逻辑（预取与评估共享同一周期远程墙钟预算与每周期取数额度，故预取耗时必然计入评估可用窗口）：
+判定由实际脚本 `assess_tick_prefetch` 同源生成，分四维，任何维度缺字段均保留 unknown：
 
-| 观测 | 判定 |
+| 维度 | 判断 |
 | --- | --- |
-| `prefetch_calls >= 1` 且无下列任一异常 | 通过：预取已执行且未观测到预算挤压 |
-| `prefetch_calls = 0` 且 `tick_lane_disabled = false` | **必须处理**：调用点异常被 `except` 吞掉的典型症状 |
-| `prefetch_calls = 0` 且 `tick_lane_disabled = true` | 不适用：预取按设计未进入，按降载解读而非缺陷 |
-| `prefetch_calls` 字段缺失 | 观察：无法区分「未调用」与「全命中缓存」 |
-| `prefetch_symbols / candidate_count_after_budget < 50%` | 观察：预取未跑满运行池 |
-| `prefetch_elapsed_seconds >= 0.9 × budget_seconds` | 观察：预取吃满远程预算，评估窗口被压缩 |
-| `fetch_elapsed_seconds >= budget_seconds` | 观察：本周期后续取数将被 `budget_exhausted` 拒绝 |
-| `budget_exhausted > 0` | 观察：须区分「预取自身按预算收手」与「评估阶段取数被拒」；后者表现为 tick 策略 MISSING_DATA 上升 |
-| `prefetch_skipped > 0` | 观察：预取已因预算耗尽收手并取消剩余预取 |
-| `cycle_duration_seconds >= 0.85 × interval_seconds` | **必须处理**：达到慢 tick 阈值，负载守卫将累积降载（连续 3 次推进 breaker） |
-| `deadline_ratio > 1.2` | **必须处理**：超 overrun 阈值，直接记 breaker 失败 |
-| `load_shed_applied = true` 或 `partial_evaluation = true` | **必须处理**：本周期已降载或未跑完 |
-| `intraday_load_state != closed` | **必须处理**：breaker 非闭合（`half_open` / `open`），`open` 时为保护性只平仓 |
+| 调用 | `prefetch_calls>0`只证明调用过；为0先核对是否有目标标的、是否禁用；字段缺失不能当0 |
+| 有效数据 | 必须有正缓存或fresh有效结果；全部error/negative_cache/source_cooldown不能PASS；部分可用单列partial |
+| 预算 | 按实际budget、elapsed、outcome判断；耗尽/跳过不直接证明预取挤压评估 |
+| 负载 | 无论调用是否发生、通道是否禁用，都独立检查partial、load_shed、breaker和deadline；禁用不是免责的“不适用” |
 
-结论口径：
-
-- 通过 = `prefetch_calls >= 1`、`prefetch_symbols` 接近切片后候选数、`prefetch_elapsed_seconds < budget_seconds`、`budget_exhausted = 0`、`cycle_duration_seconds < 0.85 × interval`、`deadline_ratio <= 1.2`、`load_shed_applied = false`、`tick_lane_disabled = false`。
-- 只有连续多个盘中周期均通过，才可判定预取恢复未引入回归；单周期通过只作阶段结论。
-- 判定“挤压”时必须以 `cycle_duration_seconds` / `deadline_ratio` / `ewma_duration_seconds` 为主证据，不能只看 `prefetch_hits`：预取的目的是让评估阶段命中正缓存，`prefetch_hits` 偏低但评估阶段 `outcome_counts.cache` 高仍属正常。
-
-已知误判边界：
-
-- 预取与评估共用同一协调器与同一周期预算，`prefetch_elapsed_seconds` 是**周期内累计**，不是单次调用耗时。
-- `prefetch_hits=0` 但 `prefetch_calls>0` = 已调用但全未命中（可能是负缓存或上游不可用），与未调用严格区分。
-- `candidate_count_after_budget < candidate_count_before_budget` 不代表预算被预取挤压：从 1311 收到 200 是运行池常规收敛（受 `paper_trading_intraday_runtime_candidate_limit` 与 EWMA 预算约束），不单独作为动作项；只有 `load_shed_applied=true` 才表示发生降载。
-- 非盘中读数取自最近一次完成周期的快照，不代表当前时刻；跨时段比较需先确认周期时点。
-- `cycle_duration_seconds` 含预取阻塞时间与评估时间；修前周期已出现过 51.66s / `deadline_ratio` 0.86（200 个运行候选、`deadline_reserved_for_orders`），因此预取恢复后必须重点看该值是否继续上行。
+- 四维有证据且正常才可报告本周期PASS；不是全天通过，更不是收益验收。没有目标策略可标调用不适用，但不能屏蔽整体降载。
+- `cycle_duration>=0.85×interval`仅为耗时观察线，不能宣称必然连续3次触发熔断。负载守卫以实际partial/overrun等分支为准；overrun阈值读运行配置。
+- `prefetch_hits=0`不等于调用故障，但全失败也不能说预取生效。缓存命中含复用已有正结果，与真实HTTP成功率分开。
+- `prefetch_symbols/candidate_count_after_budget`的分母未必是本次实际取数集合，不能机械用50%判覆盖故障。
+- 候选池收敛不等于负载降级；未评估策略也不等于调度partial。必须读相应回显，不能互相代替。
+- 计数仅属于上一完成周期（或明确的stats_since累计窗口），非盘中快照不能当成当前/全天数据。日报比例按实体去重，决策行与周期数不得混写。
 
 ### 当前无生产写入的数据
 

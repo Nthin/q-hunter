@@ -153,3 +153,76 @@ def test_stale_rejected_is_symbol_negative_not_source_wide():
     out = coord.get("000001", day)
     assert out.source == "stale_rejected"
     assert coord.runtime_snapshot()["source_cooldown_reason"] is None
+
+
+def test_real_eastmoney_breaker_survives_facade_and_source_cooldown(monkeypatch):
+    import app.services.data.eastmoney_quote_client as em
+    from app.core.config import settings
+    from app.services.data.itick_provider import ITickProvider
+
+    monkeypatch.setattr(settings, "eastmoney_fallback_enabled", True)
+    monkeypatch.setattr(settings, "eastmoney_tick_enabled", True)
+    client = em.EastmoneyQuoteClient()
+    monkeypatch.setattr(
+        client._session,
+        "get",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("熔断不得发HTTP")),
+    )
+    for _ in range(8):
+        client._breakers["tick"].record_failure()
+    monkeypatch.setattr(em, "get_eastmoney_quote_client", lambda: client)
+    coord = TickDataCoordinator(itick_provider=ITickProvider())
+    coord.begin_cycle("contract")
+    day = datetime.now(_CST).date().isoformat()
+    first = coord.get("600000", day)
+    assert first.query_info["upstream_error_type"] == "breaker_open"
+    assert first.query_info["http_requests"] == 0
+    assert 0 < first.query_info["retry_after_seconds"] <= 180
+    assert coord.get("000001", day).source == "source_cooldown"
+    stats = coord.end_cycle()
+    assert stats["fetch_attempts"] == 1
+    assert stats["http_requests"] == 0
+    assert stats["provider_error_counts"] == {"breaker_open": 1}
+    assert 0 < stats["source_cooldown_remaining_seconds"] <= 180
+    assert stats["source_cooldown_reason"] == "circuit_open"
+
+
+def test_real_eastmoney_timeouts_count_actual_host_requests(monkeypatch):
+    import requests
+
+    import app.services.data.eastmoney_quote_client as em
+    from app.core.config import settings
+    from app.services.data.itick_provider import ITickProvider
+
+    monkeypatch.setattr(settings, "eastmoney_fallback_enabled", True)
+    monkeypatch.setattr(settings, "eastmoney_tick_enabled", True)
+    client = em.EastmoneyQuoteClient(qps=1000)
+    calls = []
+
+    def fail(*a, **k):
+        calls.append(a)
+        raise requests.Timeout("test timeout")
+
+    monkeypatch.setattr(client._session, "get", fail)
+    monkeypatch.setattr(em, "get_eastmoney_quote_client", lambda: client)
+    coord = TickDataCoordinator(itick_provider=ITickProvider())
+    coord.begin_cycle("timeout")
+    result = coord.get("600000", datetime.now(_CST).date().isoformat())
+    stats = coord.end_cycle()
+    assert len(calls) > 0
+    assert result.query_info["upstream_error_type"] == "timeout"
+    assert stats["http_requests"] == len(calls)
+    assert stats["fetch_attempts"] == 1
+    assert stats["timeouts"] == 1
+
+
+def test_legacy_provider_http_count_remains_unknown():
+    coord = TickDataCoordinator(itick_provider=_FakeTickProvider())
+    coord.begin_cycle("legacy")
+    coord.get("600000", datetime.now(_CST).date().isoformat())
+    stats = coord.end_cycle()
+    assert stats["fetch_attempts"] == 1
+    assert stats["http_requests"] is None
+    assert stats["http_request_unknown_attempts"] == 1
+    coord.begin_cycle("next")
+    assert coord.runtime_snapshot()["http_request_unknown_attempts"] == 0

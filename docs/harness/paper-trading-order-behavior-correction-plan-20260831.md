@@ -246,7 +246,7 @@ effective_horizon_source = "primary_trigger"
 
 **未决**：弱信号退出不参考入场 `effective_horizon_days`（§3.5），与 time-stop 的持有期口径存在冲突。本轮不处理，单独评估。
 
-**2026-10-20 复评建议（待用户裁决）**：
+**2026-10-20 复评建议（当日已裁决维持，10-26补充方法限制）**：
 
 - 事实：弱信号退出（`aggregate_signals` 阈值分支 `norm_score <= exit_threshold → EXIT`）完全不读 `effective_horizon_days`；反例 600721/600354/002430（horizon=5 天，持有 1 日被弱信号卖出）。
 - 但 §3.8/R7 证据显示：该分支在 10-19 的 220 条 exit 中**全部来自「无触发占位 0.0」子分支**，而非「有触发但低分」；且扫描 27 个历史目录、共 4,881 条 exit/reduce，`raw_triggered_hunt_count > 0` **恒为 0**——即「有触发但低分」的真实弱信号路径历史从未触发。
@@ -260,8 +260,8 @@ effective_horizon_source = "primary_trigger"
 - 391 个 CLOSED lot 按退出路径：`intraday_time_stop` 272（net -9,547.51）、`intraday_exit_signal` 119（net -6,519.63）。
 - 弱信号退出 lot 的持有期：**119 笔中有 93 笔持有 ≤1 自然日**；按入场 `entry_primary` 对应 horizon 判定，**111/119 笔早于入场 horizon 退出**（其中 dragon_tiger horizon=5 占 **65 笔**、净额 -6,868.34）。
 - **反事实（用真实 `daily_bars` hfq 收盘，按 `entry_notional` 缩放，不涉盘中路径）**：若这 111 笔改为持有到入场 horizon，反事实净额增量 **-19,624.64 元**（**更差**），其中 dragon_tiger **-17,406.34**；持有到期更优 40 笔 / **更差 71 笔**。
-- **结论强化**：数据方向明确——把弱信号退出改成“尊重 horizon 并持有到期”在真实样本上会**亏更多**（71/111 笔更差）。这支持 **维持现状**：弱信号退出的“催化剂熄灭提前止损”在实际盘面上是**有效控回撤**的，而非拍脑袋的早退。
-- 反事实局限（如实声明）：用日线收盘、假定持有到期（忽略途中其他退出路径）、未计双边费用与资金机会成本，属 `OBSERVATIONAL_ONLY` 近似；但 71:40 的胜负比与 -1.96 万的量级足以支撑方向性裁决。
+- **10-26订正**：上述是固定未来日线价格proxy，不是完整交易反事实。撤销“已证明有效控回撤/持有到期必亏更多”的表述。用户已作出的维持现状裁决继续有效，但政策授权与收益证据必须分开。
+- 方法局限：用日线收盘、假定持有到期，忽略途中退出、组合重入、资金约束和费用，属于 `OBSERVATIONAL_ONLY`；不能因为样本量或差额较大就突破这些限制。本阶段不据此改变阈值或持有政策。
 - **方法注**：`raw/*/trades.json` 是**会话级累计快照**（非按日切片），统计前必须按 trade id 去重；本节的 657 笔即去重后的口径（不去重会把 1,253 笔累计重复计成 13,477 笔）。
 
 ### 3.8 降载与数据可用性（2026-10-19 排查结论）
@@ -411,6 +411,42 @@ effective_horizon_source = "primary_trigger"
 **修复（2026-10-19，commit `c3ab0e5`）**：新增 `FactorContext.event_source_loaded`（默认 False=fail-closed）；盘中按标的级四项全满足才置位（①公告源加载成功；②该标的在本次拉取覆盖集合 `events_lane_target_symbols` 内；③标的级视图构建成功；④不存在「有事件但无评分」缺口）；日级以 `market_events_ok` 同口径接入。三层验证：因子层 `missing→0.0`、策略层 `missing_data→not_triggered`、聚合层 `unevaluated_hunt_codes` 由 `['announcement_event']` 变空、verdict 由 `hold` 恢复 `exit`。全量测试 685 passed。
 
 P1 为设计完成、待非交易时段实现；P2 为已修复、待部署。
+
+### 3.9 基础数据与核查口径里程碑（2026-10-26，已授权实施）
+
+**部署基线读回**：本轮结束时现网仍为 `q-hunter:20261026-175152-3481c88`，镜像 `sha256:1d56122a93fef9307ca7b0d32f7dbc878b7b1d47297baf00608d04d027bc902b`，2026-10-26 18:17:54 CST启动；与本地里程碑分开，不把先前用户部署误记为本轮执行。
+
+**范围与裁决**：本阶段修复已复现的输入错误与核查错误，不调整策略阈值、持有期、负载预算或交易开关；不采购/切换数据源，不迁移数据库，不自动部署。用户已授权代码、文档、Skill 同步落地及本地验证。生产部署仍须另行确认。§3.9 对此前相冲突的核查结论具有优先级。
+
+1. **行情字段与复权**：行情有最新价不代表日线拼接输入完整。保持源优先级，只补缺失/无效字段；优先消费已预取新浪/腾讯缓存，批量补源按必要字段判断。不再在缺昨收时默认复权系数 1 后混拼 raw 与 hfq；无法恢复转换依据时明确记录该输入不可用，不影响独立的持仓保护/订单对账。不按数值大小猜换手率单位，按已核验的数据源契约转换。
+2. **批准政策不变**：10-20 用户 R3 裁决维持弱信号退出；全量已评估且无触发可按原政策 EXIT，未评估且无触发 HOLD。horizon 是期限退出依据，不是最低持有期。撤销 O2“期限未到即 P0”及由此推导的回归定性；保留真实成交亏损和异常输入事实，不将输入修正直接声称为收益改善。
+3. **审计与统计**：字段不存在/空集合/非空集合分开；A11必须逐文件重算原始证据哈希，不能仅检查哈希字段存在；聚合结果与派单后最终动作分开，结合 `dispatch.original_final_action` 和真实卖单判读。决策行、唯一周期、唯一机会分别计数；策略未评估与调度 partial 不混用。缓存不再套用固定 20%/30% miss 阈值。预取分开报告调用、数据有效性、预算和负载，全部失败不得 PASS；通道禁用不能屏蔽 partial/降载。
+4. **版本追踪**：自动区分配置指纹、交易行为源码、数据处理源码和部署版本；实际代码变化进入新样本代际，单纯部署/UI变化不伪装为策略变化。旧数据不回填猜测版本；旧 generation 相同不证明行为同质，检查与收益索引单列未知，不重置历史已核验费用层。
+5. **源失败分类**：保留东财异常类型/原因/是否真正发出请求；协调器区分调用尝试、真实 HTTP 请求、有效结果、负缓存与源熔断跳过，保持现有取数预算和交易政策。新回显写入 manifest，巡检兼容旧快照但不把缺字段当零或健康。
+6. **文档收口**：更新两个 Skill、现有方案、10-22/10-26 报告及直接相关过时说明；保留原事实与修订记录，不改写冻结原始证据。近似持有到期比较只作为观察，不再宣称完整反事实证明控回撤。
+
+**验收与阶段状态（本地里程碑完成，生产部署待授权）**：
+- [x] M1 行情补全/复权与单位修正；验证预取→持仓/非持仓双路径→因子计算。补源仍缺必要报价时不伪造OHLC；独立time-stop信号不被阻断。
+- [x] M2 结构化失败与四维判读；验证全失败、禁用+partial、正缓存、空候选、旧字段未知。真实客户端→门面→协调器熔断为provider尝试1/HTTP0，后续source_cooldown按实际剩余冷却。
+- [x] M3 配置/行为源码/数据源码/部署分开冻结，检查及v5索引已消费；验证源码真实变更、部署标识变化、重启及实际ORM持久状态读回。旧样本不反填版本。
+- [x] M4 各聚合分支审计一致，按实体统计；两个Skill、10-22/26报告、复评清单、九月终审和本方案已订正。原批准弱信号退出与阈值不变。
+- [x] M5 全套本地回归及独立进程验收通过；以本地标签 `milestone/foundation-data-audit-20261026` 封存，未推送。
+- [ ] M6 生产部署与运行态验收：**待显式授权**。尚未执行部署；不能称现网新路径已生效。部署后须核对实际版本、真实行情双路径及下一完整盘中周期，任一步失败停止并按现有部署回滚流程处理。
+
+**验证证据**（本地证据目录沿用Git忽略规则，不混入源码提交）：`docs/harness/postmarket-evidence/replay/foundation-20261026/`，包含 `milestone-evidence.json`、真实HTTP盘后检查输出及原始行情采样。
+
+| 验证 | 读回结果 |
+|---|---|
+| 全套现有测试及原文件内新增回归 | **749 passed**；30条既有SQLite适配器弃用警告；未新增测试文件 |
+| 静态检查 | Ruff相对HEAD基线新增0（原74、现72项）；`git diff --check`和`bash -n deploy_remote.sh`通过。AFT诊断配置关闭，未将其当作无错误依据 |
+| 真实输入/独立进程 | 原始002792行情与日线完整回放，持仓/非持仓gap均−2.1915037%；writer PID26799提交真实ORM到隔离SQLite，reader PID26811读回相同结果和版本；重新初始化不切代，实际源码变化从gen-0001切gen-0002 |
+| 源码指纹 | behavior=`8418dfedf5640d6713842072cfd4c6966aef3681c6713819cd2e4c9eca298967`；data=`1ed551e9d0c6c956e3e52d8b69a3db12bde588ec7eea4b30a7c4dd806dbbb75b` |
+| 新巡检读取真实服务 | 最后周期旧预取全失败改判unavailable，不再PASS；旧实现缺HTTP回显保留null。未声称后台已更新 |
+| 新盘后脚本+真实HTTP+完整冻结证据 | **PASS26/FAIL0/WARN3**；警告为原risk enforcement未验证、旧session实现版本未知、旧actionable实现版本未知，均未伪装关闭。CLI路径字符串实际触发的问题已修正并加入完整main入口回归 |
+| A11与v5收益守恒 | 逐文件重算90份原始证据哈希一致；逐lot核对432条身份、数量、费用、价格收益等字段不变；eligible=209、net=−16781.44、费用恢复58/生产151不变。旧源码未知的209条仍保留经济样本，不再冒称实现同质 |
+| 周期统计订正 | 10-26完整数据28238行；盘中26916行、179唯一时点，其中178含未评估、175含未知审计。169/199为前次答复转述错误，已撤销；不等于调度partial比例 |
+
+验收以实际数值、实体、CLI完整操作序列及持久状态为准，不以helper测试或哈希字段存在替代；源码修复不证明盈利改善。任何失败保持未完成，已修正项不因无关待办再变为P0。
 
 ---
 
@@ -1028,7 +1064,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 | T10b | 反事实卖单状态与持仓后续决策覆盖审计 | §8.2.1 | VERIFIED：新进程全窗口完成；零持仓不成交/收费，缺退出输入明确不可验证 |
 | T10c | 冻结窗口新进程复评、持久结果读回与结论修正 | T10a、T10b | VERIFIED：15日原窗口复评已落盘；193笔基线不变；不可恢复历史输入不再阻塞工具修正 |
 | T10d | 日常守卫/专项复评双模式 skill | T10c | VERIFIED：独立进程日常默认命令重建同87笔，A11 PASS；不每日六问、不自动调参 |
-| T11 | 卖单 stale 撤单（§8.5） | 10-22 / 10-26 两次实证 | IMPLEMENTED：未部署、未在真实盘中触发 |
+| T11 | 卖单 stale 撤单（§8.5） | 10-22 / 10-26 两次实证 | CODE_DEPLOYED：10-26 18:17启动的3481c88镜像已有方法；真实盘中触发仍未验收 |
 
 实施 Agent 每完成一项立即更新状态和实际改动文件；存在阻塞时写 `BLOCKED(原因)`，不得把未验收项写成 DONE。
 
@@ -1111,6 +1147,7 @@ P0 上线后直接积累新数据，不预设观察期。后续分析只回答�
 
 | 2026-10-20 晚 | R9/X1 裁决落地（路径 b，未部署） | 用户授权自主选择推荐项。**采纳路径 b**：`close_exit_dispatch` 真实下单（ordered/submission_unknown）落在非 exit/reduce 行时改写该行 `final_action` 并写 `linked_trade_id`，dispatch 记录 `original_final_action`；blocked outcome 不改写；精确 decision_time 命中不变（10-12 错链防护不变）。否决 (a)（aggregator 对 time-stop 返回 EXIT 会与 X3 HOLD 降级分支冲突、把期限规则伪装成聚合结论）与纯 (c)（只改检查口径保留生产语义债）。改动：`paper_trading_helpers.close_exit_dispatch`（改写+链接+original）、`paper_trading_snapshot.merge_decision_snapshot_extra`（final_action 非 None 时覆写命中行）。验证：`replay/r9-exit-dispatch-verify.py` 四场景断言全过（hold+ordered→改写链接；blocked→不改写不链接；无行→新建；已是 exit→只补链接）；全量 pytest 685 passed。配套：A2x 防空集反向追溯已落地（10-20/10-19 回放 PASS）；SKILL O4 更新为部署后首日验收。**未部署**（待非交易时段）。历史数据不回填；10-20 起新卖单适用新契约。 |
 | 2026-10-21（补做于 10-22） | P0 后第二十七个完整交易日盘后验证 | 见 `postmarket-verification-20261021.md`。决策路径检查 PASS；A9 WARN 是补做时 manifest 已滚动的预期结果，不是当日生产故障。实时槽位/权益读数不能当成 10-21 收盘状态。8 笔卖单全部追溯到 exit 行并带 `original_final_action`，O4 首日契约成立。当日没有占位 0.0 弱信号退出。未改参数、未部署、未迁移。 |
-| 2026-10-22 | P0 后第二十八个完整交易日盘后验证 | 见 `postmarket-verification-20261022.md`。脚本 PASS=25 / FAIL=0 / WARN=1。O1 升级：进程级分钟缓存修正仍未部署，最后一 tick 命中=0。O2 升级为 P0：165 条占位 0.0 退出打在当日买入、期限未到的持仓上，被 T+1 拦住，无成交。O4 结案。未改参数、未部署、未迁移。 |
+| 2026-10-22 | 盘后验证（10-26订正） | 当日脚本25/0/1与缓存尚未部署是历史事实，10-26缓存已上线。O2原P0定性撤销：165条弱信号退出意图不因未满horizon违反批准政策，T+1拦截正常。O4结案。详情见已订正报告，实际策略未改。 |
 | 2026-10-26 | 人工撤单与 002912 time-stop 卖单收口 | 盘中 002912 卖单 15640（限价 26.38）在价格回落至 25.43 后持续未成交，132 个 tick 被 `open_sell_exists` 挡住退出；该未终态订单同时会让 15:35 的 Profit Sweep 结算因 `local_open_orders` 被跳过。用户授权后 POST bridge `/orders/cancel`：bridge `order_status` 由 1 → 5，本地 15640 → `cancelled`；下一 tick 重挂 15655，25.28 成交 300 股，`net_pnl=597.82`，持仓 10→9，`order-silence` 由 `local_open_orders` 恢复 `silent=true`。本轮不部署。 |
-| 2026-10-26 | T11 卖单 stale 撤单编码落地（§8.5，未部署） | 新增 `_OPEN_SELL_CANCEL_*` 常量、`_is_stale_open_sell_price`、`_to_optional_float`（helpers），新增 `OrderReconcilerService.cancel_stale_open_sells` / `_maybe_cancel_stale_open_sell` / `_current_best_ask` 与 `_align_datetime_axis`（reconciler），在 intraday `step7.exits_and_reduces` 与 daily `_step_execute_exits_and_reduces` 入口调用。守卫：仅未终态卖单、排除 `submission_unknown`/`bridge_error`、`pending_cancel` 不重入、≥15 分钟、同单 10 分钟频控、行情取不到不撤、仅当限价高于当前卖一才撤；撤单成功只置 `pending_cancel` 交给既有 reconcile 收敛。回显：time-stop manifest 新增 `stale_sell_cancel{cancelled_count,min_age_seconds,retry_cooldown_seconds}`，daily perf 新增 `stale_sell_cancelled`。验证：新增 `tests/test_stale_open_sell_cancel.py` 36 项（含撤单 → pending_cancel → reconcile 收敛 → open map 清空的端到端链路），全套 722 PASS；`tests/test_paper_service_layering.py` 18 PASS。未部署、未在真实盘中验证。 |
+| 2026-10-26 | T11 卖单 stale 撤单编码落地（§8.5，当时未部署；晚间状态订正见末尾） | 新增 `_OPEN_SELL_CANCEL_*` 常量、`_is_stale_open_sell_price`、`_to_optional_float`（helpers），新增 `OrderReconcilerService.cancel_stale_open_sells` / `_maybe_cancel_stale_open_sell` / `_current_best_ask` 与 `_align_datetime_axis`（reconciler），在 intraday `step7.exits_and_reduces` 与 daily `_step_execute_exits_and_reduces` 入口调用。守卫：仅未终态卖单、排除 `submission_unknown`/`bridge_error`、`pending_cancel` 不重入、≥15 分钟、同单 10 分钟频控、行情取不到不撤、仅当限价高于当前卖一才撤；撤单成功只置 `pending_cancel` 交给既有 reconcile 收敛。回显：time-stop manifest 新增 `stale_sell_cancel{cancelled_count,min_age_seconds,retry_cooldown_seconds}`，daily perf 新增 `stale_sell_cancelled`。验证：新增 `tests/test_stale_open_sell_cancel.py` 36 项（含撤单 → pending_cancel → reconcile 收敛 → open map 清空的端到端链路），全套 722 PASS；`tests/test_paper_service_layering.py` 18 PASS。编码时未部署。本轮结束时只读核对现网为 `q-hunter:20261026-175152-3481c88`（18:17:54启动），独立进程读回 `OrderReconcilerService.cancel_stale_open_sells` 可调用：代码已部署，真实盘中触发未验证；本轮没有执行该部署或撤单。 |
+| 2026-10-26 | 盘后报告复核订正及基础数据里程碑 | 原X1/O2 P0误卖定性撤销：002792/15626净亏661.98真实，但10-20已批准维持全量未触发弱信号退出，horizon不是最低持有期。另复现关键输入错误：bridge有最新价无昨收、未补Sina缓存，raw/hfq混拼使gap从正常−2.19%变−68.35%。169/199是前次答复转述错误，原输出与自动A9x一致为178/179唯一盘中时点含未评估（99.44%），不是调度partial比例。缓存17153/26179命中有效，不套固定miss基线；旧预取全部失败误报PASS、失败原因丢失、日志期限不实分别修正。原v4 closed=432、eligible=209、net=-16781.44保留；v5单列实现未知，不伪造旧代码版本。实施、验证和部署状态统一见§3.9。 |

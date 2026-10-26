@@ -146,9 +146,12 @@ class ITickProvider:
                     "method": "tick_data",
                     "symbol": symbol,
                     "historical_guard": True,
+                    "http_requests": 0,
+                    "upstream_error_type": "historical_unavailable",
                 },
                 degrade_reason="东财逐笔无历史能力，目标日非今日",
             )
+        request_info: dict[str, Any] = {"http_requests": 0, "failure_domain": "tick"}
         try:
             from app.services.data.eastmoney_quote_client import (
                 get_eastmoney_quote_client,
@@ -159,11 +162,13 @@ class ITickProvider:
                 trade_date=self._as_iso_date(trade_date),
                 count=200,
                 timeout=request_timeout_seconds,
+                request_info=request_info,
             )
             eastmoney_result = ProviderResult(
                 status=ProviderStatus.DEGRADED,
                 data=rows,
                 query_info={
+                    **request_info,
                     "backend": _BACKEND,
                     "provider": "eastmoney",
                 },
@@ -175,7 +180,16 @@ class ITickProvider:
                 symbol=symbol,
                 expected_date=self._as_iso_date(trade_date),
             )
-        except Exception as exc:  # noqa: BLE001 — 门面必须吞掉一切后端异常
+        except Exception as exc:  # noqa: BLE001 — 门面保留结构化原因后降级
+            error_type = getattr(exc, "reason", None) or type(exc).__name__
+            request_info.update(
+                upstream_error_type=error_type,
+                upstream_error=str(exc)[:300],
+                circuit_open=error_type == "breaker_open",
+            )
+            retry_after = getattr(exc, "retry_after_seconds", None)
+            if retry_after is not None:
+                request_info["retry_after_seconds"] = retry_after
             logger.warning(
                 "itick 东财逐笔降级 | symbol=%s trade_date=%s err=%s",
                 symbol,
@@ -190,8 +204,9 @@ class ITickProvider:
                     "backend": _BACKEND,
                     "method": "tick_data",
                     "symbol": symbol,
+                    **request_info,
                 },
-                degrade_reason=f"tick 后端异常已降级: {type(exc).__name__}",
+                degrade_reason=f"tick 后端异常已降级: {error_type}",
                 error_message=str(exc)[:300],
             )
 
@@ -518,6 +533,8 @@ class ITickProvider:
                 "provider": self.provider_name,
                 "backend": _BACKEND,
                 "method": method,
+                "http_requests": 0,
+                "upstream_error_type": "capability_unavailable",
             },
             degrade_reason=reason or f"iTick 门面方法 {method} 未接入真实后端",
         )

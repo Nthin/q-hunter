@@ -147,7 +147,10 @@ class TestDragonTigerAggregation:
                 symbol="600000",
                 decision_time=_last_daily_snapshot_time(),
                 hunt_signals=[
-                    {"strategy_code": "opening_auction_continuation", "status": "triggered"},
+                    {
+                        "strategy_code": "opening_auction_continuation",
+                        "status": "triggered",
+                    },
                     {
                         "strategy_code": "dragon_tiger",
                         "status": "triggered",
@@ -313,6 +316,277 @@ class TestEnvelope:
 
     def test_days_query_param_bounds(self, client):
         # days=0 应被 fastapi 拒绝（ge=1）
-        assert client.get("/api/system/runtime-health", params={"days": 0}).status_code == 422
+        assert (
+            client.get("/api/system/runtime-health", params={"days": 0}).status_code
+            == 422
+        )
         # days=31 应被拒绝（le=30）
-        assert client.get("/api/system/runtime-health", params={"days": 31}).status_code == 422
+        assert (
+            client.get("/api/system/runtime-health", params={"days": 31}).status_code
+            == 422
+        )
+
+
+# Skill 检查必须复用实际脚本，不能用“相似实现”替代验收。
+def _load_review_tool(skill, name):
+    import importlib.util
+    from pathlib import Path
+
+    path = (
+        Path(__file__).resolve().parents[1]
+        / ".agents/skills"
+        / skill
+        / "scripts"
+        / (name + ".py")
+    )
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_ops_all_failed_is_not_pass_and_disabled_does_not_hide_partial():
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    stats = {
+        "prefetch_calls": 1,
+        "prefetch_symbols": 200,
+        "prefetch_hits": 0,
+        "budget_seconds": 25,
+        "fetch_elapsed_seconds": 0.06,
+        "outcome_counts": {"error": 154, "negative_cache": 246},
+    }
+    manifest = {
+        "cycle_duration_seconds": 26.14,
+        "partial_evaluation": False,
+        "load_shed_applied": False,
+        "intraday_load_state": "closed",
+        "deadline_ratio": 0.436,
+    }
+    result = mod.assess_tick_prefetch(stats, manifest)
+    assert result["data_availability"] == "unavailable"
+    assert not any(v.startswith("pass:") for v in result["verdicts"])
+    manifest.update(disabled_data_lanes=["tick_data"], partial_evaluation=True)
+    result = mod.assess_tick_prefetch(stats, manifest)
+    assert result["invocation"] == "disabled"
+    assert result["load_status"] == "degraded"
+    assert any(v.startswith("must_handle:") for v in result["verdicts"])
+    assert mod.assess_tick_prefetch({}, {})["data_availability"] == "unknown"
+    assert mod.assess_tick_prefetch({}, {})["load_status"] == "unknown"
+
+
+def test_ops_positive_cached_data_and_remote_template_share_logic():
+    import ast
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    stats = {
+        "prefetch_calls": 1,
+        "prefetch_symbols": 3,
+        "prefetch_hits": 3,
+        "budget_seconds": 25,
+        "fetch_elapsed_seconds": 0,
+        "outcome_counts": {"cache": 3},
+    }
+    manifest = {
+        "partial_evaluation": False,
+        "load_shed_applied": False,
+        "intraday_load_state": "closed",
+        "cycle_duration_seconds": 1,
+    }
+    result = mod.assess_tick_prefetch(stats, manifest)
+    assert result["data_availability"] == "available"
+    assert any(v.startswith("pass:") for v in result["verdicts"])
+    tree = ast.parse(mod.build_remote_script(12, 5))
+    functions = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("assess_")
+    ]
+    scope = {}
+    exec(  # noqa: S102 — 仅编译仓库内真实判断函数，不接收外部输入
+        compile(
+            ast.Module(body=functions, type_ignores=[]), "actual_remote_helpers", "exec"
+        ),
+        scope,
+    )
+    assert scope["assess_tick_prefetch"](stats, manifest) == result
+    assert not any(
+        "20%" in v or "30%" in v
+        for v in mod.assess_minute_bars_cache(
+            {"calls": 100, "hits": 40, "misses": 60, "cross_instance_hits": 2},
+            {},
+            active=False,
+        )["verdicts"]
+    )
+
+
+def test_postmarket_counts_entities_not_rows_and_does_not_invent_weak_exit():
+    mod = _load_review_tool("q-hunter-postmarket-review", "postmarket_check")
+    rows = [
+        {
+            "id": 1,
+            "decision_time": "2026-10-26T01:30:00+00:00",
+            "final_action": "exit",
+            "detail": {
+                "unevaluated_hunt_codes": ["dropped"],
+                "dispatch": {"original_final_action": "hold"},
+            },
+        },
+        {
+            "id": 2,
+            "decision_time": "2026-10-26T01:30:00+00:00",
+            "final_action": "hold",
+            "detail": {},
+        },
+        {
+            "id": 3,
+            "decision_time": "2026-10-26T01:31:00+00:00",
+            "final_action": "exit",
+            "detail": {
+                "unevaluated_hunt_codes": [],
+                "aggregate_action": "exit",
+                "decision_branch": "no_effective_hunt",
+            },
+        },
+    ]
+    result = mod.decision_audit_summary(rows)
+    assert result["unique_intraday_ticks"] == 2
+    assert result["intraday_decision_rows"] == 3
+    assert result["ticks_with_any_unevaluated_ratio"] == 0.5
+    assert result["unevaluated_field_states"] == {
+        "nonempty": 1,
+        "missing": 1,
+        "empty": 1,
+    }
+    assert result["incomplete_weak_exit_candidates"] == []
+    assert (
+        mod.decision_audit_summary(rows + [rows[0]])["duplicate_or_unidentified_rows"]
+        == 1
+    )
+
+
+def test_legacy_generations_not_claimed_as_same_implementation():
+    index = _load_review_tool("q-hunter-postmarket-review", "rebuild_postmarket_index")
+    check = _load_review_tool("q-hunter-postmarket-review", "postmarket_check")
+    assert index._implementation_key({"generation_id": "old"}) is None
+    assert not check.implementation_known({"generation_id": "old"})
+    known = {
+        "generation_id": "new",
+        "implementation": {
+            "status": "known",
+            "behavior_source": {"sha256": "a" * 64},
+            "data_source": {"sha256": "b" * 64},
+        },
+    }
+    assert index._implementation_key(known) == "a" * 64 + ":" + "b" * 64
+    assert check.implementation_known(known)
+    trades = [
+        {
+            "id": 1,
+            "session_id": 5,
+            "symbol": "600000",
+            "direction": "buy",
+            "order_status": "filled",
+            "quantity": 100,
+            "filled_price": 10,
+            "filled_at": "2026-10-20",
+            "commission": 5,
+        },
+        {
+            "id": 2,
+            "session_id": 5,
+            "symbol": "600000",
+            "direction": "sell",
+            "order_status": "filled",
+            "quantity": 100,
+            "filled_price": 11,
+            "filled_at": "2026-10-21",
+            "config_generation": {"generation_id": "old"},
+        },
+    ]
+    lots, _ = index._fifo_lots(trades, {1: {"generation": "old", "score": 0.8}})
+    assert lots[0]["config_generation_relation"] == "same"
+    assert lots[0]["generation_relation"] == "unknown"
+    assert lots[0]["gross_pnl"] == 100
+    trades[1]["config_generation"] = known
+    lots, _ = index._fifo_lots(
+        trades,
+        {
+            1: {
+                "generation": "new",
+                "implementation_key": index._implementation_key(known),
+                "score": 0.8,
+            }
+        },
+    )
+    assert lots[0]["generation_relation"] == "same"
+
+
+def test_a11_reads_actual_bytes_and_fails_when_frozen_evidence_changes(tmp_path):
+    import hashlib
+
+    mod = _load_review_tool("q-hunter-postmarket-review", "postmarket_check")
+    source = tmp_path / "20261026-session-5" / "decisions.json"
+    source.parent.mkdir()
+    source.write_text('{"items": []}')
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    index = {
+        "evidence": {"raw_sha256": {"2026-10-26/session-5": {"decisions.json": digest}}}
+    }
+    assert mod.verify_raw_hashes(index, tmp_path) == {
+        "ok": True,
+        "checked": 1,
+        "errors": [],
+    }
+    source.write_text('{"items": [{"id": 1}]}')
+    assert mod.verify_raw_hashes(index, tmp_path)["ok"] is False
+    source.unlink()
+    assert mod.verify_raw_hashes(index, tmp_path)["ok"] is False
+    assert (
+        mod.verify_raw_hashes({"evidence": {"raw_sha256": {}}}, tmp_path)["ok"] is False
+    )
+
+
+def test_ops_empty_candidate_cycle_not_reported_as_invocation_failure():
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    result = mod.assess_tick_prefetch(
+        {"prefetch_calls": 0, "prefetch_symbols": 0},
+        {"candidate_count_after_budget": 0, "partial_evaluation": True},
+    )
+    assert result["invocation"] == "no_targets"
+    assert result["data_availability"] == "not_applicable"
+    assert result["load_status"] == "degraded"
+    assert not any("预取未调用" in v for v in result["verdicts"])
+
+
+def test_postmarket_cli_string_path_reaches_hash_audit(monkeypatch, tmp_path, capsys):
+    import hashlib
+    import json
+    import sys
+
+    mod = _load_review_tool("q-hunter-postmarket-review", "postmarket_check")
+    source = tmp_path / "decisions.json"
+    source.write_text(
+        json.dumps({"session_id": 5, "date": "2026-10-26", "total": 0, "items": []})
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "postmarket_check",
+            "--date",
+            "2026-10-26",
+            "--session-id",
+            "5",
+            "--decisions-json",
+            str(source),
+        ],
+    )
+    monkeypatch.setattr(
+        mod,
+        "get_json",
+        lambda base, path, **kwargs: {"status": "ok"} if path == "/health" else {},
+    )
+    assert mod.main() in (0, 1)  # 空结构可FAIL，但CLI必须完整执行而非类型异常
+    output = capsys.readouterr().out
+    assert "A9x" in output
+    assert hashlib.sha256(source.read_bytes()).hexdigest() in output

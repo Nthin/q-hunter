@@ -19,8 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 4
-ANALYSIS_VERSION = "postmarket_lot_fifo_v4_entry_cost_and_score_strata"
+SCHEMA_VERSION = 5
+ANALYSIS_VERSION = "postmarket_lot_fifo_v5_verified_implementation_generations"
 _DIR_PATTERN = re.compile(r"^(?P<date>\d{8})-session-(?P<session>\d+)$")
 
 
@@ -88,6 +88,23 @@ def _generation(row: dict[str, Any]) -> str:
     if isinstance(generation, dict) and generation.get("generation_id"):
         return str(generation["generation_id"])
     return "generation_unknown"
+
+
+def _implementation_key(generation: dict[str, Any] | None) -> str | None:
+    implementation = (
+        generation.get("implementation") if isinstance(generation, dict) else None
+    )
+    if not isinstance(implementation, dict):
+        return None
+    hashes = [
+        (implementation.get(k) or {}).get("sha256")
+        for k in ("behavior_source", "data_source")
+    ]
+    if implementation.get("status") == "known" and all(
+        isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes
+    ):
+        return ":".join(hashes)
+    return None
 
 
 def _primary(row: dict[str, Any]) -> str:
@@ -296,6 +313,9 @@ def _entry_metadata(decisions: list[dict[str, Any]]) -> dict[int, dict[str, Any]
             },
             "hunt_missing_data": detail.get("hunt_missing_data") or [],
             "generation": _generation(row),
+            "implementation_key": _implementation_key(
+                _detail(row).get("config_generation")
+            ),
             "decision_id": row.get("id"),
             "decision_time": row.get("decision_time"),
         }
@@ -359,6 +379,25 @@ def _fifo_lots(
                 if isinstance(trade_generation, dict)
                 and trade_generation.get("generation_id")
                 else "generation_unknown"
+            )
+            entry_implementation = entry.get("implementation_key")
+            exit_implementation = _implementation_key(trade_generation)
+            config_relation = (
+                "unknown"
+                if "generation_unknown" in (entry_generation, exit_generation)
+                else "same"
+                if entry_generation == exit_generation
+                else "cross"
+            )
+            relation = (
+                "unknown"
+                if config_relation == "unknown"
+                or not entry_implementation
+                or not exit_implementation
+                else "same"
+                if config_relation == "same"
+                and entry_implementation == exit_implementation
+                else "cross"
             )
             lot_key = f"{buy.get('id')}:{trade.get('id')}:{consumed}"
             fee_status = _fee_state(trade)
@@ -459,17 +498,13 @@ def _fifo_lots(
                     "net_return": net_pnl / entry_notional if fee_complete else None,
                     "entry_generation": entry_generation,
                     "exit_generation": exit_generation,
-                    "generation_relation": (
-                        "same"
-                        if entry_generation != "generation_unknown"
-                        and entry_generation == exit_generation
-                        else (
-                            "cross"
-                            if entry_generation != "generation_unknown"
-                            and exit_generation != "generation_unknown"
-                            else "unknown"
-                        )
-                    ),
+                    "generation_relation": relation,
+                    "config_generation_relation": config_relation,
+                    "entry_implementation_key": entry_implementation,
+                    "exit_implementation_key": exit_implementation,
+                    "implementation_status": "known"
+                    if entry_implementation and exit_implementation
+                    else "unknown",
                     "gross_pnl": gross_pnl,
                     "net_pnl": net_pnl if fee_complete else None,
                     "fee_status": fee_status,
@@ -838,6 +873,13 @@ def _build_index(
             "entry_decisions_linked": len(entries),
         },
         "generation": {
+            "scope_note": "配置标签相同不证明源码相同；旧决策未冻结行为/数据源码时 relation=unknown，保留费用和历史收益，不反填版本",
+            "implementation_unknown_actionable": sum(
+                1
+                for row in decisions
+                if row.get("final_action") in {"open", "add"}
+                and _implementation_key(_detail(row).get("config_generation")) is None
+            ),
             "actionable_by_generation": dict(sorted(all_generations.items())),
             "generation_unknown_actionable": all_generations.get(
                 "generation_unknown", 0
