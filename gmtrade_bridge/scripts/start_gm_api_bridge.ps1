@@ -67,8 +67,11 @@ $PwshExe    = Join-Path $PSHOME 'pwsh.exe'
 
 # 计划任务名称（不得包含 : * ? " < > | \ 等字符）
 $StockDbUpdateTaskLegacy = 'QHunter StockDB Daily Update'
+# 每日只保留早间一次数据更新（07:00），下午 16:00 的那次已于 2026-10-28 取消。
 $StockDbUpdateTask0700   = 'QHunter StockDB Update 0700'
-$StockDbUpdateTask1600   = 'QHunter StockDB Update 1600'
+# 已废弃：下午 16:00 的第二次更新。常量保留，仅用于在启动流程里清除历史遗留注册，
+# 不再参与 Register-DailyUpdateTask（见 Ensure-StockDbUpdateTasks）。
+$StockDbUpdateTaskLegacy1600 = 'QHunter StockDB Update 1600'
 $StockDbServiceTask      = 'QHunter StockDB Service'
 # 「完整启动」登录自启计划任务：替代 Startup 文件夹里的 .bat 包装。
 # 优点：不依赖 .bat 文件关联、可设置登录后延迟、可配置失败重试、可在任务计划程序里直接查看历史。
@@ -220,9 +223,10 @@ function Test-TaskExists {
 
 # ---------------------------------------------------------------------------
 # 清理旧版/可重建的更新类计划任务（保留 service 任务）
+# 含已废弃的 16:00 一次更新：确保存量机器上的旧注册被清掉，不会在后台继续触发。
 # ---------------------------------------------------------------------------
 function Remove-StockDbUpdateTasks {
-    $tasks = @($StockDbUpdateTaskLegacy, $StockDbUpdateTask0700, $StockDbUpdateTask1600)
+    $tasks = @($StockDbUpdateTaskLegacy, $StockDbUpdateTask0700, $StockDbUpdateTaskLegacy1600)
     foreach ($t in $tasks) {
         if (Test-TaskExists -Name $t) {
             if ($script:UseST) {
@@ -290,7 +294,7 @@ function Register-DailyUpdateTask {
 }
 
 # ---------------------------------------------------------------------------
-# 确保每日更新任务（07:00 与 16:00）已注册
+# 确保每日更新任务（仅 07:00 一次；下午 16:00 已于 2026-10-28 取消）
 # ---------------------------------------------------------------------------
 function Ensure-StockDbUpdateTasks {
     if (-not (Test-Path $TaskScript)) {
@@ -304,7 +308,6 @@ function Ensure-StockDbUpdateTasks {
     }
     $ec = 0
     if (-not (Register-DailyUpdateTask $StockDbUpdateTask0700 '07:00')) { $ec = 1 }
-    if (-not (Register-DailyUpdateTask $StockDbUpdateTask1600 '16:00')) { $ec = 1 }
     return $ec
 }
 
