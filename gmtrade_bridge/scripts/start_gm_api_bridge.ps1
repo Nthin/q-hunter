@@ -9,6 +9,7 @@
       (无参数)              启动 Goldminer3、StockDB 服务、gm_api_agent、uvicorn 桥接
       --stockdb-update      仅热更新 StockDB 数据（不杀进程、不重启）
       --stockdb-service     以服务进程方式前台运行 stockdb.exe（供计划任务调用）
+      --repair-tasks        仅校正计划任务注册（不启动/不打断任何进程，需管理员）
       --install-startup     注册登录自启计划任务（替代 Startup 文件夹的 .bat）
       --uninstall-startup   移除登录自启计划任务
 
@@ -222,6 +223,40 @@ function Test-TaskExists {
 }
 
 # ---------------------------------------------------------------------------
+# 判断计划任务的动作（可执行文件 + 参数）是否与期望一致
+# ---------------------------------------------------------------------------
+# 为什么需要它：任务「名字存在」不等于「内容正确」。2026-10-28 就遇到过一次——
+# `QHunter StockDB Service` 任务名在，但动作还指向已被删除的旧
+# `Downloads\gmtrade_bridge\scripts\start_gm_api_bridge.bat`，LastResult=1，
+# 登录时静默失败。原实现在「已存在即 return」的分支里从不校验动作，于是永远修不好。
+# 现在凡是「已存在就复用」的分支，都先用本函数比对，不一致则重建。
+#
+# 比较规则（放宽但足以发现路径/入口变更）：
+#   * 可执行文件：统一斜杠方向、去引号与空白、忽略大小写；
+#   * 参数：去掉所有双引号、把连续空白压成一个、忽略大小写
+#     （避免因 `-File "x.ps1"` 与 `-File x.ps1` 这类写法差异被误判为过期）。
+# schtasks.exe 回退模式下无法可靠读取动作，此时返回 $true 退化为原有行为。
+# ---------------------------------------------------------------------------
+function Test-TaskActionMatches {
+    param([string]$Name, [string]$Execute, [string]$Argument)
+
+    if (-not $script:UseST) { return $true }
+
+    $task = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $task) { return $false }
+
+    $actions = @($task.Actions)
+    if ($actions.Count -ne 1) { return $false }
+
+    $normExe = { param($s) if ([string]::IsNullOrWhiteSpace($s)) { '' } else { (($s -replace '/', '\').Trim().Trim('"')).ToLowerInvariant() } }
+    $normArg = { param($s) if ([string]::IsNullOrWhiteSpace($s)) { '' } else { $x = $s -replace '"', ''; $x = $x -replace '\s+', ' '; $x.Trim().ToLowerInvariant() } }
+
+    $exeOk = (& $normExe $actions[0].Execute)  -eq (& $normExe $Execute)
+    $argOk = (& $normArg $actions[0].Arguments) -eq (& $normArg $Argument)
+    return ($exeOk -and $argOk)
+}
+
+# ---------------------------------------------------------------------------
 # 清理旧版/可重建的更新类计划任务（保留 service 任务）
 # 含已废弃的 16:00 一次更新：确保存量机器上的旧注册被清掉，不会在后台继续触发。
 # ---------------------------------------------------------------------------
@@ -319,11 +354,24 @@ function Ensure-StockDbServiceTask {
         Write-Log "WARN canonical startup script not found: $TaskScript"
         return $false
     }
-    if (Test-TaskExists -Name $StockDbServiceTask) {
-        Write-Log "StockDB service task already registered"
-        return $true
-    }
+
     $arg = '-NoProfile -ExecutionPolicy Bypass -File "{0}" --stockdb-service' -f $TaskScript
+
+    if (Test-TaskExists -Name $StockDbServiceTask) {
+        if (Test-TaskActionMatches -Name $StockDbServiceTask -Execute $PwshExe -Argument $arg) {
+            Write-Log "StockDB service task already registered and up to date"
+            return $true
+        }
+        # 任务名在但动作过期（典型：指向已删除的旧 .bat）→ 先删再重建，避免沿用旧定义
+        Write-Log "WARN StockDB service task action is stale, rebuilding: $StockDbServiceTask"
+        if ($script:UseST) {
+            try { Unregister-ScheduledTask -TaskName $StockDbServiceTask -Confirm:$false -ErrorAction Stop }
+            catch { Write-Log "WARN unable to remove stale service task (elevation required?): $_" }
+        } else {
+            & schtasks /delete /tn $StockDbServiceTask /f 2>&1 | Out-Null
+        }
+    }
+
     Write-Log "service task command: $PwshExe $arg"
 
     if ($script:UseST) {
@@ -511,6 +559,27 @@ function Start-PythonProcess {
 }
 
 # ---------------------------------------------------------------------------
+# 仅校正计划任务注册（不启动、不打断任何进程）
+# ---------------------------------------------------------------------------
+# 使用场景：
+#   * 仓库/脚本路径迁移后，历史任务的动作仍指向旧路径（任务名在、跑起来无效）；
+#   * 手工删过任务，需要在不重启桥接的前提下补回注册；
+#   * 巡检后确认「每日 07:00 更新 + 登录启动服务」两类任务内容是否与脚本一致。
+# 与完整启动的区别：只做任务注册这一段，不碰 Goldminer3 / stockdb.exe / uvicorn。
+# 需要管理员权限：这些任务以最高权限注册，非提权会话删除/覆盖会被拒绝访问。
+# ---------------------------------------------------------------------------
+function Invoke-RepairTasks {
+    if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null }
+    Write-Log "task repair begin"
+    Resolve-StockDbUpdater
+    Remove-StockDbUpdateTasks
+    $ec = Ensure-StockDbUpdateTasks
+    if (-not (Ensure-StockDbServiceTask)) { $ec = 1 }
+    if ($ec -eq 0) { Write-Log "task repair done" } else { Write-Log "task repair finished with errors" }
+    return $ec
+}
+
+# ---------------------------------------------------------------------------
 # 主启动流程
 # ---------------------------------------------------------------------------
 function Invoke-Startup {
@@ -618,6 +687,7 @@ $Mode = if ($args.Count -gt 0) { $args[0] } else { '' }
 switch ($Mode) {
     '--stockdb-update'    { $code = Invoke-StockDbUpdate;  exit $code }
     '--stockdb-service'   { $code = Invoke-StockDbService; exit $code }
+    '--repair-tasks'      { $code = Invoke-RepairTasks;    exit $code }
     '--install-startup'   { if (Ensure-StartupTask) { exit 0 } else { exit 1 } }
     '--uninstall-startup' { if (Remove-StartupTask) { exit 0 } else { exit 1 } }
     default               { Invoke-Startup; exit 0 }
