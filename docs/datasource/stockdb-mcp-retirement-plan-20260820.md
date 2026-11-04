@@ -89,3 +89,25 @@
 - `app/services/data/stockdb_mcp_mirror_store.py` **仍在生产**：模块 docstring 已声明只保留被消费的读取函数；`app/services/strategy_runtime.py:938` 与 `app/services/data/event_provider.py:1177` 仍在 import 它。**不要**因模块名含 `mcp` 而删除。
 - `app/services/stockdb_mcp_group_migration.py`：同 §2.3，纯策略组配置迁移，保留。
 
+
+## 6. iTick 能力状态口径修订（2026-11-04）
+
+### 6.1 依据与裁决
+
+用户指出持续固定 `degraded` 不能说明数据质量，要求根据实际运行情况调整。qh 2026-11-04 11:08 只读采集读回：会话 5 的上一完成周期 `5:2026-11-04:1107` 有 `http_requests=77`、`fresh=77`、`cache=323`、`timeouts=0`、`provider_error_counts={}`，预取 `200/200` 有效；客户端累计 `tick.ok=44674`、`tick.http_error=0`，tick 熔断关闭。前者仅证明该完成周期可用，后者是进程累计，均不扩大为全天或所有标的质量通过。
+
+裁决：`provider_manifest.itick` 与其它 provider 一致，作为**能力启用标签**，两个东财开关均开启时由固定 `degraded` 改为 `active`（正常启用），任一关闭仍为 `unavailable`。不新增网络探测、不新增配置，不把此标签解释为当前上游健康或实时 SLA 承诺。原“无当前进程正向证据不得报健康”的规则继续适用于实际健康判断，而非能力启用标签。
+
+### 6.2 最小实现与生效边界
+
+- `ITickProvider.backend_status()` 为唯一能力状态来源；建会话与盘中周期收尾同源调用。
+- 新会话直接记录新口径；已有运行会话在下一个正常完成的盘中周期随原事务更新 `provider_manifest.itick`，保留其它 provider 字段。不重建会话、不执行数据库迁移或手工改表；暂停/关闭会话不主动重写，恢复运行后再随正常周期更新。
+- 这是 `provider_manifest.itick` 的运行能力标签刷新，不改变冻结的策略成员、参数、策略指纹或动作政策。
+- **请求级状态保持不变**：有效东财逐笔仍返回 `ProviderStatus.DEGRADED` 且可用；请求异常、无数据、日期不符或超过 15 分钟新鲜度门禁仍返回 `MISSING_DATA` 且清空数据。
+- 日常巡检与盘后验证两个 project skill 同步使用该口径：不再仅因旧快照 `itick=degraded` 生成数据质量观察项；`active` 也不能作为数据质量 PASS。真实质量继续依据完成周期时间、`fresh/cache`、HTTP/provider 错误、超时、新鲜度和源冷却判断。盘后须注明周期与目标交易日，最近完成周期不得冒充全天质量；旧标签按部署版本、会话状态和完成周期核对，不重写冻结证据。
+
+### 6.3 验证与发布约束
+
+本地验证覆盖开关组合、有效数据不被升级为请求级 OK、新鲜度/失败路径、旧会话收尾后从独立数据库 Session 读回并保留其它字段。2026-11-04 已通过修改文件 `py_compile`；`tests/test_tick_data_coordinator.py`、`tests/test_paper_service_layering.py`、`tests/test_strategy_intraday_executability.py` 合计 **57 passed**。AFT diagnostics 被项目配置关闭，未作为静态诊断通过依据。
+
+部署后须再从生产会话 API 读回 `active` 及同周期诊断，不能把本地测试当生产验收。本轮不部署、不更改生产开关或历史会话数据。

@@ -241,7 +241,7 @@ class LifecycleService(BasePaperSubService):
             registry=self._service.registry,
         )
 
-        # itick 门面后端为 StockDB MCP：只读配置判断，创建会话时不发网络探测。
+        # itick 为东财逐笔能力启用标签：只读配置，创建会话时不发网络探测。
         try:
             from app.services.data.itick_provider import ITickProvider
 

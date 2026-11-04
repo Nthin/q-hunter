@@ -151,7 +151,7 @@ ABR 按后端使用两条确定性分支，禁止形态猜测：
 
 ## 5. Session 冻结边界
 
-- session 创建时冻结 `group_snapshot`、`strategy_fingerprints`、`provider_manifest` 和 action policy。
+- session 创建时冻结 `group_snapshot`、`strategy_fingerprints`、`provider_manifest` 和 action policy；其中 `provider_manifest.itick` 自 2026-11-04 起仅为能力启用标签，在正常完成的盘中周期刷新，不改变冻结成员与参数。
 - registry 状态变化不会给已运行 session 自动添加成员。
 - 要让现有策略组使用 4 个 tick 策略或 `index_rebalance`，需确保成员配置已包含且启用对应策略，并新建 session。
 - MCP/tick 后端可用性只反映在运行 manifest 和策略结果中，不修改冻结成员。

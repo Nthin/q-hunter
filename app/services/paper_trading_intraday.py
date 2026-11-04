@@ -58,6 +58,7 @@ from app.domain.strategies.base import StrategyStatus
 from app.domain.strategies.signal_aggregator import ActionVerdict
 from app.domain.trading_constants import _LOT_SIZE
 from app.services import daily_perf_probe as _perf_probe
+from app.services.data.itick_provider import ITickProvider
 from app.services.data.provider_base import ProviderStatus
 from app.services.intraday_cache import (
     IntradayLaneCache,
@@ -2720,6 +2721,12 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     )
     manifest["entry_slot"] = live_slot
     session.input_manifest = manifest
+    # 能力启用标签随正常周期刷新，避免已有会话永久保留旧 degraded 口径；
+    # 请求级数据质量仍保留在协调器与策略结果中，不修改冻结的策略配置。
+    session.provider_manifest = {
+        **(session.provider_manifest or {}),
+        "itick": ITickProvider().backend_status(),
+    }
     service.db.flush()
     refresh_session_observability(service.db, session, trade_date)
     service.db.commit()

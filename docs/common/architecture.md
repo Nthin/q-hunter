@@ -629,7 +629,7 @@ Phase 1 允许用户调整的有：
 
 - `group_snapshot`：运行时的完整策略组快照
 - `strategy_fingerprints`：内置策略版本指纹（例如策略 code + code hash + 参数版本）
-- `provider_manifest`：运行时绑定的数据源清单
+- `provider_manifest`：运行时绑定的数据源清单；其中 `itick` 自 2026-11-04 起为能力启用标签（`active` / `unavailable`），在正常完成的盘中周期刷新，不代表实时数据质量或改写冻结策略配置
 - `action_policy_snapshot`：动作优先级与成交约束快照
 - `input_manifest`：本次运行的查询窗口、失败处理策略、事件评分冻结配置
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from app.services.data.provider_base import ProviderResult, ProviderStatus
 from app.services.data.tick_data_coordinator import TickDataCoordinator
@@ -226,3 +229,149 @@ def test_legacy_provider_http_count_remains_unknown():
     assert stats["http_request_unknown_attempts"] == 1
     coord.begin_cycle("next")
     assert coord.runtime_snapshot()["http_request_unknown_attempts"] == 0
+
+
+@pytest.mark.parametrize(
+    ("fallback_enabled", "tick_enabled", "expected"),
+    [
+        (True, True, "active"),
+        (True, False, "unavailable"),
+        (False, True, "unavailable"),
+        (False, False, "unavailable"),
+    ],
+)
+def test_itick_backend_status_is_capability_not_quality(
+    monkeypatch,
+    fallback_enabled,
+    tick_enabled,
+    expected,
+):
+    from app.core.config import settings
+    from app.services.data.itick_provider import ITickProvider
+
+    monkeypatch.setattr(settings, "eastmoney_fallback_enabled", fallback_enabled)
+    monkeypatch.setattr(settings, "eastmoney_tick_enabled", tick_enabled)
+    assert ITickProvider().backend_status() == expected
+
+
+@pytest.mark.parametrize("lag_seconds", [0, 16 * 60])
+def test_active_itick_capability_preserves_request_quality(monkeypatch, lag_seconds):
+    import app.services.data.eastmoney_quote_client as em
+    from app.core.config import settings
+    from app.services.data.itick_provider import ITickProvider
+
+    monkeypatch.setattr(settings, "eastmoney_fallback_enabled", True)
+    monkeypatch.setattr(settings, "eastmoney_tick_enabled", True)
+    now = datetime.now(_CST)
+    # 固定在日内，避免临近午夜的过期样本误测为日期不符。
+    now = now.replace(hour=10, minute=0, second=0, microsecond=0)
+    import app.services.data.itick_provider as itick_module
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(itick_module, "datetime", FixedDatetime)
+    ts = (now - timedelta(seconds=lag_seconds)).isoformat()
+    monkeypatch.setattr(
+        em,
+        "get_eastmoney_quote_client",
+        lambda: SimpleNamespace(
+            fetch_tick_details=lambda *a, **k: [
+                {"time": ts, "price": 10.0, "trade_volume": 100},
+            ]
+        ),
+    )
+    provider = ITickProvider()
+    assert provider.backend_status() == "active"
+    result = provider.get_tick_data("600000", now.date().isoformat())
+    if lag_seconds == 0:
+        assert result.status is ProviderStatus.DEGRADED
+        assert result.available is True
+        assert result.query_info["freshness"] == "ok"
+        assert result.data is not None
+    else:
+        assert result.status is ProviderStatus.MISSING_DATA
+        assert result.available is False
+        assert result.data is None
+
+
+@pytest.mark.parametrize(
+    ("enabled", "old_status", "expected"),
+    [(True, "degraded", "active"), (False, "active", "unavailable")],
+)
+def test_completed_tick_persists_itick_capability_for_existing_session(
+    monkeypatch,
+    in_memory_db,
+    make_session,
+    enabled,
+    old_status,
+    expected,
+):
+    import time
+    from sqlalchemy.orm import Session
+
+    from app.core.config import settings
+    from app.db.models import PaperTradingSession
+    import app.services.data.tick_data_coordinator as coordinator_module
+    import app.services.paper_trading_intraday as intraday
+
+    monkeypatch.setattr(settings, "eastmoney_fallback_enabled", True)
+    monkeypatch.setattr(settings, "eastmoney_tick_enabled", enabled)
+    session = make_session()
+    session.provider_manifest = {"itick": old_status, "akshare": "active"}
+    session.group_snapshot = {"frozen": "unchanged"}
+    in_memory_db.commit()
+    session_id = session.id
+    decision = SimpleNamespace(
+        state=intraday.IntradayLoadState.closed,
+        reason="tick completed successfully",
+        candidate_budget=200,
+        load_shed_applied=False,
+        disabled_data_lanes=(),
+        ewma_duration_seconds=0.0,
+        ewma_per_symbol_eval_ms=0.0,
+    )
+    service = SimpleNamespace(
+        db=in_memory_db,
+        reconciler=SimpleNamespace(reconcile_orders=lambda sid: None),
+    )
+    coordinator = TickDataCoordinator(itick_provider=_FakeTickProvider())
+    monkeypatch.setattr(
+        coordinator_module, "get_tick_data_coordinator", lambda: coordinator
+    )
+    monkeypatch.setattr(
+        intraday,
+        "snapshot_entry_slot_state",
+        lambda *a: {
+            "query_ok": True,
+            "positions": [],
+        },
+    )
+    monkeypatch.setattr(intraday, "refresh_session_observability", lambda *a: None)
+    state = intraday._IntradayTickState(
+        service=service,
+        session_id=session_id,
+        now_cst=datetime.now(_CST),
+        force=False,
+        cycle_monotonic_start=time.monotonic(),
+        interval_seconds=60,
+        trade_date=datetime.now(_CST).date().isoformat(),
+        slot_label="test",
+        session=session,
+        group=SimpleNamespace(max_positions=10),
+        load_guard=SimpleNamespace(
+            complete_tick=lambda metrics: decision,
+            to_manifest_patch=lambda: {},
+        ),
+        load_decision=decision,
+    )
+    intraday._step_finalize_intraday_tick(state)
+
+    # 必须从另一 ORM Session 读回，不能只断言内存赋值或 commit 调用次数。
+    with Session(in_memory_db.get_bind()) as reader:
+        persisted = reader.get(PaperTradingSession, session_id)
+        assert persisted.provider_manifest == {"itick": expected, "akshare": "active"}
+        assert persisted.group_snapshot == {"frozen": "unchanged"}
+        assert persisted.input_manifest["last_intraday_tick_completed_at"]

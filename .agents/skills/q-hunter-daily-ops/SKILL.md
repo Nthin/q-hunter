@@ -72,7 +72,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 报告基础池、执行候选、运行池、持仓数、快照交易日和是否 stale。
 - 主 universe 只允许 `sh_main` / `sz_main`；创业板、科创板、北交所不应进入主链路。
 - `candidate-summary` 不可用或全量接口超过 20 秒进入必须处理。
-- `selection_filters_contract_degraded`、`itick=degraded` 可作为数据降级观察；只有主链 provider `unavailable` 才进入必须处理。
+- `selection_filters_contract_degraded` 可作为数据降级观察；只有主链 provider `unavailable` 才进入必须处理。`provider_manifest.itick` 是能力启用标签：`active` 仅表示正常启用，不证明实时质量；旧快照固定 `degraded` 也不单独形成观察项。真实 tick 质量按最近完成周期的有效数据、错误与新鲜度判断。
 - 字段契约需报告 ready/degraded 数量、覆盖率和 execution prefilter 状态，不能只报候选数量。
 - 必报 `market_cap_note_consistency`：候选池 `notes` 里的市值覆盖计数必须与 `market_cap_coverage_summary` 完全一致（旧实现用未过滤股票列表全量作分母，生产实例曾出现 notes 3197/5572 vs summary 3044/3044，属同一接口两套口径）。`consistent=false` 为**必须处理**；`coverage_note_count>1` 为观察（同一次重算未去重）。
 - 快照由调度器在**交易日 09:20 前的预热窗口**写入，当日 15:35 日级执行命中当日快照时不重写；因此候选池生成逻辑的修复要到下一个交易日盘前预热后才体现，当天旧快照仍会显示旧文案，不得当作修复未生效。
@@ -102,6 +102,8 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 ### Tick 数据
 
+- 能力状态与质量分开：`provider_manifest.itick=active` 只表示两个东财开关均开启，不是质量 PASS；旧快照 `degraded` 不单独告警。请求级有效逐笔仍为 `DEGRADED` 且可用，失败/过期仍为 `MISSING_DATA`；不能将前者直接计入缺数。
+- 标签刷新须核对部署版本与周期：新版本下新会话直接记录新口径，已有运行会话在下一个正常完成盘中周期持久化刷新；暂停/关闭会话保留旧值。未部署或尚未完成周期时仍见 `degraded` 不代表新逻辑失效，不重建会话或手改历史数据。裁决见 `docs/datasource/stockdb-mcp-retirement-plan-20260820.md` §6。
 - active session 必须真实包含四个 tick 策略成员；缺失时说明当前未进入运行链路。
 - 协调器固定契约：每周期 300、每日 72000。正缓存 / 负缓存 TTL、远程窗口预算、预取线程数一律以 manifest 实际回显值为准（2026-10-16 实测 90s / 120s / 25s / 4），不得仅凭本文件或文档声明推定；不一致时报实际值并进入观察。
 - 必报 `cache_ttl_seconds`、`negative_cache_ttl_seconds`、`prefetch_workers`、`budget_seconds`、`cycle_holders`、`day_remote_fetches`、timeouts、轮转字段、cache_size 与 outcome_counts。
@@ -247,7 +249,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 行情成功不代表交易账户可用。
 - closed session 的权益/持仓不是当前账户状态。
 - 当日买入 sellable=0 通常是 T+1 正常状态。
-- `itick=degraded`、tick MISSING_DATA 或 selection contract degraded 不能单独升级为交易主链阻断。
+- `itick=active` 不能替代 tick 数据质量验证；旧快照 `itick=degraded` 不单独告警。tick MISSING_DATA 或 selection contract degraded 不能单独升级为交易主链阻断。
 - tick 当前周期 remote_fetches=0 不代表 tick 未工作。
 - `empty_rows`/`data_missing` 不触发东财 RST 杀闸。
 - index_rebalance 无事件时 NOT_TRIGGERED 正常；main_money_flow fail-closed 不作为当前故障。

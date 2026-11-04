@@ -298,6 +298,8 @@ ssh qh "docker exec -i q_hunter_app python - --session-id {S} \
 - 实现违约、输入错误、策略政策优化、证据不足四类分开。任何 FAIL/P0 都要写明违反的已批准契约、真实实体与运行版本；亏损、旧字段缺失、数据源暂不可用不能自动等同生产阻断。
 - 行情必须核对关键字段、源、时间与单位；`last_price`存在或因子`ok`不证明价格可用。新版本决策 `market_data_quality` 保存 raw→hfq 转换依据；缺依据时不混拼。转换失败看 manifest `intraday_bars_stats.price_alignment_missing`，独立持仓保护仍运行。
 - 源质量分别统计调用尝试、真实HTTP请求、成功有效结果和策略实际覆盖；`remote_fetches`是旧名的provider尝试数。HTTP计数未知必须保留None，熔断跳过不算网络失败。
+- **iTick 能力标签不作为质量裁决**：`provider_manifest.itick=active` 只表示两个东财开关均开启，不是质量 PASS；旧快照固定 `degraded` 不单独形成 WARN/FAIL 或观察项。请求级有效逐笔仍为 `DEGRADED` 且可用，失败/过期仍为 `MISSING_DATA`，不能将两者混计为缺数。真实质量依据完成周期的 `fresh/cache`、HTTP/provider 错误、超时、新鲜度、源冷却和策略实际覆盖，缺证据保留未知。
+- iTick 诊断须注明目标交易日与 `cycle_id`/完成时点，上一完成周期及进程累计不能冒充全天质量；补做往日验证沿用目标日冻结证据。部署后新会话直接记录新标签，已有运行会话在下一个正常完成盘中周期持久化刷新；暂停/关闭会话保留旧值，须先核对部署/会话状态/周期，不重写历史原始证据。能力状态裁决见 `docs/datasource/stockdb-mcp-retirement-plan-20260820.md` §6。
 - 价格/因子修复不能直接声明避免某笔亏损。反事实须恢复完整入场、持仓、退出和费用路径；单一未来价格只能作为机会proxy。
 - 报告输出须标注“本地验证/待部署/已部署/运行验收”；不再用一个“已解决”覆盖不同状态。计划§3.9为本阶段事实来源，不新建冲突方案。
 

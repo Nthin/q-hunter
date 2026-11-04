@@ -213,14 +213,14 @@ class ITickProvider:
     # ------------------------------------------------------------------
 
     def backend_status(self) -> str:
-        """会话 manifest 用：只读配置，不发网络请求。
+        """会话 manifest 的能力启用标签：只读配置，不发网络请求。
 
-        沿用 ``degraded`` 语义：后端可用但不承诺实时 SLA（#2219：无当前
-        进程正向证据不得报 active）。
+        ``active`` 只表示东财 tick 能力已启用，不代表当前上游健康或实时
+        SLA；实际数据质量仍由请求级状态、新鲜度及完成周期诊断表达。
         """
         if not tick_backend_enabled():
             return "unavailable"
-        return "degraded"
+        return "active"
 
     def _wrap_result(
         self,
