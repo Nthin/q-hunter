@@ -110,4 +110,8 @@
 
 本地验证覆盖开关组合、有效数据不被升级为请求级 OK、新鲜度/失败路径、旧会话收尾后从独立数据库 Session 读回并保留其它字段。2026-11-04 已通过修改文件 `py_compile`；`tests/test_tick_data_coordinator.py`、`tests/test_paper_service_layering.py`、`tests/test_strategy_intraday_executability.py` 合计 **57 passed**。AFT diagnostics 被项目配置关闭，未作为静态诊断通过依据。
 
-部署后须再从生产会话 API 读回 `active` 及同周期诊断，不能把本地测试当生产验收。本轮不部署、不更改生产开关或历史会话数据。
+部署后须再从生产会话 API 读回 `active` 及同周期诊断，不能把本地测试当生产验收。本地实现阶段未代用户部署，也未更改生产开关或历史会话数据。
+
+2026-11-04 用户手动部署后，11:44 只读核验：镜像 `q-hunter:20261104-113702-ba4e662`，容器 11:42:50 CST 启动；独立 Python 进程 `backend_status=active`，部署代码的有效/陈旧样本分别返回 `DEGRADED/available=true` 与 `MISSING_DATA/data=None`（无网络请求、无数据库写入）。会话 5 的 API 与独立数据库只读事务均仍为 `itick=degraded`，最近完成周期为部署前 `5:2026-11-04:1129`（11:30:03 CST）；调度器午休 `standby_market_closed`，新进程尚无盘中 worker 完成记录。当时仅确认新代码已安装，尚待午后自然周期刷新验收，未将旧周期诊断当部署后健康结论。
+
+13:04 CST 复核通过：原会话 5 未重建，API 与容器内独立 Python 进程（只读事务 `transaction_read_only=on`）读回完全一致，均为 `provider_manifest.itick=active`，完成时点 13:03:45.787714 CST，周期 `5:2026-11-04:1302`，`runtime_versions.deployment.revision=ba4e662846b6f815a41d5e260bc164cbb1ed0a08`。完成周期的协调器快照为真实 `http_requests=129`、`fresh=129`、`cache=71`、`timeouts=0`、`provider_error_counts={}`、`budget_exhausted=0`、`cycle_duration_seconds=44.605`；仅说明该周期有有效数据，不外推全天。13:04 巡检的效能摘要耗时/ratio 回显为 0，与已完成协调器快照不一致，因此未采用其自动 PASS 作为耗时验收，也不把可能已进入次周期的负载字段强行归到该完成周期。**裁决：新版本已部署，原运行会话自然刷新并持久化生效。** 定时核查首次因 Docker 纳秒时间解析失败，修正解析精度后立即重跑成功，属于核查脚本问题而非生产失败；未触发交易或写库。
