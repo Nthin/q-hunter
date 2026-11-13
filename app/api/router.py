@@ -127,6 +127,9 @@ def get_system_config() -> dict:
             "last_daily_worker_profile"
         ),
         "paper_trading_predownload": runtime_status.get("predownload"),
+        "paper_trading_dragon_tiger_premarket_refresh": runtime_status.get(
+            "dragon_tiger_premarket_refresh"
+        ),
         "paper_trading_order_gate": runtime_status.get("order_gate"),
         "paper_trading_sweep_settle_blocked_seconds": (
             (runtime_status.get("sweep_settle") or {}).get(

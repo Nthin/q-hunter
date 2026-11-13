@@ -42,6 +42,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 9. 必须区分实现违约、输入错误、策略优化和证据不足；沿用批准政策，不把亏损或未满horizon自动判误卖。新的政策变更先写现有方案。
 10. 新版本读 `runtime_versions` / `config_generation`：配置、行为源码、数据源码、部署分别核对；旧数据源码未知不反填当前版本。行情有最新价不证明昨收/复权正确，检查 `intraday_bars_stats.price_alignment_missing` 和决策 `market_data_quality`。
+11. 报价缺字段按 `quote_price_quality` 与 `intraday_bars_stats.quote_price_fields_missing_details` 逐标的判读：只有当日源端明确停牌状态才能正常排除，零成交/零OHLC不能推断停牌；旧快照只有计数时原因未知，不按停牌反填。盘后继续显示最后完成周期及时点，不能因离开交易窗口隐藏未知缺字段。所有缺字段仍拒绝伪造OHLC，独立期限退出接线不变，不承诺停牌可卖。
 
 ## 一、API 与服务连接
 
@@ -143,6 +144,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `prefetch_symbols/candidate_count_after_budget`的分母未必是本次实际取数集合，不能机械用50%判覆盖故障。
 - 候选池收敛不等于负载降级；未评估策略也不等于调度partial。必须读相应回显，不能互相代替。
 - 计数仅属于上一完成周期（或明确的stats_since累计窗口），非盘中快照不能当成当前/全天数据。日报比例按实体去重，决策行与周期数不得混写。
+- 新决策 `detail.tick_data_quality` 保存实际outcome、请求时间、query_info、负缓存原始outcome/原因/年龄及轮转信息；按标的×周期归因，再与分策略MISSING_DATA对照。`query_info`保留原始provider查询信息；缓存命中复用其中的HTTP数，不代表本次缓存读取又发了HTTP，禁止按决策逐行累计，实际HTTP总量仍读协调器transport计数。`provided`/`external_loader`的可用性未知不可判成功。常规tick与预取专项同一结论只汇总一次，不能把预取及重复缓存访问总数当缺数股票数。
 
 ### 当前无生产写入的数据
 
@@ -159,6 +161,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 - 报告最近各日 `unique_evaluated`、`unique_triggered`、源样本量和 current_runtime。
 - 任一近期交易日 `max_cross_section_sample_count<30`：先查 AkShare/Eastmoney、缓存和 lane，不调整阈值。
+- 核对真实榜单日（策略T-1）、`provenance` 的来源/`report_name`/`fetched_at`/分页信息，以及 `paper_trading_dragon_tiger_premarket_refresh`。11-13已证实11-10早期缓存25只、同报表后续51只，11-11早期缓存38只、后续75只：超过30或对已加载榜单recall=100%都不能证明源完整。两源必须比较同一报表；旧缓存来源/时间未知不反填。盘前强制刷新及错过窗口后的跨日复核成功，才可确认消费了新快照；失败不自动调参或停盘。
 - `runtime_priority_recall<90%`：运行预算丢失有效候选，必须处理。
 - `top_signal_recall<90%`：运行预算丢失高分信号，必须处理。
 - 只有最近连续 3 个完成交易日源样本正常、两项 recall 正常、且触发数均小于 5，才可观察是否将 `min_cross_section_pct` 从 0.85 调至 0.80。

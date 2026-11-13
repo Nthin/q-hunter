@@ -375,3 +375,124 @@ def test_completed_tick_persists_itick_capability_for_existing_session(
         assert persisted.provider_manifest == {"itick": expected, "akshare": "active"}
         assert persisted.group_snapshot == {"frozen": "unchanged"}
         assert persisted.input_manifest["last_intraday_tick_completed_at"]
+
+
+@pytest.mark.parametrize(
+    "source", ["fresh", "negative_cache", "rr_deferred", "disabled"]
+)
+def test_real_strategy_evaluation_keeps_tick_outcome_and_original_failure(
+    monkeypatch, source
+):
+    import logging
+
+    import pandas as pd
+
+    import app.services.data.itick_provider as backend
+    import app.services.data.tick_data_coordinator as mod
+    from app.domain.strategies.registry import get_registry
+    from app.services.strategy_runtime import evaluate_symbol_strategies
+
+    day = datetime.now(_CST).date().isoformat()
+    stale = ProviderResult(
+        status=ProviderStatus.ERROR,
+        degrade_reason="tick 滞后1800秒",
+        query_info={
+            "freshness": "intraday_lag",
+            "latest_tick_ts": "2026-11-13T10:00:00+08:00",
+            "http_requests": 1,
+        },
+    )
+    provider = _FakeTickProvider(
+        [stale] if source == "negative_cache" else [_ok_tick(day)]
+    )
+    coord = TickDataCoordinator(
+        itick_provider=provider,
+        max_fetches_per_cycle=300,
+        cache_ttl_seconds=0 if source == "rr_deferred" else 90,
+    )
+    coord.begin_cycle("audit-cycle")
+    if source in {"negative_cache", "rr_deferred"}:
+        coord.get("600000", day)
+    monkeypatch.setattr(mod, "get_tick_data_coordinator", lambda: coord)
+    monkeypatch.setattr(backend, "tick_backend_enabled", lambda: True)
+    registry = get_registry()
+    code = "impact_sweep_recovery"
+    bars = pd.DataFrame(
+        [
+            {
+                "date": day,
+                "open": 10,
+                "high": 10.1,
+                "low": 9.9,
+                "close": 10,
+                "volume": 10000,
+                "amount": 100000,
+            }
+        ]
+        * 25
+    )
+    result = evaluate_symbol_strategies(
+        symbol="600000",
+        trade_date=day,
+        daily_bars=bars,
+        minute_bars=None,
+        northbound=None,
+        dragon_tiger=[],
+        events=[],
+        event_scores={},
+        sector_data=None,
+        extra_context={},
+        strategies={code: registry.get_instance(code)},
+        registry=registry,
+        params_overrides={},
+        weights={code: 1},
+        signal_threshold=0.52,
+        avoid_policy="block_entry",
+        weight_mode="triggered_relative",
+        action_policy={},
+        has_position=False,
+        logger=logging.getLogger("test"),
+        allow_tick_fetch=source != "disabled",
+    )
+    audit = result.aggregated.detail["tick_data_quality"]
+    assert audit["outcome"] == source
+    assert audit["available"] is (source == "fresh")
+    if source == "negative_cache":
+        assert audit["query_info"]["negative_outcome"] == "stale_rejected"
+        assert audit["query_info"]["negative_reason"] == "tick 滞后1800秒"
+        assert audit["query_info"]["cache_age_s"] >= 0
+        assert audit["query_info"]["cycle_id"] == "audit-cycle"
+        assert audit["query_info"]["latest_tick_ts"] == "2026-11-13T10:00:00+08:00"
+        assert len(provider.calls) == 1
+    if source == "rr_deferred":
+        assert audit["query_info"]["rr_pass_id"] >= 0
+        assert len(provider.calls) == 1
+    if source == "disabled":
+        assert audit["requested_at"] is None and provider.calls == []
+    else:
+        assert audit["requested_at"] is not None
+    # 真正的聚合结果可由生产JSON字段持久化，不仅检查loader的局部变量。
+    import json
+
+    assert (
+        json.loads(json.dumps(result.aggregated.detail))["tick_data_quality"] == audit
+    )
+
+
+def test_tick_loader_records_exception_without_fabricating_http_count(monkeypatch):
+    import app.services.data.itick_provider as backend
+    import app.services.data.tick_data_coordinator as mod
+    from app.services.strategy_runtime import _with_tick_data_loader
+
+    monkeypatch.setattr(backend, "tick_backend_enabled", lambda: True)
+    monkeypatch.setattr(
+        mod,
+        "get_tick_data_coordinator",
+        lambda: (_ for _ in ()).throw(RuntimeError("probe failure")),
+    )
+    extra = _with_tick_data_loader({}, "600000", "2026-11-13")
+    assert extra["tick_data_loader"]() is None
+    audit = extra["tick_data_audit"]
+    assert audit["outcome"] == "error" and audit["available"] is False
+    assert audit["reason"] == "RuntimeError: probe failure"
+    assert "http_requests" not in audit["query_info"]

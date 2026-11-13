@@ -979,11 +979,28 @@ def _with_tick_data_loader(
     - 走协调器：周期预算 + TTL 缓存，禁止逐票无界打 MCP；
     - 异常 / 不可用 / 陈旧 / 预算耗尽一律 None，由因子转 MISSING，不抛到主链。
     """
+    audit: dict[str, Any] = {
+        "symbol": symbol,
+        "trade_date": trade_date,
+        "outcome": "not_requested",
+        "available": None,
+        "requested_at": None,
+        "query_info": {},
+    }
+    extra["tick_data_audit"] = audit
     if tick_data is not None or "tick_data_loader" in extra:
+        audit["outcome"] = "provided" if tick_data is not None else "external_loader"
         return extra
     from app.services.data.itick_provider import tick_backend_enabled
 
     if not allow_fetch or not tick_backend_enabled():
+        audit.update(
+            {
+                "outcome": "disabled",
+                "available": False,
+                "reason": "lane_disabled" if not allow_fetch else "backend_disabled",
+            }
+        )
 
         def _disabled() -> Any:
             return None
@@ -992,6 +1009,7 @@ def _with_tick_data_loader(
         return extra
 
     def _loader() -> Any:
+        audit["requested_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).isoformat()
         try:
             from app.services.data.tick_data_coordinator import (
                 get_tick_data_coordinator,
@@ -999,6 +1017,15 @@ def _with_tick_data_loader(
 
             outcome = get_tick_data_coordinator().get(
                 symbol, trade_date, allow_fetch=True
+            )
+            audit.update(
+                {
+                    "outcome": outcome.source,
+                    "available": outcome.data is not None,
+                    "reason": outcome.reason,
+                    "timed_out": outcome.timed_out,
+                    "query_info": dict(outcome.query_info or {}),
+                }
             )
             if outcome.data is not None:
                 return outcome.data
@@ -1011,6 +1038,13 @@ def _with_tick_data_loader(
                 )
             return None
         except Exception as exc:  # noqa: BLE001
+            audit.update(
+                {
+                    "outcome": "error",
+                    "available": False,
+                    "reason": f"{type(exc).__name__}: {exc}"[:500],
+                }
+            )
             logger.warning(
                 "tick_data_loader 降级 | symbol=%s trade_date=%s err=%s",
                 symbol,
@@ -1161,6 +1195,8 @@ def evaluate_symbol_strategies(
         mutex_groups=dict(mutex_groups) if mutex_groups else None,
         unevaluated_hunt_codes=unevaluated_hunt_codes,
     )
+    if "tick_data_audit" in extra:
+        aggregated.detail["tick_data_quality"] = dict(extra["tick_data_audit"])
     return StrategyEvaluationOutcome(
         factor_cache=factor_cache,
         hunt_results=hunt_results,

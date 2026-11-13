@@ -291,6 +291,33 @@ class RealtimeMarketSnapshot:
             if (value := _coerce_float(getattr(self, name))) is None or value <= 0
         ]
 
+    def price_diagnostics(self, trade_date: str) -> dict[str, Any]:
+        """只用当日源端明确状态分类；缺失/陈旧/矛盾状态保留unknown。"""
+        statuses = {
+            source: {
+                "raw_status": self.extra.get(f"{source}.quote_status"),
+                "trading_status": self.extra.get(f"{source}.trading_status", "unknown"),
+                "quote_ts": self.extra.get(f"{source}.quote_ts"),
+            }
+            for source in self.sources
+        }
+        current = {
+            item["trading_status"]
+            for item in statuses.values()
+            if str(item["quote_ts"] or "").startswith(trade_date)
+            and item["trading_status"] in {"suspended", "trading"}
+        }
+        status = next(iter(current)) if len(current) == 1 else "unknown"
+        return {
+            "symbol": self.symbol,
+            "trade_date": trade_date,
+            "trading_status": status,
+            "source_statuses": statuses,
+            "missing_fields": self.missing_price_fields,
+            "field_sources": dict(self.field_sources),
+            "quote_ts": self.quote_ts,
+        }
+
     def merge(self, payload: dict[str, Any] | None, source: str) -> None:
         if not payload:
             return

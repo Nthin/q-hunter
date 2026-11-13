@@ -642,6 +642,7 @@ class DailyRunService(BasePaperSubService):
         day_event_scores: dict[str, Any] = {}
         day_northbound: dict[str, float] = {}
         day_dragon_tiger: list[dict[str, Any]] = []
+        dragon_tiger_runtime: dict[str, Any] = {"provider_status": "not_loaded"}
 
         # 事件数据 + LLM 评分 + 指数调仓镜像事件注入
         ep = self._service._get_event_provider()
@@ -745,6 +746,13 @@ class DailyRunService(BasePaperSubService):
                 market_flow = self._service.provider.market_flow
                 with perf.step("preload.dragon_tiger"):
                     dt_result = market_flow.get_dragon_tiger_standardized(dt_trade_date)
+                dragon_tiger_runtime = {
+                    "trade_date": dt_trade_date,
+                    "provider_status": dt_result.status.value,
+                    "provider_source": (dt_result.query_info or {}).get("source"),
+                    "provider_error": dt_result.error_message or None,
+                    "provenance": dict(dt_result.query_info or {}),
+                }
                 if dt_result.available and dt_result.data:
                     day_dragon_tiger = dt_result.data
                 elif dt_result.available and not dt_result.data:
@@ -768,7 +776,10 @@ class DailyRunService(BasePaperSubService):
                         dt_result.degrade_reason,
                         (dt_result.error_message or "")[:200],
                     )
-        except Exception:
+        except Exception as exc:
+            dragon_tiger_runtime.update(
+                {"provider_status": "error", "provider_error": str(exc)[:500]}
+            )
             logger.warning(
                 "模拟盘龙虎榜加载异常 | trade_date=%s", trade_date, exc_info=True
             )
@@ -885,8 +896,13 @@ class DailyRunService(BasePaperSubService):
                 )
             )
 
+        session.input_manifest = {
+            **(session.input_manifest or {}),
+            "daily_dragon_tiger_runtime": dict(dragon_tiger_runtime),
+        }
         return {
             "ep": ep,
+            "dragon_tiger_runtime": dragon_tiger_runtime,
             "events_by_symbol": events_by_symbol,
             "scores_by_symbol": scores_by_symbol,
             "day_northbound": day_northbound,
@@ -1045,6 +1061,9 @@ class DailyRunService(BasePaperSubService):
             factor_cache = evaluation.factor_cache
             hunt_results = evaluation.hunt_results
             aggregated = evaluation.aggregated
+            aggregated.detail["dragon_tiger_runtime"] = dict(
+                market_ctx.get("dragon_tiger_runtime") or {}
+            )
 
             # DecisionSnapshot
             decision_time = trade_datetime_cst(trade_date, 15, 0, 0)

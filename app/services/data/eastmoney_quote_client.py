@@ -341,6 +341,7 @@ class EastmoneyQuoteClient:
         page_size: int = 500,
         page_number: int = 1,
         domain: str = "billboard",
+        request_info: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """读取 datacenter-web 报表并校验分页完整性。"""
         if domain not in self._breakers:
@@ -453,6 +454,18 @@ class EastmoneyQuoteClient:
             )
             self._record_failure(domain, message)
             raise EastmoneyUnavailable(message)
+        if request_info is not None:
+            request_info.update(
+                {
+                    "expected_count": expected_count,
+                    "expected_pages": expected_pages,
+                    "pages_received": page - start_page + 1,
+                    "rows_received": len(rows),
+                    "pagination_verified": True
+                    if expected_count is not None or expected_pages is not None
+                    else None,
+                }
+            )
         self._breakers[domain].record_success()
         self._count(domain, "ok")
         return rows

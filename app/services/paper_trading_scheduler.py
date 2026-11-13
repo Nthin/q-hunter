@@ -47,6 +47,9 @@ class PaperTradingScheduler:
         self._intraday_runtime_enabled = True
         self._last_recovery_date: str = ""
         self._last_candidate_snapshot_warmup_date: str = ""
+        self._last_dragon_tiger_refresh_date: str = ""
+        self._dragon_tiger_premarket_refresh: dict[str, Any] = {}
+        self._candidate_snapshot_warmup_thread: Thread | None = None
         self._last_decision_snapshot_retention_date: str = ""
         self._tick_in_progress = False
         self._tick_started_at: datetime | None = None
@@ -176,24 +179,21 @@ class PaperTradingScheduler:
                 current_minutes = now_cst.hour * 60 + now_cst.minute
                 if current_minutes < 9 * 60 + 20:
                     # 放到独立线程执行，避免外部 API 卡死主调度循环
-                    warmup_ok = False
-                    warmup_thread = Thread(
-                        target=lambda: setattr(
-                            self,
-                            "_warmup_ok",
-                            self._warmup_group_candidate_snapshots(trade_date),
-                        ),
-                        name="scheduler-warmup",
-                        daemon=True,
-                    )
-                    warmup_thread.start()
-                    warmup_thread.join(timeout=120)
-                    if warmup_thread.is_alive():
-                        logger.warning("策略组候选快照盘前预热超时（120s），跳过本轮")
-                    else:
-                        warmup_ok = getattr(self, "_warmup_ok", False)
-                    if warmup_ok:
-                        self._last_candidate_snapshot_warmup_date = trade_date
+                    warmup_thread = self._candidate_snapshot_warmup_thread
+                    if warmup_thread is None or not warmup_thread.is_alive():
+                        warmup_thread = Thread(
+                            target=self._run_premarket_warmup,
+                            args=(trade_date,),
+                            name="scheduler-warmup",
+                            daemon=True,
+                        )
+                        self._candidate_snapshot_warmup_thread = warmup_thread
+                        warmup_thread.start()
+                        warmup_thread.join(timeout=120)
+                        if warmup_thread.is_alive():
+                            logger.warning(
+                                "策略组候选快照盘前预热超时（120s），保留原线程，不重复启动"
+                            )
 
             # 每个交易日盘前一次性 retention（与 candidate warmup 同窗口，避免占用盘中 IO）
             if self._last_decision_snapshot_retention_date != trade_date:
@@ -858,12 +858,19 @@ class PaperTradingScheduler:
             adaptive = max(baseline, int(last_seconds * safety))
         return min(adaptive, cap)
 
+    def _run_premarket_warmup(self, trade_date: str) -> None:
+        if self._warmup_group_candidate_snapshots(trade_date):
+            self._last_candidate_snapshot_warmup_date = trade_date
+
     def _warmup_group_candidate_snapshots(self, trade_date: str) -> bool:
         db = SessionLocal()
         try:
-            summary = PaperTradingService(
-                db
-            ).candidates.warmup_enabled_group_candidate_snapshots(trade_date)
+            service = PaperTradingService(db)
+            # 刷新失败不挡候选预热；本窗口后续轮询仅重试榜单，成功当日只做一次。
+            dragon_tiger_ok = self._warmup_previous_dragon_tiger(service, trade_date)
+            summary = service.candidates.warmup_enabled_group_candidate_snapshots(
+                trade_date
+            )
             logger.info(
                 "策略组候选快照盘前预热完成 | trade_date=%s groups=%s refreshed=%s errors=%s",
                 trade_date,
@@ -871,13 +878,61 @@ class PaperTradingScheduler:
                 summary.get("refreshed", 0),
                 len(summary.get("errors", [])),
             )
-            return not summary.get("errors")
+            return dragon_tiger_ok and not summary.get("errors")
         except Exception:
             db.rollback()
             logger.exception("策略组候选快照盘前预热失败 | trade_date=%s", trade_date)
             return False
         finally:
             db.close()
+
+    def _warmup_previous_dragon_tiger(
+        self, service: PaperTradingService, trade_date: str
+    ) -> bool:
+        if self._last_dragon_tiger_refresh_date == trade_date:
+            return True
+        from app.services.paper_trading_intraday import (
+            _dragon_tiger_lane_cache,
+            _dragon_tiger_lane_short_circuit,
+            _resolve_prev_trade_date,
+        )
+
+        report: dict[str, Any] = {
+            "runtime_trade_date": trade_date,
+            "attempted_at": datetime.now(_CST).isoformat(),
+        }
+        try:
+            previous = _resolve_prev_trade_date(service, trade_date)
+            report["trade_date"] = previous
+            if not previous:
+                raise ValueError("前一交易日不可用")
+            result = service.provider.market_flow.get_dragon_tiger_standardized(
+                previous, force_refresh=True
+            )
+            report.update(
+                {
+                    "available": result.available,
+                    "provider_status": result.status.value,
+                    "provenance": dict(result.query_info or {}),
+                    "error": result.error_message or result.degrade_reason or None,
+                }
+            )
+            if result.available:
+                _dragon_tiger_lane_cache.clear()
+                _dragon_tiger_lane_short_circuit.record_success()
+                self._last_dragon_tiger_refresh_date = trade_date
+                logger.info("龙虎榜盘前强制刷新完成 | result=%s", report)
+                return True
+            logger.warning("龙虎榜盘前强制刷新不可用，稍后重试 | result=%s", report)
+            return False
+        except Exception as exc:
+            report.update({"available": False, "error": str(exc)[:500]})
+            logger.warning(
+                "龙虎榜盘前强制刷新失败，稍后重试 | result=%s", report, exc_info=True
+            )
+            return False
+        finally:
+            self._dragon_tiger_premarket_refresh = report
 
     def _run_decision_snapshot_retention(self, trade_date: str) -> bool:
         """每个交易日盘前调用一次 DecisionSnapshot retention。
@@ -1188,6 +1243,9 @@ class PaperTradingScheduler:
                 self._daily_worker_completed_at.isoformat()
                 if self._daily_worker_completed_at
                 else None
+            ),
+            "dragon_tiger_premarket_refresh": dict(
+                self._dragon_tiger_premarket_refresh
             ),
             "last_daily_worker_profile": self._daily_worker_last_profile,
             "daily_worker_running": daily_worker_running,

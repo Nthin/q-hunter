@@ -261,6 +261,8 @@ class TickDataCoordinator:
                             query_info={
                                 **cached.query_info,
                                 "cache_age_s": now - cached.fetched_at,
+                                "cycle_id": self._cycle_id,
+                                "rr_pass_id": self._pass_id,
                             },
                         )
                         self._count_outcome_unlocked(outcome.source)
@@ -279,6 +281,8 @@ class TickDataCoordinator:
                             query_info={
                                 **cached.query_info,
                                 "cache_age_s": now - cached.fetched_at,
+                                "cycle_id": self._cycle_id,
+                                "rr_pass_id": self._pass_id,
                             },
                         )
                         self._count_outcome_unlocked(outcome.source)
@@ -418,7 +422,12 @@ class TickDataCoordinator:
                 "upstream_error": str(exc)[:300],
             }
             self._record_transport(info)
-            self._store_negative(key, info, reason=str(exc)[:200])
+            self._store_negative(
+                key,
+                info,
+                reason=str(exc)[:200],
+                source="timeout" if timed_out else "error",
+            )
             outcome = TickFetchOutcome(
                 data=None,
                 source="timeout" if timed_out else "error",
@@ -441,7 +450,9 @@ class TickDataCoordinator:
         if upstream_block:
             self._apply_source_cooldown(info, reason=upstream_block)
             # 首次实际失败可写负缓存；后续 symbol 走 source_cooldown 不再放大
-            self._store_negative(key, info, reason=reason or upstream_block)
+            self._store_negative(
+                key, info, reason=reason or upstream_block, source=upstream_block
+            )
             outcome = TickFetchOutcome(
                 data=None,
                 source=upstream_block,
@@ -465,7 +476,9 @@ class TickDataCoordinator:
             )
             if is_stale:
                 source = "stale_rejected"
-            self._store_negative(key, info, reason=reason or "tick 不可用")
+            self._store_negative(
+                key, info, reason=reason or "tick 不可用", source=source
+            )
             outcome = TickFetchOutcome(
                 data=None,
                 source=source,
@@ -481,7 +494,10 @@ class TickDataCoordinator:
             lag_reason = self._intraday_lag_from_data(result.data, trade_date, info)
         if lag_reason is not None:
             self._store_negative(
-                key, {**info, "freshness": "intraday_lag"}, reason=lag_reason
+                key,
+                {**info, "freshness": "intraday_lag"},
+                reason=lag_reason,
+                source="stale_rejected",
             )
             outcome = TickFetchOutcome(
                 data=None,
@@ -785,13 +801,18 @@ class TickDataCoordinator:
         )
 
     def _store_negative(
-        self, key: tuple[str, str], info: dict[str, Any], *, reason: str
+        self, key: tuple[str, str], info: dict[str, Any], *, reason: str, source: str
     ) -> None:
         with self._lock:
             self._cache[key] = _CacheEntry(
                 data=None,
                 fetched_at=time.monotonic(),
-                query_info={**info, "negative_reason": reason[:300]},
+                query_info={
+                    **info,
+                    "negative_reason": reason[:300],
+                    "negative_outcome": source,
+                    "negative_cached_at": datetime.now(_CST).isoformat(),
+                },
                 is_negative=True,
             )
 

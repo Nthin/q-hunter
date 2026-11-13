@@ -125,6 +125,15 @@ class SinaRealtimeProvider:
                 if len(parts) > 20
                 else None,
                 "quote_ts": quote_ts,
+                # 保留源端明确状态；不能用零成交/零OHLC推断停牌。
+                "quote_status": parts[32].strip() if len(parts) > 32 else None,
+                "trading_status": (
+                    "suspended"
+                    if len(parts) > 32 and parts[32].strip() == "03"
+                    else "trading"
+                    if len(parts) > 32 and parts[32].strip() == "00"
+                    else "unknown"
+                ),
                 "quote_source": self.provider_name,
             }
         return result

@@ -280,6 +280,48 @@ def assess_source_error_history(snapshot: dict, manifest: dict) -> dict:
     }
 
 
+def assess_quote_price_fields(stats: dict, manifest: dict) -> dict:
+    """停牌需逐标的源端状态证明；旧计数/未知原因不能被正常排除。"""
+    missing = stats.get("quote_price_fields_missing")
+    details = stats.get("quote_price_fields_missing_details")
+    details = details if isinstance(details, list) else []
+    suspended = sum(
+        1
+        for row in details
+        if isinstance(row, dict)
+        and row.get("trading_status") == "suspended"
+        and row.get("reason") == "suspended"
+    )
+    unknown = (
+        max(0, missing - min(missing, suspended)) if isinstance(missing, int) else None
+    )
+    completed = manifest.get("last_intraday_tick_completed_at")
+    risks = []
+    if unknown:
+        risks.append(
+            f"上一完成周期（{completed or '时点未知'}）{unknown} 个标的缺必需报价字段且未确认停牌；"
+            "已拒绝伪造OHLC，查看逐标的来源/状态；独立期限退出接线不变"
+        )
+    return {
+        "scope": "last_completed_intraday_cycle_not_current_or_daily_total",
+        "cycle_completed_at": completed,
+        "missing": missing,
+        "confirmed_suspended": min(missing, suspended)
+        if isinstance(missing, int)
+        else None,
+        "unexplained_missing": unknown,
+        "details": details,
+        "status": "missing"
+        if unknown
+        else "normal_exclusion"
+        if suspended
+        else "unknown"
+        if missing is None
+        else "ok",
+        "must_handle": risks,
+    }
+
+
 def build_remote_script(timeout: int, session_id: int | None) -> str:
     session_expr = "None" if session_id is None else str(session_id)
     template = r"""
@@ -932,6 +974,7 @@ elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"]
 
 # 错误文本和累计计数只能证明历史发生过，不直接加入阻塞汇总，也不声称已被吸收。
 eastmoney_error_history = assess_source_error_history(eastmoney_client_snapshot, session_input_manifest)
+quote_price_quality = assess_quote_price_fields(session_input_manifest.get("intraday_bars_stats") or {}, session_input_manifest)
 suggestions.extend(eastmoney_error_history["observations"])
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
@@ -948,8 +991,6 @@ tick_prefetch_effect = assess_tick_prefetch(
     overrun=float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2),
     expected=bool(tick_enabled_members),
 )
-_mb_verdicts = minute_bars_cache_effect["verdicts"]
-_tk_verdicts = tick_prefetch_effect["verdicts"]
 index_event_db = (
     strategy_data_db_probe.get("index_events")
     if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("index_events"), dict)
@@ -1002,18 +1043,11 @@ invalid_index_actions = int(index_event_db.get("invalid_action_count") or 0)
 if invalid_index_actions > 0:
     risks.append(f"index_constituent_events 存在 {invalid_index_actions} 条非法 action")
 if selected_session_is_active:
-    if active_trading_window and session_input_manifest:
-        for verdict in _mb_verdicts + _tk_verdicts:
-            if verdict.startswith("must_handle:"):
-                risks.append(verdict.removeprefix("must_handle:").strip())
-            elif not verdict.startswith(("pass:", "not_applicable:")):
-                suggestions.append(verdict)
-        alignment_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("price_alignment_missing")
-        if isinstance(alignment_missing, int) and alignment_missing > 0:
-            risks.append(f"{alignment_missing} 个标的缺价格转换依据，已拒绝混拼 raw/hfq；核对关键行情字段")
-        quote_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("quote_price_fields_missing")
-        if isinstance(quote_missing, int) and quote_missing > 0:
-            risks.append(f"{quote_missing} 个标的缺必需报价字段，未用昨收伪造OHLC；独立持仓保护不受此检查阻断")
+    # 盘后同样保留最后周期异常；明确历史范围，不因离开交易窗口消失。
+    risks.extend(quote_price_quality["must_handle"])
+    alignment_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("price_alignment_missing")
+    if isinstance(alignment_missing, int) and alignment_missing > 0:
+        risks.append(f"上一完成周期（{quote_price_quality['cycle_completed_at'] or '时点未知'}）{alignment_missing} 个标的缺价格转换依据，已拒绝混拼 raw/hfq；核对逐标的行情来源")
     if active_trading_window and missing_tick_session_members:
         message = "active session 缺少 tick 策略成员：" + ",".join(missing_tick_session_members)
         if len(missing_tick_session_members) == len(TICK_STRATEGY_CODES):
@@ -1163,7 +1197,7 @@ if group_summary_item:
 
 # tick 预取专项结论：只要 manifest 带协调器快照就报，不依赖 tick 策略成员或交易时段。
 # 预取由盘中调度在每个 tick 调用（只受 tick_data lane 门禁），与 tick 策略是否入组无关。
-if tick_coordinator_stats:
+if tick_coordinator_stats or (selected_session_is_active and active_trading_window and tick_enabled_members):
     for _verdict in tick_prefetch_effect.get("verdicts") or []:
         if _verdict.startswith("must_handle:"):
             risks.append("tick 预取专项核查 " + _verdict)
@@ -1171,7 +1205,7 @@ if tick_coordinator_stats:
             suggestions.append("tick 预取专项核查 " + _verdict)
 
 # 分钟线 bucket 缓存回显专项（2026-10-20 部署后）：与预取专项同口径汇入。
-if minute_bars_cache_stats or intraday_perf_stats:
+if minute_bars_cache_stats or intraday_perf_stats or (selected_session_is_active and active_trading_window):
     for _verdict in minute_bars_cache_effect.get("verdicts") or []:
         if _verdict.startswith("must_handle:"):
             risks.append("分钟线缓存专项核查 " + _verdict)
@@ -1829,6 +1863,8 @@ result = {
         "runtime_versions": session_input_manifest.get("runtime_versions"),
         "config_generation": session_input_manifest.get("config_generation"),
         "intraday_bars_stats": session_input_manifest.get("intraday_bars_stats"),
+        "quote_price_quality": quote_price_quality,
+        "dragon_tiger_premarket_refresh": config_data.get("paper_trading_dragon_tiger_premarket_refresh"),
         "session_members": data_source_strategy_summary.get("session_members"),
         "latest_strategy_status": strategy_status_summary,
         "runtime_health": runtime_health,
@@ -1865,7 +1901,9 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
             + "\n"
             + inspect.getsource(assess_tick_prefetch)
             + "\n"
-            + inspect.getsource(assess_source_error_history),
+            + inspect.getsource(assess_source_error_history)
+            + "\n\n"
+            + inspect.getsource(assess_quote_price_fields),
         )
     )
 

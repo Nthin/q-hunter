@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import akshare as ak
 import pandas as pd
@@ -49,6 +50,61 @@ class MarketFlowProvider(BaseAkshareProvider):
     INDUSTRY_BOARD_MAP_STOCKDB_DISK_KEY = "industry_board_map_stockdb_sw_l1_v1"
     # 行业映射已无兜底源；StockDB 板块不可用时短负缓存，避免盘中逐票重打 bridge。
     INDUSTRY_BOARD_MAP_EMPTY_TTL_SECONDS = 30 * 60
+    DRAGON_TIGER_REPORT = "RPT_DAILYBILLBOARD_DETAILSNEW"
+
+    @staticmethod
+    def _dragon_tiger_cache_rechecked(
+        trade_date: str, provenance: dict[str, Any]
+    ) -> bool:
+        """当日榜单允许预热；历史榜单必须有跨日源端复核，不能锁住发布中的快照。"""
+        cst = ZoneInfo("Asia/Shanghai")
+        day = date.fromisoformat(trade_date)
+        if day >= datetime.now(cst).date():
+            return True
+        try:
+            fetched = datetime.fromisoformat(str(provenance.get("fetched_at") or ""))
+            return fetched.tzinfo is not None and fetched.astimezone(cst).date() > day
+        except (TypeError, ValueError):
+            return False
+
+    def _cache_dragon_tiger_frame(
+        self,
+        df: pd.DataFrame,
+        cache_key: tuple[str, str],
+        disk_key: str,
+        query: dict[str, Any],
+        *,
+        source: str,
+    ) -> ProviderResult:
+        rows = df.to_dict(orient="records")
+        code_column = "代码" if "代码" in df.columns else "code"
+        symbols = {str(row.get(code_column, "")).strip() for row in rows}
+        info = {
+            **query,
+            "source": source,
+            "report_name": self.DRAGON_TIGER_REPORT,
+            "fetched_at": datetime.now(UTC).isoformat(),
+            "source_row_count": len(rows),
+            "source_unique_symbol_count": len(symbols - {""}),
+            "pagination": query.get("pagination", {"pagination_verified": None}),
+        }
+        try:
+            cache = self._get_disk_cache()
+            if cache is not None:
+                cache.put_static(
+                    disk_key,
+                    {"rows": rows, "provenance": info},
+                    ttl_seconds=7 * 24 * 60 * 60,
+                )
+        except Exception:
+            logger.warning(
+                "龙虎榜缓存写入失败 | trade_date=%s",
+                query.get("trade_date"),
+                exc_info=True,
+            )
+        result = ProviderResult(status=ProviderStatus.OK, data=df, query_info=info)
+        self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
+        return result
 
     # ------------------------------------------------------------------
     # 北向资金（历史日序列）
@@ -505,10 +561,12 @@ class MarketFlowProvider(BaseAkshareProvider):
 
         trade_date_dashed = f"{td_plain[:4]}-{td_plain[4:6]}-{td_plain[6:8]}"
         try:
+            pagination: dict[str, Any] = {}
             rows = get_eastmoney_quote_client().fetch_datacenter_report(
-                "RPT_DAILYBILLBOARD_DETAILS",
+                self.DRAGON_TIGER_REPORT,
                 trade_date=trade_date_dashed,
                 domain="billboard_intraday",
+                request_info=pagination,
             )
             dragon_tiger_eastmoney_breaker.record_success()
             if not rows:
@@ -543,29 +601,13 @@ class MarketFlowProvider(BaseAkshareProvider):
                 )
 
             df = pd.DataFrame(mapped_rows)
-            disk_cache = self._get_disk_cache()
-            try:
-                disk_cache.put_static(
-                    disk_key,
-                    df.to_dict(orient="records"),
-                    ttl_seconds=7 * 24 * 60 * 60,
-                )
-            except Exception:
-                logger.debug(
-                    "龙虎榜 Eastmoney 兜底磁盘缓存写入失败 | trade_date=%s",
-                    td_plain,
-                    exc_info=True,
-                )
-
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data=df,
-                query_info={
-                    **query,
-                    "source": "eastmoney_billboard_fallback",
-                },
+            result = self._cache_dragon_tiger_frame(
+                df,
+                cache_key,
+                disk_key,
+                {**query, "pagination": pagination},
+                source="eastmoney_billboard_fallback",
             )
-            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
             logger.info(
                 "龙虎榜 Eastmoney 兜底成功 | trade_date=%s rows=%d",
                 td_plain,
@@ -600,6 +642,8 @@ class MarketFlowProvider(BaseAkshareProvider):
     def get_dragon_tiger(
         self,
         trade_date: str,
+        *,
+        force_refresh: bool = False,
     ) -> ProviderResult:
         """获取龙虎榜明细。
 
@@ -607,34 +651,57 @@ class MarketFlowProvider(BaseAkshareProvider):
         日期格式需为 YYYYMMDD。
         查询顺序：内存缓存 → 磁盘缓存 → AkShare API → Eastmoney 同源直连兜底。
         """
-        query = {"provider": self.provider_name, "trade_date": trade_date}
-        # 将 YYYY-MM-DD 转为 YYYYMMDD
+        query = {
+            "provider": self.provider_name,
+            "trade_date": trade_date,
+            "force_refresh": force_refresh,
+            "report_name": self.DRAGON_TIGER_REPORT,
+        }
         td_plain = trade_date.replace("-", "")
         cache_key = ("dragon_tiger", td_plain)
         cached = self._get_cache(cache_key)
-        if cached is not None:
+        if (
+            not force_refresh
+            and cached is not None
+            and (
+                not cached.available
+                or self._dragon_tiger_cache_rechecked(
+                    trade_date, cached.query_info or {}
+                )
+            )
+        ):
             return cached
 
-        # 磁盘缓存（历史数据不变，TTL 7 天）
+        # 兼容旧list，但历史早期/无采集时点的快照须源端复核，覆盖错过盘前窗口的重启。
         disk_cache = self._get_disk_cache()
         disk_key = f"dragon_tiger_{td_plain}"
-        disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
-        if disk_data is not None and isinstance(disk_data, list):
+        disk_data = None
+        if not force_refresh and disk_cache is not None:
+            disk_data = disk_cache.get_static(disk_key, ttl_seconds=7 * 24 * 60 * 60)
+        if disk_data is not None:
             try:
-                df = pd.DataFrame(disk_data)
-                if not df.empty:
+                provenance = (
+                    disk_data.get("provenance", {})
+                    if isinstance(disk_data, dict)
+                    else {}
+                )
+                rows = (
+                    disk_data.get("rows") if isinstance(disk_data, dict) else disk_data
+                )
+                df = pd.DataFrame(rows) if isinstance(rows, list) else pd.DataFrame()
+                if not df.empty and self._dragon_tiger_cache_rechecked(
+                    trade_date, provenance
+                ):
                     result = ProviderResult(
                         status=ProviderStatus.OK,
                         data=df,
-                        query_info={**query, "source": "disk_cache"},
+                        query_info={**query, **provenance, "cache_layer": "redis"},
                     )
                     self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                     return result
             except Exception:
-                logger.debug(
-                    "龙虎榜磁盘缓存反序列化失败 | trade_date=%s",
-                    trade_date,
-                    exc_info=True,
+                logger.warning(
+                    "龙虎榜缓存反序列化失败 | trade_date=%s", trade_date, exc_info=True
                 )
 
         # 分支 1：AkShare 龙虎榜熔断 → 尝试 Eastmoney 同源兜底
@@ -685,24 +752,9 @@ class MarketFlowProvider(BaseAkshareProvider):
                 )
                 self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
                 return result
-            # 写入磁盘缓存（龙虎榜历史不变，写侧 TTL 与读侧 7 天对齐，覆盖跨周末）
-            try:
-                disk_cache.put_static(
-                    disk_key,
-                    df.to_dict(orient="records"),
-                    ttl_seconds=7 * 24 * 60 * 60,
-                )
-            except Exception:
-                logger.debug(
-                    "龙虎榜磁盘缓存写入失败 | trade_date=%s", trade_date, exc_info=True
-                )
-            result = ProviderResult(
-                status=ProviderStatus.OK,
-                data=df,
-                query_info=query,
+            return self._cache_dragon_tiger_frame(
+                df, cache_key, disk_key, query, source="akshare"
             )
-            self._set_cache(cache_key, ttl_seconds=4 * 60 * 60, result=result)
-            return result
         except Exception as e:
             dragon_tiger_breaker.record_failure()
             # 分支 3：AkShare 调用异常 → 尝试 Eastmoney 同源兜底
@@ -732,6 +784,8 @@ class MarketFlowProvider(BaseAkshareProvider):
     def get_dragon_tiger_standardized(
         self,
         trade_date: str,
+        *,
+        force_refresh: bool = False,
     ) -> ProviderResult:
         """获取龙虎榜数据并标准化为 list[dict] 格式。
 
@@ -740,7 +794,7 @@ class MarketFlowProvider(BaseAkshareProvider):
         消费链（plan §6.3）：
         - AkShare/Eastmoney 主源；StockDB MCP 镜像已于 2026-08-20 退役，无镜像 fallback。
         """
-        raw_result = self.get_dragon_tiger(trade_date)
+        raw_result = self.get_dragon_tiger(trade_date, force_refresh=force_refresh)
         if raw_result.available and raw_result.data is not None:
             df = raw_result.data
             if not df.empty:

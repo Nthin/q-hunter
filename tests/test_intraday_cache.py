@@ -688,3 +688,276 @@ def test_missing_alignment_does_not_suppress_independent_time_stop():
     )
     assert _step_apply_intraday_time_stop(state) == {"002792": 1}
     assert state.exit_signals == [("002792", snapshot)]
+
+
+# 2026-11-13：发布中的榜单不能以第一次非空快照锁定七天。
+def _dragon_tiger_provider(monkeypatch):
+    import pandas as pd
+
+    import app.services.data.akshare_market_flow_provider as mod
+    from app.services.data.akshare_market_flow_provider import MarketFlowProvider
+    from app.services.data.akshare_provider_base import _ProviderCache
+
+    class Cache:
+        def __init__(self):
+            self.values = {}
+            self.reads = 0
+
+        def get_static(self, key, **kwargs):
+            self.reads += 1
+            return self.values.get(key)
+
+        def put_static(self, key, value, **kwargs):
+            self.values[key] = value
+
+    disk = Cache()
+    provider = MarketFlowProvider(_ProviderCache())
+    monkeypatch.setattr(provider, "_get_disk_cache", lambda: disk)
+    # 使用独立熔断器，不污染其它测试中的模块级状态。
+    from app.services.data.akshare_provider_base import _ApiCircuitBreaker
+
+    monkeypatch.setattr(mod, "dragon_tiger_breaker", _ApiCircuitBreaker())
+    monkeypatch.setattr(mod, "dragon_tiger_eastmoney_breaker", _ApiCircuitBreaker())
+    calls = []
+    rows = [{"代码": "600408", "名称": "样本", "龙虎榜净买额": 50000000.0}]
+
+    def fetch(fn, **kwargs):
+        calls.append(kwargs)
+        return pd.DataFrame(rows)
+
+    monkeypatch.setattr(provider, "_call_with_retry", fetch)
+    return provider, disk, calls, rows
+
+
+def test_dragon_tiger_legacy_and_early_cache_refresh_then_reuse(monkeypatch):
+    import pandas as pd
+
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    provider, disk, calls, _rows = _dragon_tiger_provider(monkeypatch)
+    key = "dragon_tiger_20261110"
+    disk.values[key] = [{"代码": "000001", "龙虎榜净买额": 1}]
+    provider._set_cache(
+        ("dragon_tiger", "20261110"),
+        14400,
+        ProviderResult(status=ProviderStatus.OK, data=pd.DataFrame(disk.values[key])),
+    )
+    result = provider.get_dragon_tiger_standardized("2026-11-10")
+    assert result.data[0]["symbol"] == "600408"
+    assert len(calls) == 1
+    assert disk.values[key]["provenance"]["report_name"] == provider.DRAGON_TIGER_REPORT
+    # 新facade（生产每tick会重建service）必须从持久缓存消费新结果，不再请求网络。
+    provider2, _, calls2, _ = _dragon_tiger_provider(monkeypatch)
+    monkeypatch.setattr(provider2, "_get_disk_cache", lambda: disk)
+    reread = provider2.get_dragon_tiger_standardized("2026-11-10")
+    assert reread.data == result.data
+    assert reread.query_info["fetched_at"] == result.query_info["fetched_at"]
+    assert reread.query_info["cache_layer"] == "redis"
+    assert calls2 == []
+
+
+def test_dragon_tiger_force_bypasses_both_caches_and_failed_refresh_not_certified(
+    monkeypatch,
+):
+    from app.services.data.provider_base import ProviderStatus
+
+    provider, disk, calls, rows = _dragon_tiger_provider(monkeypatch)
+    first = provider.get_dragon_tiger_standardized("2026-11-10")
+    reads = disk.reads
+    rows.append({"代码": "603955", "名称": "新增", "龙虎榜净买额": 60000000.0})
+    refreshed = provider.get_dragon_tiger_standardized("2026-11-10", force_refresh=True)
+    assert len(refreshed.data) == 2 and len(calls) == 2
+    assert disk.reads == reads
+    assert refreshed.query_info["force_refresh"] is True
+    persisted = disk.values["dragon_tiger_20261110"]
+    monkeypatch.setattr(
+        provider,
+        "_call_with_retry",
+        lambda *a, **k: (_ for _ in ()).throw(ConnectionError("offline")),
+    )
+    monkeypatch.setattr(provider, "_fetch_dragon_tiger_eastmoney", lambda *a: None)
+    failed = provider.get_dragon_tiger_standardized("2026-11-10", force_refresh=True)
+    assert failed.status == ProviderStatus.ERROR and not failed.available
+    assert "fetched_at" not in failed.query_info
+    assert disk.values["dragon_tiger_20261110"] == persisted
+    assert first.data[0]["symbol"] == "600408"
+
+
+def test_dragon_tiger_fallback_uses_primary_report_and_preserves_pagination(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import app.services.data.akshare_market_flow_provider as mod
+
+    provider, disk, _, _ = _dragon_tiger_provider(monkeypatch)
+    monkeypatch.setattr(
+        provider,
+        "_call_with_retry",
+        lambda *a, **k: (_ for _ in ()).throw(ConnectionError("primary offline")),
+    )
+    seen = []
+
+    def fetch(report, **kwargs):
+        seen.append(report)
+        kwargs["request_info"].update(
+            expected_count=1,
+            expected_pages=1,
+            pages_received=1,
+            rows_received=1,
+            pagination_verified=True,
+        )
+        return [
+            {
+                "SECURITY_CODE": "600408",
+                "SECURITY_NAME_ABBR": "样本",
+                "BILLBOARD_BUY_AMT": 60000000,
+                "BILLBOARD_SELL_AMT": 10000000,
+                "BILLBOARD_NET_AMT": 50000000,
+                "TRADE_DATE": "2026-11-10",
+            }
+        ]
+
+    monkeypatch.setattr(
+        mod,
+        "get_eastmoney_quote_client",
+        lambda: SimpleNamespace(fetch_datacenter_report=fetch),
+    )
+    result = provider.get_dragon_tiger_standardized("2026-11-10", force_refresh=True)
+    assert seen == ["RPT_DAILYBILLBOARD_DETAILSNEW"]
+    assert result.data[0]["net_buy"] == 50000000
+    assert result.query_info["pagination"]["pagination_verified"] is True
+    assert disk.values["dragon_tiger_20261110"]["provenance"] == {
+        k: v for k, v in result.query_info.items() if k != "standardized_count"
+    }
+
+
+def test_premarket_refresh_retries_without_blocking_candidate_warmup(
+    monkeypatch, in_memory_db
+):
+    from types import SimpleNamespace
+
+    import app.services.paper_trading_intraday as intraday
+    import app.services.paper_trading_scheduler as mod
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+    from app.services.intraday_cache import IntradayLaneCache, IntradayLaneShortCircuit
+
+    cache = IntradayLaneCache(name="dt-test")
+    cache.set("2026-11-13", ("2026-11-12", [], {}))
+    monkeypatch.setattr(intraday, "_dragon_tiger_lane_cache", cache)
+    monkeypatch.setattr(
+        intraday,
+        "_dragon_tiger_lane_short_circuit",
+        IntradayLaneShortCircuit(name="dt-test"),
+    )
+    monkeypatch.setattr(intraday, "_resolve_prev_trade_date", lambda *a: "2026-11-12")
+    results = [
+        ProviderResult(status=ProviderStatus.ERROR, error_message="offline"),
+        ProviderResult(status=ProviderStatus.OK, data=[{"symbol": "600408"}]),
+    ]
+    calls, groups = [], []
+
+    def fetch(day, **kwargs):
+        calls.append((day, kwargs))
+        return results.pop(0)
+
+    service = SimpleNamespace(
+        provider=SimpleNamespace(
+            market_flow=SimpleNamespace(get_dragon_tiger_standardized=fetch)
+        ),
+        candidates=SimpleNamespace(
+            warmup_enabled_group_candidate_snapshots=lambda day: (
+                groups.append(day) or {"errors": []}
+            )
+        ),
+    )
+    monkeypatch.setattr(mod, "SessionLocal", lambda: in_memory_db)
+    monkeypatch.setattr(mod, "PaperTradingService", lambda db: service)
+    scheduler = mod.PaperTradingScheduler()
+    assert scheduler._warmup_group_candidate_snapshots("2026-11-13") is False
+    assert groups == ["2026-11-13"] and cache.get("2026-11-13") is not None
+    assert scheduler._warmup_group_candidate_snapshots("2026-11-13") is True
+    assert cache.get("2026-11-13") is None
+    assert scheduler._warmup_group_candidate_snapshots("2026-11-13") is True
+    assert calls == [("2026-11-12", {"force_refresh": True})] * 2
+    assert scheduler._dragon_tiger_premarket_refresh["available"] is True
+
+
+@pytest.mark.parametrize(
+    "status,date,expected",
+    [
+        ("03", "2026-11-13", "suspended"),
+        ("00", "2026-11-13", "trading"),
+        ("03", "2026-11-12", "unknown"),
+        ("", "2026-11-13", "unknown"),
+    ],
+)
+def test_zero_ohlc_requires_current_explicit_status_to_identify_suspension(
+    status, date, expected
+):
+    import pandas as pd
+
+    from app.services.data.realtime_market import RealtimeMarketSnapshot
+    from app.services.data.sina_realtime_provider import SinaRealtimeProvider
+    from app.services.paper_trading_intraday import _build_intraday_daily_bars
+
+    parts = (
+        ["英力特", "0", "11", "0", "0", "0"] + ["0"] * 24 + [date, "15:00:00", status]
+    )
+    raw = 'var hq_str_sz000635="' + ",".join(parts) + '";'
+    payload = SinaRealtimeProvider()._parse_response(raw)["000635"]
+    snapshot = RealtimeMarketSnapshot(symbol="000635")
+    snapshot.merge(payload, "sina")
+    snapshot.merge({"last_price": 11.0}, "tencent")
+    stats = {}
+    assert (
+        _build_intraday_daily_bars(
+            None,
+            "000635",
+            "2026-11-01",
+            "2026-11-13",
+            snapshot,
+            bars_cache={
+                "000635": pd.DataFrame([{"date": "2026-11-12", "close": 22.0}])
+            },
+            stats=stats,
+        )
+        is None
+    )
+    detail = stats["quote_price_fields_missing_details"][0]
+    assert detail["trading_status"] == expected
+    assert detail["missing_fields"] == ["open_price", "high_price", "low_price"]
+    assert stats.get("quote_suspended", 0) == int(expected == "suspended")
+    assert detail["field_sources"]["last_price"] == "tencent"
+    assert detail["source_statuses"]["sina"]["raw_status"] == status
+
+
+@pytest.mark.parametrize("previous_close", [float("nan"), float("inf")])
+def test_missing_price_alignment_diagnostics_remain_persistable(previous_close):
+    import json
+
+    import pandas as pd
+
+    from app.services.data.realtime_market import RealtimeMarketSnapshot
+    from app.services.paper_trading_intraday import _build_intraday_daily_bars
+
+    snapshot = RealtimeMarketSnapshot(symbol="600000", last_price=11.0, prev_close=11.0)
+    stats = {}
+    assert (
+        _build_intraday_daily_bars(
+            None,
+            "600000",
+            "2026-11-01",
+            "2026-11-13",
+            snapshot,
+            bars_cache={
+                "600000": pd.DataFrame(
+                    [{"date": "2026-11-12", "close": previous_close}]
+                )
+            },
+            stats=stats,
+        )
+        is None
+    )
+    assert stats["price_alignment_missing_details"][0]["hfq_prev_close"] is None
+    json.dumps(stats, allow_nan=False)

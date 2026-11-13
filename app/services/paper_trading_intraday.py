@@ -179,7 +179,7 @@ _northbound_lane_cache: IntradayLaneCache[dict[str, float]] = (
 _northbound_lane_short_circuit: IntradayLaneShortCircuit = (
     _intraday_lane_registry.short_circuit("northbound")
 )
-_dragon_tiger_lane_cache: IntradayLaneCache[tuple[str, list[Any]]] = (
+_dragon_tiger_lane_cache: IntradayLaneCache[tuple[str, list[Any], dict[str, Any]]] = (
     _intraday_lane_registry.cache("dragon_tiger", ttl_seconds=None)
 )
 _dragon_tiger_lane_short_circuit: IntradayLaneShortCircuit = (
@@ -547,7 +547,7 @@ class _IntradayTickState:
     partial_evaluation: bool = False
     partial_evaluation_reason: str = ""
     # P6：盘中日线构建统计（turnover_rate T-1 回退 / 尾行校验 provider 重拉）
-    intraday_bars_stats: dict[str, int] = field(default_factory=dict)
+    intraday_bars_stats: dict[str, Any] = field(default_factory=dict)
     # P2：待批量落库的决策快照行（已过差异去重）
     pending_decision_rows: list[dict[str, Any]] = field(default_factory=list)
     decision_rows_written: int = 0
@@ -1254,14 +1254,14 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
 
-        def _fetch_dragon_tiger() -> tuple[str, list[Any]] | None:
+        def _fetch_dragon_tiger() -> tuple[str, list[Any], dict[str, Any]] | None:
             prev_td = _get_prev_trade_date_cached(service, trade_date)
             if not prev_td:
                 state.dragon_tiger_runtime = {
                     "trade_date": None,
                     "provider_status": "trade_date_unavailable",
                 }
-                return ("", [])
+                return ("", [], dict(state.dragon_tiger_runtime))
             dt_result = service.provider.market_flow.get_dragon_tiger_standardized(
                 prev_td
             )
@@ -1271,6 +1271,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
                 "provider_status": str(provider_status),
                 "provider_source": (dt_result.query_info or {}).get("source"),
                 "provider_error": dt_result.error_message or None,
+                "provenance": dict(dt_result.query_info or {}),
             }
             if _provider_result_timed_out(dt_result):
                 state.provider_timeout_detected = True
@@ -1279,7 +1280,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
                 # 不可用结果不可被缓存为当天空榜单；让 lane 记录失败并按短熔断策略重试。
                 return None
             data = dt_result.data if isinstance(dt_result.data, list) else []
-            return (prev_td, data)
+            return (prev_td, data, dict(state.dragon_tiger_runtime))
 
         dt_lane_result = intraday_lane_call(
             lane="dragon_tiger",
@@ -1293,9 +1294,10 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         )
         if dt_lane_result.provider_timed_out:
             state.provider_timeout_detected = True
-        state.dragon_tiger_runtime["lane_source"] = dt_lane_result.source
         if dt_lane_result.value is not None:
             state.day_dragon_tiger = dt_lane_result.value[1]
+            state.dragon_tiger_runtime.update(dt_lane_result.value[2])
+        state.dragon_tiger_runtime["lane_source"] = dt_lane_result.source
         _apply_dragon_tiger_priority(state)
         candidates = state.candidates
 
@@ -2677,7 +2679,12 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
     # P6：盘中日线构建降级计数（turnover T-1 回退 / 尾行校验重拉）与
     # P2 快照写入统计，暴露到 manifest 供健康面板 / 巡检消费。
-    manifest["intraday_bars_stats"] = dict(state.intraday_bars_stats)
+    manifest["intraday_bars_stats"] = {
+        "quote_price_fields_missing": 0,
+        "quote_suspended": 0,
+        "quote_price_fields_unknown": 0,
+        **state.intraday_bars_stats,
+    }
     # §8.5 卖单 stale 撤单回显：0 表示本 tick 无挂空卖单，与大干 0 严格区分。
     manifest["stale_sell_cancel"] = {
         "cancelled_count": int(state.stale_sell_cancelled),
@@ -2844,7 +2851,7 @@ def _build_intraday_daily_bars(
     bars_cache: dict[str, pd.DataFrame] | None = None,
     *,
     prev_trade_date: str | None = None,
-    stats: dict[str, int] | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> pd.DataFrame | None:
     # 盘中阶段当天日线尚未收盘，仅请求至前一天；今天的 bar 由快照数据构造并追加
     from datetime import date as _date
@@ -2911,6 +2918,20 @@ def _build_intraday_daily_bars(
             stats["price_alignment_missing"] = (
                 stats.get("price_alignment_missing", 0) + 1
             )
+            stats.setdefault("price_alignment_missing_details", []).append(
+                {
+                    **snapshot.price_diagnostics(trade_date),
+                    "reason": "missing_price_alignment",
+                    "raw_prev_close": raw_prev_close
+                    if isinstance(raw_prev_close, (int, float))
+                    and math.isfinite(raw_prev_close)
+                    else None,
+                    "hfq_prev_close": hfq_prev_close
+                    if isinstance(hfq_prev_close, (int, float))
+                    and math.isfinite(hfq_prev_close)
+                    else None,
+                }
+            )
         logger.warning(
             "intraday daily bars unavailable: symbol=%s date=%s reason=missing_price_alignment raw_prev_close=%s hfq_prev_close=%s",
             symbol,
@@ -2921,11 +2942,22 @@ def _build_intraday_daily_bars(
         return None
     missing_fields = snapshot.missing_price_fields
     if missing_fields:
+        diagnostic = snapshot.price_diagnostics(trade_date)
+        suspended = diagnostic["trading_status"] == "suspended"
         if stats is not None:
             stats["quote_price_fields_missing"] = (
                 stats.get("quote_price_fields_missing", 0) + 1
             )
-        logger.warning(
+            key = "quote_suspended" if suspended else "quote_price_fields_unknown"
+            stats[key] = stats.get(key, 0) + 1
+            stats.setdefault("quote_price_fields_missing_details", []).append(
+                {
+                    **diagnostic,
+                    "reason": "suspended" if suspended else "missing_quote_fields",
+                }
+            )
+        log = logger.info if suspended else logger.warning
+        log(
             "intraday daily bars unavailable: symbol=%s date=%s reason=missing_quote_fields fields=%s",
             symbol,
             trade_date,

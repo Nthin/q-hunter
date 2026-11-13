@@ -673,3 +673,97 @@ def test_ops_historical_source_error_never_blocks_current_service():
         )
         for node in ast.walk(tree)
     )
+
+
+@pytest.mark.parametrize(
+    "details,expected",
+    [
+        ([], 1),
+        (
+            [
+                {
+                    "symbol": "000635",
+                    "trading_status": "suspended",
+                    "reason": "suspended",
+                }
+            ],
+            0,
+        ),
+        (
+            [
+                {
+                    "symbol": "000635",
+                    "trading_status": "unknown",
+                    "reason": "missing_quote_fields",
+                }
+            ],
+            1,
+        ),
+    ],
+)
+def test_ops_quote_missing_needs_entity_evidence_and_survives_postmarket(
+    details, expected
+):
+    import ast
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    manifest = {
+        "last_intraday_tick_completed_at": "2026-11-13T06:58:55+00:00",
+        "intraday_bars_stats": {
+            "quote_price_fields_missing": 1,
+            "quote_suspended": 1,
+            "quote_price_fields_missing_details": details,
+        },
+    }
+    quality = mod.assess_quote_price_fields(manifest["intraday_bars_stats"], manifest)
+    assert quality["unexplained_missing"] == expected
+    assert bool(quality["must_handle"]) is bool(expected)
+    assert quality["confirmed_suspended"] == 1 - expected
+    tree = ast.parse(mod.build_remote_script(12, 5))
+    helpers = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("assess_")
+    ]
+    scope = {}
+    exec(  # noqa: S102 — 仅执行仓库内生成的实际远程判读函数
+        compile(
+            ast.Module(body=helpers, type_ignores=[]), "actual_remote_helpers", "exec"
+        ),
+        scope,
+    )
+    assert (
+        scope["assess_quote_price_fields"](manifest["intraday_bars_stats"], manifest)
+        == quality
+    )
+    # 实际汇总必须在session分支直接执行，不藏在active_trading_window之下。
+    session_branch = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.If) and ast.unparse(n.test) == "selected_session_is_active"
+    )
+    quote_append = next(
+        n
+        for n in session_branch.body
+        if isinstance(n, ast.Expr) and "quote_price_quality" in ast.unparse(n)
+    )
+    scope.update(quote_price_quality=quality, risks=[], active_trading_window=False)
+    exec(  # noqa: S102 — 仅执行仓库内实际汇总分支
+        compile(
+            ast.Module(body=[quote_append], type_ignores=[]),
+            "actual_quote_summary",
+            "exec",
+        ),
+        scope,
+    )
+    assert scope["risks"] == quality["must_handle"]
+    # 预取判读只汇总一次，避免盘中同一观察被常规项和专项重复追加。
+    assert "_tk_verdicts" not in ast.unparse(tree)
+    assert (
+        sum(
+            isinstance(n, ast.For)
+            and "tick_prefetch_effect.get('verdicts')" in ast.unparse(n.iter)
+            for n in ast.walk(tree)
+        )
+        == 1
+    )
