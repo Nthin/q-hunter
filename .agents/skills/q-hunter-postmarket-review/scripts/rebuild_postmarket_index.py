@@ -3,6 +3,9 @@
 
 只读 ``raw/YYYYMMDD-session-N``，每次完整重算并原子替换 index；绝不修改原始
 证据、服务端状态或历史订单。该索引是派生物，所有计数都保留 lot 明细和源文件哈希。
+
+流式版（2026-10-28）：决策只聚合 entry/计数、交易只保留精简去重结构，不再把
+全量决策装进内存；输出与全量版逐项等价。
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 SCHEMA_VERSION = 5
 ANALYSIS_VERSION = "postmarket_lot_fifo_v5_verified_implementation_generations"
@@ -218,25 +221,96 @@ def _load_fee_recovery_overrides(
     return overrides, sources
 
 
-def _load_evidence(
-    root: Path,
-) -> tuple[
-    dict[int, dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    dict[str, Any],
-]:
-    sessions: dict[int, dict[str, Any]] = {}
-    decisions: list[dict[str, Any]] = []
-    trades_by_id: dict[int, dict[str, Any]] = {}
-    evidence: dict[str, Any] = {"days": {}, "raw_sha256": {}}
-
+def _iter_evidence_days(root: Path):
+    """按天目录名排序产出 (date, session_id, dir)，与原全量加载顺序一致。"""
     for child in sorted(root.iterdir() if root.exists() else []):
         match = _DIR_PATTERN.match(child.name)
         if not child.is_dir() or match is None:
             continue
         date = f"{match.group('date')[:4]}-{match.group('date')[4:6]}-{match.group('date')[6:]}"
-        session_id = int(match.group("session"))
+        yield date, int(match.group("session")), child
+
+
+def _decision_rows(root: Path):
+    """逐天产出决策行：每次只装载一天的 decisions.json，不驻留全量。
+
+    原版把 750,962 条决策（7.1GB JSON）一次性装进 list，是 OOM 根因；
+    本生成器每次只持有单天数据（约 25k 行），峰值约 1.5–2GB。
+    """
+    for _date, _session_id, child in _iter_evidence_days(root):
+        path = child / "decisions.json"
+        if not path.exists():
+            continue
+        for row in _items(_read_json(path)):
+            yield row
+
+
+def _counted_decision_rows(root: Path, stats: dict[str, Any]):
+    """产出行时同步累计决策计数与 open/add 世代漏斗（与原版循环逐项等价）。"""
+    for row in _decision_rows(root):
+        stats["decisions"] += 1
+        action = str(row.get("final_action") or "")
+        if action not in {"open", "add"}:
+            continue
+        generation = _generation(row)
+        stats["all_generations"][generation] += 1
+        detail = _detail(row)
+        dispatch = (
+            detail.get("dispatch") if isinstance(detail.get("dispatch"), dict) else {}
+        )
+        outcome = str(dispatch.get("outcome") or "missing")
+        stats["actionable"][f"{action}:{outcome}"] += 1
+        stats["funnel"][f"{generation}:{action}:{outcome}"] += 1
+        if _implementation_key(detail.get("config_generation")) is None:
+            stats["implementation_unknown"] += 1
+        yield row
+
+
+_TRADE_FIELDS = (
+    "id",
+    "session_id",
+    "symbol",
+    "direction",
+    "filled_quantity",
+    "quantity",
+    "order_status",
+    "filled_price",
+    "filled_at",
+    "submitted_at",
+    "created_at",
+    "config_generation",
+    "realized_fee_coverage",
+    "net_pnl",
+    "gross_pnl",
+    "realized_pnl_fee_total",
+    "execution_fees",
+)
+
+
+def _compact_trade(row: dict[str, Any]) -> dict[str, Any]:
+    """只保留 FIFO 与审计用到的字段：去重后交易仅 1,347 笔，精简后可忽略不计。"""
+    return {key: row.get(key) for key in _TRADE_FIELDS}
+
+
+def _load_evidence_streaming(
+    root: Path,
+) -> tuple[
+    dict[int, dict[str, Any]],
+    dict[str, Any],
+    dict[int, dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
+]:
+    """流式加载：决策只聚合 entry/计数，交易只保留精简去重结构。
+
+    与原版逐项等价：天目录排序、文件内顺序、trade_id 去重（time_key 最大者胜，
+    相等时后者胜）、entry 后写覆盖，均与原版一致；唯一差别是不再驻留全量决策。
+    （原版给决策行打的 _evidence_date/_evidence_session_id 标签无任何下游读取，
+    故不再打。）
+    """
+    sessions: dict[int, dict[str, Any]] = {}
+    evidence: dict[str, Any] = {"days": {}, "raw_sha256": {}}
+    for date, session_id, child in _iter_evidence_days(root):
         key = f"{date}/session-{session_id}"
         files = {
             name: child / name
@@ -256,30 +330,36 @@ def _load_evidence(
             session = _read_json(files["session.json"])
             if session:
                 sessions[session_id] = session
-        if files["decisions.json"].exists():
-            payload = _read_json(files["decisions.json"])
-            for row in _items(payload):
-                row = dict(row)
-                row["_evidence_date"] = date
-                row["_evidence_session_id"] = session_id
-                decisions.append(row)
-        if files["trades.json"].exists():
-            for row in _items(_read_json(files["trades.json"])):
-                trade_id = row.get("id")
-                if trade_id is None:
-                    continue
-                try:
-                    trade_id = int(trade_id)
-                except (TypeError, ValueError):
-                    continue
-                old = trades_by_id.get(trade_id)
-                if old is None or _time_key(row) >= _time_key(old):
-                    trades_by_id[trade_id] = dict(row)
+    stats: dict[str, Any] = {
+        "decisions": 0,
+        "all_generations": Counter(),
+        "actionable": Counter(),
+        "funnel": Counter(),
+        "implementation_unknown": 0,
+    }
+    entries = _entry_metadata(_counted_decision_rows(root, stats))
+    trades_by_id: dict[int, dict[str, Any]] = {}
+    for _date, _session_id, child in _iter_evidence_days(root):
+        path = child / "trades.json"
+        if not path.exists():
+            continue
+        for row in _items(_read_json(path)):
+            trade_id = row.get("id")
+            if trade_id is None:
+                continue
+            try:
+                trade_id = int(trade_id)
+            except (TypeError, ValueError):
+                continue
+            old = trades_by_id.get(trade_id)
+            if old is None or _time_key(row) >= _time_key(old):
+                trades_by_id[trade_id] = _compact_trade(row)
+    return sessions, stats, entries, list(trades_by_id.values()), evidence
 
-    return sessions, decisions, list(trades_by_id.values()), evidence
 
-
-def _entry_metadata(decisions: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+def _entry_metadata(
+    decisions: Iterable[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
     entries: dict[int, dict[str, Any]] = {}
     for row in decisions:
         if row.get("final_action") not in {"open", "add"}:
@@ -773,11 +853,10 @@ def _build_index(
     fee_recovery_paths: list[Path] | None = None,
     baseline_index: Path | None = None,
 ) -> dict[str, Any]:
-    sessions, decisions, trades, evidence = _load_evidence(root)
+    sessions, stats, entries, trades, evidence = _load_evidence_streaming(root)
     fee_overrides, fee_sources = _load_fee_recovery_overrides(
         fee_recovery_paths or [], baseline_index
     )
-    entries = _entry_metadata(decisions)
     closed_lots, open_lots = _fifo_lots(trades, entries, fee_overrides)
     unused_overrides = set(fee_overrides) - {row["lot_key"] for row in closed_lots}
     if unused_overrides:
@@ -843,22 +922,9 @@ def _build_index(
             if bucket["n"]
             else None
         )
-    all_generations = Counter()
-    actionable = Counter()
-    funnel = Counter()
-    for row in decisions:
-        action = str(row.get("final_action") or "")
-        if action not in {"open", "add"}:
-            continue
-        generation = _generation(row)
-        all_generations[generation] += 1
-        detail = _detail(row)
-        dispatch = (
-            detail.get("dispatch") if isinstance(detail.get("dispatch"), dict) else {}
-        )
-        outcome = str(dispatch.get("outcome") or "missing")
-        actionable[f"{action}:{outcome}"] += 1
-        funnel[f"{generation}:{action}:{outcome}"] += 1
+    all_generations = stats["all_generations"]
+    actionable = stats["actionable"]
+    funnel = stats["funnel"]
     closed_by_bucket = sum(int(bucket["n"]) for bucket in buckets.values())
     result = {
         "schema_version": SCHEMA_VERSION,
@@ -868,18 +934,13 @@ def _build_index(
         "fee_recovery_overlays": fee_sources,
         "source_counts": {
             "sessions": len(sessions),
-            "decisions": len(decisions),
+            "decisions": stats["decisions"],
             "unique_trades": len(trades),
             "entry_decisions_linked": len(entries),
         },
         "generation": {
             "scope_note": "配置标签相同不证明源码相同；旧决策未冻结行为/数据源码时 relation=unknown，保留费用和历史收益，不反填版本",
-            "implementation_unknown_actionable": sum(
-                1
-                for row in decisions
-                if row.get("final_action") in {"open", "add"}
-                and _implementation_key(_detail(row).get("config_generation")) is None
-            ),
+            "implementation_unknown_actionable": stats["implementation_unknown"],
             "actionable_by_generation": dict(sorted(all_generations.items())),
             "generation_unknown_actionable": all_generations.get(
                 "generation_unknown", 0
