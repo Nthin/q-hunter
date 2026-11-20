@@ -67,6 +67,8 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 先声明 session 是否 active，再报告策略组、权益、现金、持仓数和最近 tick。
 - 最近订单重点看：异常状态、拒单原因、`pending_cancel`、`submission_unknown`；占比超过 5% 进入观察。
 - 当日买入持仓 `sellable_quantity=0` 通常是 T+1 正常状态，不得误判为仓位异常。
+- 读 `trading_business.entry_gate`：`entry_slot`（占用/上限/`query_ok`）、`config_generation_id`、`open_window_buy_budget_state`（早段 1/5 现金基数）和 `limit_up_hold_cancel.max_age_seconds`。上限、冷却和早段预算一律以当前冻结代际回显为准，不沿用文档里的旧数（10 只/10%/冷却1 是 `gen-0006` 之前的旧代际）。
+- 涨停排队买单（T8a）：带 `limit_up_buy_hold` 的未终结买单排队满 30 分钟会被真实撤单，盘中周期完成后 `limit_up_hold_cancel.max_age_seconds` 应为 1800；部署后首个盘中周期前或非盘中为空不判故障，盘中周期已完成仍缺失才是回显链路问题。名额满且订单列表中有超过 30 分钟未终结的涨停买单，说明撤单未生效，列入观察并读订单 `extra.open_buy_cancel_reason`。
 
 ### 候选池与市场范围
 
@@ -210,7 +212,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - order-silence/事件/变现订单 API 不可用，导致无法持久读回核验。
 - `bridge_query_failed` 导致结算保守停摆。
 
-`lockable_total=0` 可能是未达 trigger、已完成既有 sweep 或自由现金不足，不得单独判故障。
+`lockable_total=0` 可能是总资产低于本金、已完成既有 sweep 或自由现金不足，不得单独判故障。触发线与锁定比例已停用：高水位超过本金的部分按 `sweep_step` 全额锁定，台账里的 `sweep_ratio=1`、`sweep_trigger=0` 只是哨兵值，目标以 `settlement_verification.formula` 为准。
 
 ## 六、日级任务与下单门
 

@@ -1830,6 +1830,18 @@ result = {
         "intraday_runtime": intraday_runtime,
         "selected_session": selected_session_summary,
         "orders": trade_summary,
+        # 入场闸门回显（只读 manifest 原值；缺失保留 None，不推断为 0）：
+        # 槽位占用、早段预算状态、涨停排队买单撤单时限（T8a，盘中周期才写入）。
+        "entry_gate": {
+            "entry_slot": session_input_manifest.get("entry_slot"),
+            "config_generation_id": (
+                (session_input_manifest.get("config_generation") or {}).get("generation_id")
+            ),
+            "open_window_buy_budget_state": session_input_manifest.get(
+                "open_window_buy_budget_state"
+            ),
+            "limit_up_hold_cancel": session_input_manifest.get("limit_up_hold_cancel"),
+        },
         "positions": {
             "summary": position_book_summary,
             "items": position_summary,

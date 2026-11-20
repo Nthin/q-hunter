@@ -54,6 +54,7 @@ DISPATCH_OUTCOMES = {
     "idempotent_replay",
     "no_sellable_qty",
     "uncertain_sell_blocked",
+    "limit_up_hold_expired",
 }
 # pending_dispatch 不在上列中。EXIT/REDUCE 结束后仍为该值或缺失，即未收口。
 

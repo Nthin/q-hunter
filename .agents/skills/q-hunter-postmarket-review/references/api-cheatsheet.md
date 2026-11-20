@@ -94,7 +94,7 @@ input_manifest.migrations            # abr_mutex_v1 / attribution_v2 回执（�
 
 ## 6. Profit Sweep（只读确认）
 
-`GET /api/paper-trading/sweep/status`、`GET /api/paper-trading/sweep/ledger` —— 盘后验证时只读确认未受影响（principal ¥100,000，high-water ¥113,026）。
+`GET /api/paper-trading/sweep/status`、`GET /api/paper-trading/sweep/ledger` —— 盘后验证时只读确认未受影响。2026-11-20 起 principal ¥200,000、high-water 以接口回显为准（11-20 为 213,026.03），累计已锁与已提现各 6,000、返投 6,000；不再用旧值 ¥100,000/¥113,026 作基线。
 
 ## 7. 已知数据质量备注
 

@@ -41,7 +41,7 @@ ssh -f -N -L 44000:127.0.0.1:44000 qh
 # 后续 BASE=http://127.0.0.1:44000
 ```
 
-- 模拟盘组：group 4，`max_positions=10`，`open_threshold=0.52`。
+- 模拟盘组：group 4，会话 5。信号门槛 `open_threshold=0.52`；2026-11-20 00:50 起代际 `gen-0006-021632b8232f9d57`：同时最多 5 只（按证券去重，含持仓和在途/不确定买单）、无全天单票上限、买入冷却 0、不额外留现金，09:35 到 10:00 前每票累计新增买入最多用首批可交易现金的 1/5。`gen-0006` 之前是 10 只/10%/冷却 1，两代结果不可直接合并比较。当前值以 manifest 的 `config_generation` 和 `action_policy_snapshot` 回显为准，不以本行为准。
 - ABR mutex：`impact_sweep_recovery` / `liquidity_crash_recovery` / `intraday_execution_follow`，`mutex_group=abr_tick`。
 - 每日原始证据目录：`docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/`。
 - 累计索引：`docs/harness/postmarket-evidence/index.json`；只保存派生统计、成熟度、原始文件 SHA-256 与分析窗口，不替代原始证据。
@@ -137,6 +137,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 - 每笔必须满足：链接到同 session/symbol 的真实 **buy**，或 `detail.dispatch.outcome` 属于合法收口枚举；任何错误链接另报 FAIL，不能靠卖单链接掩盖非法 outcome。
 - **A2x 防空集（2026-10-20 X1）**：退出侧不得因 `exit/reduce=0` 空集判 PASS——X3 修复后 time-stop/avoid 退出派单写在 hold/block_new_entry 行的 `detail.dispatch.action="exit"`。脚本已反向核对：当日每笔卖单必须能经 `exit 行 linked_trade_id ∪ 任意行 detail.dispatch.trade_id` 追溯，否则 FAIL。
 - 当日 outcome 分布写入证据；`pending_after_finalize=0`。
+- `limit_up_hold_expired`（T8a）是合法收口：当日该证券的涨停排队买单已超时被真实撤单，OPEN/ADD 不再下单。只在对应买单 `extra.open_buy_cancel_reason=limit_up_hold_timeout` 且 `open_buy_cancel_requested_at` 非空时才合法；无此撤单依据却出现该 outcome 是 FAIL；`postmarket_check.py` 目前只校验该 outcome 属于合法枚举，撤单依据要按本项 O5 人工读订单核对。
 - manifest 最近一次运行守恒：`actionable = ordered + submission_unknown + Σ blocked.values()`。
 
 ### A3/A4 · 槽位与计数守恒
@@ -187,6 +188,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 ### E1 · 经济结果
 
 - 单独报告 baseline/current equity、已实现/浮动结果、提现口径、费用状态和 generation；未配置经济阈值时输出 `NOT_EVALUABLE`，不得用结构 PASS 掩盖。
+- 会话 5 含 2026-11-19 的 106,000 外部入金（100,000 新本金加 6,000 返投，收据 `fe999f90-4a10-473b-afb1-45a2cc165dcb`）。看累计损益用 `equity_metrics.cash_flow_adjusted_pnl`；`total_return`、`max_drawdown` 为 null 属预期（跨资金流不可比），不要用 11-19 前的净值曲线或旧本金 100,000 计算收益率。当日收益需扣除仅一次的 106,000 外部流。
 - `FAIL`/`WARN` 都不是自动停盘、平仓、改参数或部署授权。
 
 结构 FAIL 阻断调参放行，但**不得停止 Phase 2 的只读取证与故障归档**；风险、数据、经济和成熟度状态分别输出。
@@ -397,6 +399,20 @@ action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocke
 
 **有效期**：至部署后首个含真实卖单交易日（10-21）验收完成为止；最晚 2026-11-03
 盘后仍未出现真实卖单则在本项标注「样本未出现」并结案。
+
+### O5 · 涨停排队买单 30 分钟撤单（T8a，2026-11-20 部署，待首次真实场景验收）
+
+**背景**：11-20 的 002579（09:47，限价 13.39，前收 +10.02%）和 002086（10:00 ADD，3.75）涨停价买单整天未成交，占满第 5 个名额，其间 1,835 次 OPEN 因 `capacity_blocked` 被拦。方案 §8.6 第 3 条与 T8 的 T8a 修订已改为：涨停排队满 30 分钟真实撤单，撤单受理后当日同证券不再买入。镜像 `q-hunter:20261120-232332-0abed35`。
+
+**采集**：部署后首个出现 `limit_up_buy_hold=true` 买单的交易日，读订单与完整决策：
+- 订单年龄 <30 分钟无撤单请求；≥30 分钟 `open_buy_cancel_reason=limit_up_hold_timeout` 且 `open_buy_cancel_requested_at` 非空；
+- 撤单受理后同证券 OPEN/ADD 的 `dispatch.outcome=limit_up_hold_expired`，且无新买单；
+- 订单终态后名额数回落，`capacity_blocked` 不再被该单占用；
+- manifest `limit_up_hold_cancel.max_age_seconds=1800`；普通价格买单仍 20 分钟撤单。
+
+**关闭条件**：以上全部属实则结案。**升级条件**：满 30 分钟后仍无撤单请求，或 `limit_up_hold_expired` 出现在无撤单依据的证券上，立即按实现违约上报。
+
+**有效期**：至首个真实涨停排队单场景验收完成；最晚 2026-12-31 仍未出现该场景则标注「样本未出现」并结案。
 
 ### 执行纪律
 

@@ -99,6 +99,7 @@ from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED,
     DISPATCH_OUTCOME_WINDOW_BLOCKED,
     SIGNAL_AUDIT_COUNTER_KEYS,
+    _LIMIT_UP_BUY_HOLD_MAX_AGE,
     _OPEN_SELL_CANCEL_MIN_AGE,
     _OPEN_SELL_CANCEL_RETRY_COOLDOWN,
     _counts_as_effective_order,
@@ -2675,6 +2676,10 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
         "cancelled_count": int(state.stale_sell_cancelled),
         "min_age_seconds": int(_OPEN_SELL_CANCEL_MIN_AGE.total_seconds()),
         "retry_cooldown_seconds": int(_OPEN_SELL_CANCEL_RETRY_COOLDOWN.total_seconds()),
+    }
+    # T8a 回显：涨停排队买单最长保留时间（秒），巡检按回显判读而非文档声明。
+    manifest["limit_up_hold_cancel"] = {
+        "max_age_seconds": int(_LIMIT_UP_BUY_HOLD_MAX_AGE.total_seconds()),
     }
     manifest["decision_rows_written"] = state.decision_rows_written
     manifest["decision_rows_deduped"] = state.decision_rows_deduped

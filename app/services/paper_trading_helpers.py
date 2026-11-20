@@ -130,6 +130,9 @@ _OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY = "open_buy_cancel_submission_status"
 _LIMIT_UP_BUY_HOLD_KEY = "limit_up_buy_hold"
 _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY = "open_buy_cancel_limit_up_hold_at"
 _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON = "limit_up_buy_hold"
+# T8a（2026-11-20 用户裁决）：涨停排队买单最多保留 30 分钟，到点真实撤单。
+_LIMIT_UP_BUY_HOLD_MAX_AGE = timedelta(minutes=30)
+_OPEN_BUY_CANCEL_LIMIT_UP_HOLD_TIMEOUT_REASON = "limit_up_hold_timeout"
 
 # ---- 卖单 stale 撤单（2026-10-26，§8.5）-------------------------------------
 # 卖单挂出去后价格反向走高会让限价永远落在盘口之外：订单既不成也不报错，
@@ -546,6 +549,23 @@ def _is_limit_up_buy_price(
         return False
     upper = round(prev_close * (1 + _get_price_limit_ratio(symbol, name)), 2)
     return round(price, 2) == upper
+
+
+def is_limit_up_hold_expired_trade(trade: Any) -> bool:
+    """该买单是否为涨停排队超时、且 broker 已受理撤单（T8a）。
+
+    仅认 ``open_buy_cancel_requested_at`` 已写入的订单：撤单被拒或未发出时
+    订单仍可能成交，不能据此禁止当日再买。
+    """
+    extra = getattr(trade, "extra", None)
+    if not isinstance(extra, dict):
+        return False
+    return bool(
+        extra.get(_LIMIT_UP_BUY_HOLD_KEY) is True
+        and extra.get(_OPEN_BUY_CANCEL_REASON_KEY)
+        == _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_TIMEOUT_REASON
+        and extra.get(_OPEN_BUY_CANCEL_REQUESTED_AT_KEY)
+    )
 
 
 def _is_stale_open_sell_price(
@@ -1709,9 +1729,12 @@ DISPATCH_OUTCOME_PENDING_DISPATCH = "pending_dispatch"
 DISPATCH_OUTCOME_NO_SELLABLE_QTY = "no_sellable_qty"
 # 仅退出侧：当日已有提交不确定的卖单，禁止再发一笔。
 DISPATCH_OUTCOME_UNCERTAIN_SELL_BLOCKED = "uncertain_sell_blocked"
+# T8a：当日该证券的涨停排队买单已因超时被真实撤单，当日不再买入（OPEN/ADD）。
+DISPATCH_OUTCOME_LIMIT_UP_HOLD_EXPIRED = "limit_up_hold_expired"
 
 DISPATCH_BLOCKED_OUTCOMES = frozenset(
     {
+        DISPATCH_OUTCOME_LIMIT_UP_HOLD_EXPIRED,
         DISPATCH_OUTCOME_ALREADY_POSITION,
         DISPATCH_OUTCOME_CAPACITY_BLOCKED,
         DISPATCH_OUTCOME_POSITION_SYNC_FAILED,

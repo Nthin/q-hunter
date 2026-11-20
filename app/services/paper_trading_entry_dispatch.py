@@ -46,6 +46,7 @@ from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_ALREADY_POSITION,
     DISPATCH_OUTCOME_CAPACITY_BLOCKED,
     DISPATCH_OUTCOME_CASH_BLOCKED,
+    DISPATCH_OUTCOME_LIMIT_UP_HOLD_EXPIRED,
     DISPATCH_OUTCOME_OPEN_ORDER_EXISTS,
     DISPATCH_OUTCOME_ORDERED,
     DISPATCH_OUTCOME_ORDER_GATE_BLOCKED,
@@ -60,6 +61,7 @@ from app.services.paper_trading_helpers import (
     _coerce_initial_size_fraction,
     _is_trade_retry_terminated,
     build_dispatch_payload,
+    is_limit_up_hold_expired_trade,
     compute_buy_quantity,
     compute_trade_open_window_budget_cost,
     estimate_buy_cash_cost,
@@ -1589,6 +1591,21 @@ def _dispatch_single(ctx: DispatchContext, decision: EntryDecision) -> None:
         over_capacity_existing = (
             len(gate.state.position_symbols) > gate.state.max_positions
         )
+
+        # T8a：当日该证券的涨停排队买单已超时真实撤单，当日不再买入（OPEN/ADD）。
+        if any(
+            getattr(t, "symbol", None) == decision.symbol
+            and is_limit_up_hold_expired_trade(t)
+            for t in gate.today_buy_trades
+        ):
+            _block(
+                DISPATCH_OUTCOME_LIMIT_UP_HOLD_EXPIRED,
+                f"{decision.symbol} 当日涨停排队买单已超时撤单，当日不再买入",
+                occupied_before_count=occupied_before_count,
+                occupied_after_count=occupied_before_count,
+                occupied_symbols=sorted(occupied_before),
+            )
+            return
 
         if decision.action == "add":
             if decision.symbol not in gate.state.position_symbols:

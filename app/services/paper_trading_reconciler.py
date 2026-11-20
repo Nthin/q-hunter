@@ -50,6 +50,8 @@ from app.services.paper_trading_helpers import (
     _OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY,
     _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_AT_KEY,
     _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON,
+    _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_TIMEOUT_REASON,
+    _LIMIT_UP_BUY_HOLD_MAX_AGE,
     _OPEN_BUY_CANCEL_MIN_AGE,
     _OPEN_BUY_CANCEL_REASON_KEY,
     _OPEN_BUY_CANCEL_REQUESTED_AT_KEY,
@@ -1108,7 +1110,8 @@ class OrderReconcilerService(BasePaperSubService):
         old_status = trade.order_status
         old_extra = trade.extra if isinstance(trade.extra, dict) else {}
         extra = old_extra.copy()
-        if extra.get(_LIMIT_UP_BUY_HOLD_KEY) is True:
+        limit_up_hold = extra.get(_LIMIT_UP_BUY_HOLD_KEY) is True
+        if limit_up_hold and order_age < _LIMIT_UP_BUY_HOLD_MAX_AGE:
             if (
                 extra.get(_OPEN_BUY_CANCEL_REASON_KEY)
                 != _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_REASON
@@ -1134,7 +1137,11 @@ class OrderReconcilerService(BasePaperSubService):
             cancel_resp.get("submission_status")
         )
         extra[_OPEN_BUY_CANCEL_LAST_ATTEMPT_AT_KEY] = now.isoformat()
-        extra[_OPEN_BUY_CANCEL_REASON_KEY] = "stale_open_buy_order"
+        extra[_OPEN_BUY_CANCEL_REASON_KEY] = (
+            _OPEN_BUY_CANCEL_LIMIT_UP_HOLD_TIMEOUT_REASON
+            if limit_up_hold
+            else "stale_open_buy_order"
+        )
         extra[_OPEN_BUY_CANCEL_SUBMISSION_STATUS_KEY] = (
             cancel_submission_status or "unknown"
         )
