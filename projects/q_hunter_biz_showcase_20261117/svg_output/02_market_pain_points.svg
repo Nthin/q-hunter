@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC"/>
+
+  <g id="p02-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#0F2942"/>
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 01 · 市场变局</text>
+    <text x="214" y="55" font-size="14" fill="#475569">A 股进入程序化机构博弈时代，散户亏损的根源是“拿肉眼和情绪对抗超级算力”</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">对手盘变了：当量化资金掌握定价权，凭感觉炒股为何屡屡被割？</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1"/>
+  </g>
+
+  <g id="p02-left-regime-contrast" data-pptx-bounds="56 134 556 424">
+    <rect x="60" y="138" width="548" height="416" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" filter="url(#softShadow)"/>
+    <rect x="60" y="138" width="548" height="44" rx="8" fill="#0F2942"/>
+    <use data-icon="tabler-outline/chart-bar" x="76" y="148" width="24" height="24" fill="#D97706" stroke-width="2"/>
+    <text x="108" y="167" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#FFFFFF">2025百亿私募阵营统治力对比（量化 vs 主观）</text>
+
+    <rect x="78" y="198" width="222" height="168" rx="6" fill="#FEF2F2" stroke="#D92D20" stroke-width="1.5"/>
+    <text x="189" y="226" font-size="18" font-weight="bold" text-anchor="middle" fill="#D92D20">百亿量化私募阵营</text>
+    <text x="189" y="274" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" text-anchor="middle" fill="#D92D20">48.67%</text>
+    <text x="189" y="302" font-size="14" text-anchor="middle" fill="#1E293B">55 家（数量历史性超越主观）</text>
+    <text x="189" y="332" font-size="18" font-weight="bold" text-anchor="middle" fill="#0F2942">年均收益 <tspan fill="#D92D20">37.61%</tspan></text>
+    <text x="189" y="354" font-size="14" text-anchor="middle" fill="#15803D">100% 实现正收益（45/45家）</text>
+
+    <g id="p02-vs-diamond" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="diamond" data-pptx-frame="305 224 52 52" fill="#D92D20" stroke="none">
+      <path d="M 305 250 L 331 224 L 357 250 L 331 276 Z"/>
+    </g>
+    <text x="331" y="256" font-size="18" font-weight="bold" text-anchor="middle" fill="#FFFFFF">VS</text>
+
+    <rect x="362" y="198" width="226" height="168" rx="6" fill="#EEF2F6" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="475" y="226" font-size="18" font-weight="bold" text-anchor="middle" fill="#475569">百亿主观私募阵营</text>
+    <text x="475" y="274" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" text-anchor="middle" fill="#475569">39.82%</text>
+    <text x="475" y="302" font-size="14" text-anchor="middle" fill="#475569">45 家（单赛道依赖度高）</text>
+    <text x="475" y="332" font-size="18" font-weight="bold" text-anchor="middle" fill="#475569">年均收益 25.80%</text>
+    <text x="475" y="354" font-size="14" text-anchor="middle" fill="#B91C1C">首尾业绩落差高达 80 个百分点</text>
+
+    <rect x="78" y="382" width="510" height="154" rx="6" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="94" y="410" font-size="18" font-weight="bold" fill="#0F2942">量化大资金重塑 A 股日常盘面生态：</text>
+    <text x="94" y="442" font-size="18" fill="#1E293B">• 规模破 <tspan fill="#D92D20" font-weight="bold">1.8万亿元</tspan>，占私募证券基金超 30%<tspan x="94" dy="30">• 日均贡献 <tspan fill="#D92D20" font-weight="bold">20%~30% 成交额</tspan>（超 3000 亿/日）</tspan><tspan x="94" dy="30">• 实质性掌握中小盘与高波动股<tspan fill="#0F2942" font-weight="bold">边际定价权</tspan></tspan></text>
+  </g>
+
+  <g id="p02-right-pain-points" data-pptx-bounds="624 134 600 424">
+    <text x="664" y="162" font-family="SimHei, Trebuchet MS" font-size="24" font-weight="bold" fill="#B91C1C">主观交易散户直面的“三大被收割困局”</text>
+
+    <g id="p02-brace-pain" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="leftBrace" data-pptx-frame="628 175 24 370" fill="none" stroke="#B91C1C" stroke-width="2">
+      <path d="M 652 545 A 12 2 0 0 1 640 543 L 640 362 A 12 2 0 0 0 628 360 A 12 2 0 0 0 640 358 L 640 177 A 12 2 0 0 1 652 175 Z" stroke="none"/>
+      <path d="M 652 545 A 12 2 0 0 1 640 543 L 640 362 A 12 2 0 0 0 628 360 A 12 2 0 0 0 640 358 L 640 177 A 12 2 0 0 1 652 175"/>
+    </g>
+
+    <rect x="664" y="176" width="556" height="114" rx="8" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.5"/>
+    <use data-icon="tabler-outline/alert-triangle" x="682" y="194" width="32" height="32" fill="#B91C1C" stroke-width="2"/>
+    <text x="724" y="208" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#B91C1C">困局 1：盘口假突破诱多与震荡收割</text>
+    <text x="724" y="238" font-size="18" fill="#1E293B">量化扫单制造“突破前高”假象诱多，随后反手派发；<tspan x="724" dy="26">或用日内 T+0 碎单高频摩擦，散户一追就套。</tspan></text>
+
+    <rect x="664" y="304" width="556" height="114" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="1.5"/>
+    <use data-icon="tabler-outline/activity" x="682" y="322" width="32" height="32" fill="#D97706" stroke-width="2"/>
+    <text x="724" y="336" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#B45309">困局 2：人工精力有限，全市场盯盘盲区</text>
+    <text x="724" y="366" font-size="18" fill="#1E293B">一人最多盯十几只票，无法同步捕捉 14:50 尾盘抢筹、<tspan x="724" dy="26">公告利好催化、龙虎榜前 15% 与板块龙头补涨机会。</tspan></text>
+
+    <rect x="664" y="432" width="556" height="122" rx="8" fill="#FFFFFF" stroke="#0F2942" stroke-width="1.5"/>
+    <use data-icon="tabler-outline/coin" x="682" y="450" width="32" height="32" fill="#0F2942" stroke-width="2"/>
+    <text x="724" y="464" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">困局 3：无锁利纪律，浮盈屡坐过山车</text>
+    <text x="724" y="494" font-size="18" fill="#1E293B">账面浮盈自动混入本金继续满仓复利，短线被套死扛；<tspan x="724" dy="26">只要遭遇一轮市场回调，前期浮盈便连本带利吐回。</tspan></text>
+  </g>
+
+  <g id="p02-bottom-insight" data-pptx-bounds="56 572 1168 70">
+    <rect x="180" y="578" width="1040" height="56" rx="6" fill="#EEF2F6" stroke="#0F2942" stroke-width="1.5"/>
+    <g id="p02-insight-banner" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="homePlate" data-pptx-frame="60 578 180 56" fill="#0F2942" stroke="none">
+      <path d="M 60 578 L 212 578 L 240 606 L 212 634 L 60 634 Z"/>
+    </g>
+    <text x="140" y="613" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">破局支点</text>
+    <text x="258" y="612" font-size="18" fill="#1E293B">庞大算法资金<tspan fill="#D92D20" font-weight="bold">不可能隐形</tspan>——拆单与调仓必然在<tspan fill="#0F2942" font-weight="bold">尾盘量比、VWAP均价与主动买盘</tspan>留下规律指纹！</text>
+  </g>
+
+  <g id="p02-footer" data-pptx-bounds="56 656 1168 36">
+    <text x="60" y="680" font-size="14" fill="#475569">数据来源：项目行业研究报告（2025年末百亿量化私募与主观私募统计口径）</text>
+    <text x="1220" y="680" font-size="14" text-anchor="end" fill="#475569">02 / 12</text>
+  </g>
+</svg>

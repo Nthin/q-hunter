@@ -29,13 +29,194 @@ from app.db.models import (
     PaperTradingSession,
 )
 from app.services.decision_snapshot_helper import trade_datetime_cst
-from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_accounting import extract_trusted_account_capital
 from app.services.paper_trading_base import (
     SERVICE_LAYER_L1_ATOMIC,
     BasePaperSubService,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _to_utc_aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _capital_event_effective_after_date(ev: dict[str, Any]) -> str | None:
+    raw = ev.get("effective_after_snapshot_trade_date") or ev.get(
+        "applied_after_snapshot_trade_date"
+    )
+    text = str(raw or "").strip()[:10]
+    return text or None
+
+
+def _capital_event_effective_date(ev: dict[str, Any]) -> str | None:
+    text = str(ev.get("effective_date") or "").strip()[:10]
+    return text or None
+
+
+def _capital_event_applies_between(
+    ev: dict[str, Any],
+    prev_trade_date: str | None,
+    trade_date: str,
+) -> bool:
+    """判断已登记外部现金流是否落在 (prev_trade_date, trade_date] 区间内。
+
+    同时兼容：
+    - 当日收盘后入金 / 次日盘前延期登记（eff <= anchor）：落在 anchor 之后的首个快照区间；
+    - 显式指定未来/次日生效日（eff > anchor）：落在 eff 所属快照区间。
+    """
+    td = str(trade_date or "").strip()[:10]
+    prev_td = str(prev_trade_date or "").strip()[:10] or None
+    anchor = _capital_event_effective_after_date(ev)
+    eff = _capital_event_effective_date(ev)
+    if anchor and (not eff or eff <= anchor):
+        return (prev_td is None or prev_td <= anchor) and td > anchor
+    if eff:
+        return (prev_td is None or prev_td < eff) and td >= eff
+    return False
+
+
+def _capital_event_has_taken_effect_by(
+    ev: dict[str, Any],
+    trade_date: str,
+) -> bool:
+    td = str(trade_date or "").strip()[:10]
+    anchor = _capital_event_effective_after_date(ev)
+    eff = _capital_event_effective_date(ev)
+    if anchor and (not eff or eff <= anchor):
+        return td > anchor
+    if eff:
+        return td >= eff
+    return False
+
+
+def _registered_external_cash_flows_for_snapshot(
+    db: Any,
+    session: PaperTradingSession,
+    prev_snap: PaperDailySnapshot | None,
+    trade_date: str,
+) -> tuple[float, bool]:
+    """汇总 (prev_snap.trade_date, trade_date] 区间内已登记的外部现金净流入，及当日是否已存在外部现金流。"""
+    manifest = session.input_manifest if isinstance(session.input_manifest, dict) else {}
+    raw_events = manifest.get("capital_events")
+    prev_td = prev_snap.trade_date if prev_snap is not None else None
+    seen_event_ids: set[str] = set()
+    net_flow = 0.0
+    has_any_effective = False
+
+    if isinstance(raw_events, list):
+        for ev in raw_events:
+            if not isinstance(ev, dict):
+                continue
+            eid = str(ev.get("event_id") or "").strip()
+            if eid:
+                if eid in seen_event_ids:
+                    continue
+                seen_event_ids.add(eid)
+            amount = float(
+                ev.get("total_cash_inflow")
+                if ev.get("total_cash_inflow") is not None
+                else (
+                    float(ev.get("new_principal_amount") or 0.0)
+                    + float(ev.get("reinvested_withdrawn_amount") or 0.0)
+                )
+            )
+            if abs(amount) <= 1e-9:
+                continue
+            if _capital_event_has_taken_effect_by(ev, trade_date):
+                has_any_effective = True
+            if _capital_event_applies_between(ev, prev_td, trade_date):
+                net_flow += amount
+
+    # 补充检查已登记的账户级 AccountSweepEvent（仅针对未出现在 capital_events 中的事件，
+    # 防止重复计入；并按 session/时间边界隔离，避免污染非目标/历史会话）。
+    try:
+        from app.db.models import AccountSweepEvent
+
+        sweep_events = (
+            db.query(AccountSweepEvent)
+            .filter(
+                AccountSweepEvent.event_type.in_(
+                    ["capital_alignment", "deposit_adjust", "withdrawal_confirmed"]
+                )
+            )
+            .order_by(AccountSweepEvent.created_at.asc(), AccountSweepEvent.id.asc())
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — 精简测试环境可能未建 sweep 表
+        sweep_events = []
+
+    prev_created_utc = _to_utc_aware(prev_snap.created_at) if prev_snap is not None else None
+    session_started_utc = _to_utc_aware(session.started_at)
+    td = str(trade_date or "").strip()[:10]
+    for ev in sweep_events:
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        ev_key = str(
+            getattr(ev, "idempotency_key", None)
+            or payload.get("event_id")
+            or getattr(ev, "event_uid", "")
+            or ""
+        ).strip()
+        if ev_key and ev_key in seen_event_ids:
+            continue
+        ev_type = str(getattr(ev, "event_type", "") or "")
+        if ev_type == "capital_alignment":
+            if payload.get("session_id") != session.id:
+                continue
+            cb = payload.get("cash_breakdown") if isinstance(payload.get("cash_breakdown"), dict) else {}
+            amount = float(cb.get("expected_total_cash_delta") or 0.0)
+            if abs(amount) <= 1e-9:
+                continue
+            synth_ev = {
+                "effective_date": ev.trade_date or payload.get("effective_date"),
+                "applied_after_snapshot_trade_date": prev_td
+                if (
+                    prev_created_utc is not None
+                    and _to_utc_aware(ev.created_at) is not None
+                    and _to_utc_aware(ev.created_at) > prev_created_utc
+                )
+                else None,
+            }
+            if _capital_event_has_taken_effect_by(synth_ev, td):
+                has_any_effective = True
+            if _capital_event_applies_between(synth_ev, prev_td, td):
+                net_flow += amount
+                if ev_key:
+                    seen_event_ids.add(ev_key)
+        elif ev_type in {"deposit_adjust", "withdrawal_confirmed"}:
+            if session.status != "active":
+                continue
+            ev_created_utc = _to_utc_aware(ev.created_at)
+            if (
+                session_started_utc is not None
+                and ev_created_utc is not None
+                and ev_created_utc < session_started_utc
+            ):
+                continue
+            raw_amt = payload.get("amount")
+            try:
+                signed_amt = float(raw_amt)
+            except (TypeError, ValueError):
+                continue
+            if ev_type == "withdrawal_confirmed":
+                signed_amt = -abs(signed_amt)
+            if abs(signed_amt) <= 1e-9:
+                continue
+            ev_td = str(ev.trade_date or "").strip()[:10]
+            if ev_td and ev_td <= td:
+                has_any_effective = True
+            if prev_snap is not None and prev_created_utc is not None and ev_created_utc is not None:
+                if ev_created_utc > prev_created_utc and (not ev_td or ev_td <= td):
+                    net_flow += signed_amt
+            elif ev_td and (prev_td is None or prev_td < ev_td) and ev_td <= td:
+                net_flow += signed_amt
+
+    return round(net_flow, 6), has_any_effective
 
 
 class DecisionSnapshotService(BasePaperSubService):
@@ -53,17 +234,30 @@ class DecisionSnapshotService(BasePaperSubService):
         session: PaperTradingSession,
         trade_date: str,
     ) -> dict[str, Any]:
-        """创建日快照。"""
+        """创建日快照（显式剔除已登记外部现金流对跳变守卫、日收益率与回撤的污染）。"""
         # 从 bridge 获取最新状态
         bridge_snap = self._service.bridge.get_account_snapshot()
 
         prev_snap = (
             self.db.query(PaperDailySnapshot)
-            .filter(PaperDailySnapshot.session_id == session.id)
+            .filter(
+                PaperDailySnapshot.session_id == session.id,
+                PaperDailySnapshot.trade_date < trade_date,
+            )
             .order_by(PaperDailySnapshot.trade_date.desc())
             .first()
         )
         prev_value = prev_snap.portfolio_value if prev_snap else session.baseline_equity
+        net_external_cash_flow, has_registered_cash_flows = (
+            _registered_external_cash_flows_for_snapshot(
+                self.db, session, prev_snap, trade_date
+            )
+        )
+        expected_base = (
+            float(prev_value) + net_external_cash_flow
+            if prev_value is not None
+            else None
+        )
 
         cash = session.current_cash
         positions_value = 0.0
@@ -72,44 +266,55 @@ class DecisionSnapshotService(BasePaperSubService):
         use_local_estimate = bridge_snap is None
 
         if not use_local_estimate:
-            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
-            bridge_cash = float(normalized_account.get("available_cash", cash))
-            bridge_positions_value = float(
-                normalized_account.get("holding_market_value", 0.0)
+            trusted_account = extract_trusted_account_capital(
+                bridge_snap, require_positions=True
             )
-            bridge_portfolio_value = float(
-                normalized_account.get(
-                    "total_assets", bridge_cash + bridge_positions_value
-                )
-            )
-            # bridge 返回退化数据（HTTP 200 但空/缺字段 dict）会被 normalize 成
-            # total_assets≈0 或"只剩现金"，直接落库会污染回撤/收益序列。
-            degraded = bridge_portfolio_value <= 0 or (
-                prev_value is not None
-                and prev_value > 0
-                and abs(bridge_portfolio_value - prev_value) / prev_value > 0.5
-            )
-            if degraded:
+            if not trusted_account.get("ok"):
                 logger.warning(
-                    "bridge 账户快照疑似退化，回退本地估值 | session_id=%s trade_date=%s "
-                    "bridge_portfolio_value=%s prev_value=%s",
+                    "bridge 账户快照未通过严格校验，回退本地估值 | session_id=%s trade_date=%s "
+                    "reason=%s detail=%s",
                     session.id,
                     trade_date,
-                    bridge_portfolio_value,
-                    prev_value,
+                    trusted_account.get("reason"),
+                    trusted_account.get("detail"),
                 )
                 use_local_estimate = True
             else:
-                cash = bridge_cash
-                positions_value = bridge_positions_value
-                portfolio_value = bridge_portfolio_value
-                for bp in normalized_account.get("positions", []):
-                    sym = str(bp.get("symbol", "")).strip()
-                    if sym:
-                        pos_snapshot[sym] = {
-                            "qty": int(bp.get("quantity") or 0),
-                            "avg_cost": bp.get("avg_cost"),
-                        }
+                bridge_cash = float(trusted_account["available_cash"])
+                bridge_positions_value = float(
+                    trusted_account.get("holding_market_value", 0.0)
+                )
+                bridge_portfolio_value = float(trusted_account["total_equity"])
+                # bridge 返回退化数据（HTTP 200 但总权益<=0 或异常跳变）会污染回撤/收益序列。
+                # 比较基准须加上本区间已登记外部现金净流入，避免真实入金被误判退化。
+                degraded = bridge_portfolio_value <= 0 or (
+                    expected_base is not None
+                    and expected_base > 0
+                    and abs(bridge_portfolio_value - expected_base) / expected_base > 0.5
+                )
+                if degraded:
+                    logger.warning(
+                        "bridge 账户快照疑似退化，回退本地估值 | session_id=%s trade_date=%s "
+                        "bridge_portfolio_value=%s prev_value=%s expected_base=%s net_external_cash_flow=%s",
+                        session.id,
+                        trade_date,
+                        bridge_portfolio_value,
+                        prev_value,
+                        expected_base,
+                        net_external_cash_flow,
+                    )
+                    use_local_estimate = True
+                else:
+                    cash = bridge_cash
+                    positions_value = bridge_positions_value
+                    portfolio_value = bridge_portfolio_value
+                    for bp in trusted_account.get("positions", []):
+                        sym = str(bp.get("symbol", "")).strip()
+                        if sym:
+                            pos_snapshot[sym] = {
+                                "qty": int(bp.get("quantity") or 0),
+                                "avg_cost": bp.get("avg_cost"),
+                            }
 
         if use_local_estimate:
             # bridge 不可用或数据退化，从本地持仓估算
@@ -132,22 +337,38 @@ class DecisionSnapshotService(BasePaperSubService):
                     trade_date,
                 )
 
-        # 计算日收益率
+        # 计算现金流调整后的日收益率（无外部现金流时 expected_base == prev_value，与原公式等价）
         daily_return = (
-            (portfolio_value - prev_value) / prev_value if prev_value > 0 else 0.0
+            (portfolio_value - expected_base) / expected_base
+            if expected_base is not None and expected_base > 0
+            else 0.0
         )
 
-        history_values = [
-            float(v)
-            for (v,) in self.db.query(PaperDailySnapshot.portfolio_value)
-            .filter(PaperDailySnapshot.session_id == session.id)
-            .all()
-        ]
-        if session.baseline_equity is not None:
-            history_values.append(float(session.baseline_equity))
-        history_values.append(float(portfolio_value))
-        peak = max(history_values) if history_values else 0.0
-        drawdown = (peak - portfolio_value) / peak if peak > 0 else 0.0
+        if has_registered_cash_flows:
+            # 存在已登记外部现金流时采用时间加权递推计算回撤，既不篡改历史行，
+            # 也不把外部入金伪装成回撤修复或将新本金回套历史。
+            if (
+                prev_snap is not None
+                and prev_snap.drawdown is not None
+                and 0.0 <= float(prev_snap.drawdown) <= 1.0
+            ):
+                prev_dd = float(prev_snap.drawdown)
+            else:
+                prev_dd = 0.0
+            today_rel_nav = max(0.0, (1.0 - prev_dd) * (1.0 + daily_return))
+            drawdown = 0.0 if today_rel_nav >= 1.0 else max(0.0, 1.0 - today_rel_nav)
+        else:
+            history_values = [
+                float(v)
+                for (v,) in self.db.query(PaperDailySnapshot.portfolio_value)
+                .filter(PaperDailySnapshot.session_id == session.id)
+                .all()
+            ]
+            if session.baseline_equity is not None:
+                history_values.append(float(session.baseline_equity))
+            history_values.append(float(portfolio_value))
+            peak = max(history_values) if history_values else 0.0
+            drawdown = (peak - portfolio_value) / peak if peak > 0 else 0.0
 
         snap = PaperDailySnapshot(
             session_id=session.id,
@@ -159,6 +380,12 @@ class DecisionSnapshotService(BasePaperSubService):
             drawdown=drawdown,
             position_snapshot=pos_snapshot,
         )
+        dialect = getattr(getattr(self.db, "bind", None), "dialect", None)
+        if getattr(dialect, "name", "") == "sqlite" and snap.id is None:
+            from sqlalchemy import func
+
+            max_id = self.db.query(func.max(PaperDailySnapshot.id)).scalar() or 0
+            snap.id = int(max_id) + 1
         self.db.add(snap)
         self.db.commit()
 
@@ -167,6 +394,9 @@ class DecisionSnapshotService(BasePaperSubService):
             "portfolio_value": portfolio_value,
             "cash": cash,
             "daily_return": daily_return,
+            "drawdown": drawdown,
+            "net_external_cash_flow": net_external_cash_flow,
+            "used_local_estimate": use_local_estimate,
         }
 
     def link_decision_snapshot_to_trade(

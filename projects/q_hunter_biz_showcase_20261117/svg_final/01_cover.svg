@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="cover">
+  <defs>
+    <linearGradient id="coverBgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F2942" />
+      <stop offset="65%" stop-color="#163A5F" />
+      <stop offset="100%" stop-color="#0B1F33" />
+    </linearGradient>
+    <linearGradient id="accentBarGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#D92D20" />
+      <stop offset="100%" stop-color="#D97706" />
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.14" />
+    </filter>
+  </defs>
+
+  <rect id="bg-canvas" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="url(#coverBgGrad)" />
+  <rect id="bg-accent-line" data-pptx-role="decoration" x="0" y="0" width="1280" height="6" fill="url(#accentBarGrad)" />
+
+  <g id="cover-hero-left" data-pptx-bounds="56 52 574 440">
+    <g id="p01-hero-badge" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="snip2DiagRect" data-pptx-frame="60 56 260 36" fill="#D92D20" stroke="none">
+      <path d="M 60 56 L 314 56 L 320 62 L 320 92 L 320 92 L 66 92 L 60 86 L 60 56 Z" />
+    </g>
+    <text x="74" y="80" font-size="14" font-weight="bold" fill="#FFFFFF">A股反量化博弈与实战策略工作台</text>
+
+    <text font-size="52" font-family="SimHei, Trebuchet MS" fill="#FFFFFF" font-weight="bold" x="60" y="156">Q-Hunter 智猎系统</text><text font-size="52" font-family="SimHei, Trebuchet MS" fill="#F8FAFC" font-weight="bold" x="60" y="220">识破量化交易痕迹</text><text font-size="52" font-family="SimHei, Trebuchet MS" fill="#D97706" font-weight="bold" x="60" y="284">用纪律守住每分利润</text><rect x="60" y="312" width="96" height="4" fill="#D92D20" />
+
+    <text font-size="22" fill="#E2E8F0" x="60" y="346">不写一行代码，升级为<tspan fill="#D97706" font-weight="bold">全天候作战体系</tspan>：</text><text font-size="22" fill="#E2E8F0" x="60" y="378">先过 6 道风控闸门排雷，再以 11 维共振猎机，</text><text font-size="22" fill="#E2E8F0" x="60" y="410">配高水位利润棘轮，终结“赚指数不赚钱”。</text><rect x="60" y="438" width="550" height="44" rx="6" fill="#1E3A5F" stroke="#475569" stroke-width="1" />
+    
+  <g transform="translate(74, 448)" fill="none" stroke="#D97706" stroke-width="2">
+    <path d="M8 16l2 -6l6 -2l-2 6l-6 2" />
+    <path d="M3 12a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" />
+    <path d="M12 3l0 2" />
+    <path d="M12 19l0 2" />
+    <path d="M3 12l2 0" />
+    <path d="M19 12l2 0" />
+  </g>
+    <text x="108" y="466" font-size="18" fill="#F8FAFC">面向：<tspan fill="#D97706" font-weight="bold">实战个人投资者</tspan> · 策略跟单者 · 合伙人</text>
+  </g>
+
+  <g id="cover-tactical-cockpit" data-pptx-bounds="646 56 578 436">
+    <rect x="650" y="60" width="570" height="428" rx="12" fill="#F8FAFC" filter="url(#softShadow)" />
+    <rect x="650" y="60" width="570" height="54" rx="12" fill="#EEF2F6" />
+    
+  <g transform="translate(672, 73) scale(1.16667)" fill="none" stroke="#0F2942" stroke-width="2">
+    <path d="M21 12h-8a1 1 0 1 0 -1 1v8a9 9 0 0 0 9 -9" />
+    <path d="M16 9a5 5 0 1 0 -7 7" />
+    <path d="M20.486 9a9 9 0 1 0 -11.482 11.495" />
+  </g>
+    <text x="710" y="95" font-family="SimHei, Trebuchet MS" font-size="24" font-weight="bold" fill="#0F2942">攻防一体 · 账户利润闭环全景</text>
+
+    <rect x="674" y="132" width="250" height="148" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="2" />
+    
+  <g transform="translate(690, 146) scale(1.33333)" fill="none" stroke="#15803D" stroke-width="2">
+    <path d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06" />
+    <path d="M15 19l2 2l4 -4" />
+  </g>
+    <text x="730" y="170" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#15803D">第一闸：6重排雷</text>
+    <text font-size="18" fill="#1E293B" x="690" y="204">• 监管暴雷<tspan fill="#B91C1C" font-weight="bold">立即强制清仓</tspan></text><text font-size="18" fill="#1E293B" x="690" y="230">• 拦截假突破与高位派发</text><text font-size="18" fill="#1E293B" x="690" y="256">• 规避机器织布机式收割</text><rect x="946" y="132" width="250" height="148" rx="8" fill="#FFFFFF" stroke="#D92D20" stroke-width="2" />
+    
+  <g transform="translate(962, 146) scale(1.33333)" fill="none" stroke="#D92D20" stroke-width="2">
+    <path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+    <path d="M12 7a5 5 0 1 0 5 5" />
+    <path d="M13 3.055a9 9 0 1 0 7.941 7.945" />
+    <path d="M15 6v3h3l3 -3h-3v-3l-3 3" />
+    <path d="M15 9l-3 3" />
+  </g>
+    <text x="1002" y="170" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#D92D20">第二闸：11维猎机</text>
+    <text font-size="18" fill="#1E293B" x="962" y="204">• <tspan fill="#D92D20" font-weight="bold">14:50尾盘</tspan>抢筹专属窗口</text><text font-size="18" fill="#1E293B" x="962" y="230">• 龙虎榜机构净买前15%</text><text font-size="18" fill="#1E293B" x="962" y="256">• 隐蔽吸筹与事件催化共振</text><g id="p01-pillar-arrow" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="rightArrow" data-pptx-frame="708 304 36 28" fill="#D97706" stroke="none">
+      <path d="M 708 311 L 730 311 L 730 304 L 744 318 L 730 332 L 730 325 L 708 325 Z" />
+    </g>
+    <text x="756" y="325" font-size="18" font-weight="bold" fill="#0F2942">多信号共振达标后 → 进入铁腕仓位与利润棘轮闭环</text>
+
+    <rect x="674" y="346" width="522" height="120" rx="8" fill="#0F2942" />
+    
+  <g transform="translate(694, 366) scale(1.5)" fill="none" stroke="#D97706" stroke-width="2">
+    <path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6" />
+    <path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0" />
+    <path d="M8 11v-4a4 4 0 1 1 8 0v4" />
+  </g>
+    <text x="742" y="384" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#D97706">独家 Profit Sweep 高水位浮盈落袋机制</text>
+    <text font-size="18" fill="#F8FAFC" x="742" y="416">盈利超本金满 <tspan fill="#D97706" font-weight="bold">1000元步进</tspan> 即自动锁定并扣减可用额；</text><text font-size="18" fill="#F8FAFC" x="742" y="442">缺现金时自动止盈高浮盈持仓，配 Bark 秒级跟单。</text></g>
+
+  <g id="cover-bottom-pillars" data-pptx-bounds="56 516 1168 126">
+    <rect x="60" y="520" width="272" height="116" rx="8" fill="#FFFFFF" />
+    <text x="80" y="568" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" fill="#D92D20">17</text>
+    <text x="148" y="562" font-size="22" font-weight="bold" fill="#0F2942">大实战内置策略</text>
+    <text x="80" y="608" font-size="18" fill="#475569">6防守排雷 + 11顺势猎机</text>
+
+    <rect x="356" y="520" width="272" height="116" rx="8" fill="#FFFFFF" />
+    <text x="376" y="568" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" fill="#0F2942">3</text>
+    <text x="418" y="562" font-size="22" font-weight="bold" fill="#0F2942">档风格策略战队</text>
+    <text x="376" y="608" font-size="18" fill="#475569">激进 / 均衡 / 保守随需切换</text>
+
+    <rect x="652" y="520" width="272" height="116" rx="8" fill="#FFFFFF" />
+    <text x="672" y="568" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" fill="#15803D">≤10%</text>
+    <text x="806" y="562" font-size="22" font-weight="bold" fill="#0F2942">单票铁律上限</text>
+    <text x="672" y="608" font-size="18" fill="#475569">分批建仓 + 1~10天到期必退</text>
+
+    <rect x="948" y="520" width="272" height="116" rx="8" fill="#FFFFFF" />
+    <text x="968" y="568" font-family="SimHei, Trebuchet MS" font-size="44" font-weight="bold" fill="#D97706">1000元</text>
+    <text x="1126" y="562" font-size="22" font-weight="bold" fill="#0F2942">棘轮锁利</text>
+    <text x="968" y="608" font-size="18" fill="#475569">超本金盈利按千元步进落袋</text>
+  </g>
+
+  <g id="cover-footer" data-pptx-bounds="56 656 1168 36">
+    <text x="60" y="680" font-size="14" fill="#CBD5E1">Q-Hunter 智猎工作台 · 业务策略与实战能力宣讲手册</text>
+    <text x="1220" y="680" font-size="14" text-anchor="end" fill="#CBD5E1">01 / 12</text>
+  </g>
+</svg>

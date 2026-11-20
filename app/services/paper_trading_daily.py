@@ -64,9 +64,6 @@ from app.services.paper_trading_helpers import (
     DISPATCH_OUTCOME_WINDOW_BLOCKED,
     _counts_as_effective_order,
     _get_execution_guard,
-    _is_open_buy_order_status,
-    _utc_now,
-    _coerce_initial_size_fraction,
     analyze_sellable_quantity_from_trade_log,
     attach_pending_entry_fields,
     broker_position_sell_inputs,
@@ -75,7 +72,6 @@ from app.services.paper_trading_helpers import (
     build_mutex_group_mapping,
     classify_exit_order_outcome,
     close_exit_dispatch,
-    compute_buy_quantity,
     count_holding_trading_days,
     inspect_trade_calendar_result,
     persist_time_stop_exit_detail,
@@ -83,7 +79,6 @@ from app.services.paper_trading_helpers import (
 )
 from app.services.paper_trading_order_gate import get_order_execution_gate
 from app.services.strategy_runtime import (
-    compute_reserved_cash,
     evaluate_symbol_strategies,
     resolve_strategy_data_requirements,
     resolve_symbol_sector_data,
@@ -484,17 +479,24 @@ class DailyRunService(BasePaperSubService):
         bridge_equity_snap = self._service.bridge.get_account_snapshot()
         if bridge_equity_snap is None:
             return None
+        from app.services.paper_trading_sweep import read_account_net_withdrawn
+
         current_equity = float(
-            bridge_equity_snap.get("total_equity", session.baseline_equity)
+            bridge_equity_snap.get(
+                "total_equity",
+                bridge_equity_snap.get("total_assets", session.baseline_equity),
+            )
         )
-        loss = session.baseline_equity - current_equity
+        net_withdrawn = read_account_net_withdrawn(self.db)
+        adjusted_equity = current_equity + net_withdrawn
+        loss = session.baseline_equity - adjusted_equity
         if loss < session.max_loss_budget:
             return None
         session.status = "paused"
         manifest = dict(session.input_manifest or {})
         manifest["auto_paused_reason"] = (
             f"止损触发: 亏损 {loss:.2f} >= 阈值 {session.max_loss_budget:.2f}"
-            f"（基准 {session.baseline_equity:.2f}, 当前 {current_equity:.2f}）"
+            f"（基准 {session.baseline_equity:.2f}, 当前 {current_equity:.2f}, 净外提 {net_withdrawn:.2f}）"
         )
         session.input_manifest = manifest
         self.db.commit()
@@ -1482,7 +1484,9 @@ class DailyRunService(BasePaperSubService):
         open_signals: list[EntryDecision],
         add_signals: list[EntryDecision],
         time_stop_add_blocked: int = 0,
+        now_cst: datetime | None = None,
     ) -> int:
+        _ = local_positions
         add_signals.sort(key=lambda item: item.score, reverse=True)
         open_signals.sort(key=lambda item: item.score, reverse=True)
         decisions = list(add_signals) + list(open_signals)
@@ -1494,43 +1498,54 @@ class DailyRunService(BasePaperSubService):
         if not decisions and not pre_blocked:
             return 0
 
-        bridge_snap = self._service.bridge.get_account_snapshot()
-        available_cash = session.current_cash
-        if bridge_snap is not None:
-            available_cash = float(bridge_snap.get("available_cash", available_cash))
-        from app.services.paper_trading_sweep import read_account_capital_hold
-
-        capital_hold = read_account_capital_hold(self._service.db)
-        initial_size_fraction = _coerce_initial_size_fraction(
-            (group.action_policy or {}).get("initial_size_fraction")
-        )
-
-        def _calc_buy_qty(symbol: str, price: float) -> int:
-            nonlocal available_cash
-            portfolio_value = available_cash + sum(
-                (p.market_value or p.quantity * (p.avg_cost or 0))
-                for p in local_positions.values()
-                if p.quantity > 0
-            )
-            effective_portfolio = max(0.0, portfolio_value - capital_hold)
-            reserved_cash = compute_reserved_cash(
-                group.risk_budget, effective_portfolio
-            )
-            current_position_value = 0.0
-            if symbol in local_positions and local_positions[symbol].quantity > 0:
-                current_position_value = local_positions[symbol].quantity * price
-            result = compute_buy_quantity(
-                price=price,
-                portfolio_value=portfolio_value,
-                available_cash=available_cash,
-                max_position_pct=group.max_position_pct,
-                reserved_cash=reserved_cash,
-                current_position_value=current_position_value,
-                initial_size_fraction=initial_size_fraction,
-                lot_size=_LOT_SIZE,
-                capital_hold=capital_hold,
-            )
-            return int(result["qty"])
+        cst = ZoneInfo("Asia/Shanghai")
+        current_cst = now_cst or datetime.now(cst)
+        if current_cst.tzinfo is None:
+            current_cst = current_cst.replace(tzinfo=cst)
+        else:
+            current_cst = current_cst.astimezone(cst)
+        is_historical_backfill = str(trade_date)[:10] < current_cst.date().isoformat()
+        if is_historical_backfill:
+            # 日级历史补跑不冒充新买点（§8.6 #2）：不触碰实时券商，直接将所有 OPEN/ADD
+            # 决策快照收口为 window_blocked 并计入派单守恒计数。
+            counters = DispatchCounters()
+            if pre_blocked:
+                for reason, count in pre_blocked.items():
+                    for _ in range(max(0, int(count or 0))):
+                        counters.actionable += 1
+                        counters.incr_blocked(reason)
+            for decision in decisions:
+                counters.actionable += 1
+                counters.incr_blocked(DISPATCH_OUTCOME_WINDOW_BLOCKED)
+                self._service.snapshot.merge_decision_snapshot_extra(
+                    session.id,
+                    decision.symbol,
+                    decision.decision_time,
+                    {
+                        "dispatch": build_dispatch_payload(
+                            outcome=DISPATCH_OUTCOME_WINDOW_BLOCKED,
+                            action=decision.action,
+                            decision_time=(
+                                decision.decision_time.isoformat()
+                                if decision.decision_time is not None
+                                else None
+                            ),
+                            max_positions=int(group.max_positions),
+                            reason_detail=(
+                                f"日级历史补跑（trade_date={trade_date} < today="
+                                f"{current_cst.date().isoformat()}）不冒充实时买点，不发买单"
+                            ),
+                        ),
+                        **generation_patch(session),
+                    },
+                    create_if_missing=True,
+                    final_action=decision.action,
+                    commit=True,
+                )
+            perf.incr("entry_dispatch.actionable", counters.actionable)
+            for reason, count in counters.blocked.items():
+                perf.incr(f"entry_dispatch.blocked.{reason}", count)
+            return 0
 
         def _pre_check(decision: EntryDecision) -> str | None:
             if self._service.candidates.is_symbol_in_entry_cooldown(
@@ -1539,15 +1554,12 @@ class DailyRunService(BasePaperSubService):
                 return DISPATCH_OUTCOME_COOLDOWN
             return None
 
-        def _on_ordered(_symbol: str, qty: int, price: float) -> None:
-            nonlocal available_cash
-            available_cash -= qty * price
-
         gate = EntrySlotGate(
             self._service,
             session.id,
             max_positions=int(group.max_positions),
             holder=f"daily-entry:session={session.id}",
+            trade_date=trade_date,
         )
         counters = DispatchCounters()
         ctx = DispatchContext(
@@ -1557,9 +1569,10 @@ class DailyRunService(BasePaperSubService):
             gate=gate,
             counters=counters,
             slot_label="daily_close",
-            quantity_resolver=_calc_buy_qty,
+            group=group,
+            reconcile_before_refresh=True,
+            require_account_capital=True,
             pre_check=_pre_check,
-            on_ordered=_on_ordered,
             price_resolver=lambda d: self._service.orders.get_close_price(
                 d.symbol, trade_date
             ),

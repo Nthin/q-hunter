@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from app.services.paper_trading_helpers import compute_buy_quantity
 from app.services.paper_trading_realization import (
     estimate_net_proceeds,
@@ -169,15 +171,23 @@ def test_capital_hold_shrinks_position_cap():
 def test_capital_hold_also_shrinks_spendable_cash():
     """扣减必须同时作用于现金约束，否则可用锁定资金买回。
 
-    仓位上限允许 2000 股，但现金侧被锁定额压到只够 500 股。
+    仓位上限允许 2000 股；计入真实买单佣金（最低 5 元+过户费）后，
+    5_000 元仅够买 400 股（500 股需 5_005.05 元），5_005.05 元才够买 500 股。
     """
     result = _qty(
         capital_hold=5_000.0, portfolio_value=1_000_000.0, available_cash=10_000.0
     )
     assert result["max_by_pct"] > result["max_by_cash"]
-    # spendable_cash = 10_000 - 0 - 5_000 = 5_000 → 500 股
-    assert result["max_by_cash"] == 500
-    assert result["qty"] == 500
+    assert result["max_by_cash"] == 400
+    assert result["qty"] == 400
+    assert result["estimated_cash_cost"] <= 5_000.0
+
+    exact = _qty(
+        capital_hold=5_000.0, portfolio_value=1_000_000.0, available_cash=10_005.05
+    )
+    assert exact["max_by_cash"] == 500
+    assert exact["qty"] == 500
+    assert exact["estimated_cash_cost"] == pytest.approx(5_005.05)
 
 
 def test_capital_hold_exceeding_portfolio_blocks_buying():
@@ -186,3 +196,89 @@ def test_capital_hold_exceeding_portfolio_blocks_buying():
     assert result["effective_portfolio"] == 0.0
     assert result["qty"] == 0
     assert result["max_by_cash"] == 0
+    assert result["block_outcome"] == "cash_blocked"
+
+
+def test_buy_fee_one_lot_boundary_and_reinvested_net_withdrawn_settlement():
+    """一手含费边界（1004.99 阻断 vs 1005.01 买 100 股）及返投后净外提结算阈值等价性。"""
+    from app.db.models import AccountSweepLedger
+    from app.services.paper_trading_sweep import net_withdrawn_total
+
+    blocked = compute_buy_quantity(
+        price=10.0,
+        portfolio_value=100_000.0,
+        available_cash=1_004.99,
+        max_position_pct=None,
+        reserved_cash=0.0,
+        current_position_value=0.0,
+        initial_size_fraction=1.0,
+        lot_size=100,
+    )
+    assert blocked["qty"] == 0
+    assert blocked["block_outcome"] == "cash_blocked"
+
+    exact_lot = compute_buy_quantity(
+        price=10.0,
+        portfolio_value=100_000.0,
+        available_cash=1_005.01,
+        max_position_pct=None,
+        reserved_cash=0.0,
+        current_position_value=0.0,
+        initial_size_fraction=1.0,
+        lot_size=100,
+    )
+    assert exact_lot["qty"] == 100
+    assert exact_lot["estimated_notional"] == pytest.approx(1_000.0)
+    assert exact_lot["estimated_buy_fee"] == pytest.approx(5.01)
+    assert exact_lot["estimated_cash_cost"] == pytest.approx(1_005.01)
+
+    # 返投 6,000 后：principal=200k, hw=213,026.03, target_hw=13,000,
+    # withdrawn_total=6,000, reinvested_withdrawn_total=6,000 → net_withdrawn_total=0。
+    ledger_pre = AccountSweepLedger(
+        account_id="acc-pre",
+        status="enabled",
+        principal=Decimal("100000.00"),
+        profit_high_water=Decimal("113026.03"),
+        target_swept_high_water=Decimal("13000.00"),
+        swept_total=Decimal("6000.00"),
+        withdrawn_total=Decimal("6000.00"),
+        reinvested_withdrawn_total=Decimal("0.00"),
+    )
+    ledger_post = AccountSweepLedger(
+        account_id="acc-post",
+        status="enabled",
+        principal=Decimal("200000.00"),
+        profit_high_water=Decimal("213026.03"),
+        target_swept_high_water=Decimal("13000.00"),
+        swept_total=Decimal("6000.00"),
+        withdrawn_total=Decimal("6000.00"),
+        reinvested_withdrawn_total=Decimal("6000.00"),
+    )
+    assert net_withdrawn_total(ledger_pre) == Decimal("6000.00")
+    assert net_withdrawn_total(ledger_post) == Decimal("0.00")
+
+    # 盈亏阈值两侧逐点对照：post 资产 = pre 资产 + 106,000（新本金 100k + 返投 6k），
+    # 两者在每一点的净盈利与新增锁定额必须完全一致，绝不把 6,000 返投重复加回或重锁。
+    for pre_assets, expected_delta in [
+        (Decimal("67007.59"), Decimal("0.00")),    # 11-19 现场（经济损益 -26,992.41）
+        (Decimal("94000.00"), Decimal("0.00")),    # post=200,000（盈亏平衡）
+        (Decimal("100000.00"), Decimal("0.00")),   # post=206,000（净利 6,000 <= target 13,000）
+        (Decimal("100999.99"), Decimal("0.00")),   # post=206,999.99（净利 6,999.99）
+        (Decimal("101000.00"), Decimal("0.00")),   # post=207,000（净利 7,000 <= 13,000）
+        (Decimal("107000.00"), Decimal("0.00")),   # post=213,000（净利 13,000 == target 13,000）
+        (Decimal("108500.00"), Decimal("1000.00")),  # post=214,500（净利 14,500 → 新高 14,000 → 增量 1,000）
+    ]:
+        post_assets = pre_assets + Decimal("106000.00")
+        pre_adj = pre_assets + net_withdrawn_total(ledger_pre)
+        post_adj = post_assets + net_withdrawn_total(ledger_post)
+        pre_profit = pre_adj - ledger_pre.principal
+        post_profit = post_adj - ledger_post.principal
+        assert pre_profit == post_profit
+        pre_raw = target_swept_amount(pre_profit, Decimal("1000.00"))
+        post_raw = target_swept_amount(post_profit, Decimal("1000.00"))
+        pre_new_target = max(ledger_pre.target_swept_high_water, pre_raw)
+        post_new_target = max(ledger_post.target_swept_high_water, post_raw)
+        pre_delta = pre_new_target - ledger_pre.target_swept_high_water
+        post_delta = post_new_target - ledger_post.target_swept_high_water
+        assert pre_new_target == post_new_target
+        assert pre_delta == post_delta == expected_delta

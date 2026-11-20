@@ -206,6 +206,8 @@ class ComparisonSessionSeriesDTO(BaseModel):
     baseline_equity: float
     initial_cash: float
     started_at: datetime | None = None
+    cash_flow_status: str = "no_external_cash_flow"
+    comparable: bool = True
     points: list[ComparisonSessionPointDTO] = Field(default_factory=list)
 
 
@@ -223,6 +225,8 @@ class ComparisonKPIRowDTO(BaseModel):
     win_day_rate: float | None = None
     calmar: float | None = None
     point_count: int = 0
+    cash_flow_status: str = "no_external_cash_flow"
+    comparable: bool = True
 
 
 class AccountSweepProjectionPointDTO(BaseModel):
@@ -374,3 +378,29 @@ class SweepWithdrawCancelPayload(BaseModel):
 class SweepRealizationForceClosePayload(BaseModel):
     client_order_id: str
     note: str
+
+
+class SweepReconcileGroupParamUpdatesPayload(BaseModel):
+    max_positions: int | None = None
+    max_position_pct: float | None = None
+    cooldown_days: int | None = None
+    reserve_cash_pct: float | None = None
+    initial_size_fraction: float | None = None
+    open_window_buy_budget: dict | None = None
+
+
+class SweepReconcileCapitalPayload(BaseModel):
+    """受控外部资金到位对账与可选参数迁移请求（默认 dry_run=True 只读预演）。"""
+
+    event_id: str
+    new_principal_amount: float
+    reinvested_withdrawn_amount: float = 0.0
+    note: str
+    account_id: str | None = None
+    session_id: int | None = None
+    group_id: int | None = None
+    expected_total_cash_delta: float | None = None
+    effective_date: str | None = None
+    group_param_updates: SweepReconcileGroupParamUpdatesPayload | None = None
+    dry_run: bool = True
+    allow_during_market_hours: bool = False

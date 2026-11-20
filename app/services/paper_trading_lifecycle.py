@@ -198,31 +198,45 @@ class LifecycleService(BasePaperSubService):
         session.status = "closed"
         session.closed_at = _utc_now()
 
-        # 计算 total_return（基于 baseline_equity）；跳过 portfolio_value<=0 的异常快照
-        baseline = session.baseline_equity
-        snapshots = (
-            self.db.query(PaperDailySnapshot)
-            .filter(PaperDailySnapshot.session_id == session_id)
-            .order_by(PaperDailySnapshot.trade_date)
-            .all()
-        )
-        valid_snapshots = [s for s in snapshots if (s.portfolio_value or 0) > 0]
-        if baseline > 0 and valid_snapshots:
-            session.total_return = (
-                valid_snapshots[-1].portfolio_value - baseline
-            ) / baseline
+        # 计算 total_return / max_drawdown：若会话存在已登记外部现金流事件，不得把入金/返投
+        # 当成投资收益或回撤修复写入闭合指标；保持为 None 并在 manifest 留痕说明。
+        manifest = dict(session.input_manifest or {})
+        capital_events = [
+            ev
+            for ev in (manifest.get("capital_events") or [])
+            if isinstance(ev, dict)
+        ]
+        if capital_events:
+            session.total_return = None
+            session.max_drawdown = None
+            manifest["closed_metrics_status"] = "external_cash_flows_unadjusted_omitted"
+            session.input_manifest = manifest
+        else:
+            # 计算 total_return（基于 baseline_equity）；跳过 portfolio_value<=0 的异常快照
+            baseline = session.baseline_equity
+            snapshots = (
+                self.db.query(PaperDailySnapshot)
+                .filter(PaperDailySnapshot.session_id == session_id)
+                .order_by(PaperDailySnapshot.trade_date)
+                .all()
+            )
+            valid_snapshots = [s for s in snapshots if (s.portfolio_value or 0) > 0]
+            if baseline > 0 and valid_snapshots:
+                session.total_return = (
+                    valid_snapshots[-1].portfolio_value - baseline
+                ) / baseline
 
-        # 计算 max_drawdown
-        if valid_snapshots:
-            peak = baseline if baseline > 0 else valid_snapshots[0].portfolio_value
-            max_dd = 0.0
-            for s in valid_snapshots:
-                if s.portfolio_value > peak:
-                    peak = s.portfolio_value
-                dd = (peak - s.portfolio_value) / peak if peak > 0 else 0.0
-                if dd > max_dd:
-                    max_dd = dd
-            session.max_drawdown = max_dd
+            # 计算 max_drawdown
+            if valid_snapshots:
+                peak = baseline if baseline > 0 else valid_snapshots[0].portfolio_value
+                max_dd = 0.0
+                for s in valid_snapshots:
+                    if s.portfolio_value > peak:
+                        peak = s.portfolio_value
+                    dd = (peak - s.portfolio_value) / peak if peak > 0 else 0.0
+                    if dd > max_dd:
+                        max_dd = dd
+                session.max_drawdown = max_dd
 
         self.db.commit()
         self.db.refresh(session)

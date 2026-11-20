@@ -101,9 +101,7 @@ from app.services.paper_trading_helpers import (
     SIGNAL_AUDIT_COUNTER_KEYS,
     _OPEN_SELL_CANCEL_MIN_AGE,
     _OPEN_SELL_CANCEL_RETRY_COOLDOWN,
-    _coerce_initial_size_fraction,
     _counts_as_effective_order,
-    _is_open_buy_order_status,
     _is_open_sell_order_status,
     _utc_now,
     attach_pending_entry_fields,
@@ -113,7 +111,6 @@ from app.services.paper_trading_helpers import (
     build_mutex_group_mapping,
     classify_exit_order_outcome,
     close_exit_dispatch,
-    compute_buy_quantity,
     persist_time_stop_exit_detail,
     record_signal_audit_counters,
 )
@@ -125,7 +122,6 @@ from app.services.paper_trading_service import (
 )
 from app.services.strategy_runtime import (
     collect_intraday_strategies_blocked_by_disabled_lanes,
-    compute_reserved_cash,
     evaluate_symbol_strategies,
     intraday_strategies_need_lane,
     resolve_symbol_sector_data,
@@ -811,7 +807,7 @@ def _step_initial_reconcile(state: _IntradayTickState) -> None:
 
 
 def _step_retry_rejected_orders(state: _IntradayTickState) -> None:
-    """在账户下单门内重试拒单；买单走 EntrySlotGate 行锁与批次预留。"""
+    """在账户下单门内重试拒单；买单走 EntrySlotGate 行锁、批次预留与稳定权益/逐笔现金守卫。"""
     service = state.service
     session_id = state.session_id
     slot_gate = EntrySlotGate(
@@ -819,13 +815,28 @@ def _step_retry_rejected_orders(state: _IntradayTickState) -> None:
         session_id,
         max_positions=int(getattr(state.group, "max_positions", 0) or 0),
         holder=f"intraday-retry:session={session_id}",
+        trade_date=state.trade_date,
     )
     slot_gate.acquired = True
-    skip_buys = not slot_gate.strict_refresh()
+    refreshed = slot_gate.strict_refresh(
+        reconcile_first=False, require_account_capital=True
+    )
+    sizing_ctx = (
+        slot_gate.init_batch_sizing(
+            state.group,
+            session=state.session,
+            trade_date=state.trade_date,
+        )
+        if refreshed
+        else None
+    )
+    skip_buys = not (refreshed and sizing_ctx is not None)
     if skip_buys:
         logger.error(
-            "retry buy fail-closed: strict 持仓/订单刷新失败 | session=%s",
+            "retry buy fail-closed: strict 持仓/订单/账户资金快照不可用 | session=%s reason=%s detail=%s",
             session_id,
+            slot_gate.sync_failure_reason,
+            slot_gate.sync_failure_detail,
         )
     try:
         retry_results = service.reconciler.retry_rejected_orders(
@@ -835,6 +846,7 @@ def _step_retry_rejected_orders(state: _IntradayTickState) -> None:
             broker_query_ok=state.broker_positions_query_ok,
             max_positions=int(getattr(state.group, "max_positions", 0) or 0),
             slot_gate=None if skip_buys else slot_gate,
+            sizing_context=None if skip_buys else sizing_ctx,
             skip_buys=skip_buys,
         )
         if retry_results:
@@ -2432,7 +2444,7 @@ def _step_execute_intraday_exits_and_reduces(
 
 
 def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
-    """派发 ADD / OPEN 买单，经 EntrySlotGate 收口 outcome。"""
+    """派发 ADD / OPEN 买单，经 EntrySlotGate 在账户门内取得稳定权益与逐笔现金上下文并收口。"""
     service = state.service
     session = state.session
     session_id = state.session_id
@@ -2440,32 +2452,8 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
     trade_date = state.trade_date
     slot_label = state.slot_label
     gateway = state.gateway
-    local_positions = state.local_positions
     now_cst = state.now_cst
 
-    reconciled_orders = service.reconciler.reconcile_orders(session_id)
-    bridge_snap = service.bridge.get_account_snapshot()
-    available_cash = session.current_cash
-    if bridge_snap is not None:
-        available_cash = float(bridge_snap.get("available_cash", available_cash))
-    from app.services.paper_trading_sweep import read_account_capital_hold
-
-    capital_hold = read_account_capital_hold(service.db)
-    open_buy_trade_map = service.reconciler.get_open_buy_trade_map(session_id)
-    state.available_cash = available_cash
-    state.open_buy_trade_map = open_buy_trade_map
-    logger.info(
-        "paper intraday tick: session=%s tick=%s reconciled_orders=%s open_buy_orders=%s available_cash=%.2f capital_hold=%.2f",
-        session_id,
-        now_cst.isoformat(),
-        len(reconciled_orders),
-        sum(len(trades) for trades in open_buy_trade_map.values()),
-        available_cash,
-        capital_hold,
-    )
-    initial_size_fraction = _coerce_initial_size_fraction(
-        (group.action_policy or {}).get("initial_size_fraction")
-    )
     state.add_signals.sort(key=lambda item: item.score, reverse=True)
     state.open_signals.sort(key=lambda item: item.score, reverse=True)
     decisions = list(state.add_signals) + list(state.open_signals)
@@ -2478,31 +2466,23 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
         state.entry_dispatch_counters = DispatchCounters().as_dict()
         return
 
-    def _calc_intraday_buy_qty(symbol: str, price: float) -> int:
-        nonlocal available_cash
-        portfolio_value = available_cash + sum(
-            (p.market_value or p.quantity * (p.avg_cost or 0))
-            for p in local_positions.values()
-            if p.quantity > 0
+    def _on_batch_sizing_ready(sizing_ctx: Any) -> None:
+        state.available_cash = float(sizing_ctx.remaining_spendable_cash)
+        state.open_buy_trade_map = service.reconciler.get_open_buy_trade_map(session_id)
+        logger.info(
+            "paper intraday tick: session=%s tick=%s open_buy_orders=%s "
+            "batch_equity=%.2f effective_equity=%.2f broker_available_cash=%.2f "
+            "capital_hold=%.2f unfrozen_open_buy_reserve=%.2f spendable_cash=%.2f",
+            session_id,
+            now_cst.isoformat(),
+            sum(len(trades) for trades in state.open_buy_trade_map.values()),
+            float(sizing_ctx.batch_equity),
+            float(sizing_ctx.effective_equity),
+            float(sizing_ctx.broker_available_cash),
+            float(sizing_ctx.capital_hold),
+            float(sizing_ctx.unfrozen_open_buy_reserve),
+            float(sizing_ctx.remaining_spendable_cash),
         )
-        effective_portfolio = max(0.0, portfolio_value - capital_hold)
-        reserved_cash = compute_reserved_cash(group.risk_budget, effective_portfolio)
-        current_position_value = 0.0
-        pos = local_positions.get(symbol)
-        if pos is not None and pos.quantity > 0:
-            current_position_value = pos.quantity * price
-        result = compute_buy_quantity(
-            price=price,
-            portfolio_value=portfolio_value,
-            available_cash=available_cash,
-            max_position_pct=group.max_position_pct,
-            reserved_cash=reserved_cash,
-            current_position_value=current_position_value,
-            initial_size_fraction=initial_size_fraction,
-            lot_size=_LOT_SIZE,
-            capital_hold=capital_hold,
-        )
-        return int(result["qty"])
 
     def _pre_check(decision: EntryDecision) -> str | None:
         if not _is_now_in_market_session(datetime.now(_CST)):
@@ -2527,18 +2507,19 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
             return priced.prev_close
         return service.orders.get_prev_close(decision.symbol, trade_date)
 
-    def _on_ordered(_symbol: str, qty: int, price: float) -> None:
-        nonlocal available_cash
-        available_cash -= qty * price
-        state.available_cash = available_cash
-        state.open_count += 1
-
     gate = EntrySlotGate(
         service,
         session.id,
         max_positions=int(group.max_positions),
         holder=f"intraday-entry:session={session.id}",
+        trade_date=trade_date,
     )
+
+    def _on_ordered(_symbol: str, qty: int, price: float) -> None:
+        if gate.sizing_context is not None:
+            state.available_cash = float(gate.sizing_context.remaining_spendable_cash)
+        state.open_count += 1
+
     counters = DispatchCounters()
     ctx = DispatchContext(
         service=service,
@@ -2547,7 +2528,10 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
         gate=gate,
         counters=counters,
         slot_label=slot_label,
-        quantity_resolver=_calc_intraday_buy_qty,
+        group=group,
+        reconcile_before_refresh=True,
+        require_account_capital=True,
+        on_batch_sizing_ready=_on_batch_sizing_ready,
         pre_check=_pre_check,
         on_ordered=_on_ordered,
         price_resolver=_price_resolver,
@@ -2555,6 +2539,7 @@ def _step_execute_intraday_opens_and_adds(state: _IntradayTickState) -> None:
     )
     execute_entry_dispatch(ctx, decisions, pre_blocked=pre_blocked)
     finalize_pending_dispatches(ctx, decisions)
+    state.local_positions = service.reconciler.load_local_positions(session_id)
     state.open_count = counters.ordered + counters.submission_unknown
     state.entry_dispatch_counters = counters.as_dict()
     state.entry_slot_snapshot = {
@@ -3442,17 +3427,24 @@ def _apply_loss_budget(
     bridge_equity_snap = service.bridge.get_account_snapshot()
     if bridge_equity_snap is None:
         return
+    from app.services.paper_trading_sweep import read_account_net_withdrawn
+
     current_equity = float(
-        bridge_equity_snap.get("total_equity", session.baseline_equity)
+        bridge_equity_snap.get(
+            "total_equity",
+            bridge_equity_snap.get("total_assets", session.baseline_equity),
+        )
     )
-    loss = session.baseline_equity - current_equity
+    net_withdrawn = read_account_net_withdrawn(service.db)
+    adjusted_equity = current_equity + net_withdrawn
+    loss = session.baseline_equity - adjusted_equity
     if loss < session.max_loss_budget:
         return
     session.status = "paused"
     manifest = dict(session.input_manifest or {})
     manifest["auto_paused_reason"] = (
         f"止损触发: 亏损 {loss:.2f} >= 阈值 {session.max_loss_budget:.2f}"
-        f"（基准 {session.baseline_equity:.2f}, 当前 {current_equity:.2f}）"
+        f"（基准 {session.baseline_equity:.2f}, 当前 {current_equity:.2f}, 净外提 {net_withdrawn:.2f}）"
     )
     session.input_manifest = manifest
     service.db.commit()

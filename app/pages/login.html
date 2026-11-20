@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">
+<title>登录工作台 · Q·Hunter</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:#f3f0e6;color:#15181e;font:16px/1.5 system-ui,-apple-system,"PingFang SC",sans-serif}main{width:min(390px,calc(100% - 32px));background:#fcfaf4;border:1px solid #d8d2bd;border-top:3px solid #9e7313;border-radius:6px;padding:34px}.brand{font-size:12px;font-weight:700;letter-spacing:.17em;color:#78550a}h1{font-size:26px;margin:8px 0 28px}label{display:block;font-size:14px;margin:15px 0 6px}input,button{width:100%;min-height:44px;border-radius:4px;font:inherit}input{padding:8px 12px;background:#fff;border:1px solid #bcb5a2}button{margin-top:22px;background:#292923;border:0;color:white;cursor:pointer}button:hover{background:#464338}:focus-visible{outline:2px solid #9e7313;outline-offset:2px}.error{color:#a42b39;margin:12px 0 0;font-size:14px}.error:empty{display:none}
+</style>
+</head>
+<body><main aria-labelledby="title"><div class="brand" lang="en">Q·HUNTER</div><h1 id="title">登录工作台</h1>
+<form method="post" action="/login"><label for="username">用户名</label><input id="username" name="username" autocomplete="username" autocapitalize="none" required autofocus>
+<label for="password">密码</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+<p class="error" role="alert"><!-- login-message --></p><button type="submit">登录</button></form></main></body>
+</html>

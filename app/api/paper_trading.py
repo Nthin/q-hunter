@@ -48,6 +48,7 @@ from app.schemas.paper_trading import (
     SweepEnablePayload,
     SweepEpochResetPayload,
     SweepRealizationForceClosePayload,
+    SweepReconcileCapitalPayload,
     SweepSettlePayload,
     SweepWithdrawCancelPayload,
     SweepWithdrawConfirmPayload,
@@ -139,7 +140,7 @@ def _build_session_equity_metrics(
     session: PaperTradingSession,
     db: Session,
 ) -> dict[str, Any]:
-    """统一会话权益聚合口径，并显式区分未调整权益变化与可裁决收益。"""
+    """统一会话权益聚合口径，并显式区分未调整权益变化、资金流调整累计损益与可裁决收益。"""
     positions = (
         db.query(PaperPosition)
         .filter(
@@ -170,30 +171,98 @@ def _build_session_equity_metrics(
     if total_assets > 0 and (not daily_values or daily_values[-1] != total_assets):
         daily_values.append(total_assets)
     baseline = float(session.baseline_equity or 0)
-    unadjusted_return = (
-        (total_assets - baseline) / baseline
-        if baseline > 0 and total_assets > 0
+    manifest = session.input_manifest if isinstance(session.input_manifest, dict) else {}
+    capital_events = [
+        ev for ev in (manifest.get("capital_events") or []) if isinstance(ev, dict)
+    ]
+
+    ledger = None
+    if session.status in {"active", "paused"} or capital_events:
+        try:
+            from app.services.paper_trading_sweep import (
+                ProfitSweepService,
+                net_withdrawn_total,
+                reinvested_withdrawn_total_of,
+            )
+
+            ledger = ProfitSweepService(db).get_ledger()
+        except Exception:  # noqa: BLE001 — 精简测试环境可能未建 sweep 表
+            ledger = None
+
+    principal = float(ledger.principal) if ledger is not None else baseline
+    gross_withdrawn = float(ledger.withdrawn_total) if ledger is not None else 0.0
+    reinvested_withdrawn = (
+        float(reinvested_withdrawn_total_of(ledger)) if ledger is not None else 0.0
+    )
+    net_withdrawn = float(net_withdrawn_total(ledger)) if ledger is not None else 0.0
+    adjusted_equity = (
+        round(total_assets + net_withdrawn, 2) if ledger is not None else None
+    )
+    cash_flow_adjusted_pnl = (
+        round(total_assets + net_withdrawn - principal, 2)
+        if (ledger is not None and principal > 0)
         else None
     )
-    peak = daily_values[0] if daily_values else None
-    unadjusted_max_drawdown = 0.0
-    if peak is not None:
-        for value in daily_values:
-            peak = max(peak, value)
-            if peak > 0:
-                unadjusted_max_drawdown = max(
-                    unadjusted_max_drawdown, (peak - value) / peak
-                )
+    has_external_cash_flows = bool(
+        capital_events or gross_withdrawn > 0.0 or reinvested_withdrawn > 0.0
+    )
+
+    if has_external_cash_flows:
+        unadjusted_return = None
+        unadjusted_max_drawdown = None
+        cash_flow_adjustment = "pnl_exact_return_unadjusted"
+        return_comparable = False
+        drawdown_comparable = False
+        caution = (
+            "会话含已登记外部入金/返投或场外提现：请以 cash_flow_adjusted_pnl"
+            "（当前权益+净外提-本金）衡量累计经济损益，切勿以当日账面浮亏替代累计损益；"
+            "跨外部现金流的百分比收益率与回撤不可直接对比，已置空。"
+        )
+    else:
+        unadjusted_return = (
+            (total_assets - baseline) / baseline
+            if baseline > 0 and total_assets > 0
+            else None
+        )
+        peak = daily_values[0] if daily_values else None
+        calc_max_dd = 0.0
+        if peak is not None:
+            for value in daily_values:
+                peak = max(peak, value)
+                if peak > 0:
+                    calc_max_dd = max(calc_max_dd, (peak - value) / peak)
+        unadjusted_max_drawdown = calc_max_dd if daily_values else None
+        cash_flow_adjustment = (
+            "net_withdrawn_adjusted" if ledger is not None else "not_available"
+        )
+        return_comparable = True
+        drawdown_comparable = True
+        caution = (
+            "未纳入 Sweep/其他入出金时，不得把 unadjusted 指标作为经济净收益或真实回撤裁决。"
+        )
+
     equity_metrics = {
-        "schema_version": 1,
+        "schema_version": 2,
         "basis": "daily_snapshots_plus_current_terminal_equity",
-        "cash_flow_adjustment": "not_available",
-        "withdrawals_included": False,
+        "cash_flow_adjustment": cash_flow_adjustment,
+        "withdrawals_included": ledger is not None,
+        "has_external_cash_flows": has_external_cash_flows,
+        "return_comparable": return_comparable,
+        "drawdown_comparable": drawdown_comparable,
+        "principal": principal if principal > 0 else None,
+        "gross_withdrawn_total": gross_withdrawn if ledger is not None else None,
+        "reinvested_withdrawn_total": (
+            reinvested_withdrawn if ledger is not None else None
+        ),
+        "net_withdrawn_total": net_withdrawn if ledger is not None else None,
+        "adjusted_equity": adjusted_equity,
+        "cash_flow_adjusted_pnl": cash_flow_adjusted_pnl,
+        "capital_event_count": len(capital_events),
         "fee_coverage": "see_trade_execution_fees",
         "unadjusted_total_return": unadjusted_return,
-        "unadjusted_max_drawdown": (unadjusted_max_drawdown if daily_values else None),
+        "unadjusted_max_drawdown": unadjusted_max_drawdown,
         "equity_points": len(daily_values),
-        "caution": "未纳入 Sweep/其他入出金时，不得把 unadjusted 指标作为经济净收益或真实回撤裁决。",
+        "caution": caution,
     }
     return {
         "market_value": total_market_value,
@@ -1118,13 +1187,33 @@ def get_sweep_status(db: Session = Depends(get_db)) -> dict:
         ),
         {},
     )
+    account_data = dict(gate.get("account") or {})
+    if ledger_model is not None and account_data.get("total_assets") is not None:
+        try:
+            from app.services.paper_trading_sweep import (
+                net_withdrawn_total,
+                reinvested_withdrawn_total_of,
+            )
+
+            net_wd = float(net_withdrawn_total(ledger_model))
+            reinv_wd = float(reinvested_withdrawn_total_of(ledger_model))
+            principal_val = float(ledger_model.principal)
+            total_assets_val = float(account_data["total_assets"])
+            account_data["reinvested_withdrawn_total"] = reinv_wd
+            account_data["net_withdrawn_total"] = net_wd
+            account_data["adjusted_equity"] = round(total_assets_val + net_wd, 2)
+            account_data["economic_pnl"] = round(
+                total_assets_val + net_wd - principal_val, 2
+            )
+        except Exception:  # noqa: BLE001
+            pass
     account_status = status_item(
         str(account_check.get("status") or "unknown"),
         observed_at=observed,
         source_at=account_check.get("source_at"),
         reason_code=account_check.get("reason_code"),
         error=account_check.get("error"),
-        data=gate.get("account") or {},
+        data=account_data,
     )
 
     try:
@@ -1451,6 +1540,71 @@ def deposit_adjust_sweep(
             amount=payload.amount,
             note=payload.note,
         )
+    except Exception as exc:
+        _raise_sweep(exc)
+        raise
+
+
+@router.post("/sweep/reconcile-capital")
+def reconcile_capital_and_params(
+    payload: SweepReconcileCapitalPayload,
+    db: Session = Depends(get_db),
+) -> dict:
+    """受控外部资金到位对账与可选参数迁移（默认 dry_run=True；不触碰券商入出金或下单）。"""
+    from app.services.paper_trading_capital_reconcile import (
+        CapitalReconcileRequest,
+        GroupParamUpdates,
+        _UNSET,
+        reconcile_external_capital_and_params,
+    )
+
+    param_updates: GroupParamUpdates | None = None
+    if payload.group_param_updates is not None:
+        raw_u = payload.group_param_updates
+        fields = raw_u.model_fields_set
+        param_updates = GroupParamUpdates(
+            max_positions=(
+                raw_u.max_positions if "max_positions" in fields else _UNSET
+            ),
+            max_position_pct=(
+                raw_u.max_position_pct if "max_position_pct" in fields else _UNSET
+            ),
+            cooldown_days=(
+                raw_u.cooldown_days if "cooldown_days" in fields else _UNSET
+            ),
+            reserve_cash_pct=(
+                raw_u.reserve_cash_pct if "reserve_cash_pct" in fields else _UNSET
+            ),
+            initial_size_fraction=(
+                raw_u.initial_size_fraction
+                if "initial_size_fraction" in fields
+                else _UNSET
+            ),
+            open_window_buy_budget=(
+                raw_u.open_window_buy_budget
+                if "open_window_buy_budget" in fields
+                else _UNSET
+            ),
+        )
+        if param_updates.is_empty():
+            param_updates = None
+
+    req = CapitalReconcileRequest(
+        event_id=payload.event_id,
+        new_principal_amount=payload.new_principal_amount,
+        reinvested_withdrawn_amount=payload.reinvested_withdrawn_amount,
+        note=payload.note,
+        account_id=payload.account_id,
+        session_id=payload.session_id,
+        group_id=payload.group_id,
+        expected_total_cash_delta=payload.expected_total_cash_delta,
+        effective_date=payload.effective_date,
+        group_param_updates=param_updates,
+        dry_run=bool(payload.dry_run),
+        allow_during_market_hours=bool(payload.allow_during_market_hours),
+    )
+    try:
+        return reconcile_external_capital_and_params(db, req)
     except Exception as exc:
         _raise_sweep(exc)
         raise

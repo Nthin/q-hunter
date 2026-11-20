@@ -71,7 +71,7 @@ class StrategyGroupDTO(BaseModel):
     weight_mode: str
     risk_budget: RiskBudget = Field(default_factory=RiskBudget)
     max_positions: int
-    max_position_pct: float
+    max_position_pct: float | None = None
     cooldown_days: int
     avoid_policy: str
     execution_constraints: ExecutionConstraints = Field(
@@ -277,7 +277,7 @@ class StrategyGroupCreatePayload(BaseModel):
     weight_mode: str = "triggered_relative"
     risk_budget: RiskBudget = Field(default_factory=RiskBudget)
     max_positions: int = 10
-    max_position_pct: float = 0.2
+    max_position_pct: float | None = 0.2
     cooldown_days: int = 0
     avoid_policy: str = "block_only"
     execution_constraints: ExecutionConstraints = Field(

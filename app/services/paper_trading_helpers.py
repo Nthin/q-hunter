@@ -22,10 +22,12 @@ import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal, InvalidOperation
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from app.core.config import settings
 from app.db.models import DecisionSnapshot, PaperTrade
 from app.services.paper_trading_accounting import actual_realized_pnl_fee_total
 
@@ -1156,98 +1158,520 @@ def _coerce_initial_size_fraction(raw: Any) -> float:
     return value
 
 
+_CENT = Decimal("0.01")
+_DEC_ZERO = Decimal("0.00")
+
+
+def _to_decimal_exact(value: Any) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return _DEC_ZERO
+
+
+def estimate_buy_fees(
+    gross_amount: Decimal | float | str,
+    *,
+    commission_rate: Decimal | float | None = None,
+    transfer_fee_rate: Decimal | float | None = None,
+    min_commission: Decimal | float | None = None,
+) -> Decimal:
+    """估算单笔买单交易成本（佣金 + 过户费，按分保守向上取整；A 股买入无印花税）。
+
+    使用配置中的真实费率与最低佣金（而非固定现金保留比例）。
+    """
+    gross = _to_decimal_exact(gross_amount)
+    if gross <= 0:
+        return _DEC_ZERO
+    rate = _to_decimal_exact(
+        settings.paper_trading_sweep_sell_commission_rate
+        if commission_rate is None
+        else commission_rate
+    )
+    transfer = _to_decimal_exact(
+        settings.paper_trading_sweep_sell_transfer_fee_rate
+        if transfer_fee_rate is None
+        else transfer_fee_rate
+    )
+    min_c = _to_decimal_exact(
+        settings.paper_trading_sweep_sell_min_commission
+        if min_commission is None
+        else min_commission
+    ).quantize(_CENT, rounding=ROUND_CEILING)
+    commission = max((gross * rate).quantize(_CENT, rounding=ROUND_CEILING), min_c)
+    transfer_fee = (gross * transfer).quantize(_CENT, rounding=ROUND_CEILING)
+    return (commission + transfer_fee).quantize(_CENT, rounding=ROUND_CEILING)
+
+
+def estimate_buy_fees_float(gross_amount: float) -> float:
+    return float(estimate_buy_fees(gross_amount))
+
+
+def estimate_buy_cash_cost(
+    quantity: int,
+    price: float | Decimal,
+    *,
+    include_buy_fees: bool = True,
+) -> Decimal:
+    """计算买入 ``quantity`` 股所需的总现金（成交额 + 可选买入手续费）。"""
+    if quantity <= 0:
+        return _DEC_ZERO
+    px = _to_decimal_exact(price)
+    if px <= 0:
+        return _DEC_ZERO
+    notional = (Decimal(quantity) * px).quantize(_CENT, rounding=ROUND_CEILING)
+    if not include_buy_fees:
+        return notional
+    return (notional + estimate_buy_fees(notional)).quantize(
+        _CENT, rounding=ROUND_CEILING
+    )
+
+
+def max_buy_qty_for_cash(
+    spendable_cash: float | Decimal,
+    price: float | Decimal,
+    lot_size: int,
+    *,
+    include_buy_fees: bool = True,
+) -> int:
+    """在不超过 ``spendable_cash`` 的前提下，计算最大可买整手股数（含真实交易费用）。"""
+    if lot_size <= 0:
+        return 0
+    cash = _to_decimal_exact(spendable_cash)
+    px = _to_decimal_exact(price)
+    if cash <= 0 or px <= 0:
+        return 0
+    lot_cost = px * Decimal(lot_size)
+    if lot_cost <= 0:
+        return 0
+    max_lots = int((cash / lot_cost).to_integral_value(rounding=ROUND_DOWN))
+    if max_lots <= 0:
+        return 0
+    if not include_buy_fees:
+        return max_lots * lot_size
+    # 从无费上限向下精确微调（通常 0~2 步即可收敛，高价/极大手数也用二分保底）
+    if estimate_buy_cash_cost(max_lots * lot_size, px, include_buy_fees=True) <= cash:
+        return max_lots * lot_size
+    lo = 0
+    hi = max_lots - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if estimate_buy_cash_cost(mid * lot_size, px, include_buy_fees=True) <= cash:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * lot_size
+
+
+def _parse_hhmm(raw: str | None, default: tuple[int, int] = (10, 0)) -> tuple[int, int]:
+    text = str(raw or "").strip()
+    if ":" not in text:
+        return default
+    parts = text.split(":")
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return default
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59) or (hh == 0 and mm == 0):
+        return default
+    return hh, mm
+
+
+def parse_open_window_buy_budget_policy(
+    action_policy: dict[str, Any] | None,
+    *,
+    max_positions: int | None = None,
+) -> dict[str, Any]:
+    """解析开盘早段单票累计新增买入预算策略（默认关闭，不影响非目标组）。"""
+    policy = action_policy if isinstance(action_policy, dict) else {}
+    raw = policy.get("open_window_buy_budget")
+    if not isinstance(raw, dict) or not bool(raw.get("enabled", False)):
+        return {
+            "enabled": False,
+            "end_time": "10:00",
+            "end_hour": 10,
+            "end_minute": 0,
+            "divisor": max(1, int(max_positions or 1)),
+        }
+    end_hour, end_minute = _parse_hhmm(raw.get("end_time"), default=(10, 0))
+    raw_divisor = raw.get("divisor")
+    if (
+        raw_divisor is not None
+        and not isinstance(raw_divisor, bool)
+        and isinstance(raw_divisor, (int, float))
+        and int(raw_divisor) >= 1
+    ):
+        divisor = int(raw_divisor)
+    else:
+        divisor = max(1, int(max_positions or 1))
+    return {
+        "enabled": True,
+        "end_time": f"{end_hour:02d}:{end_minute:02d}",
+        "end_hour": end_hour,
+        "end_minute": end_minute,
+        "divisor": divisor,
+    }
+
+
+def normalize_decision_time_cst(
+    value: datetime | str | None,
+) -> datetime | None:
+    """将决策/订单时间规范化到上海时区（Asia/Shanghai）。"""
+    if value is None:
+        return None
+    cst = ZoneInfo("Asia/Shanghai")
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(cst)
+
+
+def is_decision_in_open_window(
+    decision_time: datetime | str | None,
+    *,
+    end_hour: int = 10,
+    end_minute: int = 0,
+) -> bool:
+    """判断决策时点（上海时间）是否严格早于早段截止时间（t < 10:00）。"""
+    dt_cst = normalize_decision_time_cst(decision_time)
+    if dt_cst is None:
+        return False
+    return (dt_cst.hour, dt_cst.minute, dt_cst.second, dt_cst.microsecond) < (
+        int(end_hour),
+        int(end_minute),
+        0,
+        0,
+    )
+
+
+def trade_matches_trade_date(trade: Any, trade_date: str) -> bool:
+    """跨 PostgreSQL（aware UTC）与 SQLite（naive UTC）判断买单是否属于指定交易日。"""
+    target = str(trade_date or "").strip()[:10]
+    if not target:
+        return False
+    extra = getattr(trade, "extra", None)
+    if isinstance(extra, dict):
+        sb = extra.get("sizing_basis")
+        if isinstance(sb, dict) and sb.get("trade_date"):
+            return str(sb["trade_date"])[:10] == target
+    idem = str(getattr(trade, "idempotency_key", "") or "")
+    compact = target.replace("-", "")
+    if compact and f"_{compact}_" in idem:
+        return True
+    ts = getattr(trade, "submitted_at", None) or getattr(trade, "created_at", None)
+    dt_cst = normalize_decision_time_cst(ts)
+    if dt_cst is not None:
+        return dt_cst.date().isoformat() == target
+    return False
+
+
+def _actual_trade_buy_fee(trade: Any) -> Decimal | None:
+    extra = getattr(trade, "extra", None)
+    if isinstance(extra, dict):
+        fees = extra.get("execution_fees")
+        if isinstance(fees, dict) and fees.get("status") == "actual":
+            raw_total = fees.get("total_fee")
+            if raw_total is not None:
+                try:
+                    val = _to_decimal_exact(raw_total)
+                    if val > _DEC_ZERO:
+                        return val.quantize(_CENT, rounding=ROUND_CEILING)
+                except Exception:  # noqa: BLE001
+                    pass
+    comm = getattr(trade, "commission", None)
+    if comm is not None:
+        try:
+            val = _to_decimal_exact(comm)
+            if val > _DEC_ZERO:
+                return val.quantize(_CENT, rounding=ROUND_CEILING)
+        except Exception:  # noqa: BLE001
+            pass
+    return None
+
+
+def compute_trade_open_window_budget_cost(
+    trade: Any,
+    *,
+    include_buy_fees: bool = True,
+    exclude_unfilled_for_retry: bool = False,
+) -> Decimal:
+    """计算单笔买单在早段累计新增预算中已消耗/仍占用的含费金额。
+
+    语义（§8.6 #2）：
+    - 成交部分（filled_quantity）永久消耗早段额度（含实费或估算买费）；
+    - 未成交部分（remaining = quantity - filled_quantity）：
+      - 仍活跃/待撤未确认/提交不确定（submitted / pending / new / accepted /
+        partially_filled / pending_cancel / submission_unknown / bridge_error）
+        且未被子单接管（非 retry_terminated / 非 exclude_unfilled_for_retry）时
+        全额占用早段预算；
+      - 确认撤销/过期/拒单（cancelled / partially_cancelled / expired / rejected /
+        price_rejected）立即释放未成交部分，仅保留已成交部分。
+    """
+    status = str(getattr(trade, "order_status", "") or "").strip().lower()
+    qty = max(0, int(getattr(trade, "quantity", 0) or 0))
+    filled_qty = max(0, min(qty, int(getattr(trade, "filled_quantity", 0) or 0)))
+    rem_qty = max(0, qty - filled_qty)
+    sub_px = _to_decimal_exact(getattr(trade, "submitted_price", 0.0) or 0.0)
+    fill_px = _to_decimal_exact(getattr(trade, "filled_price", 0.0) or 0.0)
+    if fill_px <= _DEC_ZERO:
+        fill_px = sub_px
+
+    filled_notional = (
+        (Decimal(filled_qty) * fill_px).quantize(_CENT, rounding=ROUND_CEILING)
+        if filled_qty > 0 and fill_px > _DEC_ZERO
+        else _DEC_ZERO
+    )
+
+    confirmed_unfilled_released = status in {
+        "rejected",
+        "price_rejected",
+        "cancelled",
+        "canceled",
+        "expired",
+        "partially_cancelled",
+        "partially_canceled",
+        "filled",
+    }
+    unfilled_occupied = (
+        rem_qty > 0
+        and sub_px > _DEC_ZERO
+        and not confirmed_unfilled_released
+        and not exclude_unfilled_for_retry
+        and not _is_trade_retry_terminated(trade)
+    )
+    rem_notional = (
+        (Decimal(rem_qty) * sub_px).quantize(_CENT, rounding=ROUND_CEILING)
+        if unfilled_occupied
+        else _DEC_ZERO
+    )
+    total_notional = (filled_notional + rem_notional).quantize(
+        _CENT, rounding=ROUND_CEILING
+    )
+    if total_notional <= _DEC_ZERO:
+        return _DEC_ZERO
+    if not include_buy_fees:
+        return total_notional
+    est_fee = estimate_buy_fees(total_notional)
+    actual_fee = _actual_trade_buy_fee(trade) if filled_qty > 0 else None
+    if actual_fee is not None and not unfilled_occupied:
+        fee = actual_fee
+    elif actual_fee is not None:
+        fee = max(actual_fee, est_fee)
+    else:
+        fee = est_fee
+    return (total_notional + fee).quantize(_CENT, rounding=ROUND_CEILING)
+
+
 def compute_buy_quantity(
     *,
     price: float,
     portfolio_value: float,
     available_cash: float,
-    max_position_pct: float,
+    max_position_pct: float | None,
     reserved_cash: float,
     current_position_value: float,
     initial_size_fraction: float,
     lot_size: int,
     capital_hold: float = 0.0,
+    open_buy_exposure: float = 0.0,
+    include_buy_fees: bool = True,
+    open_window_symbol_remaining: float | Decimal | None = None,
 ) -> dict[str, Any]:
-    """Phase B-15 共享 helper：统一 daily / intraday 的买入 qty 计算，纳入
-    ``action_policy.initial_size_fraction`` 分批入场语义（差距报告 2.5 止血）。
+    """统一 daily / intraday / retry 的买入 qty 计算（稳定权益 + 逐笔现金 + 真实费用 + 早段分笔预算）。
 
     核心规则：
-    - OPEN（``current_position_value <= 0``）：按 ``initial_size_fraction``
-      缩放 ``max_invest``，首次建仓仅下达分数比例的单（典型 0.4 → 40%）；
-    - ADD（``current_position_value > 0``）：按 ``max_invest - current_position_value``
-      计算 ``remaining_invest`` 逐步补足到满仓（既有 ADD 行为保持不变，
-      与 ``max_position_pct`` 仓位上限对齐）；
-    - ``initial_size_fraction=1.0``（默认）完全等价于 Phase B-15 前的历史行为。
+    - ``portfolio_value`` 为本批稳定账户权益（同批多笔买单间不因现金消耗而衰减）；
+      ``available_cash`` 为本批剩余可委托现金（每笔买单发出后逐笔扣除成交额+费用）；
     - ``capital_hold``：账户级利润锁定 + 保留额 + 在途变现占用（Profit Sweep）；
-      从 portfolio 与 spendable_cash 中扣除，默认 0 保持历史行为。
-
-    Args:
-        price: 当前单价（> 0）。
-        portfolio_value: 当前总资产口径（cash + 所有持仓市值）。
-        available_cash: 可用现金。
-        max_position_pct: group.max_position_pct（单票最大仓位）。
-        reserved_cash: 已被 risk_budget 锁定的现金（基于 effective_portfolio）。
-        current_position_value: 当前标的持仓市值（ADD 时 >0，OPEN 时 ~0）。
-        initial_size_fraction: 0 < x <= 1，1.0 表示不生效；调用方应已通过
-            ``_coerce_initial_size_fraction`` 归一化。
-        lot_size: 最小下单单位（A 股默认 100）。
-        capital_hold: 账户级 sizing 扣减（locked_in_account + reserved + inflight）。
-
-    Returns:
-        包含以下键的 dict（便于上层记入日志 / decision snapshot）：
-        - qty: 最终下单数量（lot_size 对齐后，可能为 0）
-        - is_open: 本次是否为 OPEN（``current_position_value <= 0``）
-        - applied_fraction: 实际生效的分数（OPEN 时 = initial_size_fraction，ADD 时 = 1.0）
-        - base_max_invest: ``max_position_pct × effective_portfolio``
-        - scaled_max_invest: 应用分数后用于首次 OPEN 的上限（OPEN 时 = base × fraction，ADD 时 = base）
-        - remaining_invest: 最终用于计算 max_by_pct 的金额
-        - max_by_pct: 按仓位上限换算的最大股数
-        - max_by_cash: 按现金上限换算的最大股数
-        - capital_hold / effective_portfolio: 扣减口径可观测字段
+      从 ``portfolio_value`` 与 ``available_cash`` 扣减一次（默认 0 保持历史行为）；
+    - ``max_position_pct=None`` 表示取消全天单票比例上限（仅受现金、早段预算与一手约束）；
+      生效时 OPEN 按 ``initial_size_fraction`` 缩放，ADD 扣除 ``current_position_value + open_buy_exposure``；
+    - ``open_window_symbol_remaining``：非 None 时表示开盘早段该标的剩余累计新增含费预算，
+      与账户剩余可委托现金及单票比例上限共同取最小值，绝不借钱或跨票/跨 tick 扩额；
+    - ``include_buy_fees=True``（默认）按真实费率/最低佣金/过户费校验现金，不借钱、不跳 100 股一手；
+    - 显式返回 ``block_outcome``（``position_limit_blocked`` vs ``cash_blocked``）和完整资金依据。
     """
     hold = max(0.0, float(capital_hold or 0.0))
     effective_portfolio = max(0.0, float(portfolio_value) - hold)
-    base_max_invest = max_position_pct * effective_portfolio
-    is_open = current_position_value <= 0
-    fraction = initial_size_fraction if is_open else 1.0
-    if is_open:
-        # 首次 OPEN 只下 fraction × base 的单。
-        scaled_max_invest = base_max_invest * fraction
-        remaining_invest = max(0.0, scaled_max_invest)
+    existing_pos_val = max(0.0, float(current_position_value or 0.0))
+    open_exp_val = max(0.0, float(open_buy_exposure or 0.0))
+    total_symbol_exposure = existing_pos_val + open_exp_val
+    is_open = total_symbol_exposure <= 0.0
+    fraction = _coerce_initial_size_fraction(initial_size_fraction) if is_open else 1.0
+    position_cap_enabled = max_position_pct is not None
+    open_window_cap_enabled = open_window_symbol_remaining is not None
+    open_window_rem_dec = (
+        max(_DEC_ZERO, _to_decimal_exact(open_window_symbol_remaining))
+        if open_window_cap_enabled
+        else None
+    )
+
+    if position_cap_enabled:
+        pct = max(0.0, float(max_position_pct))
+        base_max_invest: float | None = pct * effective_portfolio
+        if is_open:
+            scaled_max_invest: float | None = base_max_invest * fraction
+            remaining_invest: float | None = max(0.0, scaled_max_invest)
+        else:
+            scaled_max_invest = base_max_invest
+            remaining_invest = max(0.0, base_max_invest - total_symbol_exposure)
     else:
-        # ADD：按总仓位上限 - 当前市值补足（fraction 不参与 ADD）。
-        scaled_max_invest = base_max_invest
-        remaining_invest = max(0.0, base_max_invest - current_position_value)
+        base_max_invest = None
+        if is_open and fraction < 1.0:
+            scaled_max_invest = effective_portfolio * fraction
+            remaining_invest = max(0.0, scaled_max_invest)
+        else:
+            scaled_max_invest = None
+            remaining_invest = None
+
+    spendable_cash_dec = max(
+        _DEC_ZERO,
+        _to_decimal_exact(available_cash)
+        - _to_decimal_exact(reserved_cash)
+        - _to_decimal_exact(hold),
+    )
+    spendable_cash = float(spendable_cash_dec)
 
     if price <= 0 or lot_size <= 0:
         return {
             "qty": 0,
             "is_open": is_open,
             "applied_fraction": fraction,
+            "position_cap_enabled": position_cap_enabled,
             "base_max_invest": base_max_invest,
             "scaled_max_invest": scaled_max_invest,
             "remaining_invest": remaining_invest,
-            "max_by_pct": 0,
+            "current_position_value": existing_pos_val,
+            "open_buy_exposure": open_exp_val,
+            "total_symbol_exposure": total_symbol_exposure,
+            "max_by_pct": 0 if remaining_invest is not None else None,
             "max_by_cash": 0,
+            "max_by_open_window": 0 if open_window_cap_enabled else None,
+            "open_window_budget_blocked": False,
+            "spendable_cash": spendable_cash,
             "capital_hold": hold,
             "effective_portfolio": effective_portfolio,
+            "estimated_notional": 0.0,
+            "estimated_buy_fee": 0.0,
+            "estimated_cash_cost": 0.0,
+            "min_lot_notional": 0.0,
+            "min_lot_cash_cost": 0.0,
+            "include_buy_fees": include_buy_fees,
+            "block_outcome": DISPATCH_OUTCOME_PRICE_INVALID,
+            "block_reason": "价格或最小交易单位无效",
         }
 
-    max_by_pct = int(remaining_invest / price / lot_size) * lot_size
-    spendable_cash = max(0.0, float(available_cash) - float(reserved_cash) - hold)
-    max_by_cash = int(spendable_cash / price / lot_size) * lot_size
-    qty = max(0, min(max_by_pct, max_by_cash))
+    px_dec = _to_decimal_exact(price)
+    lot_notional_dec = (px_dec * Decimal(lot_size)).quantize(_CENT, rounding=ROUND_CEILING)
+    min_lot_cash_cost_dec = estimate_buy_cash_cost(
+        lot_size, px_dec, include_buy_fees=include_buy_fees
+    )
+
+    if remaining_invest is not None:
+        rem_dec = _to_decimal_exact(remaining_invest)
+        max_by_pct: int | None = (
+            int((rem_dec / (px_dec * Decimal(lot_size))).to_integral_value(rounding=ROUND_DOWN))
+            * lot_size
+        )
+        max_by_pct = max(0, max_by_pct)
+    else:
+        max_by_pct = None
+
+    max_by_cash = max_buy_qty_for_cash(
+        spendable_cash_dec,
+        px_dec,
+        lot_size,
+        include_buy_fees=include_buy_fees,
+    )
+    if open_window_rem_dec is not None:
+        max_by_open_window: int | None = max_buy_qty_for_cash(
+            open_window_rem_dec,
+            px_dec,
+            lot_size,
+            include_buy_fees=include_buy_fees,
+        )
+    else:
+        max_by_open_window = None
+
+    qty = max_by_cash
+    if max_by_pct is not None:
+        qty = min(qty, max_by_pct)
+    if max_by_open_window is not None:
+        qty = min(qty, max_by_open_window)
+    qty = max(0, qty)
+
+    est_notional_dec = (Decimal(qty) * px_dec).quantize(_CENT, rounding=ROUND_CEILING) if qty > 0 else _DEC_ZERO
+    est_fee_dec = (
+        estimate_buy_fees(est_notional_dec) if (qty > 0 and include_buy_fees) else _DEC_ZERO
+    )
+    est_cash_cost_dec = (est_notional_dec + est_fee_dec).quantize(
+        _CENT, rounding=ROUND_CEILING
+    )
+
+    block_outcome: str | None = None
+    block_reason: str | None = None
+    open_window_budget_blocked = False
+    if qty <= 0:
+        if max_by_cash <= 0:
+            block_outcome = DISPATCH_OUTCOME_CASH_BLOCKED
+            block_reason = (
+                f"剩余可委托现金不足一手（spendable_cash={spendable_cash:.2f}, "
+                f"一手含费需={float(min_lot_cash_cost_dec):.2f}, price={price}）"
+            )
+        elif max_by_pct is not None and max_by_pct <= 0:
+            block_outcome = DISPATCH_OUTCOME_POSITION_LIMIT_BLOCKED
+            block_reason = (
+                f"单票仓位上限剩余额度不足一手（base_max_invest={base_max_invest or 0.0:.2f}, "
+                f"existing_exposure={total_symbol_exposure:.2f}, "
+                f"remaining_invest={remaining_invest or 0.0:.2f}, "
+                f"一手需={float(lot_notional_dec):.2f}, price={price}）"
+            )
+        elif max_by_open_window is not None and max_by_open_window <= 0:
+            block_outcome = DISPATCH_OUTCOME_POSITION_LIMIT_BLOCKED
+            open_window_budget_blocked = True
+            block_reason = (
+                f"早段单票累计新增预算不足一手（open_window_remaining={float(open_window_rem_dec or _DEC_ZERO):.2f}, "
+                f"一手含费需={float(min_lot_cash_cost_dec):.2f}, price={price}）"
+            )
+
     return {
         "qty": qty,
         "is_open": is_open,
         "applied_fraction": fraction,
+        "position_cap_enabled": position_cap_enabled,
         "base_max_invest": base_max_invest,
         "scaled_max_invest": scaled_max_invest,
         "remaining_invest": remaining_invest,
+        "current_position_value": existing_pos_val,
+        "open_buy_exposure": open_exp_val,
+        "total_symbol_exposure": total_symbol_exposure,
         "max_by_pct": max_by_pct,
         "max_by_cash": max_by_cash,
+        "max_by_open_window": max_by_open_window,
+        "open_window_budget_blocked": open_window_budget_blocked,
+        "spendable_cash": spendable_cash,
         "capital_hold": hold,
         "effective_portfolio": effective_portfolio,
+        "estimated_notional": float(est_notional_dec),
+        "estimated_buy_fee": float(est_fee_dec),
+        "estimated_cash_cost": float(est_cash_cost_dec),
+        "min_lot_notional": float(lot_notional_dec),
+        "min_lot_cash_cost": float(min_lot_cash_cost_dec),
+        "include_buy_fees": include_buy_fees,
+        "block_outcome": block_outcome,
+        "block_reason": block_reason,
     }
 
 
@@ -1324,6 +1748,7 @@ DISPATCH_FIELD_KEYS = (
     "price",
     "quantity",
     "reason_detail",
+    "sizing_basis",
 )
 
 ENTRY_THESIS_FIELD_KEYS = (
@@ -1492,6 +1917,7 @@ def build_dispatch_payload(
     price: float | None = None,
     quantity: int | None = None,
     reason_detail: str | None = None,
+    sizing_basis: dict[str, Any] | None = None,
     resolved_at: str | None = None,
 ) -> dict[str, Any]:
     """构造 ``DecisionSnapshot.extra.dispatch`` 固定 key 载荷。"""
@@ -1517,6 +1943,7 @@ def build_dispatch_payload(
         "price": price,
         "quantity": quantity,
         "reason_detail": reason_detail,
+        "sizing_basis": dict(sizing_basis) if isinstance(sizing_basis, dict) else None,
     }
 
 
@@ -1664,11 +2091,13 @@ def is_slot_occupying_buy_status(status: str | None) -> bool:
     return text in SLOT_OCCUPYING_BUY_STATUSES
 
 
-def occupying_buy_symbols_from_broker_orders(items: list[Any] | None) -> set[str]:
-    """从 broker ``query_orders_strict`` 结果提取占槽买单 symbol。"""
+def occupying_buy_orders_from_broker_orders(
+    items: list[Any] | None,
+) -> list[dict[str, Any]]:
+    """从 broker ``query_orders_strict`` 结果提取占槽买单明细（含未成交股数与限价）。"""
     from app.services.paper_trading_accounting import _normalize_symbol
 
-    occupying: set[str] = set()
+    orders: list[dict[str, Any]] = []
     for item in items or []:
         if not isinstance(item, dict):
             continue
@@ -1679,9 +2108,66 @@ def occupying_buy_symbols_from_broker_orders(items: list[Any] | None) -> set[str
         if not is_slot_occupying_buy_status(status):
             continue
         symbol = _normalize_symbol(item.get("symbol"))
-        if symbol:
-            occupying.add(symbol)
-    return occupying
+        if not symbol:
+            continue
+        raw_order = item.get("raw_order") if isinstance(item.get("raw_order"), dict) else {}
+        qty_raw = (
+            item.get("requested_quantity")
+            or item.get("quantity")
+            or item.get("volume")
+            or raw_order.get("volume")
+            or 0
+        )
+        filled_raw = (
+            item.get("filled_quantity")
+            or item.get("filled_volume")
+            or raw_order.get("filled_volume")
+            or 0
+        )
+        price_raw = (
+            item.get("limit_price")
+            or item.get("price")
+            or raw_order.get("price")
+            or 0.0
+        )
+        try:
+            qty = max(0, int(float(qty_raw or 0)))
+        except (TypeError, ValueError):
+            qty = 0
+        try:
+            filled = max(0, int(float(filled_raw or 0)))
+        except (TypeError, ValueError):
+            filled = 0
+        try:
+            price = max(0.0, float(price_raw or 0.0))
+        except (TypeError, ValueError):
+            price = 0.0
+        orders.append(
+            {
+                "symbol": symbol,
+                "order_status": status,
+                "provider_order_id": str(
+                    item.get("provider_order_id") or item.get("order_id") or ""
+                ).strip(),
+                "client_order_id": str(
+                    item.get("client_order_id") or raw_order.get("cl_ord_id") or ""
+                ).strip(),
+                "quantity": qty,
+                "filled_quantity": filled,
+                "remaining_quantity": max(0, qty - filled),
+                "price": price,
+            }
+        )
+    return orders
+
+
+def occupying_buy_symbols_from_broker_orders(items: list[Any] | None) -> set[str]:
+    """从 broker ``query_orders_strict`` 结果提取占槽买单 symbol。"""
+    return {
+        str(order["symbol"])
+        for order in occupying_buy_orders_from_broker_orders(items)
+        if order.get("symbol")
+    }
 
 
 SIGNAL_AUDIT_COUNTER_KEYS = (

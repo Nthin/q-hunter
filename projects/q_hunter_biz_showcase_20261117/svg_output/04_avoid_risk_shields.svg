@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC"/>
+
+  <g id="p04-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#15803D"/>
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 02 · 防守排雷</text>
+    <text x="214" y="55" font-size="14" fill="#475569">善战者先立于不败之地——每次扫描候选股，第一步永远是跑完 6 道 Avoid 风控过滤器</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">防守先行：买股先算怎么不踏雷，6 道 Avoid 闸门拥有一票否决权</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1"/>
+  </g>
+
+  <g id="p04-top-funnel-gate" data-pptx-bounds="56 140 1168 64">
+    <g id="p04-gate-funnel" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="trapezoid" data-pptx-frame="60 146 1160 52" fill="#0F2942" stroke="none">
+      <path d="M 60 198 L 73 146 L 1207 146 L 1220 198 Z"/>
+    </g>
+    <use data-icon="tabler-outline/shield-lock" x="96" y="158" width="28" height="28" fill="#D97706" stroke-width="2"/>
+    <text x="136" y="180" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#FFFFFF">全局第一铁律：Avoid 优先于 Hunt —— 任何一道风控命中，直接跳过进攻打分，绝不带病开仓！</text>
+  </g>
+
+  <g id="p04-left-hard-exit" data-pptx-bounds="56 212 368 380">
+    <g id="p04-hard-exit-card" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="snip1Rect" data-pptx-frame="60 218 360 368" fill="#FEF2F2" stroke="#B91C1C" stroke-width="2">
+      <path d="M 60 218 L 360 218 L 420 278 L 420 586 L 60 586 Z"/>
+    </g>
+    <rect x="78" y="236" width="188" height="28" rx="4" fill="#B91C1C"/>
+    <text x="172" y="256" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">第一档 · 硬红线强制清仓</text>
+
+    <use data-icon="tabler-outline/ban" x="78" y="282" width="36" height="36" fill="#B91C1C" stroke-width="2"/>
+    <text x="124" y="308" font-family="SimHei, Trebuchet MS" font-size="24" font-weight="bold" fill="#B91C1C">① 监管风险压制规避</text>
+
+    <text x="78" y="348" font-size="18" fill="#1E293B">• <tspan fill="#B91C1C" font-weight="bold">监控靶标</tspan>：全天候扫描立案调查、<tspan x="78" dy="26">  行政处罚、监管警示函、司法拍卖、</tspan><tspan x="78" dy="26">  破产重整、大额违规质押等公告</tspan><tspan x="78" dy="34">• <tspan fill="#B91C1C" font-weight="bold">40+高危词库 + 智能语义精判</tspan></tspan><tspan x="78" dy="26">  负面评分 ≤ -0.4 或风险标记触发</tspan><tspan x="78" dy="34">• <tspan fill="#0F2942" font-weight="bold">最高优先级处决（hard_exit）</tspan>：</tspan><tspan x="78" dy="26">  已持仓标的<tspan fill="#B91C1C" font-weight="bold">立即强制全清（EXIT）</tspan>，</tspan><tspan x="78" dy="26">  无视组合温和设置，第一时间止损！</tspan></text>
+  </g>
+
+  <g id="p04-right-block-only" data-pptx-bounds="436 212 788 380">
+    <rect x="440" y="218" width="780" height="36" rx="6" fill="#15803D"/>
+    <text x="458" y="242" font-size="18" font-weight="bold" fill="#FFFFFF">第二档 · 软防线拦截陷阱（默认阻断新开仓与加仓 block_only；保守组升级为直接清仓）</text>
+
+    <rect x="440" y="266" width="378" height="152" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/alert-triangle" x="456" y="280" width="28" height="28" fill="#D92D20" stroke-width="2"/>
+    <text x="492" y="302" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">② 假突破陷阱规避</text>
+    <text x="456" y="334" font-size="18" fill="#1E293B">盘中冲破 <tspan fill="#D92D20" font-weight="bold">20日高点</tspan> 后迅速回落留长上影，<tspan x="456" dy="26">且 RSI 超买（&gt;80），精准识破游资与量化</tspan><tspan x="456" dy="26">“点火诱多骗炮”，坚决阻止追高打板。</tspan></text>
+
+    <rect x="842" y="266" width="378" height="152" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/trending-up" x="858" y="280" width="28" height="28" fill="#D97706" stroke-width="2"/>
+    <text x="894" y="302" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">③ 高位出货背离规避</text>
+    <text x="858" y="334" font-size="18" fill="#1E293B">20日涨幅达 <tspan fill="#D97706" font-weight="bold">30%以上</tspan> 高位，放量滞涨<tspan x="858" dy="26">且跌破均价线（VWAP），识破主力</tspan><tspan x="858" dy="26">拉高派发与量价背离，阻止高位接盘。</tspan></text>
+
+    <rect x="440" y="432" width="246" height="154" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="456" y="464" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#0F2942">④ 拥挤动量末端规避</text>
+    <text x="456" y="494" font-size="18" fill="#1E293B">人气拥挤分位 <tspan fill="#B45309" font-weight="bold">&gt;0.8</tspan><tspan x="456" dy="26">叠加 RSI &gt;75 过热，</tspan><tspan x="456" dy="26">拒绝高潮末期接盘。</tspan></text>
+
+    <rect x="706" y="432" width="246" height="154" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="722" y="464" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#0F2942">⑤ 机器震荡收割规避</text>
+    <text x="722" y="494" font-size="18" fill="#1E293B">5日振幅 &lt;2.5% 但换手<tspan x="722" dy="26">&gt;5% 且贴死均价线，</tspan><tspan x="722" dy="26">避开量化 T+0 绞肉。</tspan></text>
+
+    <rect x="972" y="432" width="248" height="154" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="988" y="464" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#0F2942">⑥ 流动性毒性警报</text>
+    <text x="988" y="494" font-size="18" fill="#1E293B">主动买占比 <tspan fill="#B91C1C" font-weight="bold">ABR &lt;42%</tspan><tspan x="988" dy="26">且振幅大，单边砸盘</tspan><tspan x="988" dy="26">时段暂停新开仓。</tspan></text>
+  </g>
+
+  <g id="p04-bottom-takeaway" data-pptx-bounds="56 598 1168 50">
+    <rect x="60" y="602" width="1160" height="42" rx="6" fill="#EEF2F6"/>
+    <use data-icon="tabler-outline/shield-check" x="78" y="611" width="24" height="24" fill="#15803D" stroke-width="2"/>
+    <text x="112" y="629" font-size="18" fill="#0F2942"><tspan font-weight="bold" fill="#15803D">实战操盘价值</tspan>：散户亏大钱往往源于“高位接盘假突破”和“踩中监管暴雷股”，6 道 Avoid 护盾直接替你把这 80% 的大坑提前焊死。</text>
+  </g>
+
+  <g id="p04-footer" data-pptx-bounds="56 656 1168 36">
+    <text x="60" y="680" font-size="14" fill="#475569">Q-Hunter 策略体系 · Avoid 风险规避矩阵（6 ENABLED）</text>
+    <text x="1220" y="680" font-size="14" text-anchor="end" fill="#475569">04 / 12</text>
+  </g>
+</svg>

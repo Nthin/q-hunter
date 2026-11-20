@@ -442,6 +442,31 @@ def _validate_weight_mode(weight_mode: str) -> None:
         )
 
 
+def _validate_capacity_params(
+    *,
+    max_positions: int,
+    max_position_pct: float | None,
+    cooldown_days: int,
+) -> None:
+    if not isinstance(max_positions, int) or isinstance(max_positions, bool) or max_positions < 1:
+        raise ValueError(f"max_positions 必须为 >= 1 的整数，当前值={max_positions!r}")
+    if max_position_pct is not None:
+        if isinstance(max_position_pct, bool):
+            raise ValueError("max_position_pct 不能为布尔值")
+        try:
+            pct = float(max_position_pct)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"max_position_pct 必须为 (0, 1] 之间的数字或 null，当前值={max_position_pct!r}"
+            ) from exc
+        if not (0.0 < pct <= 1.0):
+            raise ValueError(
+                f"max_position_pct 必须在 (0, 1] 之间或设为 null（取消单票比例上限），当前值={pct}"
+            )
+    if not isinstance(cooldown_days, int) or isinstance(cooldown_days, bool) or cooldown_days < 0:
+        raise ValueError(f"cooldown_days 必须为 >= 0 的整数，当前值={cooldown_days!r}")
+
+
 def _validate_selection_filters(selection_filters: Any | None) -> None:
     """Phase B-18（差距报告 3.11 止血）：校验 selection_filters 新增字段。
 
@@ -560,6 +585,38 @@ def _validate_action_policy(
                     "action_policy.missing_data_policy 仅支持: "
                     + ", ".join(sorted(_SUPPORTED_MISSING_DATA_POLICIES))
                 )
+
+    if "open_window_buy_budget" in policy:
+        raw_ow = policy["open_window_buy_budget"]
+        if raw_ow is not None:
+            if not isinstance(raw_ow, dict):
+                raise ValueError("action_policy.open_window_buy_budget 必须为对象或 null")
+            enabled = raw_ow.get("enabled", False)
+            if not isinstance(enabled, bool):
+                raise ValueError(
+                    "action_policy.open_window_buy_budget.enabled 必须为布尔值"
+                )
+            end_time = raw_ow.get("end_time", "10:00")
+            if not isinstance(end_time, str) or ":" not in end_time:
+                raise ValueError(
+                    "action_policy.open_window_buy_budget.end_time 必须为 HH:MM 格式"
+                )
+            parts = end_time.strip().split(":")
+            if len(parts) != 2 or not all(p.isdigit() for p in parts):
+                raise ValueError(
+                    f"action_policy.open_window_buy_budget.end_time 非法: {end_time!r}"
+                )
+            hh, mm = int(parts[0]), int(parts[1])
+            if not (0 <= hh <= 23 and 0 <= mm <= 59) or (hh == 0 and mm == 0):
+                raise ValueError(
+                    f"action_policy.open_window_buy_budget.end_time 超出范围: {end_time!r}"
+                )
+            divisor = raw_ow.get("divisor")
+            if divisor is not None:
+                if isinstance(divisor, bool) or not isinstance(divisor, int) or divisor < 1:
+                    raise ValueError(
+                        "action_policy.open_window_buy_budget.divisor 必须为 >= 1 的整数或 null"
+                    )
 
 
 class StrategyGroupService:
@@ -1118,6 +1175,11 @@ class StrategyGroupService:
         _validate_weight_mode(payload.weight_mode)
         _validate_action_policy(payload.action_policy, payload.signal_threshold)
         _validate_selection_filters(payload.selection_filters)
+        _validate_capacity_params(
+            max_positions=payload.max_positions,
+            max_position_pct=payload.max_position_pct,
+            cooldown_days=payload.cooldown_days,
+        )
 
         # 校验所有成员策略均为 enabled
         for member_input in payload.members:
@@ -1190,8 +1252,10 @@ class StrategyGroupService:
         if group is None:
             raise ValueError(f"策略组 {group_id} 不存在")
 
-        # 仅更新 payload 中非 None 的字段
+        # 仅更新 payload 中非 None 的字段；max_position_pct 显式传 null 时允许取消单票上限
         update_fields = payload.model_dump(mode="python", exclude_none=True)
+        if "max_position_pct" in payload.model_fields_set and payload.max_position_pct is None:
+            update_fields["max_position_pct"] = None
         for json_field in (
             "selection_filters",
             "risk_budget",
@@ -1209,8 +1273,24 @@ class StrategyGroupService:
         effective_action_policy = update_fields.get(
             "action_policy", group.action_policy
         )
+        effective_max_positions = update_fields.get(
+            "max_positions", group.max_positions
+        )
+        effective_max_position_pct = (
+            update_fields["max_position_pct"]
+            if "max_position_pct" in update_fields
+            else group.max_position_pct
+        )
+        effective_cooldown_days = update_fields.get(
+            "cooldown_days", group.cooldown_days
+        )
         _validate_weight_mode(effective_weight_mode)
         _validate_action_policy(effective_action_policy, effective_signal_threshold)
+        _validate_capacity_params(
+            max_positions=effective_max_positions,
+            max_position_pct=effective_max_position_pct,
+            cooldown_days=effective_cooldown_days,
+        )
         if "selection_filters" in update_fields:
             _validate_selection_filters(update_fields["selection_filters"])
 

@@ -257,6 +257,7 @@ class OrderPlacementService(BasePaperSubService):
         retry_attempt: int = 0,
         parent_trade: PaperTrade | None = None,
         entry_thesis: dict[str, Any] | None = None,
+        sizing_basis: dict[str, Any] | None = None,
         commit: bool = True,
     ) -> PaperTrade | None:
         """通过 bridge 下买单并记录本地 PaperTrade。
@@ -296,6 +297,11 @@ class OrderPlacementService(BasePaperSubService):
             parent_trade, retry_attempt, _utc_now()
         )
         thesis_patch = _build_entry_thesis_extra_patch(entry_thesis, parent_trade)
+        sizing_basis_patch = (
+            {"sizing_basis": dict(sizing_basis)}
+            if isinstance(sizing_basis, dict)
+            else {}
+        )
         limit_up_hold_extra = (
             {_LIMIT_UP_BUY_HOLD_KEY: True}
             if _is_limit_up_buy_price(symbol, price, prev_close)
@@ -336,6 +342,7 @@ class OrderPlacementService(BasePaperSubService):
                     "config_generation": get_session_generation(session),
                     **retry_extra_patch,
                     **thesis_patch,
+                    **sizing_basis_patch,
                 },
             )
             self.db.add(trade)
@@ -362,6 +369,7 @@ class OrderPlacementService(BasePaperSubService):
                 resp, filled_quantity=resp.get("filled_quantity")
             ),
             "config_generation": get_session_generation(session),
+            **sizing_basis_patch,
         }
 
         trade = PaperTrade(

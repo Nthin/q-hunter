@@ -39,7 +39,10 @@ from app.db.models import (
     utc_now,
 )
 from app.services.bridge_adapter import BridgeAdapter, _TERMINAL_STATUSES
-from app.services.paper_trading_accounting import normalize_bridge_account_snapshot
+from app.services.paper_trading_accounting import (
+    extract_trusted_account_capital,
+    normalize_bridge_account_snapshot,
+)
 from app.services.paper_trading_helpers import (
     ORDER_STATUS_SUBMISSION_UNKNOWN,
     _OPEN_BUY_ORDER_STATUSES,
@@ -129,6 +132,8 @@ def target_swept_amount(eligible_profit: Decimal, sweep_step: Decimal) -> Decima
 
 
 def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
+    reinvested = _d(getattr(ledger, "reinvested_withdrawn_total", _ZERO))
+    net_withdrawn = net_withdrawn_total(ledger)
     return {
         "account_id": ledger.account_id,
         "status": ledger.status,
@@ -137,6 +142,8 @@ def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
         "target_swept_high_water": str(ledger.target_swept_high_water),
         "swept_total": str(ledger.swept_total),
         "withdrawn_total": str(ledger.withdrawn_total),
+        "reinvested_withdrawn_total": str(reinvested),
+        "net_withdrawn_total": str(net_withdrawn),
         "pending_withdrawal": str(ledger.pending_withdrawal),
         "pending_realization": str(ledger.pending_realization),
         "realization_inflight": str(ledger.realization_inflight),
@@ -152,6 +159,17 @@ def _ledger_snapshot(ledger: AccountSweepLedger) -> dict[str, Any]:
         "created_at": ledger.created_at.isoformat() if ledger.created_at else None,
         "updated_at": ledger.updated_at.isoformat() if ledger.updated_at else None,
     }
+
+
+def reinvested_withdrawn_total_of(ledger: AccountSweepLedger) -> Decimal:
+    return _d(getattr(ledger, "reinvested_withdrawn_total", _ZERO))
+
+
+def net_withdrawn_total(ledger: AccountSweepLedger) -> Decimal:
+    """净留在场外的历史已提现额 = 毛累计提现 - 累计已返投。"""
+    return max(
+        _ZERO, _d(ledger.withdrawn_total) - reinvested_withdrawn_total_of(ledger)
+    ).quantize(_MONEY)
 
 
 def locked_in_account(ledger: AccountSweepLedger) -> Decimal:
@@ -607,11 +625,13 @@ class ProfitSweepService:
         event_type: str,
         payload: dict[str, Any],
         trade_date: str | None = None,
+        idempotency_key: str | None = None,
     ) -> AccountSweepEvent:
         event = AccountSweepEvent(
             event_uid=str(uuid.uuid4()),
             account_id=account_id,
             event_type=event_type,
+            idempotency_key=idempotency_key,
             trade_date=trade_date,
             payload=payload,
         )
@@ -744,6 +764,7 @@ class ProfitSweepService:
                 target_swept_high_water=_ZERO,
                 swept_total=_ZERO,
                 withdrawn_total=_ZERO,
+                reinvested_withdrawn_total=_ZERO,
                 pending_withdrawal=_ZERO,
                 pending_realization=_ZERO,
                 realization_inflight=_ZERO,
@@ -967,6 +988,7 @@ class ProfitSweepService:
         ledger.target_swept_high_water = _ZERO
         ledger.swept_total = _ZERO
         ledger.withdrawn_total = _ZERO
+        ledger.reinvested_withdrawn_total = _ZERO
         ledger.pending_withdrawal = _ZERO
         ledger.pending_realization = _ZERO
         ledger.realization_inflight = _ZERO
@@ -1221,7 +1243,9 @@ class ProfitSweepService:
             ledger.status = LEDGER_STATUS_ENABLED
 
         before = _ledger_snapshot(ledger)
-        adj_equity = total_assets + _d(ledger.withdrawn_total)
+        net_withdrawn = net_withdrawn_total(ledger)
+        reinvested_total = reinvested_withdrawn_total_of(ledger)
+        adj_equity = total_assets + net_withdrawn
         ledger.profit_high_water = max(_d(ledger.profit_high_water), adj_equity)
 
         eligible_profit = max(
@@ -1298,7 +1322,11 @@ class ProfitSweepService:
                 "after": _ledger_snapshot(ledger),
                 "total_assets": str(total_assets),
                 "available_cash": str(available_cash),
+                "withdrawn_total": str(_d(ledger.withdrawn_total)),
+                "reinvested_withdrawn_total": str(reinvested_total),
+                "net_withdrawn_total": str(net_withdrawn),
                 "adj_equity": str(adj_equity),
+                "economic_pnl": str(adj_equity - _d(ledger.principal)),
                 "eligible_profit": str(eligible_profit),
                 "target_swept": str(target_swept),
                 "effective_delta": str(effective_delta),
@@ -1806,6 +1834,7 @@ class ProfitSweepService:
                 "event_uid": r.event_uid,
                 "account_id": r.account_id,
                 "event_type": r.event_type,
+                "idempotency_key": r.idempotency_key,
                 "trade_date": r.trade_date,
                 "payload": r.payload,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
@@ -1911,7 +1940,13 @@ class ProfitSweepService:
         raw = self.bridge.get_account_snapshot()
         if raw is None:
             raise SweepError("bridge 账户快照不可用", status_code=503)
-        return normalize_bridge_account_snapshot(raw)
+        capital = extract_trusted_account_capital(raw, require_positions=True)
+        if not capital.get("ok"):
+            raise SweepError(
+                f"bridge 账户快照不可信: {capital.get('reason')} ({capital.get('detail')})",
+                status_code=503,
+            )
+        return capital
 
     @staticmethod
     def _position_fingerprint(positions: list[dict[str, Any]]) -> str:
@@ -1959,3 +1994,14 @@ def read_account_capital_hold(
 ) -> float:
     """模块级便捷读取；供 daily/intraday 在 bridge 现金之后调用。"""
     return ProfitSweepService(db).read_capital_hold(account_id)
+
+
+def read_account_net_withdrawn(
+    db: Session,
+    account_id: str | None = None,
+) -> float:
+    """读取账户净留在场外的已提现额（withdrawn_total - reinvested_withdrawn_total）。"""
+    ledger = ProfitSweepService(db).get_ledger(account_id)
+    if ledger is None:
+        return 0.0
+    return _money_to_float(net_withdrawn_total(ledger))

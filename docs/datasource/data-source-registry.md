@@ -334,6 +334,16 @@ title: "data-source-registry.md"
 
 代码默认 Eastmoney fallback 与 tick 放宽开关为 true，按用户裁决直接开启并观察；StockDB MCP 仍为主源。无论开关状态，失败路径都不得伪造数据或改变其它数据源的原降级行为。
 
+### 18. 利弗莫尔独立选股模块（`/livermore`，2026-11-18 隔离及低频真实源已验真，业务与缓存独立）
+
+> 与模拟盘主链完全隔离：不读写 `daily_bars`、不复用共享日线 Redis 键、不修改 `gm_provider._ADJUST_MAP`（当前共享映射为 `hfq→1, qfq→2`，与 GM 实测 `adjust=1` 为前复权相反，新模块显式固定传 `adjust=1`）。全模块上游启动速率由 `UpstreamLimiter` 强制 `≤1 次/秒`，单源连续 5 次网络/服务失败由 `SourceBreaker` 熔断冷却 5 分钟。
+
+| 子维度 | 主数据源与回退边界 | 缓存与持久化 | 代码入口 | 字段契约与降级 |
+|---|---|---|---|---|
+| 收盘日线（前复权） | `BridgeAdapter.get_market_history(frequency="1d", adjust=1, df=False, timeout=10)`；**仅股票**在 GM 失败或末日 `< D` 时允许整段回退独立子进程 `ak.stock_zh_a_daily(adjust="qfq")`（总预算 30s、单 HTTP 10s，禁止与 GM 逐日混拼）；**ETF/LOF 首版无自动日线兜底**（不使用未验证原始价，不恢复禁用东财 host，不关闭 TLS） | `livermore_market_snapshots`（按 `(exchange, code, provider, adjust, window_start, window_end, r_date, d_date, field_contract_version)` 独立缓存，成功 24h TTL、正文保留 14 天、摘要保留 90 天）；Redis `livermore:fail:*` 失败短缓存 60s（不阻断当日稍后到数） | `livermore_data.py:GmAdapter.history` / `MarketGateway.fetch_daily` / `livermore_child.py` | 统一 `trade_date(Asia/Shanghai), open, high, low, close, volume(股/份), amount(元)`；股票用 `close×volume` 估算成交额（`amount` 可缺），ETF 必须具备目标日真实 `amount`；末日 `< D`、缺字段、历史不足一律 `unavailable`（不冒充未命中或填 0） |
+| 交易日历 | Redis `livermore:calendar`（7d TTL）→ `BridgeAdapter.get_trading_dates(exchange="SHSE", timeout=10)` → 子进程 `ak.tool_trade_date_hist_sina` | 进程内 + Redis `livermore:calendar` 7 天 | `livermore_data.py:CalendarService.get` | 决定目标最近已收盘交易日 `D`（盘中 15:00 前取上一交易日，15:00 后取当日）；日历不可用时 fail-closed 返回不可用，禁止按周一至周五猜测 |
+| 全量证券目录 | **股票**：复用 `SecurityMasterProvider.get_stock_list()`（有 `security_instruments` 元数据回填副作用，非纯只读），仅保留沪深主板/创业板/科创板（含 ST，排除北交所与 B 股）；**ETF/LOF**：权威深交所 `szse_etf_list` + 上交所 `sse_etf_list` + 新浪 `fund_etf_category_sina`（ETF/LOF）+ 同花顺 `fund_etf_spot_ths`（可选补充，单请求偶发重置时保留既有已确认成员）取并集，经 `BridgeAdapter.get_instrumentinfos` 每批 50 只精确核验 `sec_type/sec_type_ext`（不把通配空结果当全市场 0 条） | `livermore_instruments` + `livermore_catalog_versions` 原子发布；权威源分页失败或 GM 核验失败保留旧版；目录 >7 天未刷新时提示日期并对新增代码调用 `verify_new_codes` 定点核验 | `livermore_catalog.py:CatalogService` / `livermore_child.py` | 搜索与翻页仅读本地 `livermore_instruments`（0 上游行情请求）；每日 19:00 刷新与筛选任务共享单一 PG advisory lock 串行执行（总预算 10 分钟） |
+
 ## 二、运行期隐形缺失 / 近零贡献清单
 
 > 本节记录"名义启用但近期实际近乎无贡献"的数据链路。`missing_data` 不进入分母，`not_triggered` 又可能掩盖空源，在
@@ -478,5 +488,9 @@ title: "data-source-registry.md"
 │   └── 指数成分 provider ← GM Provider → [fallback] AkShare index_stock_cons_csindex（仅当前快照；仅供后续指数级因子预留，不直接产生调仓事件，不被候选池消费）
 │
 └── 执行层
-    └── 账户/持仓/下单/撤单/对账 ← gmtrade bridge HTTP API
+    ├── 账户/持仓/下单/撤单/对账 ← gmtrade bridge HTTP API
+    └── 利弗莫尔独立选股（`/livermore`，零交易下单副作用）
+        ├── 收盘日线 qfq ← `livermore_market_snapshots` → bridge `/market/history(adjust=1)` → [仅股票整段回退] `stock_zh_a_daily(qfq)`（ETF/LOF 无自动兜底）
+        ├── 交易日历 ← `livermore:calendar` → bridge `/instruments/trading-dates` → `tool_trade_date_hist_sina`
+        └── 全量证券目录 ← 股票 `SecurityMasterProvider.get_stock_list`（沪深四板块含ST）；ETF/LOF 沪深官方名录 + 新浪 + 同花顺可选补充 + bridge `/instruments/info` 精确批量核验
 ```

@@ -266,6 +266,13 @@ class Settings(BaseSettings):
     # 是否保留已 link 到 PaperTrade 的快照（默认保留：归因链路完整性）
     decision_snapshot_retention_keep_linked: bool = True
 
+    # 主站工作台登录，与利弗莫尔账号和会话独立。
+    qhunter_password_hash: str | None = None
+
+    # ---------- 利弗莫尔独立选股（固定单账号；未配置只影响新入口） ----------
+    livermore_username: str = "livermore"
+    livermore_password_hash: str | None = None
+
     @property
     def resolved_database_url(self) -> str:
         if self.database_url:

@@ -698,6 +698,7 @@ class BridgeAdapter:
         end_time: str,
         adjust: int | None = None,
         df: bool = False,
+        timeout: int | None = None,
     ) -> Any | None:
         """GET /market/history — 获取历史行情区间。"""
         params: dict[str, Any] = {
@@ -712,7 +713,7 @@ class BridgeAdapter:
         return self._get_json(
             path="/market/history",
             params=params,
-            timeout=_REQUEST_TIMEOUT,
+            timeout=_REQUEST_TIMEOUT if timeout is None else timeout,
             log_name="get_market_history",
         )
 
@@ -894,6 +895,7 @@ class BridgeAdapter:
         exchange: str,
         start_date: str,
         end_date: str,
+        timeout: int | None = None,
     ) -> Any | None:
         """GET /instruments/trading-dates — 获取交易日历。"""
         return self._get_json(
@@ -903,16 +905,16 @@ class BridgeAdapter:
                 "start_date": start_date,
                 "end_date": end_date,
             },
-            timeout=_REQUEST_TIMEOUT,
+            timeout=_REQUEST_TIMEOUT if timeout is None else timeout,
             log_name="get_trading_dates",
         )
 
-    def get_instrumentinfos(self, *, symbols: str, df: bool = False) -> Any | None:
+    def get_instrumentinfos(self, *, symbols: str, df: bool = False, timeout: int | None = None) -> Any | None:
         """GET /instruments/info — 获取标的信息。"""
         return self._get_json(
             path="/instruments/info",
             params={"symbols": symbols, "df": df},
-            timeout=_REQUEST_TIMEOUT,
+            timeout=_REQUEST_TIMEOUT if timeout is None else timeout,
             log_name="get_instrumentinfos",
         )
 

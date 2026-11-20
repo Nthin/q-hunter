@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC"/>
+
+  <g id="p09-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#0F2942"/>
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 03 · 铁腕纪律</text>
+    <text x="214" y="55" font-size="14" fill="#475569">散户最大的敌人是盘中手痒追高与套牢死扛——Q-Hunter 用全自动时间轴与铁律彻底消灭情绪干扰</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">全天候交易纪律：把“分批建仓、到期必退”焊死在每个交易日</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1"/>
+  </g>
+
+  <g id="p09-timeline-strip" data-pptx-bounds="56 142 1168 134">
+    <g id="p09-time-1" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="homePlate" data-pptx-frame="60 148 216 62" fill="#0F2942" stroke="none">
+      <path d="M 60 148 L 245 148 L 276 179 L 245 210 L 60 210 Z"/>
+    </g>
+    <text x="155" y="175" font-family="SimHei, Trebuchet MS" font-size="18" font-weight="bold" text-anchor="middle" fill="#D97706">09:20 盘前预热</text>
+    <text x="155" y="198" font-size="14" text-anchor="middle" fill="#FFFFFF">刷新主板10日活水池</text>
+
+    <g id="p09-time-2" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="296 148 216 62" fill="#1E3A5F" stroke="none">
+      <path d="M 296 148 L 481 148 L 512 179 L 481 210 L 296 210 L 327 179 Z"/>
+    </g>
+    <text x="408" y="175" font-family="SimHei, Trebuchet MS" font-size="18" font-weight="bold" text-anchor="middle" fill="#FFFFFF">09:30~14:50 盘中</text>
+    <text x="408" y="198" font-size="14" text-anchor="middle" fill="#E2E8F0">分钟级轮询+风控护航</text>
+
+    <g id="p09-time-3" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="532 148 216 62" fill="#D92D20" stroke="none">
+      <path d="M 532 148 L 717 148 L 748 179 L 717 210 L 532 210 L 563 179 Z"/>
+    </g>
+    <text x="644" y="175" font-family="SimHei, Trebuchet MS" font-size="18" font-weight="bold" text-anchor="middle" fill="#FFFFFF">14:50~14:55 尾盘</text>
+    <text x="644" y="198" font-size="14" font-weight="bold" text-anchor="middle" fill="#FEF2F2">尾盘延续专属黄金窗口</text>
+
+    <g id="p09-time-4" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="768 148 216 62" fill="#0F2942" stroke="none">
+      <path d="M 768 148 L 953 148 L 984 179 L 953 210 L 768 210 L 799 179 Z"/>
+    </g>
+    <text x="880" y="175" font-family="SimHei, Trebuchet MS" font-size="18" font-weight="bold" text-anchor="middle" fill="#FFFFFF">15:05 收盘日结</text>
+    <text x="880" y="198" font-size="14" text-anchor="middle" fill="#E2E8F0">日线策略评估与对账</text>
+
+    <g id="p09-time-5" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="1004 148 216 62" fill="#D97706" stroke="none">
+      <path d="M 1004 148 L 1189 148 L 1220 179 L 1189 210 L 1004 210 L 1035 179 Z"/>
+    </g>
+    <text x="1116" y="175" font-family="SimHei, Trebuchet MS" font-size="18" font-weight="bold" text-anchor="middle" fill="#FFFFFF">15:30 利润落袋</text>
+    <text x="1116" y="198" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">高水位浮盈棘轮结算</text>
+
+    <rect x="60" y="222" width="1160" height="44" rx="6" fill="#EEF2F6" stroke="#CBD5E1" stroke-width="1"/>
+    <use data-icon="tabler-outline/clock" x="78" y="232" width="24" height="24" fill="#D92D20" stroke-width="2"/>
+    <text x="112" y="250" font-size="18" fill="#0F2942">专属窗口防重机制：<tspan fill="#D92D20" font-weight="bold">尾盘量价延续</tspan>仅在盘中 14:50~14:55 开仓，收盘日结自动跳过防止重复建仓；而<tspan fill="#15803D" font-weight="bold">风控退出不受窗口限制</tspan>。</text>
+  </g>
+
+  <g id="p09-discipline-cards-top" data-pptx-bounds="56 282 1168 150">
+    <rect x="60" y="286" width="568" height="142" rx="8" fill="#FFFFFF" stroke="#0F2942" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/chart-pie" x="78" y="302" width="32" height="32" fill="#0F2942" stroke-width="2"/>
+    <text x="120" y="326" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">铁律 1：分批试探入场 + 单票 ≤8%~10% 硬上限</text>
+    <text x="78" y="360" font-size="18" fill="#1E293B">• 支持<tspan fill="#D92D20" font-weight="bold">先建底仓（如首笔1/3仓）</tspan>，后续信号持续走强跨过<tspan x="78" dy="26">  加仓线（ADD）再补足满仓；单票永远不超过总资金 10%。</tspan></text>
+
+    <rect x="652" y="286" width="568" height="142" rx="8" fill="#FFFFFF" stroke="#D92D20" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/clock" x="670" y="302" width="32" height="32" fill="#D92D20" stroke-width="2"/>
+    <text x="712" y="326" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#D92D20">铁律 2：按策略定制时间止盈（1~10天必退）</text>
+    <text x="670" y="360" font-size="18" fill="#1E293B">• 按最早买入批次匹配触发策略周期：<tspan fill="#D92D20" font-weight="bold">竞价1天、主力/板块3天、</tspan><tspan x="670" dy="26">  <tspan fill="#D92D20" font-weight="bold">尾盘/公告/龙虎榜5天、吸筹/调仓10天</tspan>，绝不把短线熬成股东！</tspan></text>
+  </g>
+
+  <g id="p09-discipline-cards-bottom" data-pptx-bounds="56 442 1168 148">
+    <rect x="60" y="446" width="568" height="140" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/shield-check" x="78" y="462" width="32" height="32" fill="#15803D" stroke-width="2"/>
+    <text x="120" y="486" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#15803D">铁律 3：A 股 T+1 可卖核验与涨跌停防废单</text>
+    <text x="78" y="520" font-size="18" fill="#1E293B">• 盘中卖出自动扣减当日新买股数（严守 T+1）；下单前预检<tspan x="78" dy="26">  涨跌停板限制，涨停不盲追废单，通道拥堵自动按退避重试。</tspan></text>
+
+    <rect x="652" y="446" width="568" height="140" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="1.5" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/ban" x="670" y="462" width="32" height="32" fill="#D97706" stroke-width="2"/>
+    <text x="712" y="486" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#B45309">铁律 4：重复信号冷却期防频繁折腾</text>
+    <text x="670" y="520" font-size="18" fill="#1E293B">• 同一股票触发操作后进入 <tspan fill="#B45309" font-weight="bold">1~3天冷却期</tspan>，期间免疫重复开仓<tspan x="670" dy="26">  信号，彻底根治散户“同一只票日内来回追涨杀跌交手续费”。</tspan></text>
+  </g>
+
+  <g id="p09-bottom-takeaway" data-pptx-bounds="56 598 1168 50">
+    <rect x="60" y="602" width="1160" height="42" rx="6" fill="#EEF2F6"/>
+    <use data-icon="tabler-outline/circle-check" x="78" y="611" width="24" height="24" fill="#15803D" stroke-width="2"/>
+    <text x="112" y="629" font-size="18" fill="#0F2942"><tspan font-weight="bold" fill="#15803D">纪律即生命线</tspan>：买多少、什么时候买、最多拿几天、什么时候砍，全部由规则前置锁定，盘中零犹豫。</text>
+  </g>
+
+  <g id="p09-footer" data-pptx-bounds="56 656 1168 36" font-size="14" fill="#475569">
+    <text x="60" y="680">Q-Hunter 全天候执行引擎 · 交易日时间轴与 A 股实战纪律约束</text>
+    <text x="1220" y="680" text-anchor="end">09 / 12</text>
+  </g>
+</svg>

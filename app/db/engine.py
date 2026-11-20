@@ -76,6 +76,11 @@ def init_db() -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE strategy_groups ALTER COLUMN max_position_pct DROP NOT NULL"
+            )
+        )
+        conn.execute(
+            text(
                 "SELECT create_hypertable('paper_daily_snapshots', 'time', if_not_exists => TRUE)"
             )
         )
@@ -219,6 +224,7 @@ def init_db() -> None:
                         CHECK (target_swept_high_water >= 0),
                     swept_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (swept_total >= 0),
                     withdrawn_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (withdrawn_total >= 0),
+                    reinvested_withdrawn_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (reinvested_withdrawn_total >= 0),
                     pending_withdrawal NUMERIC(18,2) NOT NULL DEFAULT 0
                         CHECK (pending_withdrawal >= 0),
                     pending_realization NUMERIC(18,2) NOT NULL DEFAULT 0
@@ -234,9 +240,44 @@ def init_db() -> None:
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                     CHECK (withdrawn_total <= swept_total),
+                    CHECK (reinvested_withdrawn_total <= withdrawn_total),
                     CHECK (pending_withdrawal <= swept_total - withdrawn_total),
                     CHECK (swept_total <= target_swept_high_water)
                 )
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE account_sweep_ledger "
+                "ADD COLUMN IF NOT EXISTS reinvested_withdrawn_total NUMERIC(18,2) NOT NULL DEFAULT 0"
+            )
+        )
+        conn.execute(
+            text(
+                """
+                DO $$
+                BEGIN
+                    ALTER TABLE account_sweep_ledger
+                        ADD CONSTRAINT chk_asl_reinvested_nonneg
+                        CHECK (reinvested_withdrawn_total >= 0);
+                EXCEPTION
+                    WHEN duplicate_object THEN NULL;
+                END $$;
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                DO $$
+                BEGIN
+                    ALTER TABLE account_sweep_ledger
+                        ADD CONSTRAINT chk_asl_reinvested_le_withdrawn
+                        CHECK (reinvested_withdrawn_total <= withdrawn_total);
+                EXCEPTION
+                    WHEN duplicate_object THEN NULL;
+                END $$;
                 """
             )
         )
@@ -248,6 +289,7 @@ def init_db() -> None:
                     event_uid VARCHAR(36) NOT NULL,
                     account_id VARCHAR(64) NOT NULL,
                     event_type VARCHAR(32) NOT NULL,
+                    idempotency_key VARCHAR(128) NULL,
                     trade_date VARCHAR(16) NULL,
                     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -257,8 +299,21 @@ def init_db() -> None:
         )
         conn.execute(
             text(
+                "ALTER TABLE account_sweep_events "
+                "ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(128) NULL"
+            )
+        )
+        conn.execute(
+            text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_ase_event_uid "
                 "ON account_sweep_events (event_uid)"
+            )
+        )
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_ase_account_idempotency_key "
+                "ON account_sweep_events (account_id, idempotency_key) "
+                "WHERE idempotency_key IS NOT NULL"
             )
         )
         conn.execute(
@@ -414,6 +469,181 @@ def init_db() -> None:
             )
         )
     _migrate_billboard_row_identity()
+    _migrate_livermore_users()
+
+
+def _migrate_livermore_users(target_engine=None) -> int:
+    """幂等初始化/同步 livermore 默认用户，并将既有池、定时任务与运行绑定到该用户。"""
+    from sqlalchemy import func, select
+
+    from app.db.models import LivermoreUser
+    from app.services.livermore_auth import _parse_stored_hash
+
+    eng = target_engine or engine
+    legacy_username = (settings.livermore_username or "livermore").strip() or "livermore"
+    env_hash = (
+        settings.livermore_password_hash
+        if _parse_stored_hash(settings.livermore_password_hash) is not None
+        else ""
+    )
+
+    with eng.begin() as conn:
+        with Session(bind=conn) as db:
+            legacy_user = db.execute(
+                select(LivermoreUser).where(
+                    func.lower(LivermoreUser.username) == legacy_username.lower()
+                )
+            ).scalar_one_or_none()
+            if legacy_user is None:
+                legacy_user = LivermoreUser(
+                    username=legacy_username,
+                    password_hash=env_hash,
+                    is_active=True,
+                )
+                db.add(legacy_user)
+                db.flush()
+            elif env_hash and legacy_user.password_hash != env_hash:
+                legacy_user.password_hash = env_hash
+                db.flush()
+            legacy_uid = int(legacy_user.id)
+
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_livermore_user_username_lower "
+                "ON livermore_users (LOWER(username))"
+            )
+        )
+
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text(
+                    "ALTER TABLE livermore_pools "
+                    "ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES livermore_users(id)"
+                )
+            )
+            conn.execute(
+                text("UPDATE livermore_pools SET user_id = :uid WHERE user_id IS NULL"),
+                {"uid": legacy_uid},
+            )
+            conn.execute(
+                text("ALTER TABLE livermore_pools ALTER COLUMN user_id SET NOT NULL")
+            )
+            conn.execute(text("DROP INDEX IF EXISTS uq_livermore_work_pool"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_livermore_user_work_pool "
+                    "ON livermore_pools (user_id, kind) "
+                    "WHERE mode = 'work' AND archived_at IS NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_pool_user_mode "
+                    "ON livermore_pools (user_id, mode)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_pools_user_id "
+                    "ON livermore_pools (user_id)"
+                )
+            )
+
+            conn.execute(
+                text(
+                    "ALTER TABLE livermore_runs "
+                    "ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES livermore_users(id)"
+                )
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE livermore_runs ALTER COLUMN request_key TYPE VARCHAR(96)"
+                )
+            )
+            conn.execute(
+                text(
+                    "UPDATE livermore_runs AS r SET user_id = p.user_id "
+                    "FROM livermore_pools AS p "
+                    "WHERE r.user_id IS NULL AND r.pool_id = p.id AND p.user_id IS NOT NULL"
+                )
+            )
+            conn.execute(
+                text("UPDATE livermore_runs SET user_id = :uid WHERE user_id IS NULL"),
+                {"uid": legacy_uid},
+            )
+            conn.execute(
+                text("ALTER TABLE livermore_runs ALTER COLUMN user_id SET NOT NULL")
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_run_user_created "
+                    "ON livermore_runs (user_id, created_at)"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_runs_user_id "
+                    "ON livermore_runs (user_id)"
+                )
+            )
+        elif conn.dialect.name == "sqlite":
+            pool_cols = {
+                r[1]
+                for r in conn.execute(text("PRAGMA table_info(livermore_pools)")).all()
+            }
+            if "user_id" not in pool_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE livermore_pools "
+                        "ADD COLUMN user_id INTEGER REFERENCES livermore_users(id)"
+                    )
+                )
+            conn.execute(
+                text("UPDATE livermore_pools SET user_id = :uid WHERE user_id IS NULL"),
+                {"uid": legacy_uid},
+            )
+            conn.execute(text("DROP INDEX IF EXISTS uq_livermore_work_pool"))
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_livermore_user_work_pool "
+                    "ON livermore_pools (user_id, kind) "
+                    "WHERE mode = 'work' AND archived_at IS NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_pool_user_mode "
+                    "ON livermore_pools (user_id, mode)"
+                )
+            )
+
+            run_cols = {
+                r[1]
+                for r in conn.execute(text("PRAGMA table_info(livermore_runs)")).all()
+            }
+            if "user_id" not in run_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE livermore_runs "
+                        "ADD COLUMN user_id INTEGER REFERENCES livermore_users(id)"
+                    )
+                )
+            conn.execute(
+                text(
+                    "UPDATE livermore_runs SET user_id = COALESCE("
+                    "(SELECT p.user_id FROM livermore_pools p WHERE p.id = livermore_runs.pool_id), "
+                    ":uid) WHERE user_id IS NULL"
+                ),
+                {"uid": legacy_uid},
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_livermore_run_user_created "
+                    "ON livermore_runs (user_id, created_at)"
+                )
+            )
+
+    return legacy_uid
 
 
 def _migrate_billboard_row_identity() -> None:

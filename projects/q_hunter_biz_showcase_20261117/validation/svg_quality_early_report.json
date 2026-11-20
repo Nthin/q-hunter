@@ -1,0 +1,532 @@
+{
+  "schema": "ppt-master.svg-quality-report.v1",
+  "stage": "early",
+  "target": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117",
+  "source_fingerprint": {
+    "algorithm": "sha256",
+    "digest": "35f80161b75b9e8a07e26e27193bbdca4a5258e486255dc6030412431cf173ed",
+    "file_count": 5,
+    "files": [
+      {
+        "file": "01_cover.svg",
+        "sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+      },
+      {
+        "file": "02_market_pain_points.svg",
+        "sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+      },
+      {
+        "file": "03_four_step_loop.svg",
+        "sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+      },
+      {
+        "file": "04_avoid_risk_shields.svg",
+        "sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+      },
+      {
+        "file": "05_hunt_capital_footprints.svg",
+        "sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+      }
+    ]
+  },
+  "summary": {
+    "total": 5,
+    "passed": 0,
+    "warnings": 5,
+    "errors": 0
+  },
+  "issue_types": {},
+  "categories": {
+    "blocking": {
+      "count": 0,
+      "issues": []
+    },
+    "introduced": {
+      "count": 5,
+      "issues": [
+        {
+          "file": "01_cover.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): cover-footer:fill None -> '#CBD5E1'; cover-footer:font-size None -> '14'; text[76]:fill '#CBD5E1' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "02_market_pain_points.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p02-footer:fill None -> '#475569'; p02-footer:font-size None -> '14'; text[70]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "03_four_step_loop.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p03-footer:fill None -> '#475569'; p03-footer:font-size None -> '14'; text[78]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "04_avoid_risk_shields.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p04-footer:fill None -> '#475569'; p04-footer:font-size None -> '14'; text[76]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "05_hunt_capital_footprints.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p05-footer:fill None -> '#475569'; p05-footer:font-size None -> '14'; text[95]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        }
+      ]
+    },
+    "inherited": {
+      "count": 0,
+      "issues": []
+    },
+    "source-import": {
+      "count": 0,
+      "summary": {
+        "warning_count": 0,
+        "by_code": {}
+      }
+    }
+  },
+  "drift": {
+    "colors": {
+      "#000000": [
+        "01_cover.svg",
+        "02_market_pain_points.svg",
+        "03_four_step_loop.svg",
+        "04_avoid_risk_shields.svg",
+        "05_hunt_capital_footprints.svg"
+      ],
+      "#0B1F33": [
+        "01_cover.svg"
+      ],
+      "#163A5F": [
+        "01_cover.svg"
+      ],
+      "#1E3A5F": [
+        "01_cover.svg",
+        "03_four_step_loop.svg",
+        "05_hunt_capital_footprints.svg"
+      ],
+      "#FEF2F2": [
+        "02_market_pain_points.svg",
+        "04_avoid_risk_shields.svg",
+        "05_hunt_capital_footprints.svg"
+      ]
+    },
+    "fonts": {},
+    "sizes": {}
+  },
+  "carrier_receipt": {
+    "scope": "informational-not-a-quota",
+    "pages": 5,
+    "totals": {
+      "text_elements": 120,
+      "image_placements": 0,
+      "icons": 24,
+      "svg_geometry_elements": 58,
+      "preset_shapes": 13,
+      "page_frame_elements": 6,
+      "marker_uses": 0,
+      "inline_emphasis_runs": 47,
+      "gradient_uses": 2,
+      "filter_uses": 13,
+      "text_effects": 0
+    },
+    "pages_with": {
+      "images": 0,
+      "icons": 5,
+      "presets": 5,
+      "charts": 0,
+      "tables": 0,
+      "formulas": 0,
+      "inline_emphasis_runs": 5,
+      "gradient_uses": 1,
+      "filter_uses": 5,
+      "text_effects": 0
+    },
+    "relationship_pages": 11,
+    "geometry_elements": {
+      "circle": 0,
+      "ellipse": 0,
+      "line": 4,
+      "path": 0,
+      "polygon": 0,
+      "polyline": 0,
+      "rect": 54
+    },
+    "preset_names": {
+      "chevron": 3,
+      "diamond": 1,
+      "homePlate": 2,
+      "leftBrace": 1,
+      "rightArrow": 1,
+      "round2SameRect": 1,
+      "snip1Rect": 1,
+      "snip2DiagRect": 1,
+      "trapezoid": 1,
+      "wedgeRoundRectCallout": 1
+    },
+    "native_objects": {
+      "chart": 0,
+      "formula_block": 0,
+      "formula_inline": 0,
+      "other": 0,
+      "table": 0
+    },
+    "image_page_max_frame_share_range": []
+  },
+  "project_issues": {
+    "template": [],
+    "animation": [],
+    "illustration": [],
+    "communication_trace": [],
+    "pptx_structure": []
+  },
+  "files": [
+    {
+      "file": "01_cover.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/01_cover.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): cover-footer:fill None -> '#CBD5E1'; cover-footer:font-size None -> '14'; text[76]:fill '#CBD5E1' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 26,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 5,
+            "gradient_uses": 2,
+            "filter_uses": 1,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 13,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 0,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "rightArrow": 1,
+              "snip2DiagRect": 1
+            },
+            "page_frame_elements": 2,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 26,
+        "tspan_elements": 14,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#0B1F33",
+            "#163A5F",
+            "#1E3A5F"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+    },
+    {
+      "file": "02_market_pain_points.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/02_market_pain_points.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p02-footer:fill None -> '#475569'; p02-footer:font-size None -> '14'; text[70]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 28,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 6,
+            "gradient_uses": 0,
+            "filter_uses": 1,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 11,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "diamond": 1,
+              "homePlate": 1,
+              "leftBrace": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 28,
+        "tspan_elements": 11,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+    },
+    {
+      "file": "03_four_step_loop.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/03_four_step_loop.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p03-footer:fill None -> '#475569'; p03-footer:font-size None -> '14'; text[78]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 21,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 11,
+            "gradient_uses": 0,
+            "filter_uses": 4,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 7,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 4,
+            "preset_names": {
+              "chevron": 3,
+              "homePlate": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 21,
+        "tspan_elements": 27,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+    },
+    {
+      "file": "04_avoid_risk_shields.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/04_avoid_risk_shields.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p04-footer:fill None -> '#475569'; p04-footer:font-size None -> '14'; text[76]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 21,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 9,
+            "gradient_uses": 0,
+            "filter_uses": 2,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 10,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "snip1Rect": 1,
+              "trapezoid": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 21,
+        "tspan_elements": 26,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+    },
+    {
+      "file": "05_hunt_capital_footprints.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/05_hunt_capital_footprints.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p05-footer:fill None -> '#475569'; p05-footer:font-size None -> '14'; text[95]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 24,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 6,
+          "effects": {
+            "inline_emphasis_runs": 16,
+            "gradient_uses": 0,
+            "filter_uses": 5,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 13,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "round2SameRect": 1,
+              "wedgeRoundRectCallout": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 24,
+        "tspan_elements": 38,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+    }
+  ]
+}

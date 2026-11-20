@@ -85,26 +85,75 @@ class TestComputeBuyQuantity:
         assert res["remaining_invest"] == 0.0
 
     def test_cash_constraint_binds_when_insufficient(self):
-        """现金不足时，qty 取 min(max_by_pct, max_by_cash)。"""
+        """现金不足时，qty 取 min(max_by_pct, max_by_cash)（含真实买单费用）。"""
         res = _call(
             current_pos_value=0.0, fraction=1.0, available_cash=5_000.0,
             portfolio_value=5_000.0,
         )
-        # max_by_pct = int(5000*0.2/10/100)*100 = 100；max_by_cash = int(5000/10/100)*100=500
+        # max_by_pct = int(5000*0.2/10/100)*100 = 100；
+        # 含买单最低佣金 5 元+过户费：500 股需 5005.05 > 5000，故 max_by_cash = 400
         assert res["qty"] == 100
         assert res["max_by_pct"] == 100
-        assert res["max_by_cash"] == 500
+        assert res["max_by_cash"] == 400
 
     def test_reserved_cash_reduces_max_by_cash(self):
-        """reserved_cash 从 available_cash 中扣除，不影响仓位上限。"""
-        # 满仓 = 2000 股（2 万元）；现金 15000 - 预留 5000 = 10000 → 1000 股
+        """reserved_cash 从 available_cash 中扣除，不影响仓位上限（含真实买单费用）。"""
+        # 满仓 = 2000 股（2 万元）；现金 15000 - 预留 5000 = 10000；
+        # 1000 股含买费需 10005.10 > 10000，故可买 900 股
         res = _call(
             current_pos_value=0.0, fraction=1.0, available_cash=15_000.0,
             reserved_cash=5_000.0,
         )
         assert res["max_by_pct"] == 2000
-        assert res["max_by_cash"] == 1000
-        assert res["qty"] == 1000
+        assert res["max_by_cash"] == 900
+        assert res["qty"] == 900
+
+    def test_unlimited_max_position_pct_and_open_window_budget_cap(self):
+        """max_position_pct=None 取消全天单票比例上限；早段剩余预算独立约束单票新增。"""
+        unbounded = compute_buy_quantity(
+            price=10.0,
+            portfolio_value=173_007.59,
+            available_cash=128_032.59,
+            max_position_pct=None,
+            reserved_cash=0.0,
+            current_position_value=0.0,
+            initial_size_fraction=1.0,
+            lot_size=100,
+        )
+        assert unbounded["position_cap_enabled"] is False
+        assert unbounded["max_by_pct"] is None
+        assert unbounded["qty"] == 12_700
+
+        early_capped = compute_buy_quantity(
+            price=10.0,
+            portfolio_value=173_007.59,
+            available_cash=128_032.59,
+            max_position_pct=None,
+            reserved_cash=0.0,
+            current_position_value=0.0,
+            initial_size_fraction=1.0,
+            lot_size=100,
+            open_window_symbol_remaining=25_606.518,
+        )
+        assert early_capped["qty"] == 2_500
+        assert early_capped["max_by_open_window"] == 2_500
+        assert early_capped["estimated_cash_cost"] <= 25_606.52
+
+        # 早段单票剩余不足一手（但账户现金充足）→ position_limit_blocked（非 cash_blocked）
+        early_blocked = compute_buy_quantity(
+            price=10.0,
+            portfolio_value=173_007.59,
+            available_cash=100_000.0,
+            max_position_pct=None,
+            reserved_cash=0.0,
+            current_position_value=0.0,
+            initial_size_fraction=1.0,
+            lot_size=100,
+            open_window_symbol_remaining=500.0,
+        )
+        assert early_blocked["qty"] == 0
+        assert early_blocked["block_outcome"] == "position_limit_blocked"
+        assert early_blocked["open_window_budget_blocked"] is True
 
     def test_lot_size_alignment(self):
         """非整 lot 的结果应向下取整到 lot_size。"""

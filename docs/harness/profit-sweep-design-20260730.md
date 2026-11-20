@@ -7,6 +7,7 @@
 - 已接受剩余风险：单次可能多变现不足一个 `sweep_step` 的持仓；锁定利润导致上行期跑输满复利。2026-10-23 取消折扣后，后一项风险加强：超过本金且满一个步进的盈利不再参与复利。
 - 现网决策（2026-08-03）：影子期 **1 个交易日（当日）**；**下一交易日** `POST /api/paper-trading/sweep/enable` 启用 Phase 1；提现/背书路径与 Phase 2 仍按门禁顺序快节奏推进，不因缩短影子期而合并跳过。
 - 规则修订（2026-10-23）：取消触发线和锁定比例。超过本金的高水位盈利按 `sweep_step` 全额锁定。依据与生效边界见 §5.1、§9.1。
+- 规则修订（2026-11-19，同步 `paper-trading-order-behavior-correction-plan-20260831.md` §8.6 / `QH-CAP-20261119`）：支持历史已提现利润返投单独累计（`reinvested_withdrawn_total`），保留毛累计 `swept_total` / `withdrawn_total` 与历史提现记录；结算、风控及展示凡加回场外款处统一使用净外提 `net_withdrawn_total = withdrawn_total - reinvested_withdrawn_total`。新增受控原子对账与幂等事件键（`account_sweep_events.idempotency_key`），不改变原有 `locked_in_account` / `capital_hold` 语义，保留既有利润落袋政策与执行器开关状态。
 
 ---
 
@@ -41,6 +42,7 @@ CREATE TABLE IF NOT EXISTS account_sweep_ledger (
     target_swept_high_water NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (target_swept_high_water >= 0),
     swept_total         NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (swept_total >= 0),
     withdrawn_total     NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (withdrawn_total >= 0),
+    reinvested_withdrawn_total NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (reinvested_withdrawn_total >= 0),
     pending_withdrawal  NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (pending_withdrawal >= 0),
     pending_realization NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (pending_realization >= 0),
     realization_inflight NUMERIC(18,2) NOT NULL DEFAULT 0 CHECK (realization_inflight >= 0),
@@ -52,6 +54,7 @@ CREATE TABLE IF NOT EXISTS account_sweep_ledger (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CHECK (withdrawn_total <= swept_total),
+    CHECK (reinvested_withdrawn_total <= withdrawn_total),
     CHECK (pending_withdrawal <= swept_total - withdrawn_total),
     CHECK (swept_total <= target_swept_high_water)
 );
@@ -59,6 +62,7 @@ CREATE TABLE IF NOT EXISTS account_sweep_ledger (
 
 - 金额列 `NUMERIC(18,2)` + CHECK，应用层 `Decimal`，仅 sizing 边界转 float。
 - **在账锁定额** `locked_in_account = swept_total - withdrawn_total`。
+- **净场外提现额**（2026-11-19 修订）：`net_withdrawn_total = withdrawn_total - reinvested_withdrawn_total`。历史毛累计 `swept_total` / `withdrawn_total` 保留不清零；旧账号默认 `reinvested_withdrawn_total = 0`，与既有口径逐分等价。
 - **sizing 扣减口径**（v6 修订，§5.2）：`capital_hold = locked_in_account + realized_cash_reserved + realization_inflight`。
 - **背书校验口径**（保持）：`locked_in_account + realized_cash_reserved`——未成交的 inflight 不是现有现金，不参与背书判定，但必须参与 sizing。
 - 状态语义：`disabled`/`alarm_readonly` 仅停止新增结算；已有 `capital_hold` 各分量持续参与 sizing 扣减。
@@ -82,9 +86,9 @@ realized_cash_reserved = 0
 
 重置事务（行锁台账）**必须携带操作备注（note，必填）**，并把重置前后**完整字段快照**写入 `epoch_reset` 事件 payload（`{before: {...全部列}, after: {...}, note}`）。由此不可能抹掉未提现锁定额或任何在途责任。
 
-### 3.3 事件表 `account_sweep_events`（不变）
+### 3.3 事件表 `account_sweep_events`（2026-11-19 扩充幂等键与外部资金流事件）
 
-`event_uid VARCHAR(36)` UUIDv4 唯一；`event_type`：settlement / sweep / reserve_convert / reserve_release / withdraw_request / withdraw_confirm / withdraw_cancel / withdraw_expire / config_change / deposit_adjust / backing_alert / epoch_reset；`payload JSONB`；索引 `(account_id, created_at DESC)`。
+`event_uid VARCHAR(36)` UUIDv4 唯一；`idempotency_key VARCHAR(128) NULL` + 部分唯一索引 `(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL` 保证受控外部资金对齐幂等与防并发重复加钱；`event_type`：settlement / sweep / reserve_convert / reserve_release / withdraw_request / withdraw_confirm / withdraw_cancel / withdraw_expire / config_change / deposit_adjust / principal_deposit / withdrawn_reinvest / capital_alignment / backing_alert / epoch_reset；`payload JSONB`；索引 `(account_id, created_at DESC)`。
 
 ### 3.4 提现申请表 `account_withdrawal_requests`（不变）
 
@@ -121,7 +125,8 @@ request_id UUIDv4 主键；时点 `requested_cash`/`requested_total_assets`/`pos
 当前不会立刻产生可提现额：2026-10-23 调整后权益 91,177.94，低于本金，当日可支撑利润为 0。下一交易日结算只会把目标从 6,000 抬到 13,000，锁定增量仍为 0，不卖出、不新增提现。以后总资产回到 101,000（已提现 6,000 加回后为 107,000）且现金够一个步进时，才锁定下一个 1,000；现金不够则进入变现缺口。这不要求先创 113,026 以上的新高。已提现的 6,000 不追回，已经亏掉的本金不锁定。
 
 ```python
-adj_equity = snap.total_assets + ledger.withdrawn_total
+net_withdrawn = max(Decimal(0), ledger.withdrawn_total - ledger.reinvested_withdrawn_total)
+adj_equity = snap.total_assets + net_withdrawn
 ledger.profit_high_water = max(ledger.profit_high_water, adj_equity)
 eligible_profit = max(0, ledger.profit_high_water - ledger.principal)
 # 2026-10-23：不再乘 sweep_ratio，也不再看 sweep_trigger。
@@ -264,9 +269,9 @@ order.occupied_amount = 0
 
 ---
 
-## 8. 背书缺口监控（前轮已通过，摘要）
+## 8. 背书缺口监控（前轮已通过，2026-11-19 增补受控资金对齐边界）
 
-判定式 `available_cash < locked_in_account + realized_cash_reserved - ε`（**不含 inflight**，§5.2），位于结算事务字段修改之前；告警分支直接 COMMIT，不推进幂等日期；能力边界：仅证明背书存在，不识别所有未登记外部出入金；`deposit-adjust` 同额同步 `principal` 与 `profit_high_water`。
+判定式 `available_cash < locked_in_account + realized_cash_reserved - ε`（**不含 inflight**，§5.2），位于结算事务字段修改之前；告警分支直接 COMMIT，不推进幂等日期；能力边界：仅证明背书存在，不识别所有未登记外部出入金；既有 `deposit-adjust` 仅适用于纯新增本金同额平移 `principal` 与 `profit_high_water`，不处理历史提现返投。含“新增本金 + 历史提现返投”的外部资金到位（如 `QH-CAP-20261119`：100,000 新本金 + 6,000 返投 = 106,000）必须走受控原子对账入口（`POST /api/paper-trading/sweep/reconcile-capital` 或 CLI），仅对新增本金平移 `principal` 与 `profit_high_water`，返投计入 `reinvested_withdrawn_total`（保留毛累计 `swept_total`/`withdrawn_total`），并按账户门、订单静默、持仓与余额差交叉核验、DB 行锁及稳定事件号幂等单事务落库；严禁在进程启动时执行。
 
 ---
 
@@ -367,10 +372,10 @@ T6 10:00-10:05 窗口内即使 bridge 现金已到账，`capital_hold` 始终覆
 
 ## 12. 口径与既有机制关系（前轮已认可，摘要）
 
-- `max_loss_budget`：总账户口径不变；锁定盈利延迟暂停（极端可亏 `budget + locked_in_account`），已知且接受。
-- `reserve_cash_pct`：基数改 `effective_portfolio`，不重复计提。
+- `max_loss_budget`：总账户口径纳入净场外提现 `net_withdrawn_total` 计算调整后权益（`current_equity + net_withdrawn_total`），避免合法提现误触发止损或返投重复加回；锁定盈利仍不额外削减亏损预算。
+- `reserve_cash_pct`：基数改 `effective_portfolio`，不重复计提；激进组置空（0 策略额外预留）。
 - 会话生命周期：不触碰台账；新会话首日即扣减。
-- 归一化对比：`portfolio_value / baseline_equity` 不变。
+- 归一化对比：无外部现金流时 `portfolio_value / baseline_equity` 不变；存在新增本金/返投等外部现金流时，不以最新总本金替换历史曲线分母，跨资金流窗口百分比明确标注未调整/不可比较，防止生成资金流伪收益与伪回撤。
 - 架构红线：台账非账本、不参与对账，bridge 唯一事实源（architecture.md:1232-1248）。
 
 ---

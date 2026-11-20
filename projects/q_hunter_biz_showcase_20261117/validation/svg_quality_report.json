@@ -1,0 +1,1073 @@
+{
+  "schema": "ppt-master.svg-quality-report.v1",
+  "stage": "final",
+  "target": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117",
+  "source_fingerprint": {
+    "algorithm": "sha256",
+    "digest": "335fbb5763dc868384334340625a3953cbb1a91171b5c6a6b441d204c2a2b0cb",
+    "file_count": 12,
+    "files": [
+      {
+        "file": "01_cover.svg",
+        "sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+      },
+      {
+        "file": "02_market_pain_points.svg",
+        "sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+      },
+      {
+        "file": "03_four_step_loop.svg",
+        "sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+      },
+      {
+        "file": "04_avoid_risk_shields.svg",
+        "sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+      },
+      {
+        "file": "05_hunt_capital_footprints.svg",
+        "sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+      },
+      {
+        "file": "06_hunt_catalysts_and_recovery.svg",
+        "sha256": "52a0c6f78346a6882653c6a1214a158e97f88d845e421527c8566ce4cad52b84"
+      },
+      {
+        "file": "07_resonance_decision_funnel.svg",
+        "sha256": "dde1638cd5aa630e86d4b9bc1daaab5ea852964445583e35306966bd52ad5f07"
+      },
+      {
+        "file": "08_three_strategy_groups.svg",
+        "sha256": "e43cdd2174ea59019736293750750b693b28d7628416a829eedd0d82b8efdbaf"
+      },
+      {
+        "file": "09_all_weather_discipline.svg",
+        "sha256": "cae8e73b0780d6fb25b15a807e27cedbf17b1f818d7ad5187cab472603860a27"
+      },
+      {
+        "file": "10_profit_sweep_ratchet.svg",
+        "sha256": "29a9c1a27dde9e378b8f3bafc6a6d76deb78cce47453d163434824ed1ea14387"
+      },
+      {
+        "file": "11_workbench_and_bark_follow.svg",
+        "sha256": "feb3e47c49133feb61f534631121643dab9e8f3c2e18ffe0587be99ff8aeae1a"
+      },
+      {
+        "file": "12_summary_and_onboarding.svg",
+        "sha256": "b8dd2b7e8c49cbdbaa50dd8ab2dce7b2cf64de1d2b8ea3d0ccdae5b3852fd2c7"
+      }
+    ]
+  },
+  "summary": {
+    "total": 12,
+    "passed": 5,
+    "warnings": 7,
+    "errors": 0
+  },
+  "issue_types": {},
+  "categories": {
+    "blocking": {
+      "count": 0,
+      "issues": []
+    },
+    "introduced": {
+      "count": 8,
+      "issues": [
+        {
+          "file": "01_cover.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): cover-footer:fill None -> '#CBD5E1'; cover-footer:font-size None -> '14'; text[76]:fill '#CBD5E1' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "02_market_pain_points.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p02-footer:fill None -> '#475569'; p02-footer:font-size None -> '14'; text[70]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "03_four_step_loop.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p03-footer:fill None -> '#475569'; p03-footer:font-size None -> '14'; text[78]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "04_avoid_risk_shields.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p04-footer:fill None -> '#475569'; p04-footer:font-size None -> '14'; text[76]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "05_hunt_capital_footprints.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p05-footer:fill None -> '#475569'; p05-footer:font-size None -> '14'; text[95]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "07_resonance_decision_funnel.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[66]:fill '#0F2942' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "11_workbench_and_bark_follow.svg",
+          "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[47]:fill '#FFFFFF' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+        },
+        {
+          "file": "11_workbench_and_bark_follow.svg",
+          "message": "<text> (x=94, y=300; text='• 最终裁决：OPEN（新开仓） · 综…') exceeds <g id=\"p11-col1-snapshot\"> data-pptx-bounds on the horizontal axis: content (94.0, 286.4)-(435.1, 405.6), container (56.0, 142.0)-(434.0, 590.0), overflow horizontal 0.3%, vertical 0.0% (error above 5%); expand the root module bounds into available non-overlapping space; otherwise reflow the text; ≈14.8 px per mixed char at 16px incl. headroom; ≈25 chars fit in 378 px"
+        }
+      ]
+    },
+    "inherited": {
+      "count": 0,
+      "issues": []
+    },
+    "source-import": {
+      "count": 0,
+      "summary": {
+        "warning_count": 0,
+        "by_code": {}
+      }
+    }
+  },
+  "drift": {
+    "colors": {
+      "#000000": [
+        "01_cover.svg",
+        "02_market_pain_points.svg",
+        "03_four_step_loop.svg",
+        "04_avoid_risk_shields.svg",
+        "05_hunt_capital_footprints.svg",
+        "06_hunt_catalysts_and_recovery.svg",
+        "07_resonance_decision_funnel.svg",
+        "08_three_strategy_groups.svg",
+        "09_all_weather_discipline.svg",
+        "10_profit_sweep_ratchet.svg",
+        "11_workbench_and_bark_follow.svg",
+        "12_summary_and_onboarding.svg"
+      ],
+      "#0B1F33": [
+        "01_cover.svg",
+        "12_summary_and_onboarding.svg"
+      ],
+      "#163A5F": [
+        "01_cover.svg",
+        "12_summary_and_onboarding.svg"
+      ],
+      "#1E3A5F": [
+        "01_cover.svg",
+        "03_four_step_loop.svg",
+        "05_hunt_capital_footprints.svg",
+        "07_resonance_decision_funnel.svg",
+        "09_all_weather_discipline.svg",
+        "12_summary_and_onboarding.svg"
+      ],
+      "#FEF2F2": [
+        "02_market_pain_points.svg",
+        "04_avoid_risk_shields.svg",
+        "05_hunt_capital_footprints.svg",
+        "06_hunt_catalysts_and_recovery.svg",
+        "07_resonance_decision_funnel.svg",
+        "08_three_strategy_groups.svg",
+        "09_all_weather_discipline.svg",
+        "12_summary_and_onboarding.svg"
+      ]
+    },
+    "fonts": {},
+    "sizes": {}
+  },
+  "carrier_receipt": {
+    "scope": "informational-not-a-quota",
+    "pages": 12,
+    "totals": {
+      "text_elements": 295,
+      "image_placements": 0,
+      "icons": 52,
+      "svg_geometry_elements": 141,
+      "preset_shapes": 38,
+      "page_frame_elements": 13,
+      "marker_uses": 0,
+      "inline_emphasis_runs": 99,
+      "gradient_uses": 3,
+      "filter_uses": 37,
+      "text_effects": 0
+    },
+    "pages_with": {
+      "images": 0,
+      "icons": 12,
+      "presets": 12,
+      "charts": 0,
+      "tables": 0,
+      "formulas": 0,
+      "inline_emphasis_runs": 12,
+      "gradient_uses": 2,
+      "filter_uses": 11,
+      "text_effects": 0
+    },
+    "relationship_pages": 11,
+    "geometry_elements": {
+      "circle": 3,
+      "ellipse": 0,
+      "line": 12,
+      "path": 2,
+      "polygon": 0,
+      "polyline": 0,
+      "rect": 124
+    },
+    "preset_names": {
+      "chevron": 9,
+      "diamond": 1,
+      "downArrow": 2,
+      "homePlate": 4,
+      "leftBrace": 1,
+      "plaque": 1,
+      "rightArrow": 2,
+      "round2SameRect": 4,
+      "snip1Rect": 1,
+      "snip2DiagRect": 4,
+      "snip2SameRect": 3,
+      "trapezoid": 5,
+      "wedgeRoundRectCallout": 1
+    },
+    "native_objects": {
+      "chart": 0,
+      "formula_block": 0,
+      "formula_inline": 0,
+      "other": 0,
+      "table": 0
+    },
+    "image_page_max_frame_share_range": []
+  },
+  "project_issues": {
+    "template": [],
+    "animation": [],
+    "illustration": [],
+    "communication_trace": [],
+    "pptx_structure": []
+  },
+  "files": [
+    {
+      "file": "01_cover.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/01_cover.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): cover-footer:fill None -> '#CBD5E1'; cover-footer:font-size None -> '14'; text[76]:fill '#CBD5E1' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 26,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 5,
+            "gradient_uses": 2,
+            "filter_uses": 1,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 13,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 0,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "rightArrow": 1,
+              "snip2DiagRect": 1
+            },
+            "page_frame_elements": 2,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 26,
+        "tspan_elements": 14,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#0B1F33",
+            "#163A5F",
+            "#1E3A5F"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+    },
+    {
+      "file": "02_market_pain_points.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/02_market_pain_points.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p02-footer:fill None -> '#475569'; p02-footer:font-size None -> '14'; text[70]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 28,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 6,
+            "gradient_uses": 0,
+            "filter_uses": 1,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 11,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "diamond": 1,
+              "homePlate": 1,
+              "leftBrace": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 28,
+        "tspan_elements": 11,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+    },
+    {
+      "file": "03_four_step_loop.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/03_four_step_loop.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p03-footer:fill None -> '#475569'; p03-footer:font-size None -> '14'; text[78]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 21,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 11,
+            "gradient_uses": 0,
+            "filter_uses": 4,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 7,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 4,
+            "preset_names": {
+              "chevron": 3,
+              "homePlate": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 21,
+        "tspan_elements": 27,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+    },
+    {
+      "file": "04_avoid_risk_shields.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/04_avoid_risk_shields.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p04-footer:fill None -> '#475569'; p04-footer:font-size None -> '14'; text[76]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 21,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 9,
+            "gradient_uses": 0,
+            "filter_uses": 2,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 10,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "snip1Rect": 1,
+              "trapezoid": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 21,
+        "tspan_elements": 26,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+    },
+    {
+      "file": "05_hunt_capital_footprints.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/05_hunt_capital_footprints.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p05-footer:fill None -> '#475569'; p05-footer:font-size None -> '14'; text[95]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 24,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 6,
+          "effects": {
+            "inline_emphasis_runs": 16,
+            "gradient_uses": 0,
+            "filter_uses": 5,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 13,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 2,
+            "preset_names": {
+              "round2SameRect": 1,
+              "wedgeRoundRectCallout": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 24,
+        "tspan_elements": 38,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+    },
+    {
+      "file": "06_hunt_catalysts_and_recovery.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/06_hunt_catalysts_and_recovery.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 27,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 7,
+            "gradient_uses": 0,
+            "filter_uses": 6,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 15,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "round2SameRect": 3
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 27,
+        "tspan_elements": 25,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "52a0c6f78346a6882653c6a1214a158e97f88d845e421527c8566ce4cad52b84"
+    },
+    {
+      "file": "07_resonance_decision_funnel.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/07_resonance_decision_funnel.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[66]:fill '#0F2942' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 25,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 3,
+          "effects": {
+            "inline_emphasis_runs": 5,
+            "gradient_uses": 0,
+            "filter_uses": 2,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 12,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 5,
+            "preset_names": {
+              "rightArrow": 1,
+              "trapezoid": 4
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 25,
+        "tspan_elements": 9,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "dde1638cd5aa630e86d4b9bc1daaab5ea852964445583e35306966bd52ad5f07"
+    },
+    {
+      "file": "08_three_strategy_groups.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/08_three_strategy_groups.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 37,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 1,
+          "effects": {
+            "inline_emphasis_runs": 8,
+            "gradient_uses": 0,
+            "filter_uses": 0,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 10,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "snip2SameRect": 3
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 37,
+        "tspan_elements": 14,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "e43cdd2174ea59019736293750750b693b28d7628416a829eedd0d82b8efdbaf"
+    },
+    {
+      "file": "09_all_weather_discipline.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/09_all_weather_discipline.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 25,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 6,
+          "effects": {
+            "inline_emphasis_runs": 7,
+            "gradient_uses": 0,
+            "filter_uses": 4,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 8,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 5,
+            "preset_names": {
+              "chevron": 4,
+              "homePlate": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 25,
+        "tspan_elements": 11,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#1E3A5F",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "cae8e73b0780d6fb25b15a807e27cedbf17b1f818d7ad5187cab472603860a27"
+    },
+    {
+      "file": "10_profit_sweep_ratchet.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/10_profit_sweep_ratchet.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 18,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 4,
+          "effects": {
+            "inline_emphasis_runs": 8,
+            "gradient_uses": 0,
+            "filter_uses": 4,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 8,
+              "circle": 3,
+              "ellipse": 0,
+              "line": 2,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 2
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "downArrow": 2,
+              "plaque": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 18,
+        "tspan_elements": 15,
+        "contextual_values": {
+          "colors": [
+            "#000000"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "29a9c1a27dde9e378b8f3bafc6a6d76deb78cce47453d163434824ed1ea14387"
+    },
+    {
+      "file": "11_workbench_and_bark_follow.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/11_workbench_and_bark_follow.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [
+        "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[47]:fill '#FFFFFF' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)",
+        "<text> (x=94, y=300; text='• 最终裁决：OPEN（新开仓） · 综…') exceeds <g id=\"p11-col1-snapshot\"> data-pptx-bounds on the horizontal axis: content (94.0, 286.4)-(435.1, 405.6), container (56.0, 142.0)-(434.0, 590.0), overflow horizontal 0.3%, vertical 0.0% (error above 5%); expand the root module bounds into available non-overlapping space; otherwise reflow the text; ≈14.8 px per mixed char at 16px incl. headroom; ≈25 chars fit in 378 px"
+      ],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 21,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 11,
+            "gradient_uses": 0,
+            "filter_uses": 3,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 9,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "snip2DiagRect": 3
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 21,
+        "tspan_elements": 30,
+        "contextual_values": {
+          "colors": [
+            "#000000"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "feb3e47c49133feb61f534631121643dab9e8f3c2e18ffe0587be99ff8aeae1a"
+    },
+    {
+      "file": "12_summary_and_onboarding.svg",
+      "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/svg_output/12_summary_and_onboarding.svg",
+      "exists": true,
+      "errors": [],
+      "warnings": [],
+      "info": {
+        "viewbox": "0 0 1280 720",
+        "carrier_receipt": {
+          "text_elements": 22,
+          "images": {
+            "placements": 0,
+            "files": [],
+            "max_frame_share": 0.0
+          },
+          "icons": 5,
+          "effects": {
+            "inline_emphasis_runs": 6,
+            "gradient_uses": 1,
+            "filter_uses": 5,
+            "text_effects": 0
+          },
+          "geometry": {
+            "svg_elements": {
+              "rect": 8,
+              "circle": 0,
+              "ellipse": 0,
+              "line": 1,
+              "polyline": 0,
+              "polygon": 0,
+              "path": 0
+            },
+            "preset_shapes": 3,
+            "preset_names": {
+              "chevron": 2,
+              "homePlate": 1
+            },
+            "page_frame_elements": 1,
+            "marker_uses": {
+              "start": 0,
+              "mid": 0,
+              "end": 0
+            }
+          },
+          "native_objects": {
+            "chart": 0,
+            "table": 0,
+            "formula_block": 0,
+            "formula_inline": 0,
+            "other": 0
+          }
+        },
+        "fonts": [
+          "Microsoft YaHei, Arial",
+          "SimHei, Trebuchet MS"
+        ],
+        "text_elements": 22,
+        "tspan_elements": 18,
+        "contextual_values": {
+          "colors": [
+            "#000000",
+            "#0B1F33",
+            "#163A5F",
+            "#1E3A5F",
+            "#FEF2F2"
+          ]
+        }
+      },
+      "passed": true,
+      "source_sha256": "b8dd2b7e8c49cbdbaa50dd8ab2dce7b2cf64de1d2b8ea3d0ccdae5b3852fd2c7"
+    }
+  ]
+}

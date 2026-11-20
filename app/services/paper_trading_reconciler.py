@@ -28,9 +28,9 @@ from app.services.bridge_adapter import _TERMINAL_STATUSES
 from app.services.paper_trading_accounting import (
     actual_execution_fee_total,
     actual_realized_pnl_fee_total,
+    extract_trusted_account_capital,
     get_trade_execution_fees,
     merge_execution_fees,
-    normalize_bridge_account_snapshot,
     normalize_execution_fees,
 )
 from app.services.paper_trading_base import (
@@ -86,10 +86,14 @@ from app.services.paper_trading_helpers import (
     _is_stale_open_sell_price,
     _is_retry_backoff_satisfied,
     _is_submission_uncertain_trade,
+    _is_trade_retry_terminated,
     _parse_optional_datetime,
     SLOT_OCCUPYING_BUY_STATUSES,
-    occupying_buy_symbols_from_broker_orders,
+    estimate_buy_fees,
+    normalize_decision_time_cst,
+    occupying_buy_orders_from_broker_orders,
     should_reserve_batch_slot,
+    trade_matches_trade_date,
     _resolve_retry_attempt_count,
     _resolve_retry_root_trade_id,
     _resolve_retry_trigger_reason,
@@ -148,6 +152,36 @@ class OrderReconcilerService(BasePaperSubService):
             query = query.filter(PaperTrade.symbol == symbol)
         return query.order_by(PaperTrade.created_at.asc()).all()
 
+    def get_slot_occupying_buy_trades(self, session_id: int) -> list[PaperTrade]:
+        """返回占槽买单对象列表（排除已被子重试单接管的父单）。"""
+        rows = (
+            self.db.query(PaperTrade)
+            .filter(
+                PaperTrade.session_id == session_id,
+                PaperTrade.direction == "buy",
+                PaperTrade.order_status.in_(sorted(SLOT_OCCUPYING_BUY_STATUSES)),
+            )
+            .order_by(PaperTrade.created_at.asc())
+            .all()
+        )
+        return [trade for trade in rows if not _is_trade_retry_terminated(trade)]
+
+    def get_today_buy_trades(
+        self,
+        session_id: int,
+        trade_date: str,
+        symbol: str | None = None,
+    ) -> list[PaperTrade]:
+        """加载该会话当日全部买单（含成交/部分成交/在途/撤单/拒单），供早段累计新增预算核定。"""
+        query = self.db.query(PaperTrade).filter(
+            PaperTrade.session_id == session_id,
+            PaperTrade.direction == "buy",
+        )
+        if symbol is not None:
+            query = query.filter(PaperTrade.symbol == symbol)
+        rows = query.order_by(PaperTrade.created_at.asc(), PaperTrade.id.asc()).all()
+        return [trade for trade in rows if trade_matches_trade_date(trade, trade_date)]
+
     def get_slot_occupying_buy_symbols(self, session_id: int) -> set[str]:
         """占持仓槽位的买单 symbol 集合（2026-08-31 委托行为修正 T3）。
 
@@ -159,26 +193,13 @@ class OrderReconcilerService(BasePaperSubService):
         :meth:`load_slot_occupying_buy_symbols_strict` 获取带成功标志的结果，
         不得把查询失败解释为空集合后继续开仓。
         """
-        rows = (
-            self.db.query(PaperTrade.symbol)
-            .filter(
-                PaperTrade.session_id == session_id,
-                PaperTrade.direction == "buy",
-                PaperTrade.order_status.in_(sorted(SLOT_OCCUPYING_BUY_STATUSES)),
-            )
-            .distinct()
-            .all()
-        )
-        return {str(symbol) for (symbol,) in rows if symbol}
+        trades = self.get_slot_occupying_buy_trades(session_id)
+        return {str(trade.symbol) for trade in trades if trade.symbol}
 
-    def load_slot_occupying_buy_symbols_strict(
+    def load_slot_occupying_buy_orders_strict(
         self, session_id: int
-    ) -> tuple[bool, set[str], set[str]]:
-        """strict 版占槽查询：返回 ``(ok, local_symbols, broker_symbols)``。
-
-        ``ok=False`` 表示查询失败，集合视为未知而非空；调用方必须
-        fail-closed（禁止新 OPEN/ADD）。
-        """
+    ) -> tuple[bool, set[str], set[str], list[dict[str, Any]]]:
+        """strict 版占槽买单查询：返回 ``(ok, local_symbols, broker_symbols, broker_orders)``。"""
         try:
             local_symbols = self.get_slot_occupying_buy_symbols(session_id)
         except Exception as exc:  # noqa: BLE001
@@ -188,7 +209,7 @@ class OrderReconcilerService(BasePaperSubService):
                 exc,
                 exc_info=True,
             )
-            return False, set(), set()
+            return False, set(), set(), []
         query_result = self._service.bridge.query_orders_strict()
         if not query_result.success:
             logger.error(
@@ -196,9 +217,25 @@ class OrderReconcilerService(BasePaperSubService):
                 session_id,
                 query_result.error,
             )
-            return False, set(), set()
-        broker_symbols = occupying_buy_symbols_from_broker_orders(query_result.items)
-        return True, set(local_symbols), set(broker_symbols)
+            return False, set(), set(), []
+        broker_orders = occupying_buy_orders_from_broker_orders(query_result.items)
+        broker_symbols = {
+            str(order["symbol"]) for order in broker_orders if order.get("symbol")
+        }
+        return True, set(local_symbols), broker_symbols, broker_orders
+
+    def load_slot_occupying_buy_symbols_strict(
+        self, session_id: int
+    ) -> tuple[bool, set[str], set[str]]:
+        """strict 版占槽查询：返回 ``(ok, local_symbols, broker_symbols)``。
+
+        ``ok=False`` 表示查询失败，集合视为未知而非空；调用方必须
+        fail-closed（禁止新 OPEN/ADD）。
+        """
+        ok, local_symbols, broker_symbols, _ = self.load_slot_occupying_buy_orders_strict(
+            session_id
+        )
+        return ok, local_symbols, broker_symbols
 
     def get_open_buy_trade_map(self, session_id: int) -> dict[str, list[PaperTrade]]:
         trade_map: dict[str, list[PaperTrade]] = {}
@@ -269,13 +306,17 @@ class OrderReconcilerService(BasePaperSubService):
         session_id: int,
         *,
         account_snapshot: Any = ...,
+        validated_capital: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """从 bridge 同步持仓状态到本地 PaperPosition。
 
-        ``get_account_snapshot()`` 失败返回 ``None`` 时**不改持仓、返回空列表**。
-        这与"成功但空仓"无法从返回值区分，调用方若需要 fail-closed 必须走
-        :meth:`sync_positions_strict`。
+        写入前严格校验账户资金（显式可用现金或可验证净额、总权益）与持仓明细
+        （不得把缺失/异常/与 position_count 或 market_value 矛盾的 positions 当作空仓
+        清零旧持仓）；真实空仓 ``positions=[]`` 且校验通过时仍正常清零本地旧持仓。
+        快照不可用或校验失败时**不改账户现金、不改 metrics_json、不改任何持仓、不提交**，
+        返回空列表；需要 fail-closed 的调用方走 :meth:`sync_positions_strict`。
         """
+        self.last_sync_error: tuple[str, str] | None = None
         session = self._service.lifecycle.get_session(session_id)
         bridge_snap = (
             self._service.bridge.get_account_snapshot()
@@ -283,95 +324,172 @@ class OrderReconcilerService(BasePaperSubService):
             else account_snapshot
         )
 
-        result = []
-
-        if bridge_snap is not None:
-            normalized_account = normalize_bridge_account_snapshot(bridge_snap)
-            session.current_cash = float(
-                normalized_account.get("available_cash", session.current_cash)
+        if bridge_snap is None:
+            self.last_sync_error = (
+                "broker_account_snapshot_unavailable",
+                "broker 未返回账户快照",
             )
-            session.metrics_json = {
-                **(session.metrics_json or {}),
-                "terminal_account": {
-                    "total_assets": normalized_account.get("total_assets"),
-                    "available_cash": normalized_account.get("available_cash"),
-                    "holding_market_value": normalized_account.get(
-                        "holding_market_value"
-                    ),
-                    "floating_pnl": normalized_account.get("floating_pnl"),
-                    "position_count": normalized_account.get("position_count"),
-                    "synced_at": _utc_now().isoformat(),
-                },
-            }
+            return []
 
-            bridge_positions = normalized_account.get("positions", [])
-            seen_symbols: set[str] = set()
+        capital = (
+            validated_capital
+            if isinstance(validated_capital, dict) and validated_capital.get("ok")
+            else extract_trusted_account_capital(bridge_snap, require_positions=True)
+        )
+        if not capital.get("ok"):
+            reason = str(capital.get("reason") or "broker_account_snapshot_invalid")
+            detail = str(capital.get("detail") or "broker 账户快照校验失败")
+            self.last_sync_error = (reason, detail)
+            logger.error(
+                "sync_positions 拒绝不可信 broker 快照（保持原账户与持仓不变） | "
+                "session=%s reason=%s detail=%s",
+                session_id,
+                reason,
+                detail,
+            )
+            return []
 
-            for bp in bridge_positions:
-                symbol = str(bp.get("symbol", "")).strip()
-                if not symbol:
-                    continue
-                seen_symbols.add(symbol)
+        result: list[dict[str, Any]] = []
+        session.current_cash = float(capital["available_cash"])
+        session.metrics_json = {
+            **(session.metrics_json or {}),
+            "terminal_account": {
+                "total_assets": float(capital["total_equity"]),
+                "available_cash": float(capital["available_cash"]),
+                "frozen_cash": capital.get("frozen_cash"),
+                "holding_market_value": float(
+                    capital.get("holding_market_value") or 0.0
+                ),
+                "floating_pnl": float(capital.get("floating_pnl") or 0.0),
+                "position_count": int(capital.get("position_count") or 0),
+                "synced_at": _utc_now().isoformat(),
+            },
+        }
 
-                qty = int(float(bp.get("quantity") or 0))
-                sellable_qty = int(float(bp.get("sellable_quantity")))
-                volume_today = int(float(bp.get("volume_today") or 0))
-                order_frozen = int(float(bp.get("order_frozen") or 0))
-                avg_cost = float(bp.get("avg_cost") or 0.0)
-                market_value = float(bp.get("market_value") or 0.0)
-                unrealized_pnl = float(bp.get("unrealized_pnl") or 0.0)
+        bridge_positions = capital.get("positions", [])
+        seen_symbols: set[str] = set()
 
-                pos = (
-                    self.db.query(PaperPosition)
-                    .filter(
-                        PaperPosition.session_id == session_id,
-                        PaperPosition.symbol == symbol,
-                    )
-                    .first()
-                )
-                if pos is None:
-                    pos = PaperPosition(
-                        session_id=session_id,
-                        symbol=symbol,
-                        quantity=qty,
-                        avg_cost=avg_cost,
-                        market_value=market_value,
-                        unrealized_pnl=unrealized_pnl,
-                    )
-                    self.db.add(pos)
-                else:
-                    pos.quantity = qty
-                    pos.avg_cost = avg_cost
-                    pos.market_value = market_value
-                    pos.unrealized_pnl = unrealized_pnl
+        for bp in bridge_positions:
+            symbol = str(bp.get("symbol", "")).strip()
+            if not symbol:
+                continue
+            seen_symbols.add(symbol)
 
-                result.append(
-                    {
-                        "symbol": symbol,
-                        "quantity": qty,
-                        "sellable_quantity": sellable_qty,
-                        "volume_today": volume_today,
-                        "order_frozen": order_frozen,
-                        "avg_cost": avg_cost,
-                        "market_value": market_value,
-                    }
-                )
+            qty = int(float(bp.get("quantity") or 0))
+            sellable_qty = int(float(bp.get("sellable_quantity")))
+            volume_today = int(float(bp.get("volume_today") or 0))
+            order_frozen = int(float(bp.get("order_frozen") or 0))
+            avg_cost = float(bp.get("avg_cost") or 0.0)
+            market_value = float(bp.get("market_value") or 0.0)
+            unrealized_pnl = float(bp.get("unrealized_pnl") or 0.0)
 
-            # 清零 bridge 不再持有的本地持仓
-            local_all = (
+            pos = (
                 self.db.query(PaperPosition)
-                .filter(PaperPosition.session_id == session_id)
-                .all()
+                .filter(
+                    PaperPosition.session_id == session_id,
+                    PaperPosition.symbol == symbol,
+                )
+                .first()
             )
-            for lp in local_all:
-                if lp.symbol not in seen_symbols and lp.quantity > 0:
-                    lp.quantity = 0
-                    lp.market_value = 0.0
-                    lp.unrealized_pnl = 0.0
+            if pos is None:
+                pos = PaperPosition(
+                    session_id=session_id,
+                    symbol=symbol,
+                    quantity=qty,
+                    avg_cost=avg_cost,
+                    market_value=market_value,
+                    unrealized_pnl=unrealized_pnl,
+                )
+                self.db.add(pos)
+            else:
+                pos.quantity = qty
+                pos.avg_cost = avg_cost
+                pos.market_value = market_value
+                pos.unrealized_pnl = unrealized_pnl
+
+            result.append(
+                {
+                    "symbol": symbol,
+                    "quantity": qty,
+                    "sellable_quantity": sellable_qty,
+                    "volume_today": volume_today,
+                    "order_frozen": order_frozen,
+                    "avg_cost": avg_cost,
+                    "market_value": market_value,
+                }
+            )
+
+        # 清零 bridge 已确认不再持有的本地持仓（仅在快照严格校验通过后执行）
+        local_all = (
+            self.db.query(PaperPosition)
+            .filter(PaperPosition.session_id == session_id)
+            .all()
+        )
+        for lp in local_all:
+            if lp.symbol not in seen_symbols and lp.quantity > 0:
+                lp.quantity = 0
+                lp.market_value = 0.0
+                lp.unrealized_pnl = 0.0
 
         self.db.commit()
         self.db.refresh(session)
         return result
+
+    def sync_positions_strict_with_snapshot(
+        self, session_id: int
+    ) -> tuple[bool, list[dict[str, Any]], dict[str, Any] | None]:
+        """strict 版持仓同步并返回原始 broker 账户快照，避免同一批次重复查 /account。
+
+        严格校验先于账户/持仓写回：凡资金字段缺失/不可验证或持仓明细缺失/矛盾，
+        立即 fail-closed 返回 False，绝不写入 session 资金或清零旧持仓。
+        """
+        self.last_sync_error = None
+        try:
+            snapshot = self._service.bridge.get_account_snapshot()
+        except Exception as exc:  # noqa: BLE001
+            self.last_sync_error = (
+                "broker_account_snapshot_error",
+                f"broker 账户快照查询异常: {type(exc).__name__}: {exc}",
+            )
+            logger.error(
+                "strict 持仓同步失败 | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return False, [], None
+        capital = extract_trusted_account_capital(snapshot, require_positions=True)
+        if not capital.get("ok"):
+            reason = str(capital.get("reason") or "broker_account_snapshot_invalid")
+            detail = str(capital.get("detail") or "broker 账户快照不可信")
+            self.last_sync_error = (reason, detail)
+            logger.error(
+                "strict 持仓同步拒绝不可信 broker 快照（未写回账户与持仓） | "
+                "session=%s reason=%s detail=%s",
+                session_id,
+                reason,
+                detail,
+            )
+            return False, [], None
+        try:
+            positions = self.sync_positions(
+                session_id,
+                account_snapshot=snapshot,
+                validated_capital=capital,
+            )
+            return True, positions, snapshot
+        except Exception as exc:  # noqa: BLE001
+            self.last_sync_error = (
+                "broker_position_sync_apply_failed",
+                f"strict 持仓同步应用失败: {type(exc).__name__}: {exc}",
+            )
+            logger.error(
+                "strict 持仓同步应用失败 | session=%s err=%s",
+                session_id,
+                exc,
+                exc_info=True,
+            )
+            return False, [], None
 
     def sync_positions_strict(
         self, session_id: int
@@ -382,32 +500,8 @@ class OrderReconcilerService(BasePaperSubService):
         未知，调用方必须 fail-closed（禁止新 OPEN/ADD），不得把失败解释为空仓。
         ``get_account_snapshot()`` 返回 ``None`` 视为查询失败，即使未抛异常。
         """
-        try:
-            snapshot = self._service.bridge.get_account_snapshot()
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "strict 持仓同步失败 | session=%s err=%s",
-                session_id,
-                exc,
-                exc_info=True,
-            )
-            return False, []
-        if not isinstance(snapshot, dict):
-            logger.error(
-                "strict 持仓同步失败：broker 账户快照不可用，禁止解释为空仓 | session=%s",
-                session_id,
-            )
-            return False, []
-        try:
-            return True, self.sync_positions(session_id, account_snapshot=snapshot)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "strict 持仓同步应用失败 | session=%s err=%s",
-                session_id,
-                exc,
-                exc_info=True,
-            )
-            return False, []
+        ok, positions, _ = self.sync_positions_strict_with_snapshot(session_id)
+        return ok, positions
 
     # ---- 订单对账 -----------------------------------------------------------
 
@@ -537,6 +631,8 @@ class OrderReconcilerService(BasePaperSubService):
                 extra[_RECONCILE_MISSING_ORDER_LAST_AT_KEY] = now.isoformat()
 
                 submitted_at = trade.submitted_at or trade.created_at or now
+                if submitted_at.tzinfo is None and now.tzinfo is not None:
+                    submitted_at = submitted_at.replace(tzinfo=now.tzinfo)
                 order_age = now - submitted_at
                 filled_qty = int(trade.filled_quantity or 0)
                 can_auto_close = (
@@ -1097,6 +1193,7 @@ class OrderReconcilerService(BasePaperSubService):
         bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
         max_positions: int | None = None,
         slot_gate: Any = None,
+        sizing_context: Any = None,
         skip_buys: bool = False,
         broker_query_ok: bool = True,
     ) -> list[dict[str, Any]]:
@@ -1196,6 +1293,7 @@ class OrderReconcilerService(BasePaperSubService):
                     bridge_positions_by_symbol=bridge_positions_by_symbol,
                     max_positions=max_positions,
                     slot_gate=slot_gate,
+                    sizing_context=sizing_context,
                     broker_query_ok=broker_query_ok,
                 )
             except Exception:
@@ -1242,6 +1340,7 @@ class OrderReconcilerService(BasePaperSubService):
         bridge_positions_by_symbol: dict[str, dict[str, Any]] | None = None,
         max_positions: int | None = None,
         slot_gate: Any = None,
+        sizing_context: Any = None,
         broker_query_ok: bool = True,
     ) -> PaperTrade | None:
         """根据 trade 方向调用 :class:`OrderPlacementService`，并把失败的父 trade 透传。
@@ -1274,6 +1373,19 @@ class OrderReconcilerService(BasePaperSubService):
                     symbol,
                 )
                 return None
+            active_sizing = (
+                sizing_context
+                if sizing_context is not None
+                else getattr(slot_gate, "sizing_context", None)
+            )
+            if active_sizing is None:
+                logger.error(
+                    "retry buy skipped: missing trusted batch sizing context (fail-closed) | "
+                    "trade_id=%s symbol=%s",
+                    trade.id,
+                    symbol,
+                )
+                return None
             with slot_gate.row_lock() as locked:
                 if not locked or not slot_gate.sync_ok:
                     logger.error(
@@ -1282,30 +1394,199 @@ class OrderReconcilerService(BasePaperSubService):
                         symbol,
                     )
                     return None
-                occupied = slot_gate.state.occupied
-                limit = int(slot_gate.state.max_positions or max_positions or 0)
-                if symbol not in occupied and limit > 0 and len(occupied) >= limit:
+                gate_state = slot_gate.state
+                has_split_state = hasattr(gate_state, "position_symbols")
+                position_symbols = (
+                    set(getattr(gate_state, "position_symbols", set()) or set())
+                    if has_split_state
+                    else set()
+                )
+                batch_reserved = set(
+                    getattr(gate_state, "batch_reserved", set()) or set()
+                )
+                local_open_trades = list(
+                    getattr(slot_gate, "local_open_buy_trades", []) or []
+                )
+                other_local_buy_symbols = {
+                    str(t.symbol)
+                    for t in local_open_trades
+                    if getattr(t, "symbol", None)
+                    and getattr(t, "id", None) != trade.id
+                    and not _is_trade_retry_terminated(t)
+                }
+                parent_bridge_id = str(getattr(trade, "bridge_order_id", "") or "").strip()
+                parent_idem_key = str(getattr(trade, "idempotency_key", "") or "").strip()
+                broker_open_orders = list(
+                    getattr(slot_gate, "broker_open_buy_orders", []) or []
+                )
+                other_broker_buy_symbols = {
+                    str(o.get("symbol") or "")
+                    for o in broker_open_orders
+                    if o.get("symbol")
+                    and not (
+                        (
+                            parent_bridge_id
+                            and str(o.get("provider_order_id") or "").strip()
+                            == parent_bridge_id
+                        )
+                        or (
+                            parent_idem_key
+                            and str(o.get("client_order_id") or "").strip()
+                            == parent_idem_key
+                        )
+                    )
+                }
+                if not broker_open_orders:
+                    other_broker_buy_symbols = set(
+                        getattr(gate_state, "strict_broker_buy_symbols", set()) or set()
+                    )
+
+                # 同标的若已有其它在途/不确定买单或本批已占槽，严禁重试重复下单
+                if (
+                    symbol in other_local_buy_symbols
+                    or symbol in other_broker_buy_symbols
+                    or symbol in batch_reserved
+                ):
                     logger.warning(
-                        "retry buy skipped by capacity: trade_id=%s symbol=%s occupied=%s max=%s",
+                        "retry buy skipped: open/uncertain buy order already exists | "
+                        "trade_id=%s symbol=%s",
                         trade.id,
                         symbol,
-                        len(occupied),
+                    )
+                    return None
+
+                if has_split_state:
+                    other_occupied = (
+                        position_symbols
+                        | other_local_buy_symbols
+                        | other_broker_buy_symbols
+                        | batch_reserved
+                    )
+                else:
+                    other_occupied = set(getattr(gate_state, "occupied", set()) or set())
+
+                limit = int(getattr(gate_state, "max_positions", 0) or max_positions or 0)
+                is_add_retry = symbol in position_symbols
+                # 只要占位 >= 新上限（含存量超新上限过渡态），新标的（含父单为 submission_unknown 者）
+                # 绝不得借父单自身占槽绕过容量上限开出第 N+1 只。
+                if not is_add_retry and limit > 0 and len(other_occupied) >= limit:
+                    logger.warning(
+                        "retry buy skipped by capacity: trade_id=%s symbol=%s "
+                        "occupied_excluding_self=%s positions=%s max=%s",
+                        trade.id,
+                        symbol,
+                        len(other_occupied),
+                        len(position_symbols),
                         limit,
                     )
                     return None
+
+                pos_map = getattr(slot_gate, "local_positions_by_symbol", None) or {}
+                pos_obj = pos_map.get(symbol)
+                current_pos_qty = (
+                    int(getattr(pos_obj, "quantity", 0) or 0)
+                    if pos_obj is not None
+                    else 0
+                )
+                # 继承根买单的原始决策时点与早段预算边界：09:59 信号晚派/重试绝不得扩大原预算。
+                root_extra = (
+                    root_trade.extra if isinstance(getattr(root_trade, "extra", None), dict) else {}
+                )
+                trade_extra = (
+                    trade.extra if isinstance(getattr(trade, "extra", None), dict) else {}
+                )
+                root_sb = (
+                    root_extra.get("sizing_basis")
+                    if isinstance(root_extra.get("sizing_basis"), dict)
+                    else (
+                        trade_extra.get("sizing_basis")
+                        if isinstance(trade_extra.get("sizing_basis"), dict)
+                        else {}
+                    )
+                )
+                origin_decision_time = (
+                    root_sb.get("open_window_decision_time_cst")
+                    or getattr(root_trade, "submitted_at", None)
+                    or getattr(root_trade, "created_at", None)
+                    or getattr(trade, "submitted_at", None)
+                    or getattr(trade, "created_at", None)
+                )
+                root_ow_applied = bool(root_sb.get("open_window_budget_applied") is True)
+                root_ow_symbol_budget = (
+                    root_sb.get("open_window_symbol_budget")
+                    if root_ow_applied
+                    else None
+                )
+                today_buy_trades = list(
+                    getattr(slot_gate, "today_buy_trades", None)
+                    or self.get_today_buy_trades(trade.session_id, trade_date, symbol=symbol)
+                )
+                sized = active_sizing.size_order(
+                    symbol=symbol,
+                    price=float(price),
+                    current_position_qty=current_pos_qty,
+                    local_open_buy_trades=local_open_trades,
+                    is_add=is_add_retry,
+                    exclude_trade_id=trade.id,
+                    over_capacity_existing_positions=(
+                        limit > 0 and len(position_symbols) > limit
+                    ),
+                    decision_time=origin_decision_time,
+                    today_buy_trades=today_buy_trades,
+                    force_open_window_budget=root_ow_applied,
+                    max_open_window_symbol_budget=root_ow_symbol_budget,
+                )
+                lot_size = max(1, int(getattr(active_sizing, "lot_size", 100) or 100))
+                allowed_qty = int(sized["qty"] or 0)
+                retry_qty = (min(quantity, allowed_qty) // lot_size) * lot_size
+                if retry_qty <= 0:
+                    logger.warning(
+                        "retry buy skipped by sizing/cash/limit: trade_id=%s symbol=%s "
+                        "requested=%s allowed=%s outcome=%s detail=%s",
+                        trade.id,
+                        symbol,
+                        quantity,
+                        allowed_qty,
+                        sized.get("block_outcome"),
+                        sized.get("block_reason"),
+                    )
+                    return None
+
+                open_window_applied = bool(sized.get("open_window_budget_applied"))
+                sizing_basis = dict(sized["sizing_basis"])
+                if retry_qty != allowed_qty:
+                    notional = round(retry_qty * float(price), 2)
+                    buy_fee = (
+                        float(estimate_buy_fees(notional))
+                        if getattr(active_sizing, "include_buy_fees", True)
+                        else 0.0
+                    )
+                    sizing_basis["qty"] = retry_qty
+                    sizing_basis["estimated_notional"] = notional
+                    sizing_basis["estimated_buy_fee"] = buy_fee
+                    sizing_basis["estimated_cash_cost"] = round(notional + buy_fee, 2)
+                sizing_basis["retry_requested_qty"] = quantity
+                sizing_basis["retry_allowed_qty"] = allowed_qty
+                origin_cst = normalize_decision_time_cst(origin_decision_time)
+                if origin_cst is not None and not sizing_basis.get("open_window_decision_time_cst"):
+                    sizing_basis["open_window_decision_time_cst"] = origin_cst.isoformat()
+
                 child = self._service.orders.place_buy_order(
                     session=session,
                     symbol=symbol,
-                    quantity=quantity,
+                    quantity=retry_qty,
                     price=float(price),
                     trade_date=trade_date,
                     trigger_code=trigger_code,
                     prev_close=prev_close,
                     retry_attempt=attempt,
                     parent_trade=trade,
+                    sizing_basis=sizing_basis,
                     commit=False,
                 )
                 if child is None:
+                    return None
+                if getattr(child, "_idempotent_replay", False):
                     return None
                 slot_gate.queue_order_notice(child)
                 try:
@@ -1318,15 +1599,54 @@ class OrderReconcilerService(BasePaperSubService):
                         getattr(child, "id", None),
                         exc_info=True,
                     )
-                if should_reserve_batch_slot(getattr(child, "order_status", None)):
-                    slot_gate.reserve(symbol)
-                    from app.services.paper_trading_entry_dispatch import (
-                        _project_filled_buy_into_local_position,
-                    )
+                child_status = str(getattr(child, "order_status", "") or "").strip().lower()
+                if child_status not in {"rejected", "price_rejected"}:
+                    if should_reserve_batch_slot(child_status):
+                        slot_gate.reserve(symbol)
+                        from app.services.paper_trading_entry_dispatch import (
+                            _project_filled_buy_into_local_position,
+                        )
 
-                    _project_filled_buy_into_local_position(
-                        self._service, trade.session_id, child
+                        _project_filled_buy_into_local_position(
+                            self._service, trade.session_id, child
+                        )
+                    consumed = active_sizing.consume_order(
+                        symbol,
+                        retry_qty,
+                        float(price),
+                        release_trade_id=trade.id,
+                        open_window_applied=open_window_applied,
+                        trade_id=getattr(child, "id", None),
                     )
+                    if open_window_applied and hasattr(
+                        slot_gate, "persist_open_window_cash_base_if_needed"
+                    ):
+                        slot_gate.persist_open_window_cash_base_if_needed(
+                            session, trade_date, trade=child
+                        )
+                    sizing_basis["remaining_cash_after"] = float(
+                        consumed["remaining_cash_after"]
+                    )
+                    sizing_basis["estimated_notional"] = float(consumed["notional"])
+                    sizing_basis["estimated_buy_fee"] = float(consumed["fee"])
+                    sizing_basis["estimated_cash_cost"] = float(consumed["cash_cost"])
+                    if open_window_applied:
+                        used_before = float(
+                            sizing_basis.get("open_window_symbol_used_before") or 0.0
+                        )
+                        sym_budget = float(
+                            sizing_basis.get("open_window_symbol_budget") or 0.0
+                        )
+                        used_after = round(used_before + float(consumed["cash_cost"]), 2)
+                        sizing_basis["open_window_symbol_used_after"] = used_after
+                        sizing_basis["open_window_symbol_remaining_after"] = round(
+                            max(0.0, sym_budget - used_after), 2
+                        )
+                    if isinstance(getattr(child, "extra", None), dict):
+                        child.extra = {
+                            **child.extra,
+                            "sizing_basis": dict(sizing_basis),
+                        }
                 return child
         if trade.direction == "sell":
             if not broker_query_ok:

@@ -1196,16 +1196,24 @@ async function loadOverview() {
 			} else {
 				sessBody.innerHTML = activeSessions
 					.map((s) => {
+						const retComparable = s.equity_metrics?.return_comparable !== false;
 						const ret =
-							s.baseline_equity != null && s.baseline_equity > 0
+							retComparable && s.baseline_equity != null && s.baseline_equity > 0
 								? (s.current_equity - s.baseline_equity) / s.baseline_equity
 								: null;
+						const retTone = ret == null ? "" : ret >= 0 ? "positive" : "negative";
+						const retText =
+							ret != null
+								? fmtPct(ret)
+								: !retComparable
+									? "— (含外部现金流)"
+									: fmtPct(null);
 						return `
           <tr class="is-clickable-row" title="点击打开该会话详情" onclick="navigateTo('paper-trading').then(() => showSessionDetail(${s.id}))">
             <td><strong>${fmt(s.group_name || `Group #${s.group_id}`)}</strong></td>
             <td class="mono">${fmtCurrency(s.baseline_equity)}</td>
             <td class="mono">${fmtCurrency(s.current_equity)}</td>
-            <td class="mono" data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
+            <td class="mono" data-tone="${retTone}">${retText}</td>
             <td><span class="badge badge--active">运行中</span></td>
             <td>${fmtDateTime(s.last_intraday_tick_at)}<br><small>会话 tick 来源时间</small></td>
           </tr>
@@ -1423,13 +1431,16 @@ function renderComparisonChecklist(sessions) {
 								? "已关闭"
 								: fmt(s.status);
 				const statusBadge = `<span class="badge badge--${s.status}">${statusLabel}</span>`;
+				const retComparable = s.equity_metrics?.return_comparable !== false;
 				const ret =
-					s.baseline_equity > 0 && s.current_equity != null
+					retComparable && s.baseline_equity > 0 && s.current_equity != null
 						? (s.current_equity - s.baseline_equity) / s.baseline_equity
 						: null;
 				const retLabel =
 					ret == null
-						? ""
+						? !retComparable
+							? '<span class="comparison-checklist-pnl">含外部现金流</span>'
+							: ""
 						: `<span class="comparison-checklist-pnl ${ret >= 0 ? "tone-positive" : "tone-negative"}">${fmtPct(ret)}</span>`;
 				return `
 					<li class="comparison-checklist-item">
@@ -1801,7 +1812,12 @@ function _renderSweepLedger(
 		freeCash == null ? "未知" : fmtCurrency(freeCash),
 	);
 	_setText("sweep-pending-withdrawal", fmtCurrency(ledger.pending_withdrawal));
-	_setText("sweep-withdrawn-total", fmtCurrency(ledger.withdrawn_total));
+	const reinvestedWithdrawn = Number(ledger.reinvested_withdrawn_total || 0);
+	const withdrawnSummary =
+		reinvestedWithdrawn > 0
+			? `${fmtCurrency(ledger.withdrawn_total)}（已返投 ${fmtCurrency(reinvestedWithdrawn)} / 净外提 ${fmtCurrency(ledger.net_withdrawn_total ?? 0)}）`
+			: fmtCurrency(ledger.withdrawn_total);
+	_setText("sweep-withdrawn-total", withdrawnSummary);
 	_setText(
 		"sweep-pending-realization",
 		fmtCurrency(ledger.pending_realization),
@@ -1834,7 +1850,7 @@ function _renderSweepLedger(
 	// ── 提现 Hero：可提现额 + 确认截止倒计时（以服务器观测时间为准） ──
 	_setText("sweep-hero-withdrawable", fmtCurrency(withdrawable));
 	_setText("sweep-hero-locked", fmtCurrency(ledger.locked_in_account));
-	_setText("sweep-hero-withdrawn", fmtCurrency(ledger.withdrawn_total));
+	_setText("sweep-hero-withdrawn", withdrawnSummary);
 	const heroDeadline = document.getElementById("sweep-hero-deadline");
 	if (heroDeadline) {
 		if (!activeWithdrawal) {
@@ -2635,6 +2651,7 @@ function loadBridgeStatus(statusItem = null, requestError = null) {
 
 function _sessionSortValue(session, key) {
 	if (key === "return") {
+		if (session.equity_metrics?.return_comparable === false) return null;
 		return session.baseline_equity != null && session.baseline_equity > 0
 			? (session.current_equity - session.baseline_equity) /
 					session.baseline_equity
@@ -2680,10 +2697,18 @@ function renderSessionList(sessions) {
 	}
 	body.innerHTML = sortSessionsForDisplay(sessions)
 		.map((s) => {
+			const retComparable = s.equity_metrics?.return_comparable !== false;
 			const ret =
-				s.baseline_equity != null && s.baseline_equity > 0
+				retComparable && s.baseline_equity != null && s.baseline_equity > 0
 					? (s.current_equity - s.baseline_equity) / s.baseline_equity
 					: null;
+			const retTone = ret == null ? "" : ret >= 0 ? "positive" : "negative";
+			const retDisplay =
+				ret != null
+					? fmtPct(ret)
+					: !retComparable
+						? "— (含外部现金流)"
+						: fmtPct(null);
 			const statusClass =
 				s.status === "active"
 					? "active"
@@ -2704,7 +2729,7 @@ function renderSessionList(sessions) {
         <td class="mono">${fmtCurrency(s.baseline_equity)}</td>
         <td class="mono">${fmtCurrency(s.current_equity)}</td>
         <td class="mono" data-tone="${(s.floating_pnl || 0) >= 0 ? "positive" : "negative"}">${fmtCurrency(s.floating_pnl)}</td>
-        <td class="mono" data-tone="${ret >= 0 ? "positive" : "negative"}">${fmtPct(ret)}</td>
+        <td class="mono" data-tone="${retTone}">${retDisplay}</td>
         <td><span class="badge badge--${statusClass}">${statusLabel}</span></td>
         <td onclick="event.stopPropagation()">
           <button class="secondary-button comparison-jump-btn" onclick="showSessionDetail(${s.id})">详情<i data-lucide="arrow-up-right"></i></button>
@@ -5541,12 +5566,22 @@ async function showGroupDetail(groupId) {
 			detail.avoid_policy === "force_exit" ? "强制平仓" : "仅阻止新开仓";
 		const actionPolicy = detail.action_policy || {};
 		const actionThresholdLabel = `${actionPolicy.add_threshold != null ? fmtNumber(actionPolicy.add_threshold, 2) : "-"} / ${actionPolicy.reduce_threshold != null ? fmtNumber(actionPolicy.reduce_threshold, 2) : "-"} / ${actionPolicy.exit_threshold != null ? fmtNumber(actionPolicy.exit_threshold, 2) : "-"}`;
+		const maxPosPctLabel =
+			detail.max_position_pct == null
+				? "无上限"
+				: fmtPct(detail.max_position_pct, 0);
+		const owBudget = actionPolicy.open_window_buy_budget;
+		const owBudgetBox =
+			owBudget && owBudget.enabled
+				? `<div class="metric-box"><span>早段分笔预算</span><strong>${fmt(owBudget.end_time, "10:00")} 前 1/${owBudget.divisor || detail.max_positions}</strong></div>`
+				: "";
 		document.getElementById("group-detail-params").innerHTML = `
 			<div class="metric-box"><span>信号阈值</span><strong>${fmtNumber(detail.signal_threshold, 2)}</strong></div>
 			<div class="metric-box"><span>加权模式</span><strong>${fmt(detail.weight_mode, "triggered_relative")}</strong></div>
 			<div class="metric-box"><span>加仓 / 减仓 / 退出</span><strong>${actionThresholdLabel}</strong></div>
 			<div class="metric-box"><span>最大持仓数</span><strong>${detail.max_positions}</strong></div>
-			<div class="metric-box"><span>单股最大仓位</span><strong>${fmtPct(detail.max_position_pct, 0)}</strong></div>
+			<div class="metric-box"><span>单股最大仓位</span><strong>${maxPosPctLabel}</strong></div>
+			${owBudgetBox}
 			<div class="metric-box"><span>冷却天数</span><strong>${detail.cooldown_days} 天</strong></div>
 			<div class="metric-box"><span>规避策略</span><strong>${avoidLabel}</strong></div>
 			<div class="metric-box"><span>调仓频率</span><strong>${fmt(detail.rebalance_schedule)}</strong></div>

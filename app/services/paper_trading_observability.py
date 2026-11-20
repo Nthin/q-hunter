@@ -230,8 +230,13 @@ def build_risk_state(
     *,
     account_snapshot: Mapping[str, Any] | None = None,
     observed_at: datetime | None = None,
+    ledger: Any = None,
 ) -> dict[str, Any]:
-    """生成风险执行观测，不修改风险配置也不触发暂停。"""
+    """生成风险执行观测，不修改风险配置也不触发暂停。
+
+    若传入账户级 ``ledger``，按 ``net_withdrawn_total = withdrawn_total - reinvested_withdrawn_total``
+    计算资金流调整权益与经济损益，避免已返投金额被重复加回。
+    """
     manifest = _dict(_value(session, "input_manifest"))
     group_snapshot = _dict(_value(session, "group_snapshot"))
     risk_budget = _dict(group_snapshot.get("risk_budget"))
@@ -255,11 +260,41 @@ def build_risk_state(
         current_equity = _number(_value(session, "current_equity"))
         if current_equity is not None:
             source = "session_projection"
-    loss = max(0.0, baseline - current_equity) if current_equity is not None else None
+
+    gross_withdrawn: float | None = None
+    reinvested_withdrawn: float | None = None
+    net_withdrawn: float = 0.0
+    cash_flow_adjustment = "not_available"
+    if ledger is not None:
+        gross_withdrawn = _number(_value(ledger, "withdrawn_total")) or 0.0
+        reinvested_withdrawn = (
+            _number(_value(ledger, "reinvested_withdrawn_total")) or 0.0
+        )
+        net_withdrawn = max(0.0, round(gross_withdrawn - reinvested_withdrawn, 2))
+        ledger_principal = _number(_value(ledger, "principal"))
+        if ledger_principal is not None and ledger_principal > 0:
+            baseline = ledger_principal
+        cash_flow_adjustment = "net_withdrawn_adjusted"
+
+    adjusted_equity = (
+        round(current_equity + net_withdrawn, 2)
+        if current_equity is not None
+        else None
+    )
+    economic_pnl = (
+        round(adjusted_equity - baseline, 2)
+        if adjusted_equity is not None and baseline > 0
+        else None
+    )
+    loss = (
+        max(0.0, round(baseline - adjusted_equity, 2))
+        if adjusted_equity is not None
+        else None
+    )
 
     if budget <= 0:
         status = "disabled"
-    elif current_equity is None or baseline <= 0:
+    elif adjusted_equity is None or baseline <= 0:
         status = "unavailable"
     elif loss is not None and loss >= budget:
         status = "triggered"
@@ -280,6 +315,11 @@ def build_risk_state(
         "account_snapshot_at": account.get("synced_at"),
         "baseline_equity": baseline,
         "current_equity": current_equity,
+        "adjusted_equity": adjusted_equity,
+        "gross_withdrawn_total": gross_withdrawn,
+        "reinvested_withdrawn_total": reinvested_withdrawn,
+        "net_withdrawn_total": net_withdrawn if ledger is not None else None,
+        "economic_pnl": economic_pnl,
         "baseline_loss": loss,
         "max_loss_budget": budget,
         "triggered": status == "triggered",
@@ -292,7 +332,7 @@ def build_risk_state(
             else "declared"
         ),
         "risk_control_declared": risk_control,
-        "cash_flow_adjustment": "not_available",
+        "cash_flow_adjustment": cash_flow_adjustment,
         "source_manifest_generation": (
             _dict(manifest.get("config_generation")).get("generation_id")
         ),
@@ -350,9 +390,17 @@ def refresh_session_observability(
         trade_date=trade_date,
         summary=summary,
     )
+    ledger = None
+    try:
+        from app.services.paper_trading_sweep import ProfitSweepService
+
+        ledger = ProfitSweepService(db).get_ledger()
+    except Exception:  # noqa: BLE001 — 无台账或精简测试表时降级为 None
+        ledger = None
     risk_state = build_risk_state(
         session,
         account_snapshot=account_snapshot,
+        ledger=ledger,
     )
     session.input_manifest = merge_risk_state(manifest, risk_state)
     return {"entry_funnel": summary, "risk_state": risk_state}

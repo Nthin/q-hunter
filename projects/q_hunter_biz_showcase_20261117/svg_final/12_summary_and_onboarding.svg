@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="ending">
+  <defs>
+    <linearGradient id="closingPanelGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0F2942" />
+      <stop offset="100%" stop-color="#163A5F" />
+    </linearGradient>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.10" />
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC" />
+
+  <g id="p12-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#D92D20" />
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 04 · 行动指南</text>
+    <text x="214" y="55" font-size="14" fill="#475569">在量化机器主导的市场里，散户最强的武器不是打听内幕消息，而是拥有一套先防后攻、到点锁利的交易系统</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">总结与上手指南：告别情绪化追涨杀跌，开启体系化智猎交易</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1" />
+  </g>
+
+  <g id="p12-four-pillars" data-pptx-bounds="56 140 1168 206">
+    <rect x="60" y="146" width="272" height="194" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="2" filter="url(#softShadow)" />
+    
+  <g transform="translate(78, 164) scale(1.33333)" fill="none" stroke="#15803D" stroke-width="2">
+    <path d="M11.46 20.846a12 12 0 0 1 -7.96 -14.846a12 12 0 0 0 8.5 -3a12 12 0 0 0 8.5 3a12 12 0 0 1 -.09 7.06" />
+    <path d="M15 19l2 2l4 -4" />
+  </g>
+    <text x="120" y="188" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#15803D">① 防割肉护盾</text>
+    <text font-size="18" fill="#1E293B" x="78" y="224">• 6大 Avoid 风控一票否决</text><text font-size="18" fill="#1E293B" x="78" y="252"><tspan>• 监管暴雷<tspan fill="#B91C1C" font-weight="bold">立即强制清仓</tspan></tspan></text><text font-size="18" fill="#1E293B" x="78" y="280">• 提前过滤假突破与高位派发</text><text font-size="18" fill="#1E293B" x="78" y="308">• 远离量化 T+0 震荡绞肉机</text><rect x="356" y="146" width="272" height="194" rx="8" fill="#FFFFFF" stroke="#D92D20" stroke-width="2" filter="url(#softShadow)" />
+    
+  <g transform="translate(374, 164) scale(1.33333)" fill="none" stroke="#D92D20" stroke-width="2">
+    <path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+    <path d="M12 7a5 5 0 1 0 5 5" />
+    <path d="M13 3.055a9 9 0 1 0 7.941 7.945" />
+    <path d="M15 6v3h3l3 -3h-3v-3l-3 3" />
+    <path d="M15 9l-3 3" />
+  </g>
+    <text x="416" y="188" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#D92D20">② 全市场猎机雷达</text>
+    <text font-size="18" fill="#1E293B" x="374" y="224">• 11大 Hunt 策略全天候扫描</text><text font-size="18" fill="#1E293B" x="374" y="252"><tspan>• <tspan fill="#D92D20" font-weight="bold">14:50尾盘</tspan>黄金5分钟狙击</tspan></text><text font-size="18" fill="#1E293B" x="374" y="280"><tspan>• 龙虎榜只取净买<tspan fill="#D92D20" font-weight="bold">前15%分位</tspan></tspan></text><text font-size="18" fill="#1E293B" x="374" y="308">• 覆盖吸筹、调仓与错杀修复</text><rect x="652" y="146" width="272" height="194" rx="8" fill="#FFFFFF" stroke="#0F2942" stroke-width="2" filter="url(#softShadow)" />
+    
+  <g transform="translate(670, 164) scale(1.33333)" fill="none" stroke="#0F2942" stroke-width="2">
+    <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+    <path d="M12 7v5l3 3" />
+  </g>
+    <text x="712" y="188" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">③ 零情绪执行官</text>
+    <text font-size="18" fill="#1E293B" x="670" y="224">• 强制 <tspan fill="#0F2942" font-weight="bold">2~3个信号共振</tspan>才开仓</text><text font-size="18" fill="#1E293B" x="670" y="252">• 分批试探建仓，单票 ≤10%</text><text font-size="18" fill="#1E293B" x="670" y="280"><tspan>• <tspan fill="#D92D20" font-weight="bold">1~10天个性化时间止盈</tspan></tspan></text><text font-size="18" fill="#1E293B" x="670" y="308">• 冷却期机制根治频繁折腾</text><rect x="948" y="146" width="272" height="194" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="2" filter="url(#softShadow)" />
+    
+  <g transform="translate(966, 164) scale(1.33333)" fill="none" stroke="#D97706" stroke-width="2">
+    <path d="M5 13a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v6a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-6" />
+    <path d="M11 16a1 1 0 1 0 2 0a1 1 0 0 0 -2 0" />
+    <path d="M8 11v-4a4 4 0 1 1 8 0v4" />
+  </g>
+    <text x="1008" y="188" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#B45309">④ 利润保险箱</text>
+    <text font-size="18" fill="#1E293B" x="966" y="224">• 超本金按<tspan fill="#B45309" font-weight="bold">千元步进锁死</tspan></text><text font-size="18" fill="#1E293B" x="966" y="252">• 锁利移出买股可用资金</text><text font-size="18" fill="#1E293B" x="966" y="280">• 缺钱自动止盈高浮盈股</text><text font-size="18" fill="#1E293B" x="966" y="308">• 配 Bark 推送轻松落袋</text></g>
+
+  <g id="p12-onboarding-roadmap" data-pptx-bounds="56 362 1168 282">
+    <rect x="60" y="368" width="1160" height="270" rx="12" fill="url(#closingPanelGrad)" filter="url(#softShadow)" />
+    
+  <g transform="translate(84, 388) scale(1.16667)" fill="none" stroke="#D97706" stroke-width="2">
+    <path d="M6 9a6 6 0 1 0 12 0a6 6 0 1 0 -12 0" />
+    <path d="M12 15l3.4 5.89l1.598 -3.233l3.598 .232l-3.4 -5.889" />
+    <path d="M6.802 12l-3.4 5.89l3.598 -.233l1.598 3.232l3.4 -5.889" />
+  </g>
+    <text x="122" y="410" font-family="SimHei, Trebuchet MS" font-size="24" font-weight="bold" fill="#FFFFFF">实战股民三步上手路线图（无需开发背景，即刻体验体系化战力）</text>
+
+    <g id="p12-onboard-1" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="homePlate" data-pptx-frame="84 434 348 72" fill="#1E3A5F" stroke="none">
+      <path d="M 84 434 L 396 434 L 432 470 L 396 506 L 84 506 Z" />
+    </g>
+    <text x="106" y="465" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#D97706">第一步：对号入座选战队</text>
+    <text x="106" y="492" font-size="16" fill="#F8FAFC">按行情选激进 / 均衡 / 保守组</text>
+
+    <g id="p12-onboard-2" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="466 434 348 72" fill="#D92D20" stroke="none">
+      <path d="M 466 434 L 778 434 L 814 470 L 778 506 L 466 506 L 502 470 Z" />
+    </g>
+    <text x="514" y="465" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#FFFFFF">第二步：白盒观察建信任</text>
+    <text x="514" y="492" font-size="16" fill="#FEF2F2">看每日候选池与个股决策快照</text>
+
+    <g id="p12-onboard-3" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="chevron" data-pptx-frame="848 434 348 72" fill="#D97706" stroke="none">
+      <path d="M 848 434 L 1160 434 L 1196 470 L 1160 506 L 848 506 L 884 470 Z" />
+    </g>
+    <text x="896" y="465" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#FFFFFF">第三步：手机跟单享落袋</text>
+    <text x="896" y="492" font-size="16" fill="#FFFFFF">接入 Bark 提醒，定期锁定超额利润</text>
+
+    <rect x="84" y="528" width="1112" height="86" rx="8" fill="#0B1F33" stroke="#D97706" stroke-width="1.5" />
+    <text x="640" y="564" font-family="SimHei, Trebuchet MS" font-size="24" font-weight="bold" text-anchor="middle" fill="#D97706">“用 Avoid 守住本金底线，用 Hunt 顺势捕捉共识，用 Profit Sweep 把浮盈变成真正落袋的财富”</text>
+    <text x="640" y="596" font-size="18" text-anchor="middle" fill="#E2E8F0">Q-Hunter 智猎工作台 —— 让每一笔交易都有章可循、有据可查、有利可锁</text>
+  </g>
+
+  <g id="p12-footer" data-pptx-bounds="56 656 1168 36" font-size="14" fill="#475569">
+    <text x="60" y="680">Q-Hunter 智猎工作台 · 业务能力宣讲完毕 · 感谢审阅</text>
+    <text x="1220" y="680" text-anchor="end">12 / 12</text>
+  </g>
+</svg>

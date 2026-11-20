@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.08" />
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC" />
+
+  <g id="p07-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#0F2942" />
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 03 · 共振决策</text>
+    <text x="214" y="55" font-size="14" fill="#475569">单一指标极易被主力骗线——Q-Hunter 用“四级漏斗 + 最小触发数门槛”确保多策略交叉确认</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">共振决策引擎：拒绝单点指标骗线，过四关才扣动买入扳机</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1" />
+  </g>
+
+  <g id="p07-left-funnel" data-pptx-bounds="56 146 586 442">
+    <g id="p07-funnel-1" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="trapezoid" data-pptx-frame="60 156 520 82" fill="#0F2942" stroke="none">
+      <path d="M 60 238 L 80.5 156 L 559.5 156 L 580 238 Z" />
+    </g>
+    <text x="320" y="190" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">第一关：沪深主板基础池过滤</text>
+    <text x="320" y="220" font-size="16" text-anchor="middle" fill="#E2E8F0">剔除 ST、上市 &lt;90/180天次新股，市值 ≥60~120亿</text>
+
+    <g id="p07-funnel-2" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="trapezoid" data-pptx-frame="92 254 456 82" fill="#1E3A5F" stroke="none">
+      <path d="M 92 336 L 112.5 254 L 527.5 254 L 548 336 Z" />
+    </g>
+    <text x="320" y="288" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">第二关：10日流动性活水预筛</text>
+    <text x="320" y="318" font-size="16" text-anchor="middle" fill="#E2E8F0">按近10日换手率与成交额精选“有承接”执行候选池</text>
+
+    <g id="p07-funnel-3" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="trapezoid" data-pptx-frame="124 352 392 82" fill="#15803D" stroke="none">
+      <path d="M 124 434 L 144.5 352 L 495.5 352 L 516 434 Z" />
+    </g>
+    <text x="320" y="386" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">第三关：6大 Avoid 风控一票否决</text>
+    <text x="320" y="416" font-size="16" text-anchor="middle" fill="#E2E8F0">监管暴雷硬清仓，假突破/高位背离/震荡收割直接拦截</text>
+
+    <g id="p07-funnel-4" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="trapezoid" data-pptx-frame="156 450 328 86" fill="#D92D20" stroke="none">
+      <path d="M 156 536 L 177.5 450 L 462.5 450 L 484 536 Z" />
+    </g>
+    <text x="320" y="486" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">第四关：Hunt 多信号共振</text>
+    <text x="320" y="516" font-size="16" font-weight="bold" text-anchor="middle" fill="#FEF2F2">必须 ≥2 或 ≥3 个策略同时触发！</text>
+
+    <rect x="92" y="546" width="456" height="36" rx="6" fill="#FEF2F2" stroke="#D92D20" stroke-width="1" />
+    <text x="320" y="570" font-size="16" font-weight="bold" text-anchor="middle" fill="#D92D20">防单点骗线：仅 1 个策略触发时，哪怕满分也强制 HOLD 观望</text>
+
+    <g id="p07-to-action-arrow" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="rightArrow" data-pptx-frame="592 336 44 36" fill="#D97706" stroke="none">
+      <path d="M 592 345 L 618 345 L 618 336 L 636 354 L 618 372 L 618 363 L 592 363 Z" />
+    </g>
+  </g>
+
+  <g id="p07-right-verdict" data-pptx-bounds="646 146 578 442">
+    <rect x="650" y="152" width="570" height="186" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#softShadow)" />
+    
+  <g transform="translate(668, 168) scale(1.16667)" fill="none" stroke="#0F2942" stroke-width="2">
+    <path d="M12 6a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+    <path d="M4 6l8 0" />
+    <path d="M16 6l4 0" />
+    <path d="M6 12a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+    <path d="M4 12l2 0" />
+    <path d="M10 12l10 0" />
+    <path d="M15 18a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+    <path d="M4 18l11 0" />
+    <path d="M19 18l1 0" />
+  </g>
+    <text x="706" y="190" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">两种加权计分模式（适配不同进攻节奏）</text>
+
+    <rect x="668" y="208" width="258" height="114" rx="6" fill="#FEF2F2" stroke="#D92D20" stroke-width="1" />
+    <text x="682" y="234" font-size="18" font-weight="bold" fill="#D92D20">① 已触发相对权重（激进）</text>
+    <text font-size="16" fill="#1E293B" x="682" y="262">仅对已触发策略归一化计分，</text><text font-size="16" fill="#1E293B" x="682" y="286">2个核心信号共振即可快速出击，</text><text font-size="16" fill="#1E293B" x="682" y="310">不错过强催化龙头主升浪。</text><rect x="944" y="208" width="258" height="114" rx="6" fill="#EEF2F6" stroke="#0F2942" stroke-width="1" />
+    <text x="958" y="234" font-size="18" font-weight="bold" fill="#0F2942">② 全局绝对贡献（均衡/保守）</text>
+    <text font-size="16" fill="#1E293B" x="958" y="262">总分被全组可评估权重稀释，</text><text font-size="16" fill="#1E293B" x="958" y="286">必须多维策略强共振才能越线，</text><text font-size="16" fill="#1E293B" x="958" y="310">天然过滤弱信号，少而精。</text><rect x="650" y="354" width="570" height="228" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#softShadow)" />
+    
+  <g transform="translate(668, 370) scale(1.16667)" fill="none" stroke="#D92D20" stroke-width="2">
+    <path d="M8 6a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -8" />
+    <path d="M4 10a2 2 0 0 1 2 -2h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2l0 -8" />
+  </g>
+    <text x="706" y="392" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">五档标准化交易动作裁决（优先级严明）</text>
+
+    <rect x="668" y="410" width="534" height="36" rx="4" fill="#FEF2F2" />
+    <text x="682" y="434" font-size="18" fill="#1E293B"><tspan fill="#D92D20" font-weight="bold">OPEN（新开仓）</tspan>：空仓 + 得分 ≥0.52/0.64 + 共振达标</text>
+
+    <rect x="668" y="452" width="534" height="36" rx="4" fill="#FEF2F2" />
+    <text x="682" y="476" font-size="18" fill="#1E293B"><tspan fill="#D97706" font-weight="bold">ADD（确认加仓）</tspan>：已持底仓 + 得分 ≥0.68/0.78 补满仓</text>
+
+    <rect x="668" y="494" width="534" height="36" rx="4" fill="#EEF2F6" />
+    <text x="682" y="518" font-size="18" fill="#1E293B"><tspan fill="#0F2942" font-weight="bold">REDUCE（减仓）</tspan>：已持仓且得分 ≤0.32，先减 40%~50%</text>
+
+    <rect x="668" y="536" width="534" height="36" rx="4" fill="#EEF2F6" />
+    <text x="682" y="560" font-size="18" fill="#1E293B"><tspan fill="#15803D" font-weight="bold">EXIT（清仓）</tspan>：监管雷 / 保守Avoid / 得分≤0.16 / 到期</text>
+  </g>
+
+  <g id="p07-bottom-takeaway" data-pptx-bounds="56 598 1168 50">
+    <rect x="60" y="602" width="1160" height="42" rx="6" fill="#EEF2F6" />
+    
+  <g transform="translate(78, 611)" fill="none" stroke="#0F2942" stroke-width="2">
+    <path d="M4 4h16v2.172a2 2 0 0 1 -.586 1.414l-4.414 4.414v7l-6 2v-8.5l-4.48 -4.928a2 2 0 0 1 -.52 -1.345v-2.227" />
+  </g>
+    <text x="112" y="629" font-size="18" fill="#0F2942"><tspan font-weight="bold" fill="#0F2942">动作铁律优先级</tspan>：风控强制清仓 &gt; 信号清仓 &gt; 风控拦新仓 &gt; 确认加仓 &gt; 新开仓 &gt; 观望持有，风控永远握有最高否决权。</text>
+  </g>
+
+  <g id="p07-footer" data-pptx-bounds="56 656 1168 36" font-size="14" fill="#475569">
+    <text x="60" y="680">Q-Hunter 信号聚合与动作裁决引擎 · 四级漏斗与多策略共振门禁</text>
+    <text x="1220" y="680" text-anchor="end">07 / 12</text>
+  </g>
+</svg>

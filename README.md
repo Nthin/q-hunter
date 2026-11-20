@@ -116,7 +116,8 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 启动后可访问：
 
-- 工作台：`http://127.0.0.1:8000/`
+- 工作台：`http://127.0.0.1:8000/`。未登录先进入 `/login`，使用固定账号 `q-hunter`；密码以加盐哈希存放在部署配置 `QHUNTER_PASSWORD_HASH`。会话最多 24 小时，退出后需重新登录。
+- 此登录仅保护工作台 HTML；不会更改 `/api/*`、健康检查或独立 `/livermore` 的访问方式。远程登录请使用 HTTPS 或 SSH 隧道，不要通过公网明文 HTTP 提交密码。
 - 健康检查：`http://127.0.0.1:8000/health`
 
 ## 主要 HTTP 接口

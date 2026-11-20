@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>利弗莫尔选股 — 顺势回踩量化筛选工作台</title>
+<link rel="stylesheet" href="/livermore/static/style.css">
+</head>
+<body>
+<div id="login-view" class="login-wrap hidden">
+  <div class="login-art" aria-hidden="true">
+    <div class="login-art-grid"></div>
+    <div class="login-art-inner">
+      <div class="login-art-top">
+        <div class="brand-mark lg"><span></span><span></span><span></span></div>
+        <span class="login-edition">LIVERMORE Quantitative Workbench · EOD</span>
+      </div>
+
+      <div class="login-chart-card">
+        <div class="lc-head">
+          <span class="lc-title">LINE OF LEAST RESISTANCE · 最小阻力线回踩模型</span>
+          <span class="lc-meta">W-EMA(12,26) × D-EMA(20,60)</span>
+        </div>
+        <svg class="lc-svg" viewBox="0 0 520 210" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="emaBand" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#3B76FF" stop-opacity="0.22"/>
+              <stop offset="100%" stop-color="#3B76FF" stop-opacity="0.0"/>
+            </linearGradient>
+            <linearGradient id="rrGain" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#19B36B" stop-opacity="0.18"/>
+              <stop offset="100%" stop-color="#19B36B" stop-opacity="0.04"/>
+            </linearGradient>
+            <linearGradient id="rrLoss" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#E5484D" stop-opacity="0.20"/>
+              <stop offset="100%" stop-color="#E5484D" stop-opacity="0.04"/>
+            </linearGradient>
+          </defs>
+          <!-- Horizontal structural reference lines -->
+          <line x1="24" y1="36" x2="496" y2="36" stroke="rgba(255,255,255,0.07)" stroke-dasharray="3 3"/>
+          <line x1="24" y1="88" x2="496" y2="88" stroke="rgba(255,255,255,0.07)" stroke-dasharray="3 3"/>
+          <line x1="24" y1="138" x2="496" y2="138" stroke="rgba(255,255,255,0.11)" stroke-dasharray="4 4"/>
+          <!-- Risk / Reward projection zones on the right -->
+          <rect x="358" y="34" width="134" height="58" rx="4" fill="url(#rrGain)" stroke="rgba(25,179,107,0.35)" stroke-width="1"/>
+          <rect x="358" y="92" width="134" height="32" rx="4" fill="url(#rrLoss)" stroke="rgba(229,72,77,0.35)" stroke-width="1"/>
+          <!-- EMA60 slow baseline -->
+          <path d="M24 158 C 110 150, 195 138, 285 126 C 325 121, 345 118, 358 116" stroke="rgba(255,255,255,0.28)" stroke-width="1.5" stroke-dasharray="4 3"/>
+          <!-- EMA20 area & fast trend line (up to current pullback bar x=358) -->
+          <path d="M24 148 C 95 136, 165 112, 250 100 C 300 94, 332 92, 358 92 L 358 170 L 24 170 Z" fill="url(#emaBand)"/>
+          <path d="M24 148 C 95 136, 165 112, 250 100 C 300 94, 332 92, 358 92" stroke="#5E8BFF" stroke-width="2"/>
+          <!-- Price swing action: double-bottom W structure -> breakout -> pullback to EMA20 -->
+          <path d="M28 134 L 68 152 L 106 122 L 144 150 L 198 88 L 246 64 L 288 94 L 326 70 L 358 92" stroke="#F8FAFC" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <!-- Projected trajectory from pullback point -->
+          <path d="M358 92 L 398 66 L 468 58" stroke="#34D399" stroke-width="2" stroke-dasharray="4 4" stroke-linecap="round"/>
+          <circle cx="468" cy="58" r="3" fill="#34D399"/>
+          <!-- Pivot & Entry markers -->
+          <circle cx="68" cy="152" r="3.5" fill="#0B0E14" stroke="#94A3B8" stroke-width="1.6"/>
+          <circle cx="144" cy="150" r="3.5" fill="#0B0E14" stroke="#94A3B8" stroke-width="1.6"/>
+          <circle cx="358" cy="92" r="5" fill="#34D399" stroke="#0B0E14" stroke-width="2"/>
+          <circle cx="358" cy="92" r="10" stroke="#34D399" stroke-opacity="0.4" stroke-width="1.5"/>
+          <!-- Annotations -->
+          <text x="366" y="48" fill="#6EE7B7" font-family="monospace" font-size="10">TP +8% / +15% (RR ≥ 1.33)</text>
+          <text x="366" y="85" fill="#F8FAFC" font-family="monospace" font-size="10">PULLBACK ≤ 3% EMA20</text>
+          <text x="366" y="112" fill="#FCA5A5" font-family="monospace" font-size="10">STOP 2%~6% (LOW×0.99)</text>
+          <text x="156" y="154" fill="#94A3B8" font-family="monospace" font-size="9.5">NECKLINE / 20D LOW SUPPORT</text>
+          <!-- Volume contraction bars at bottom -->
+          <g fill="rgba(255,255,255,0.22)">
+            <rect x="44" y="182" width="8" height="16" rx="1"/>
+            <rect x="64" y="185" width="8" height="13" rx="1"/>
+            <rect x="84" y="178" width="8" height="20" rx="1"/>
+            <rect x="104" y="174" width="8" height="24" rx="1"/>
+            <rect x="124" y="183" width="8" height="15" rx="1"/>
+            <rect x="144" y="186" width="8" height="12" rx="1"/>
+            <rect x="164" y="172" width="8" height="26" rx="1"/>
+            <rect x="184" y="168" width="8" height="30" rx="1"/>
+            <rect x="204" y="170" width="8" height="28" rx="1"/>
+            <rect x="224" y="166" width="8" height="32" rx="1"/>
+            <rect x="244" y="171" width="8" height="27" rx="1"/>
+            <rect x="264" y="176" width="8" height="22" rx="1"/>
+            <rect x="284" y="179" width="8" height="19" rx="1"/>
+            <rect x="304" y="174" width="8" height="24" rx="1"/>
+          </g>
+          <!-- 3-day contracted volume bars highlighted -->
+          <g fill="#60A5FA">
+            <rect x="324" y="186" width="8" height="12" rx="1"/>
+            <rect x="340" y="189" width="8" height="9" rx="1"/>
+            <rect x="356" y="191" width="8" height="7" rx="1"/>
+          </g>
+          <text x="372" y="196" fill="#93C5FD" font-family="monospace" font-size="9.5">3D/20D VOL &lt; 0.80</text>
+        </svg>
+      </div>
+
+      <p class="login-quote">趋势、回踩、缩量、风险。<br>按规则逐条核对，每一项都写明依据。</p>
+      <div class="login-pillars">
+        <div class="lp-item"><span class="lp-num">01</span><span class="lp-txt">周日双周期顺势加速</span></div>
+        <div class="lp-item"><span class="lp-num">02</span><span class="lp-txt">回踩均线与支撑关键点</span></div>
+        <div class="lp-item"><span class="lp-num">03</span><span class="lp-txt">回调缩量检验抛压衰竭</span></div>
+        <div class="lp-item"><span class="lp-num">04</span><span class="lp-txt">结构止损与盈亏比门禁</span></div>
+      </div>
+      <p class="login-sub">LIVERMORE SCREENER · END-OF-DAY DISCIPLINE</p>
+    </div>
+  </div>
+  <div class="login-stage">
+    <div class="login-card">
+      <div class="login-card-eyebrow">INDEPENDENT RESEARCH WORKBENCH</div>
+      <h1>利弗莫尔选股</h1>
+      <p id="auth-desc" class="muted">登录后管理股票池、ETF 池与定时筛选任务。</p>
+      <div id="auth-tabs" class="seg auth-tabs" role="tablist" aria-label="登录或注册">
+        <button type="button" role="tab" aria-selected="true" data-auth-mode="login" class="active">账号登录</button>
+        <button type="button" role="tab" aria-selected="false" data-auth-mode="register">用户注册</button>
+      </div>
+      <div id="login-config-note" class="banner warn hidden">账号尚未配置，请联系部署负责人设置后使用。</div>
+      <form id="login-form" autocomplete="on">
+        <label class="field"><span>用户名</span><input id="login-user" name="username" autocomplete="username" placeholder="输入受权账号" required></label>
+        <label class="field"><span>密码</span><input id="login-pass" name="password" type="password" autocomplete="current-password" placeholder="输入访问密码" required></label>
+        <button type="submit" class="primary block">登录</button>
+      </form>
+      <form id="register-form" class="hidden" autocomplete="on">
+        <label class="field"><span>用户名</span><input id="reg-user" name="username" maxlength="32" autocomplete="username" placeholder="2–32 位字母、数字、下划线或中文" required></label>
+        <label class="field"><span>设置密码</span><input id="reg-pass" name="password" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="至少 6 位字符" required></label>
+        <label class="field"><span>确认密码</span><input id="reg-pass2" name="password_confirm" type="password" minlength="6" maxlength="128" autocomplete="new-password" placeholder="再次输入登录密码" required></label>
+        <label class="field"><span>邀请码</span><input id="reg-invite" name="invite_code" maxlength="64" autocomplete="off" placeholder="输入邀请码（必填）" required></label>
+        <button type="submit" class="primary block">注册并登录</button>
+      </form>
+      <div id="login-error" class="banner err hidden" role="alert"></div>
+      <div class="login-foot-note">仅使用已收盘前复权日线 · 独立技术筛选与参考计划 · 不执行任何交易指令</div>
+    </div>
+  </div>
+</div>
+
+<div id="app-view" class="hidden">
+  <header class="top">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div class="brand-text">
+        <h1>利弗莫尔选股</h1>
+        <span class="brand-sub" aria-hidden="true">TREND PULLBACK</span>
+      </div>
+    </div>
+    <nav class="tabs" id="nav" aria-label="主导航">
+      <button data-tab="stock" class="active">股票筛选</button>
+      <button data-tab="etf">ETF筛选</button>
+      <button data-tab="tasks">定时任务</button>
+      <button data-tab="history">筛选结果</button>
+      <i class="tab-ink" aria-hidden="true"></i>
+    </nav>
+    <div class="top-right">
+      <span class="kbd-hint" aria-hidden="true" title="按 / 聚焦搜索"><kbd>/</kbd> 搜索</span>
+      <span class="user" id="user-label"></span>
+      <button id="logout-btn" class="ghost sm">退出登录</button>
+    </div>
+  </header>
+  <main>
+    <section id="tab-stock"></section>
+    <section id="tab-etf" class="hidden"></section>
+    <section id="tab-tasks" class="hidden"></section>
+    <section id="tab-history" class="hidden"></section>
+  </main>
+</div>
+
+<div id="modal-root"></div>
+<div id="drawer-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+<script src="/livermore/static/app.js"></script>
+</body>
+</html>

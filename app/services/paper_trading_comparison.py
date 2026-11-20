@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import date as _date
-from typing import Iterable
+from typing import Any, Iterable
 
 from sqlalchemy import or_
 
@@ -308,14 +308,19 @@ class ComparisonService(BasePaperSubService):
         kpi_rows: list[ComparisonKPIRowDTO] = []
         for sess in kept_sessions:
             snaps = snaps_by_session.get(sess.id, [])
-            normalized_values, points, baseline_used, point_warnings = (
-                self._build_session_points(
-                    sess,
-                    snaps,
-                    align_start=align_start,
-                    align_end=align_end,
-                    normalize=normalize,
-                )
+            (
+                normalized_values,
+                points,
+                baseline_used,
+                point_warnings,
+                cash_flow_status,
+                comparable,
+            ) = self._build_session_points(
+                sess,
+                snaps,
+                align_start=align_start,
+                align_end=align_end,
+                normalize=normalize,
             )
             warnings.extend(point_warnings)
 
@@ -327,6 +332,8 @@ class ComparisonService(BasePaperSubService):
                 baseline_equity=float(sess.baseline_equity or 0.0),
                 initial_cash=float(sess.initial_cash or 0.0),
                 started_at=sess.started_at,
+                cash_flow_status=cash_flow_status,
+                comparable=comparable,
                 points=points,
             )
             series_list.append(series)
@@ -336,6 +343,8 @@ class ComparisonService(BasePaperSubService):
                 group_id=sess.group_id,
                 group_name=group_name_map.get(sess.group_id),
                 normalized_values=normalized_values,
+                cash_flow_status=cash_flow_status,
+                comparable=comparable,
             )
             kpi_rows.append(kpi)
 
@@ -518,19 +527,90 @@ class ComparisonService(BasePaperSubService):
         return align_start, align_end
 
     @staticmethod
+    def _extract_capital_events(session: PaperTradingSession) -> list[dict[str, Any]]:
+        manifest = session.input_manifest if isinstance(session.input_manifest, dict) else {}
+        raw = manifest.get("capital_events")
+        if not isinstance(raw, list):
+            return []
+        events = [dict(ev) for ev in raw if isinstance(ev, dict)]
+        events.sort(
+            key=lambda ev: (
+                str(
+                    ev.get("effective_after_snapshot_trade_date")
+                    or ev.get("applied_after_snapshot_trade_date")
+                    or ev.get("effective_date")
+                    or ""
+                ),
+                str(ev.get("applied_at") or ""),
+            )
+        )
+        return events
+
+    @staticmethod
+    def _event_taken_effect_for_date(ev: dict[str, Any], trade_date: str) -> bool:
+        anchor = str(
+            ev.get("effective_after_snapshot_trade_date")
+            or ev.get("applied_after_snapshot_trade_date")
+            or ""
+        ).strip()[:10]
+        eff = str(ev.get("effective_date") or "").strip()[:10]
+        if anchor and (not eff or eff <= anchor):
+            return trade_date > anchor
+        if eff:
+            return trade_date >= eff
+        return False
+
+    @classmethod
+    def _principal_for_date(
+        cls,
+        session: PaperTradingSession,
+        trade_date: str,
+        capital_events: list[dict[str, Any]],
+        fallback_baseline: float,
+    ) -> float:
+        if not capital_events:
+            return fallback_baseline
+        first_before = capital_events[0].get("principal_before")
+        try:
+            principal = float(first_before) if first_before is not None else float(session.initial_cash or fallback_baseline)
+        except (TypeError, ValueError):
+            principal = fallback_baseline
+        if principal <= 0:
+            principal = fallback_baseline
+        for ev in capital_events:
+            if cls._event_taken_effect_for_date(ev, trade_date):
+                try:
+                    after_val = float(ev.get("principal_after") or 0.0)
+                except (TypeError, ValueError):
+                    after_val = 0.0
+                if after_val > 0:
+                    principal = after_val
+        return principal
+
+    @classmethod
     def _build_session_points(
+        cls,
         session: PaperTradingSession,
         snaps: list[PaperDailySnapshot],
         *,
         align_start: _date | None,
         align_end: _date | None,
         normalize: str,
-    ) -> tuple[list[float], list[ComparisonSessionPointDTO], float, list[str]]:
-        """根据共同期窗口截取点 + 归一化。
+    ) -> tuple[
+        list[float],
+        list[ComparisonSessionPointDTO],
+        float,
+        list[str],
+        str,
+        bool,
+    ]:
+        """根据共同期窗口截取点 + 归一化（含外部现金流隔离与历史本金保护）。
 
-        返回：(normalized_value 序列, ComparisonSessionPointDTO 序列, baseline_used, warnings)
+        返回：(normalized_value 序列, ComparisonSessionPointDTO 序列, baseline_used,
+               warnings, cash_flow_status, comparable)
         """
         point_warnings: list[str] = []
+        capital_events = cls._extract_capital_events(session)
         baseline = float(session.baseline_equity or 0.0)
         baseline_used_label = "baseline_equity"
         if baseline <= 0:
@@ -552,6 +632,10 @@ class ComparisonService(BasePaperSubService):
         points: list[ComparisonSessionPointDTO] = []
         normalized_values: list[float] = []
         skipped_invalid = 0
+        crossed_event_ids: set[str] = set()
+        seen_pre_by_event: dict[str, bool] = {}
+        seen_post_by_event: dict[str, bool] = {}
+
         for snap in snaps:
             d = _parse_iso_date(snap.trade_date)
             if d is None:
@@ -566,10 +650,22 @@ class ComparisonService(BasePaperSubService):
                 # KPI 拉到失真水平，跳过并告警。
                 skipped_invalid += 1
                 continue
-            if normalize == "absolute" or baseline <= 0:
+
+            for idx, ev in enumerate(capital_events):
+                eid = str(ev.get("event_id") or f"ev_{idx}")
+                if cls._event_taken_effect_for_date(ev, snap.trade_date):
+                    seen_post_by_event[eid] = True
+                else:
+                    seen_pre_by_event[eid] = True
+
+            # 存在已登记外部现金流时，严格按当日对应历史本金做分母，禁止用新本金回套旧历史曲线。
+            denom = cls._principal_for_date(
+                session, snap.trade_date, capital_events, baseline
+            )
+            if normalize == "absolute" or denom <= 0:
                 norm = pv
             else:
-                norm = pv / baseline
+                norm = pv / denom
             normalized_values.append(norm)
             points.append(
                 ComparisonSessionPointDTO(
@@ -578,14 +674,39 @@ class ComparisonService(BasePaperSubService):
                     normalized_value=norm,
                 )
             )
+
+        for idx, ev in enumerate(capital_events):
+            eid = str(ev.get("event_id") or f"ev_{idx}")
+            if seen_pre_by_event.get(eid) and seen_post_by_event.get(eid):
+                crossed_event_ids.add(eid)
+
         if skipped_invalid:
             point_warnings.append(
                 f"session_id={session.id} 跳过 {skipped_invalid} 个 portfolio_value<=0 的异常快照点"
             )
 
+        cash_flow_status = "no_external_cash_flow"
+        comparable = True
+        if crossed_event_ids:
+            cash_flow_status = "unadjusted_not_comparable"
+            comparable = False
+            point_warnings.append(
+                f"session_id={session.id} 共同期跨越外部资金流事件 {sorted(crossed_event_ids)}，"
+                "历史曲线已按各自时点本金分别归一化且未重算旧日快照；跨现金流百分比 KPI 已置空并标为不可直接对比。"
+            )
+        elif capital_events:
+            cash_flow_status = "single_capital_segment"
+
         # baseline_used_label 当前未在 DTO 中暴露，仅作为内部标记驱动 warning。
         del baseline_used_label
-        return normalized_values, points, baseline, point_warnings
+        return (
+            normalized_values,
+            points,
+            baseline,
+            point_warnings,
+            cash_flow_status,
+            comparable,
+        )
 
     @staticmethod
     def _build_kpi_row(
@@ -594,9 +715,27 @@ class ComparisonService(BasePaperSubService):
         group_id: int,
         group_name: str | None,
         normalized_values: list[float],
+        cash_flow_status: str = "no_external_cash_flow",
+        comparable: bool = True,
     ) -> ComparisonKPIRowDTO:
-        """基于归一化序列计算 KPI 排名行。"""
+        """基于归一化序列计算 KPI 排名行（跨外部现金流窗口不输出伪收益率/伪回撤）。"""
         n = len(normalized_values)
+        if not comparable:
+            return ComparisonKPIRowDTO(
+                session_id=session_id,
+                group_id=group_id,
+                group_name=group_name,
+                cumulative_return=None,
+                annualized_return=None,
+                max_drawdown=None,
+                current_drawdown=None,
+                sharpe=None,
+                win_day_rate=None,
+                calmar=None,
+                point_count=n,
+                cash_flow_status=cash_flow_status,
+                comparable=False,
+            )
         cumulative = compute_cumulative_return(normalized_values) if n >= 2 else None
         annualized = (
             compute_annualized_return(normalized_values, trading_days=n - 1)
@@ -622,6 +761,8 @@ class ComparisonService(BasePaperSubService):
             win_day_rate=win_rate,
             calmar=calmar,
             point_count=n,
+            cash_flow_status=cash_flow_status,
+            comparable=True,
         )
 
 

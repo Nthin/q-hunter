@@ -442,3 +442,107 @@ def test_runtime_versions_hashes_real_sources_and_reads_build_metadata(
             assert third["deployment"]["revision"] == "build-two"
         finally:
             generation.runtime_versions.cache_clear()
+
+
+def test_daily_snapshot_and_comparison_with_registered_external_cash_flow(
+    in_memory_db, make_group, make_session, make_daily_snapshots
+):
+    """已登记 +106,000 外部入金后：次日无交易快照不被误判退化、daily_return=0、drawdown 不跳变，
+    历史行不改写，comparison 不把新本金 20 万套用旧历史曲线，close_session 不写伪收益率。
+    """
+    from types import SimpleNamespace
+    from app.services.paper_trading_lifecycle import LifecycleService
+    from app.services.paper_trading_snapshot import DecisionSnapshotService
+
+    group = make_group("aggressive-cap-test")
+    sess = make_session(
+        group=group,
+        status="active",
+        baseline_equity=200_000.0,
+        initial_cash=100_000.0,
+        started_at=datetime(2026, 11, 12, 1, 30, tzinfo=timezone.utc),
+    )
+    sess.current_cash = 128_032.59
+    sess.input_manifest = {
+        "capital_events": [
+            {
+                "event_id": "QH-CAP-20261119",
+                "effective_date": "2026-11-19",
+                "applied_after_snapshot_trade_date": "2026-11-19",
+                "effective_after_snapshot_trade_date": "2026-11-19",
+                "new_principal_amount": 100_000.0,
+                "reinvested_withdrawn_amount": 6_000.0,
+                "total_cash_inflow": 106_000.0,
+                "principal_before": 100_000.0,
+                "principal_after": 200_000.0,
+            }
+        ]
+    }
+    snaps = make_daily_snapshots(
+        sess,
+        [("2026-11-18", 70_529.50), ("2026-11-19", 67_007.59)],
+    )
+    snap_18, snap_19 = snaps
+    snap_18.drawdown = 0.8800
+    snap_19.cash = 22_032.59
+    snap_19.drawdown = 0.8860
+    in_memory_db.commit()
+
+    # 11-20 价格/持仓完全不变，仅含 +106,000 入金
+    bridge_snap = {
+        "total_assets": 173_007.59,
+        "available_cash": 128_032.59,
+        "market_value": 44_975.00,
+        "positions": [
+            {"symbol": "603859", "quantity": 100, "avg_cost": 34.44, "market_value": 44_975.00}
+        ],
+    }
+    stub_svc = SimpleNamespace(
+        db=in_memory_db,
+        bridge=SimpleNamespace(get_account_snapshot=lambda: bridge_snap),
+        reconciler=SimpleNamespace(load_local_positions=lambda _sid: {}),
+        orders=SimpleNamespace(get_close_price=lambda _sym, _td: 10.0),
+    )
+    created = DecisionSnapshotService(stub_svc).create_daily_snapshot(sess, "2026-11-20")
+    assert created["used_local_estimate"] is False
+    assert created["net_external_cash_flow"] == pytest.approx(106_000.0)
+    assert created["daily_return"] == pytest.approx(0.0, abs=1e-9)
+    assert created["drawdown"] == pytest.approx(0.8860, abs=1e-6)
+
+    # 再过一日 11-23 仍无交易：不重复加 106,000，daily_return 仍为 0，drawdown 仍为 0.8860
+    created_23 = DecisionSnapshotService(stub_svc).create_daily_snapshot(
+        sess, "2026-11-23"
+    )
+    assert created_23["used_local_estimate"] is False
+    assert created_23["net_external_cash_flow"] == pytest.approx(0.0)
+    assert created_23["daily_return"] == pytest.approx(0.0, abs=1e-9)
+    assert created_23["drawdown"] == pytest.approx(0.8860, abs=1e-6)
+
+    # 历史快照 11-19 原值未被改写
+    in_memory_db.refresh(snap_19)
+    assert snap_19.portfolio_value == pytest.approx(67_007.59)
+    assert snap_19.drawdown == pytest.approx(0.8860)
+
+    # comparison：11-18/11-19 使用历史本金 100,000（非 200,000），11-20 使用 200,000；
+    # 跨现金流窗口标为 unadjusted_not_comparable 且百分比 KPI 置空。
+    comp = ComparisonService(SimpleNamespace(db=in_memory_db)).compare_sessions(
+        [sess.id], normalize="relative"
+    )
+    assert len(comp.series) == 1
+    s_dto = comp.series[0]
+    assert s_dto.comparable is False
+    assert s_dto.cash_flow_status == "unadjusted_not_comparable"
+    pts = {p.trade_date: p.normalized_value for p in s_dto.points}
+    assert pts["2026-11-18"] == pytest.approx(70_529.50 / 100_000.0)
+    assert pts["2026-11-19"] == pytest.approx(67_007.59 / 100_000.0)
+    assert pts["2026-11-20"] == pytest.approx(173_007.59 / 200_000.0)
+    assert comp.kpis[0].comparable is False
+    assert comp.kpis[0].cumulative_return is None
+    assert comp.kpis[0].max_drawdown is None
+    assert any("QH-CAP-20261119" in w for w in comp.warnings)
+
+    # close_session：存在外部现金流时不写入误导性 total_return / max_drawdown
+    closed = LifecycleService(SimpleNamespace(db=in_memory_db)).close_session(sess.id)
+    assert closed.status == "closed"
+    assert closed.total_return is None
+    assert closed.max_drawdown is None

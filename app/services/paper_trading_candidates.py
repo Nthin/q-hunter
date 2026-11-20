@@ -167,6 +167,10 @@ class CandidatePoolService(BasePaperSubService):
         action_policy_snapshot: dict[str, Any] | None,
     ) -> Any:
         snap = group_snapshot or {}
+        raw_max_pct = (
+            snap.get("max_position_pct", 0.2) if "max_position_pct" in snap else 0.2
+        )
+        max_position_pct = None if raw_max_pct is None else float(raw_max_pct)
         return SimpleNamespace(
             id=group_id,
             name=snap.get("name", f"group_{group_id}"),
@@ -177,7 +181,7 @@ class CandidatePoolService(BasePaperSubService):
             weight_mode=snap.get("weight_mode", "triggered_relative"),
             risk_budget=snap.get("risk_budget", {}),
             max_positions=int(snap.get("max_positions", 10)),
-            max_position_pct=float(snap.get("max_position_pct", 0.2)),
+            max_position_pct=max_position_pct,
             cooldown_days=int(snap.get("cooldown_days", 0)),
             avoid_policy=snap.get("avoid_policy", "block_only"),
             execution_constraints=snap.get("execution_constraints", {}),

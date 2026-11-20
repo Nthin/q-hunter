@@ -15,6 +15,7 @@ from decimal import Decimal
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -79,7 +80,10 @@ class StrategyGroup(Base):
         JSON, nullable=False, default=dict
     )
     max_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
-    max_position_pct: Mapped[float] = mapped_column(Float, nullable=False, default=0.2)
+    # None 表示取消全天单票比例上限；不可设列级 default=0.2，否则 SQLAlchemy INSERT 会把显式 None 静默改写为 0.2。
+    max_position_pct: Mapped[float | None] = mapped_column(
+        Float, nullable=True
+    )
     cooldown_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     avoid_policy: Mapped[str] = mapped_column(
         String(32), nullable=False, default="block_only"
@@ -621,6 +625,30 @@ class AccountSweepLedger(Base):
     """账户级利润锁定台账（非账本；bridge 仍为资金事实源）。"""
 
     __tablename__ = "account_sweep_ledger"
+    __table_args__ = (
+        CheckConstraint("principal >= 0", name="chk_asl_principal_nonneg"),
+        CheckConstraint("profit_high_water >= 0", name="chk_asl_hw_nonneg"),
+        CheckConstraint("swept_total >= 0", name="chk_asl_swept_nonneg"),
+        CheckConstraint("withdrawn_total >= 0", name="chk_asl_withdrawn_nonneg"),
+        CheckConstraint(
+            "reinvested_withdrawn_total >= 0", name="chk_asl_reinvested_nonneg"
+        ),
+        CheckConstraint(
+            "withdrawn_total <= swept_total", name="chk_asl_withdrawn_le_swept"
+        ),
+        CheckConstraint(
+            "reinvested_withdrawn_total <= withdrawn_total",
+            name="chk_asl_reinvested_le_withdrawn",
+        ),
+        CheckConstraint(
+            "pending_withdrawal <= swept_total - withdrawn_total",
+            name="chk_asl_pending_wd_le_locked",
+        ),
+        CheckConstraint(
+            "swept_total <= target_swept_high_water",
+            name="chk_asl_swept_le_target_hw",
+        ),
+    )
 
     account_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     status: Mapped[str] = mapped_column(
@@ -636,6 +664,13 @@ class AccountSweepLedger(Base):
     )
     withdrawn_total: Mapped[Decimal] = mapped_column(
         Numeric(18, 2), nullable=False, default=Decimal("0")
+    )
+    # 历史已提现利润返投累计；净留在场外的提现 = withdrawn_total - reinvested_withdrawn_total
+    reinvested_withdrawn_total: Mapped[Decimal] = mapped_column(
+        Numeric(18, 2),
+        nullable=False,
+        default=Decimal("0"),
+        server_default="0",
     )
     pending_withdrawal: Mapped[Decimal] = mapped_column(
         Numeric(18, 2), nullable=False, default=Decimal("0")
@@ -665,18 +700,27 @@ class AccountSweepLedger(Base):
 
 
 class AccountSweepEvent(Base):
-    """账户级利润锁定/提现/配置事件流。"""
+    """账户级利润锁定/提现/配置/外部资金流事件流。"""
 
     __tablename__ = "account_sweep_events"
     __table_args__ = (
         Index("ix_ase_account_created", "account_id", "created_at"),
         UniqueConstraint("event_uid", name="uq_ase_event_uid"),
+        Index(
+            "uq_ase_account_idempotency_key",
+            "account_id",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+            sqlite_where=text("idempotency_key IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     event_uid: Mapped[str] = mapped_column(String(36), nullable=False)
     account_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     event_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     trade_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(
@@ -918,5 +962,256 @@ class IndexConstituentEvent(Base):
         String(32), nullable=False, default="stockdb_mcp"
     )
     fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+# ============================================================
+# 利弗莫尔独立选股模块（livermore_*）
+# 业务隔离：不修改既有交易表；新表由 create_all 注册（plan §6.2）。
+# ============================================================
+
+from sqlalchemy import LargeBinary  # noqa: E402
+from sqlalchemy.dialects.postgresql import JSONB  # noqa: E402
+
+_JSONB = JSON().with_variant(JSONB(), "postgresql")
+
+
+class LivermoreInstrument(Base):
+    """证券目录成员：(exchange,code) 唯一身份，名称/类型/上市状态随目录版本冻结。"""
+
+    __tablename__ = "livermore_instruments"
+    __table_args__ = (
+        UniqueConstraint("exchange", "code", name="uq_livermore_instr_exchange_code"),
+        Index("ix_livermore_instr_type", "asset_type"),
+        Index("ix_livermore_instr_code", "code"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    exchange: Mapped[str] = mapped_column(String(8), nullable=False)  # SHSE / SZSE
+    code: Mapped[str] = mapped_column(String(6), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(8), nullable=False)  # stock / etf / lof
+    board: Mapped[str | None] = mapped_column(String(32))
+    listed_date: Mapped[date | None] = mapped_column(Date)
+    delisted_date: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="listed")
+    source_evidence: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    catalog_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class LivermoreCatalogVersion(Base):
+    """目录版本：原子发布、覆盖核对摘要、失败保留旧版。"""
+
+    __tablename__ = "livermore_catalog_versions"
+    __table_args__ = (
+        UniqueConstraint("kind", "version", name="uq_livermore_catalog_kind_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)  # stock / etf
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_stats: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    coverage_summary: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="published")
+    published_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class LivermoreInviteCode(Base):
+    """邀请码门禁表：预留注册核验与核销入口，本期不做生成端、不内置默认邀请码。"""
+
+    __tablename__ = "livermore_invite_codes"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_livermore_invite_code"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_uses: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    note: Mapped[str | None] = mapped_column(String(128))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class LivermoreUser(Base):
+    """利弗莫尔选股独立用户表：保留默认 livermore 账号，新注册账号经邀请码门禁创建。"""
+
+    __tablename__ = "livermore_users"
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_livermore_user_username"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    invite_code_id: Mapped[int | None] = mapped_column(
+        ForeignKey("livermore_invite_codes.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class LivermorePool(Base):
+    """工作池/任务池：mode=work 每 (user_id, kind) 仅一条未归档；task 为命名快照副本。"""
+
+    __tablename__ = "livermore_pools"
+    __table_args__ = (
+        Index(
+            "uq_livermore_user_work_pool",
+            "user_id",
+            "kind",
+            unique=True,
+            postgresql_where=text("mode = 'work' AND archived_at IS NULL"),
+            sqlite_where=text("mode = 'work' AND archived_at IS NULL"),
+        ),
+        Index("ix_livermore_pool_user_mode", "user_id", "mode"),
+        Index("ix_livermore_pool_task_due", "mode", "enabled", "next_due_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("livermore_users.id"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)  # stock / etf
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)  # work / task
+    name: Mapped[str | None] = mapped_column(String(40))
+    members: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    cycle: Mapped[str | None] = mapped_column(String(16))  # daily / weekly / monthly
+    run_time: Mapped[str | None] = mapped_column(String(5))  # 18:05
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    next_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+
+class LivermoreRun(Base):
+    """一次筛选运行：冻结快照 + 幂等键 + slot 唯一 + owner_token 防旧写回。"""
+
+    __tablename__ = "livermore_runs"
+    __table_args__ = (
+        UniqueConstraint("request_key", name="uq_livermore_run_request_key"),
+        UniqueConstraint("pool_id", "slot_key", "attempt_no", name="uq_livermore_run_slot"),
+        Index("ix_livermore_run_status", "status"),
+        Index("ix_livermore_run_user_created", "user_id", "created_at"),
+        Index("ix_livermore_run_pool_created", "pool_id", "created_at"),
+        Index("ix_livermore_run_retry", "retry_not_before"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("livermore_users.id"), nullable=False, index=True
+    )
+    pool_id: Mapped[int | None] = mapped_column(ForeignKey("livermore_pools.id"))
+    origin: Mapped[str] = mapped_column(String(16), nullable=False)  # manual/scheduled/retry
+    pool_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    members_snapshot: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    params_snapshot: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    catalog_version: Mapped[int | None] = mapped_column(Integer)
+    rule_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    r_date: Mapped[date] = mapped_column(Date, nullable=False)
+    d_date: Mapped[date] = mapped_column(Date, nullable=False)
+    slot_key: Mapped[str | None] = mapped_column(String(64))
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    slot_first_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retry_not_before: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    progress_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    matched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unmatched_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unavailable_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    business_reason: Mapped[str | None] = mapped_column(String(128))
+    owner_token: Mapped[str | None] = mapped_column(String(36))
+    execution_manifest: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    error_category: Mapped[str | None] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LivermoreMarketSnapshot(Base):
+    """归一化输入快照：按内容去重，多结果共享；正文 gzip，摘要永留。"""
+
+    __tablename__ = "livermore_market_snapshots"
+    __table_args__ = (
+        UniqueConstraint("content_hash", name="uq_livermore_snapshot_hash"),
+        Index("ix_livermore_snapshot_identity", "exchange", "code", "provider", "d_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(8), nullable=False)
+    code: Mapped[str] = mapped_column(String(6), nullable=False)
+    provider: Mapped[str] = mapped_column(String(16), nullable=False)  # gm / sina
+    adjust: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    window_start: Mapped[date] = mapped_column(Date, nullable=False)
+    window_end: Mapped[date] = mapped_column(Date, nullable=False)
+    r_date: Mapped[date] = mapped_column(Date, nullable=False)
+    d_date: Mapped[date] = mapped_column(Date, nullable=False)
+    field_contract_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    bars_body: Mapped[bytes | None] = mapped_column(LargeBinary)
+    bar_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+
+class LivermoreResult(Base):
+    """逐证券结果：(run_id,exchange,code) 唯一；身份集合严格等于快照。"""
+
+    __tablename__ = "livermore_results"
+    __table_args__ = (
+        UniqueConstraint("run_id", "exchange", "code", name="uq_livermore_result_run_instr"),
+        Index("ix_livermore_result_run_outcome", "run_id", "outcome"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("livermore_runs.id"), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(8), nullable=False)
+    code: Mapped[str] = mapped_column(String(6), nullable=False)
+    pool_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(8), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    primary_reason: Mapped[str | None] = mapped_column(String(256))
+    primary_rule_id: Mapped[str | None] = mapped_column(String(32))
+    conditions: Mapped[list] = mapped_column(_JSONB, nullable=False, default=list)
+    metrics: Mapped[dict] = mapped_column(_JSONB, nullable=False, default=dict)
+    reference_plan: Mapped[dict | None] = mapped_column(_JSONB)
+    score: Mapped[float | None] = mapped_column(Float)
+    data_asof: Mapped[date | None] = mapped_column(Date)
+    weekly_asof: Mapped[date | None] = mapped_column(Date)
+    weekly_partial: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    source: Mapped[str | None] = mapped_column(String(32))
+    input_hash: Mapped[str | None] = mapped_column(String(64))
+    input_snapshot_id: Mapped[int | None] = mapped_column(
+        ForeignKey("livermore_market_snapshots.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )

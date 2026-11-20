@@ -192,6 +192,350 @@ def normalize_bridge_account_snapshot(
     }
 
 
+def _extract_strict_float_field(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+) -> tuple[str, str | None, float | None]:
+    """严格提取非负有限浮点字段，区分 missing / invalid / ok（允许显式 0.0）。"""
+    for key in keys:
+        if key not in mapping:
+            continue
+        raw = mapping.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            return "invalid", key, None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return "invalid", key, None
+        if not isfinite(val) or val < 0:
+            return "invalid", key, None
+        return "ok", key, val
+    return "missing", None, None
+
+
+def _extract_strict_int_field(
+    mapping: dict[str, Any],
+    keys: tuple[str, ...],
+) -> tuple[str, str | None, int | None]:
+    """严格提取非负整数计数字段，区分 missing / invalid / ok（允许显式 0）。"""
+    for key in keys:
+        if key not in mapping:
+            continue
+        raw = mapping.get(key)
+        if raw is None or raw == "":
+            continue
+        if isinstance(raw, bool):
+            return "invalid", key, None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return "invalid", key, None
+        if not isfinite(val) or val < 0 or val != int(val):
+            return "invalid", key, None
+        return "ok", key, int(val)
+    return "missing", None, None
+
+
+def validate_bridge_positions_snapshot(
+    snapshot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """严格校验 broker 账户快照中的持仓明细。
+
+    严禁把缺失 / None / 非列表 / 缺数量字段 / 与 position_count 或 market_value
+    矛盾的 positions 当作空仓 [] 而清零本地已有持仓。
+    真实空仓（positions=[] 且 position_count=0/缺省、market_value=0/缺省）合法通过。
+    """
+    if not isinstance(snapshot, dict):
+        return {
+            "ok": False,
+            "reason": "broker_account_snapshot_unavailable",
+            "detail": "broker 未返回账户快照",
+        }
+    if "positions" not in snapshot or not isinstance(snapshot.get("positions"), list):
+        return {
+            "ok": False,
+            "reason": "broker_positions_missing",
+            "detail": (
+                "broker 账户快照缺少有效 positions 列表（禁止当空仓清零旧持仓，"
+                f"raw_type={type(snapshot.get('positions')).__name__}）"
+            ),
+        }
+
+    raw_positions = snapshot["positions"]
+    normalized_positions: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_positions):
+        if not isinstance(item, dict):
+            return {
+                "ok": False,
+                "reason": "broker_position_item_invalid",
+                "detail": f"broker positions[{idx}] 不是对象，禁止按空仓忽略",
+            }
+        symbol = _normalize_symbol(item.get("symbol"))
+        if not symbol:
+            return {
+                "ok": False,
+                "reason": "broker_position_item_invalid",
+                "detail": f"broker positions[{idx}] 缺少有效 symbol，禁止按空仓忽略",
+            }
+        has_balance_fields = any(
+            item.get(key) is not None
+            for key in ("cost", "amount", "market_value", "fpnl", "unrealized_pnl")
+        )
+        qty_keys: tuple[str, ...] = (
+            ("volume", "quantity", "last_volume")
+            if has_balance_fields
+            else ("volume", "quantity")
+        )
+        qty_status, qty_key, _ = _extract_strict_int_field(item, qty_keys)
+        if qty_status == "invalid":
+            return {
+                "ok": False,
+                "reason": "broker_position_quantity_invalid",
+                "detail": (
+                    f"broker 持仓 {symbol} 字段 {qty_key}={item.get(qty_key)!r} 非法，"
+                    "禁止按零丢弃"
+                ),
+            }
+        if qty_status == "missing":
+            return {
+                "ok": False,
+                "reason": "broker_position_quantity_missing",
+                "detail": f"broker 持仓 {symbol} 缺少 volume/quantity 数量字段，禁止当空仓丢弃",
+            }
+        normalized_positions.append(normalize_bridge_position(item))
+
+    active_positions = [
+        p for p in normalized_positions if p["symbol"] and int(p.get("quantity") or 0) > 0
+    ]
+
+    cnt_status, _, declared_count = _extract_strict_int_field(
+        snapshot, ("position_count",)
+    )
+    if cnt_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_position_count_invalid",
+            "detail": f"broker position_count 非法（raw={snapshot.get('position_count')!r}）",
+        }
+    if cnt_status == "ok" and declared_count is not None:
+        if declared_count != len(raw_positions) and declared_count != len(
+            active_positions
+        ):
+            return {
+                "ok": False,
+                "reason": "broker_position_count_mismatch",
+                "detail": (
+                    f"broker position_count={declared_count} 与 positions 数量不一致"
+                    f"（raw={len(raw_positions)}, active={len(active_positions)}），禁止清零旧持仓"
+                ),
+            }
+
+    mv_status, mv_key, declared_mv = _extract_strict_float_field(
+        snapshot, ("market_value", "holding_market_value")
+    )
+    if mv_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_market_value_invalid",
+            "detail": f"broker {mv_key} 非法（raw={snapshot.get(mv_key)!r}）",
+        }
+    if (
+        mv_status == "ok"
+        and declared_mv is not None
+        and declared_mv > 0.01
+        and len(active_positions) == 0
+    ):
+        return {
+            "ok": False,
+            "reason": "broker_positions_market_value_mismatch",
+            "detail": (
+                f"broker 快照 active_positions 为空但 {mv_key}={declared_mv} > 0，"
+                "禁止按空仓清零旧持仓"
+            ),
+        }
+
+    return {
+        "ok": True,
+        "reason": None,
+        "detail": None,
+        "positions": active_positions,
+        "raw_position_count": len(raw_positions),
+        "position_count": len(active_positions),
+    }
+
+
+def extract_trusted_account_capital(
+    snapshot: dict[str, Any] | None,
+    *,
+    require_positions: bool = True,
+) -> dict[str, Any]:
+    """严格提取可信经纪商账户资金与持仓快照。
+
+    强制不变量：
+    1. 区分「查询失败/字段缺失/非法值」（ok=False，必须 fail-closed）与
+       「明确返回 0」（ok=True，合法零现金/零权益/真实空仓）。
+    2. 可用现金只接受显式 ``available_cash`` / ``available``，或同时提供可信
+       ``cash`` 总额与显式冻结金额（``frozen_cash`` / ``order_frozen`` / ``frozen``）
+       且 ``cash >= frozen`` 时验证得到的净额；严禁把孤立 ``cash`` 总额当作可用现金，
+       也不假定未知冻结金额为 0。
+    3. ``require_positions=True`` 时同步严格校验 ``positions`` 列表与
+       ``position_count`` / ``market_value`` 一致性，严禁缺明细被当空仓清零旧持仓。
+    """
+    if not isinstance(snapshot, dict):
+        return {
+            "ok": False,
+            "reason": "broker_account_snapshot_unavailable",
+            "detail": "broker 未返回账户快照",
+        }
+
+    positions: list[dict[str, Any]] = []
+    if require_positions:
+        pos_check = validate_bridge_positions_snapshot(snapshot)
+        if not pos_check.get("ok"):
+            return pos_check
+        positions = list(pos_check.get("positions") or [])
+    elif isinstance(snapshot.get("positions"), list):
+        pos_check = validate_bridge_positions_snapshot(snapshot)
+        if not pos_check.get("ok"):
+            return pos_check
+        positions = list(pos_check.get("positions") or [])
+
+    eq_status, eq_key, raw_total_equity = _extract_strict_float_field(
+        snapshot,
+        ("total_equity", "total_assets", "nav", "total_asset", "asset"),
+    )
+    if eq_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_total_equity_invalid",
+            "detail": f"broker 账户快照总权益字段 {eq_key}={snapshot.get(eq_key)!r} 非法",
+        }
+    if eq_status == "missing" or raw_total_equity is None:
+        return {
+            "ok": False,
+            "reason": "broker_total_equity_missing",
+            "detail": "broker 账户快照缺少有效总权益 total_equity/total_assets，禁止回退旧资金或按零放行",
+        }
+
+    avail_status, avail_key, explicit_available = _extract_strict_float_field(
+        snapshot, ("available_cash", "available")
+    )
+    if avail_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_available_cash_invalid",
+            "detail": (
+                f"broker 账户快照 {avail_key}={snapshot.get(avail_key)!r} 非法"
+            ),
+        }
+
+    cash_status, cash_key, raw_cash = _extract_strict_float_field(snapshot, ("cash",))
+    if cash_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_cash_invalid",
+            "detail": f"broker 账户快照 cash={snapshot.get('cash')!r} 非法",
+        }
+
+    frozen_status, frozen_key, explicit_frozen = _extract_strict_float_field(
+        snapshot, ("frozen_cash", "order_frozen", "frozen")
+    )
+    if frozen_status == "invalid":
+        return {
+            "ok": False,
+            "reason": "broker_frozen_cash_invalid",
+            "detail": (
+                f"broker 账户快照 {frozen_key}={snapshot.get(frozen_key)!r} 非法"
+            ),
+        }
+
+    frozen_cash: float | None = None
+    if avail_status == "ok" and explicit_available is not None:
+        resolved_available = float(explicit_available)
+        available_cash_source = str(avail_key)
+        if cash_status == "ok" and raw_cash is not None:
+            if raw_cash + 0.01 < resolved_available:
+                return {
+                    "ok": False,
+                    "reason": "broker_cash_available_inconsistent",
+                    "detail": (
+                        f"broker 现金总额 cash={raw_cash} 小于可用现金 "
+                        f"{avail_key}={resolved_available}"
+                    ),
+                }
+        if frozen_status == "ok" and explicit_frozen is not None:
+            frozen_cash = float(explicit_frozen)
+        elif cash_status == "ok" and raw_cash is not None:
+            frozen_cash = max(0.0, float(raw_cash) - resolved_available)
+        else:
+            # 既未提供显式冻结字段也未提供现金总额：冻结金额明确保持未知（None），不假定为 0
+            frozen_cash = None
+    else:
+        # 无显式 available_cash/available：只有同时具备可信 cash 总额与显式冻结金额
+        # 且 frozen <= cash 时才允许推导净可用现金；绝不把孤立 cash 总额当可用或假定冻结为 0。
+        if (
+            cash_status != "ok"
+            or raw_cash is None
+            or frozen_status != "ok"
+            or explicit_frozen is None
+        ):
+            return {
+                "ok": False,
+                "reason": "broker_available_cash_missing",
+                "detail": (
+                    "broker 账户快照缺少显式 available_cash/available，"
+                    "且未同时提供可验证的 cash 总额与显式 frozen_cash，"
+                    "禁止把 cash 总额当作可用现金或假定冻结为 0"
+                ),
+            }
+        if explicit_frozen > raw_cash + 1e-6:
+            return {
+                "ok": False,
+                "reason": "broker_cash_frozen_inconsistent",
+                "detail": (
+                    f"broker 冻结资金 {frozen_key}={explicit_frozen} 大于现金总额 "
+                    f"cash={raw_cash}，无法验证净可用现金"
+                ),
+            }
+        resolved_available = max(0.0, float(raw_cash) - float(explicit_frozen))
+        frozen_cash = float(explicit_frozen)
+        available_cash_source = f"derived:{cash_key}-{frozen_key}"
+
+    holding_market_value = round(
+        sum(float(item.get("market_value") or 0.0) for item in positions),
+        2,
+    )
+    floating_pnl = round(
+        sum(float(item.get("unrealized_pnl") or 0.0) for item in positions),
+        2,
+    )
+    if holding_market_value <= 0 and len(positions) > 0:
+        mv_status, _, bridge_mv = _extract_strict_float_field(
+            snapshot, ("market_value", "holding_market_value")
+        )
+        if mv_status == "ok" and bridge_mv is not None and bridge_mv > 0:
+            holding_market_value = round(float(bridge_mv), 2)
+
+    return {
+        "ok": True,
+        "reason": None,
+        "detail": None,
+        "total_equity": float(raw_total_equity),
+        "total_assets": float(raw_total_equity),
+        "available_cash": float(resolved_available),
+        "available_cash_source": available_cash_source,
+        "frozen_cash": frozen_cash,
+        "frozen_cash_known": frozen_cash is not None,
+        "cash": float(raw_cash) if cash_status == "ok" and raw_cash is not None else None,
+        "holding_market_value": float(holding_market_value),
+        "floating_pnl": float(floating_pnl),
+        "position_count": len(positions),
+        "positions": positions,
+    }
+
+
 # 执行费用契约：只接受 bridge/券商明确提供的字段，不从成交价或 PnL 反推费用。
 FEE_STATUS_ACTUAL = "actual"
 FEE_STATUS_ESTIMATED = "estimated"

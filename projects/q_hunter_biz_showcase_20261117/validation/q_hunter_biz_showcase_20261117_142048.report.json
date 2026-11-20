@@ -1,0 +1,264 @@
+{
+  "schema": "ppt-master.pptx-postflight-report.v1",
+  "status": "passed-with-warnings",
+  "output": {
+    "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/exports/q_hunter_biz_showcase_20261117_142048.pptx",
+    "bytes": 112161
+  },
+  "source": {
+    "svg_slide_count": 12,
+    "layout_definition_count": 0,
+    "fingerprint": {
+      "algorithm": "sha256",
+      "digest": "335fbb5763dc868384334340625a3953cbb1a91171b5c6a6b441d204c2a2b0cb",
+      "file_count": 12,
+      "files": [
+        {
+          "file": "01_cover.svg",
+          "sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+        },
+        {
+          "file": "02_market_pain_points.svg",
+          "sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+        },
+        {
+          "file": "03_four_step_loop.svg",
+          "sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+        },
+        {
+          "file": "04_avoid_risk_shields.svg",
+          "sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+        },
+        {
+          "file": "05_hunt_capital_footprints.svg",
+          "sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+        },
+        {
+          "file": "06_hunt_catalysts_and_recovery.svg",
+          "sha256": "52a0c6f78346a6882653c6a1214a158e97f88d845e421527c8566ce4cad52b84"
+        },
+        {
+          "file": "07_resonance_decision_funnel.svg",
+          "sha256": "dde1638cd5aa630e86d4b9bc1daaab5ea852964445583e35306966bd52ad5f07"
+        },
+        {
+          "file": "08_three_strategy_groups.svg",
+          "sha256": "e43cdd2174ea59019736293750750b693b28d7628416a829eedd0d82b8efdbaf"
+        },
+        {
+          "file": "09_all_weather_discipline.svg",
+          "sha256": "cae8e73b0780d6fb25b15a807e27cedbf17b1f818d7ad5187cab472603860a27"
+        },
+        {
+          "file": "10_profit_sweep_ratchet.svg",
+          "sha256": "29a9c1a27dde9e378b8f3bafc6a6d76deb78cce47453d163434824ed1ea14387"
+        },
+        {
+          "file": "11_workbench_and_bark_follow.svg",
+          "sha256": "feb3e47c49133feb61f534631121643dab9e8f3c2e18ffe0587be99ff8aeae1a"
+        },
+        {
+          "file": "12_summary_and_onboarding.svg",
+          "sha256": "b8dd2b7e8c49cbdbaa50dd8ab2dce7b2cf64de1d2b8ea3d0ccdae5b3852fd2c7"
+        }
+      ]
+    },
+    "authoring_roundtrip": null
+  },
+  "package": {
+    "zip_integrity": "passed",
+    "corrupt_member": null,
+    "slides": 12,
+    "notes": 12,
+    "masters": 1,
+    "layouts": 1
+  },
+  "checks": {
+    "zip_integrity": "passed",
+    "slide_count": "passed",
+    "internal_relationships": "enforced-at-build",
+    "structured_package": "not-applicable",
+    "transitions": "enforced-at-build",
+    "animations": "enforced-at-build",
+    "project_svg_contract": "enforced-at-build",
+    "compatibility_normalization": "not-applicable",
+    "authoring_roundtrip": "not-applicable",
+    "quality_gate": "passed",
+    "quality_warnings": "warning",
+    "template_tokens": "passed",
+    "external_images": "passed",
+    "font_portability": "passed"
+  },
+  "quality": {
+    "status": "loaded",
+    "path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/validation/svg_quality_report.json",
+    "schema": "ppt-master.svg-quality-report.v1",
+    "stage": "final",
+    "source_match": "passed",
+    "source_fingerprint": {
+      "algorithm": "sha256",
+      "digest": "335fbb5763dc868384334340625a3953cbb1a91171b5c6a6b441d204c2a2b0cb",
+      "file_count": 12,
+      "files": [
+        {
+          "file": "01_cover.svg",
+          "sha256": "4e82390149c8712185106d896833a25dc92b112bc695db1b41c1048de379d97b"
+        },
+        {
+          "file": "02_market_pain_points.svg",
+          "sha256": "305e7964f69480372377f705541e15a41c5907aacc326a2e773c36a1adc62530"
+        },
+        {
+          "file": "03_four_step_loop.svg",
+          "sha256": "6f7f9fe5556299c29582593608c18b88b5a3b4913cf6e2b1711f1a463d81b0d2"
+        },
+        {
+          "file": "04_avoid_risk_shields.svg",
+          "sha256": "53f588da64ee6e7b9c32a00fc8a63b8c33938a0f4fed9a3ef804c43ae1758368"
+        },
+        {
+          "file": "05_hunt_capital_footprints.svg",
+          "sha256": "8d16da2021513e157ec9fec65b041ef63de7bf3c0c6a0c4fc3f830a211bcb6ac"
+        },
+        {
+          "file": "06_hunt_catalysts_and_recovery.svg",
+          "sha256": "52a0c6f78346a6882653c6a1214a158e97f88d845e421527c8566ce4cad52b84"
+        },
+        {
+          "file": "07_resonance_decision_funnel.svg",
+          "sha256": "dde1638cd5aa630e86d4b9bc1daaab5ea852964445583e35306966bd52ad5f07"
+        },
+        {
+          "file": "08_three_strategy_groups.svg",
+          "sha256": "e43cdd2174ea59019736293750750b693b28d7628416a829eedd0d82b8efdbaf"
+        },
+        {
+          "file": "09_all_weather_discipline.svg",
+          "sha256": "cae8e73b0780d6fb25b15a807e27cedbf17b1f818d7ad5187cab472603860a27"
+        },
+        {
+          "file": "10_profit_sweep_ratchet.svg",
+          "sha256": "29a9c1a27dde9e378b8f3bafc6a6d76deb78cce47453d163434824ed1ea14387"
+        },
+        {
+          "file": "11_workbench_and_bark_follow.svg",
+          "sha256": "feb3e47c49133feb61f534631121643dab9e8f3c2e18ffe0587be99ff8aeae1a"
+        },
+        {
+          "file": "12_summary_and_onboarding.svg",
+          "sha256": "b8dd2b7e8c49cbdbaa50dd8ab2dce7b2cf64de1d2b8ea3d0ccdae5b3852fd2c7"
+        }
+      ]
+    },
+    "summary": {
+      "total": 12,
+      "passed": 5,
+      "warnings": 7,
+      "errors": 0
+    },
+    "categories": {
+      "blocking": {
+        "count": 0,
+        "issues": []
+      },
+      "introduced": {
+        "count": 8,
+        "issues": [
+          {
+            "file": "01_cover.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): cover-footer:fill None -> '#CBD5E1'; cover-footer:font-size None -> '14'; text[76]:fill '#CBD5E1' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "02_market_pain_points.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p02-footer:fill None -> '#475569'; p02-footer:font-size None -> '14'; text[70]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "03_four_step_loop.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p03-footer:fill None -> '#475569'; p03-footer:font-size None -> '14'; text[78]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "04_avoid_risk_shields.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p04-footer:fill None -> '#475569'; p04-footer:font-size None -> '14'; text[76]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "05_hunt_capital_footprints.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (6 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): p05-footer:fill None -> '#475569'; p05-footer:font-size None -> '14'; text[95]:fill '#475569' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "07_resonance_decision_funnel.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[66]:fill '#0F2942' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "11_workbench_and_bark_follow.svg",
+            "message": "Noncanonical compact authoring: Authoring SVG contains noncanonical or redundant inherited style declarations (1 change(s)); examples (group:attr None -> value hoists the shared value onto that group; child:attr value -> None drops the copy the child now inherits): tspan[47]:fill '#FFFFFF' -> None (advisory; normalize with `python3 scripts/compact_svg_styles.py <svg_output> --inplace`, re-stamp pages that carry Chart/Table fallbacks, and rerun the final gate, or leave the explicit form)"
+          },
+          {
+            "file": "11_workbench_and_bark_follow.svg",
+            "message": "<text> (x=94, y=300; text='• 最终裁决：OPEN（新开仓） · 综…') exceeds <g id=\"p11-col1-snapshot\"> data-pptx-bounds on the horizontal axis: content (94.0, 286.4)-(435.1, 405.6), container (56.0, 142.0)-(434.0, 590.0), overflow horizontal 0.3%, vertical 0.0% (error above 5%); expand the root module bounds into available non-overlapping space; otherwise reflow the text; ≈14.8 px per mixed char at 16px incl. headroom; ≈25 chars fit in 378 px"
+          }
+        ]
+      },
+      "inherited": {
+        "count": 0,
+        "issues": []
+      },
+      "source-import": {
+        "count": 0,
+        "summary": {
+          "warning_count": 0,
+          "by_code": {}
+        }
+      }
+    }
+  },
+  "resources": {
+    "unresolved_template_tokens": [],
+    "fonts": {
+      "stacks": [
+        "Microsoft YaHei, Arial",
+        "SimHei, Trebuchet MS"
+      ],
+      "generic_only_stacks": [],
+      "unsafe_exported_faces": []
+    },
+    "images": {
+      "data_uri": 0,
+      "local": 0,
+      "external": 0,
+      "external_references": []
+    }
+  },
+  "export_policy": {
+    "project_svg_contract": "strict",
+    "dangerous_normalization_count": 0
+  },
+  "deck_motion": {
+    "transition": {
+      "effect": "fade",
+      "effect_options": {},
+      "duration": 0.4,
+      "auto_advance": null,
+      "sound": null
+    },
+    "animation": {
+      "effect": "none",
+      "effect_request": null,
+      "duration": 0.4,
+      "stagger": 0.5,
+      "trigger": "after-previous"
+    },
+    "cli_overrides": {
+      "transition": false,
+      "transition_duration": false,
+      "auto_advance": false,
+      "transition_sound": false,
+      "animation": false,
+      "animation_duration": false,
+      "animation_stagger": false,
+      "animation_trigger": false
+    },
+    "narration_timings": false
+  },
+  "backup_path": "/Users/xxf/Documents/PythonWorkSpace/q-hunter/projects/q_hunter_biz_showcase_20261117/backup/20261117_142048/svg_output",
+  "conversion_trace_path": null
+}

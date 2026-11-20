@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#000000" flood-opacity="0.10"/>
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC"/>
+
+  <g id="p10-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#D97706"/>
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 04 · 利润棘轮</text>
+    <text x="214" y="55" font-size="14" fill="#475569">很多老股民牛市赚过 50%，最后震荡期全亏回去——因为没有把“账面浮盈”从“交易赌本”里抽出来</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">独家亮点：高水位浮盈落袋（Profit Sweep），给账户装上棘轮</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1"/>
+  </g>
+
+  <g id="p10-left-ratchet-visual" data-pptx-bounds="56 142 532 448">
+    <rect x="60" y="148" width="520" height="438" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" filter="url(#softShadow)"/>
+    <g id="p10-ratchet-badge" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="plaque" data-pptx-frame="60 148 520 48" fill="#0F2942" stroke="none">
+      <path d="M 60 156 A 8 8 0 0 0 68 148 L 572 148 A 8 8 0 0 0 580 156 L 580 188 A 8 8 0 0 0 572 196 L 68 196 A 8 8 0 0 0 60 188 Z"/>
+    </g>
+    <text x="320" y="179" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#D97706">单向棘轮锁利示意（以 10万本金为例）</text>
+
+    <line x1="100" y1="380" x2="540" y2="380" stroke="#475569" stroke-width="1.5" stroke-dasharray="6,4"/>
+    <text x="104" y="372" font-size="14" font-weight="bold" fill="#475569">初始本金线：100,000 元</text>
+
+    <path d="M 100 380 L 180 310 L 260 250 L 340 270 L 420 220 L 520 340" fill="none" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="4,4"/>
+    <text x="410" y="356" font-size="14" fill="#B91C1C">传统满仓复利：回调全吐回</text>
+
+    <path d="M 100 380 L 180 380 L 180 330 L 260 330 L 260 280 L 420 280 L 420 240 L 530 240" fill="none" stroke="#D97706" stroke-width="4"/>
+    <circle cx="180" cy="330" r="6" fill="#D92D20"/>
+    <circle cx="260" cy="280" r="6" fill="#D92D20"/>
+    <circle cx="420" cy="240" r="6" fill="#D92D20"/>
+    <text x="276" y="232" font-size="16" font-weight="bold" fill="#D92D20">棘轮锁定线（只升不降！）</text>
+
+    <rect x="82" y="408" width="476" height="158" rx="8" fill="#EEF2F6"/>
+    <text x="98" y="436" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" fill="#0F2942">实战数字推演（千元步进，拒绝零头折腾）：</text>
+    <text x="98" y="468" font-size="18" fill="#1E293B">• 账户涨到 <tspan fill="#D92D20" font-weight="bold">107,000元</tspan>：超本金 7,000元 → 按 <tspan fill="#D97706" font-weight="bold">1000元</tspan><tspan x="98" dy="26">  步进自动锁定利润，买股可用总盘子立刻扣减锁定额！</tspan><tspan x="98" dy="28">• 后续若跌回 <tspan fill="#0F2942" font-weight="bold">99,000元</tspan>：已锁定的利润绝不解冻回买，</tspan><tspan x="98" dy="26">  已提现利润绝不追回，守住前期胜利果实。</tspan></text>
+  </g>
+
+  <g id="p10-right-three-phases" data-pptx-bounds="600 142 624 448">
+    <rect x="604" y="148" width="616" height="114" rx="8" fill="#FFFFFF" stroke="#D97706" stroke-width="2" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/lock" x="624" y="166" width="32" height="32" fill="#D97706" stroke-width="2"/>
+    <text x="668" y="190" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">第一步：账户级高水位锁定（不再参与复利赌博）</text>
+    <text x="668" y="220" font-size="18" fill="#1E293B">每日 15:30 收盘结算，超出本金的高水位利润按 <tspan fill="#D97706" font-weight="bold">1000元步进</tspan><tspan x="668" dy="26">全额计入锁定台账；次日开仓计算可买股数时<tspan fill="#D92D20" font-weight="bold">直接扣除锁定额</tspan>。</tspan></text>
+
+    <g id="p10-step-arrow1" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="downArrow" data-pptx-frame="885 266 32 24" fill="#D97706" stroke="none">
+      <path d="M 885 278 L 893 278 L 893 266 L 909 266 L 909 278 L 917 278 L 901 290 Z"/>
+    </g>
+
+    <rect x="604" y="294" width="616" height="114" rx="8" fill="#FFFFFF" stroke="#D92D20" stroke-width="2" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/coin" x="624" y="312" width="32" height="32" fill="#D92D20" stroke-width="2"/>
+    <text x="668" y="336" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#0F2942">第二步：缺现金时主动止盈变现（挑高浮盈先卖）</text>
+    <text x="668" y="366" font-size="18" fill="#1E293B">若利润在浮盈里、账面闲钱不够锁满，变现执行器自动按<tspan x="668" dy="26"><tspan fill="#D92D20" font-weight="bold">浮盈比例从高到低</tspan>挑可卖持仓整手变现，回款全程冻结。</tspan></text>
+
+    <g id="p10-step-arrow2" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="downArrow" data-pptx-frame="885 412 32 24" fill="#15803D" stroke="none">
+      <path d="M 885 424 L 893 424 L 893 412 L 909 412 L 909 424 L 917 424 L 901 436 Z"/>
+    </g>
+
+    <rect x="604" y="440" width="616" height="146" rx="8" fill="#FFFFFF" stroke="#15803D" stroke-width="2" filter="url(#softShadow)"/>
+    <use data-icon="tabler-outline/shield-check" x="624" y="458" width="32" height="32" fill="#15803D" stroke-width="2"/>
+    <text x="668" y="482" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" fill="#15803D">第三步：提现申请核销与背书缺口监控</text>
+    <text x="668" y="512" font-size="18" fill="#1E293B">• 已锁定的真实现金随时可发起<tspan fill="#15803D" font-weight="bold">提现申请 → 真实出金 → 确认核销</tspan><tspan x="668" dy="26">• 六重护栏校验持仓指纹与现金差额，实时监控现金背书安全，</tspan><tspan x="668" dy="26">  让每一笔落袋利润都变成真正属于你的场外财富。</tspan></text>
+  </g>
+
+  <g id="p10-bottom-takeaway" data-pptx-bounds="56 598 1168 50">
+    <rect x="60" y="602" width="1160" height="42" rx="6" fill="#EEF2F6"/>
+    <use data-icon="tabler-outline/lock" x="78" y="611" width="24" height="24" fill="#D97706" stroke-width="2"/>
+    <text x="112" y="629" font-size="18" fill="#0F2942"><tspan font-weight="bold" fill="#B45309">Profit Sweep 核心哲学</tspan>：宁可在单边暴涨期少一点满仓复利弹性，也要确保每一次阶段性胜利都真实落袋、永不回吐。</text>
+  </g>
+
+  <g id="p10-footer" data-pptx-bounds="56 656 1168 36" font-size="14" fill="#475569">
+    <text x="60" y="680">Q-Hunter 账户利润管理 · Profit Sweep 高水位浮盈锁定与主动变现机制</text>
+    <text x="1220" y="680" text-anchor="end">10 / 12</text>
+  </g>
+</svg>

@@ -9,11 +9,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.router import api_router
+from app.api.workbench_login import router as workbench_router
+from app.api.livermore import router as livermore_router
 from app.db.engine import init_db
 from app.services.cache_warmup_service import (
     shutdown_cache_scheduler,
     start_cache_scheduler,
 )
+from app.services.livermore_runtime import start_worker as start_livermore_worker
+from app.services.livermore_runtime import stop_worker as stop_livermore_worker
 from app.services.paper_trading_scheduler import (
     shutdown_paper_trading_scheduler,
     start_paper_trading_scheduler,
@@ -50,9 +54,11 @@ async def lifespan(_app: FastAPI):
     _log_startup_env_banner()
     start_paper_trading_scheduler()
     start_cache_scheduler()
+    start_livermore_worker()
     try:
         yield
     finally:
+        stop_livermore_worker()
         shutdown_cache_scheduler()
         shutdown_paper_trading_scheduler()
 
@@ -122,12 +128,20 @@ async def request_validation_exception_handler(
 
 
 app.include_router(api_router)
+app.include_router(livermore_router)
+app.include_router(workbench_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount(
+    "/livermore/static",
+    StaticFiles(directory=STATIC_DIR / "livermore"),
+    name="livermore_static",
+)
 
 
-@app.get("/", include_in_schema=False)
-def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+@app.get("/livermore", include_in_schema=False)
+@app.get("/livermore/", include_in_schema=False)
+def livermore_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "livermore" / "index.html")
 
 
 @app.get("/health")

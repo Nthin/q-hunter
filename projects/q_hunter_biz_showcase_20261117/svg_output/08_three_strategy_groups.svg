@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Microsoft YaHei, Arial" data-pptx-page-role="content">
+  <defs>
+    <filter id="softShadow" x="-15%" y="-20%" width="130%" height="150%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect id="bg" data-pptx-role="background" x="0" y="0" width="1280" height="720" fill="#F8FAFC"/>
+
+  <g id="p08-header" data-pptx-bounds="56 32 1168 96">
+    <rect x="60" y="38" width="140" height="24" rx="4" fill="#0F2942"/>
+    <text x="130" y="55" font-size="14" font-weight="bold" text-anchor="middle" fill="#FFFFFF">PART 03 · 风格战队</text>
+    <text x="214" y="55" font-size="14" fill="#475569">同一套 17 策略武器库，通过权重、门槛与风控语义的差异化组合，适配牛市、震荡市与弱市</text>
+    <text x="60" y="102" font-family="SimHei, Trebuchet MS" font-size="36" font-weight="bold" fill="#0F2942">三档风格策略组：激进抓弹性、均衡求共振、保守控回撤</text>
+    <line x1="60" y1="120" x2="1220" y2="120" stroke="#CBD5E1" stroke-width="1"/>
+  </g>
+
+  <g id="p08-comparison-matrix" data-pptx-bounds="56 140 1168 450">
+    <rect x="60" y="144" width="174" height="56" rx="6" fill="#EEF2F6"/>
+    <text x="147" y="178" font-family="SimHei, Trebuchet MS" font-size="20" font-weight="bold" text-anchor="middle" fill="#0F2942">核心配置维度</text>
+
+    <g id="p08-grp-agg" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="snip2SameRect" data-pptx-frame="250 144 310 56" fill="#D92D20" stroke="none">
+      <path d="M 259.33 144 L 550.67 144 L 560 153.33 L 560 200 L 560 200 L 250 200 L 250 200 L 250 153.33 Z"/>
+    </g>
+    <text x="405" y="170" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">激进型主策略组</text>
+    <text x="405" y="192" font-size="14" text-anchor="middle" fill="#FEF2F2">进攻先锋 · 适合主升与活跃题材期</text>
+
+    <g id="p08-grp-bal" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="snip2SameRect" data-pptx-frame="576 144 310 56" fill="#0F2942" stroke="none">
+      <path d="M 585.33 144 L 876.67 144 L 886 153.33 L 886 200 L 886 200 L 576 200 L 576 200 L 576 153.33 Z"/>
+    </g>
+    <text x="731" y="170" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">均衡型主策略组（默认）</text>
+    <text x="731" y="192" font-size="14" text-anchor="middle" fill="#E2E8F0">少而准 · 适合结构性轮动行情</text>
+
+    <g id="p08-grp-con" data-pptx-authoring="preset" data-pptx-object="shape" data-pptx-prst="snip2SameRect" data-pptx-frame="902 144 318 56" fill="#15803D" stroke="none">
+      <path d="M 911.33 144 L 1210.67 144 L 1220 153.33 L 1220 200 L 1220 200 L 902 200 L 902 200 L 902 153.33 Z"/>
+    </g>
+    <text x="1061" y="170" font-family="SimHei, Trebuchet MS" font-size="22" font-weight="bold" text-anchor="middle" fill="#FFFFFF">保守型主策略组</text>
+    <text x="1061" y="192" font-size="14" text-anchor="middle" fill="#E2E8F0">稳健盾牌 · 适合弱市与防守阶段</text>
+
+    <rect x="60" y="208" width="1160" height="50" rx="4" fill="#FFFFFF"/>
+    <text x="76" y="239" font-size="18" font-weight="bold" fill="#0F2942">权重计分模式</text>
+    <text x="266" y="239" font-size="18" fill="#D92D20" font-weight="bold">已触发相对权重（快攻）</text>
+    <text x="592" y="239" font-size="18" fill="#0F2942" font-weight="bold">全局绝对贡献（多维稀释）</text>
+    <text x="918" y="239" font-size="18" fill="#15803D" font-weight="bold">全局绝对贡献（严苛确认）</text>
+
+    <rect x="60" y="262" width="1160" height="50" rx="4" fill="#EEF2F6"/>
+    <text x="76" y="293" font-size="18" font-weight="bold" fill="#0F2942">开仓与共振门槛</text>
+    <text x="266" y="293" font-size="18" fill="#1E293B">得分 ≥0.52 且 <tspan fill="#D92D20" font-weight="bold">≥2个Hunt</tspan></text>
+    <text x="592" y="293" font-size="18" fill="#1E293B">全局高分共振（频率换胜率）</text>
+    <text x="918" y="293" font-size="18" fill="#1E293B">得分 ≥0.64 且 <tspan fill="#15803D" font-weight="bold">≥3个Hunt</tspan></text>
+
+    <rect x="60" y="316" width="1160" height="68" rx="4" fill="#FFFFFF"/>
+    <text x="76" y="356" font-size="18" font-weight="bold" fill="#0F2942">核心主轴策略</text>
+    <text x="266" y="344" font-size="16" fill="#1E293B">尾盘延续(1.8)·公告(1.6)·龙虎榜<tspan x="266" dy="24">+ <tspan fill="#D92D20" font-weight="bold">显式包含 4 大盘中 Tick 策略</tspan></tspan></text>
+    <text x="592" y="344" font-size="16" fill="#1E293B">尾盘延续·公告催化·龙虎榜<tspan x="592" dy="24">+ 指数调仓·主力资金(300万/80%)</tspan></text>
+    <text x="918" y="344" font-size="16" fill="#1E293B">高置信公告(1.5)·主力资金(90%分位)<tspan x="918" dy="24">+ <tspan fill="#15803D" font-weight="bold">隐蔽吸筹(1.3)·指数调仓(1.1)</tspan></tspan></text>
+
+    <rect x="60" y="388" width="1160" height="50" rx="4" fill="#EEF2F6"/>
+    <text x="76" y="419" font-size="18" font-weight="bold" fill="#0F2942">选股市值与持仓</text>
+    <text x="266" y="419" font-size="18" fill="#1E293B">市值 ≥60亿 · 最多10只(≤10%)</text>
+    <text x="592" y="419" font-size="18" fill="#1E293B">主板活跃股 · 单票上限 ≤10%</text>
+    <text x="918" y="419" font-size="18" fill="#1E293B">市值 ≥120亿 · <tspan fill="#15803D" font-weight="bold">最多8只(≤8%)</tspan></text>
+
+    <rect x="60" y="442" width="1160" height="50" rx="4" fill="#FFFFFF"/>
+    <text x="76" y="473" font-size="18" font-weight="bold" fill="#0F2942">Avoid 风控动作</text>
+    <text x="266" y="473" font-size="18" fill="#1E293B">拦新仓不强平（监管雷强平）</text>
+    <text x="592" y="473" font-size="18" fill="#1E293B">拦新仓不强平（监管雷强平）</text>
+    <text x="918" y="473" font-size="18" fill="#B91C1C" font-weight="bold">触发即强制清仓（force_exit）</text>
+
+    <rect x="60" y="496" width="1160" height="86" rx="4" fill="#EEF2F6"/>
+    <text x="76" y="534" font-size="18" font-weight="bold" fill="#0F2942">止盈冷却与回撤</text>
+    <text x="266" y="526" font-size="16" fill="#1E293B">组级4天止盈 · 冷却期1天<tspan x="266" dy="24">日回撤预算 <tspan fill="#D92D20" font-weight="bold">4%</tspan> / 总回撤 15%</tspan></text>
+    <text x="592" y="526" font-size="16" fill="#1E293B">按策略个性化止盈(1~10天)<tspan x="592" dy="24">兼顾趋势延续与稳健防守</tspan></text>
+    <text x="918" y="526" font-size="16" fill="#1E293B">组级6天止盈 · 冷却期3天<tspan x="918" dy="24">日回撤严控 <tspan fill="#15803D" font-weight="bold">2%</tspan> / 总回撤 8%</tspan></text>
+  </g>
+
+  <g id="p08-bottom-takeaway" data-pptx-bounds="56 598 1168 50">
+    <rect x="60" y="602" width="1160" height="42" rx="6" fill="#0F2942"/>
+    <use data-icon="tabler-outline/compass" x="78" y="611" width="24" height="24" fill="#D97706" stroke-width="2"/>
+    <text x="112" y="629" font-size="18" fill="#FFFFFF"><tspan font-weight="bold" fill="#D97706">实战选组建议</tspan>：日常默认跑【均衡组】稳扎稳打；主线题材爆发期切【激进组】抓弹性；大盘弱势震荡期切【保守组】护本金。</text>
+  </g>
+
+  <g id="p08-footer" data-pptx-bounds="56 656 1168 36" font-size="14" fill="#475569">
+    <text x="60" y="680">Q-Hunter 策略组编排 · 激进 / 均衡 / 保守三套主策略组参数对比</text>
+    <text x="1220" y="680" text-anchor="end">08 / 12</text>
+  </g>
+</svg>
