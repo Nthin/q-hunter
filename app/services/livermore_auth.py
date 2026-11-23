@@ -1,7 +1,8 @@
 """多用户认证与邀请码门禁注册：scrypt 哈希 + PostgreSQL 用户表 + Redis 会话 + Cookie/CSRF（plan §6.3）。
 
-保留默认 livermore 账号（同步 LIVERMORE_USERNAME / LIVERMORE_PASSWORD_HASH）；
-开放注册入口但强制必填有效邀请码（预留 livermore_invite_codes 核验与核销，不做生成端、不内置默认码）。
+保留默认 livermore 账号（同步 LIVERMORE_USERNAME / LIVERMORE_PASSWORD_HASH，标记为试用账号）；
+管理员 admin-lm 由 LIVERMORE_ADMIN_PASSWORD_HASH 同步；
+开放注册入口但强制必填有效邀请码（邀请码由管理员生成，注册时复制每账号运行额度）。
 Redis 仅存令牌摘要；会话丢失或账号停用要求重新登录，不降级匿名。
 """
 
@@ -29,6 +30,7 @@ from app.core.config import settings
 from app.db.engine import SessionLocal
 from app.db.models import LivermoreInviteCode, LivermoreUser
 from app.services import livermore_limits as L
+from app.services.livermore_quota import usage_dict
 from app.services.livermore_redis import get_client
 
 logger = logging.getLogger("app.livermore.auth")
@@ -111,6 +113,19 @@ def legacy_username() -> str:
     return (settings.livermore_username or "livermore").strip() or "livermore"
 
 
+def admin_username() -> str:
+    return (settings.livermore_admin_username or "admin-lm").strip() or "admin-lm"
+
+
+def is_admin_account(user: LivermoreUser | None) -> bool:
+    """管理员以用户名 + account_type 双重判定，避免仅靠其中一项被误配。"""
+    return (
+        user is not None
+        and user.account_type == "admin"
+        and user.username.lower() == admin_username().lower()
+    )
+
+
 def account_configured() -> bool:
     return _parse_stored_hash(settings.livermore_password_hash) is not None
 
@@ -172,7 +187,12 @@ def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
             return None
         if not verify_password(password, user.password_hash):
             return None
-        return {"id": int(user.id), "username": user.username}
+        return {
+            "id": int(user.id),
+            "username": user.username,
+            "role": "admin" if is_admin_account(user) else "user",
+            "usage": usage_dict(user),
+        }
 
 
 def _as_utc(dt: datetime) -> datetime:
@@ -182,7 +202,7 @@ def _as_utc(dt: datetime) -> datetime:
 
 
 def consume_invite_code(db, raw_code: str) -> LivermoreInviteCode:
-    """预留邀请码核验与核销口子：不做生成方式、不内置默认邀请码。
+    """邀请码核验与核销：启用、未作废、未过期、未用尽才可注册。
 
     无匹配有效邀请码时统一拒绝注册；与新用户落库处于同一数据库事务内，
     若后续用户名冲突回滚，邀请码次数不会被错误消耗。
@@ -194,13 +214,14 @@ def consume_invite_code(db, raw_code: str) -> LivermoreInviteCode:
         raise AuthError(403, "邀请码无效或已失效", rate_count=True)
     invite = db.execute(
         select(LivermoreInviteCode)
-        .where(LivermoreInviteCode.code == code)
+        .where(func.upper(LivermoreInviteCode.code) == code.upper())
         .with_for_update()
     ).scalar_one_or_none()
     now = datetime.now(timezone.utc)
     if (
         invite is None
         or not invite.enabled
+        or invite.revoked_at is not None
         or invite.max_uses <= 0
         or invite.used_count >= invite.max_uses
         or (invite.expires_at is not None and _as_utc(invite.expires_at) <= now)
@@ -225,7 +246,7 @@ def register_user(username: str, password: str, invite_code: str) -> dict[str, A
     if len(password) > 128:
         raise AuthError(422, "密码长度不能超过 128 位")
 
-    reserved = {"livermore", legacy_username().lower()}
+    reserved = {"livermore", legacy_username().lower(), "admin-lm", admin_username().lower()}
     pw_hash = hash_password(password)
     with SessionLocal() as db:
         # 先核验邀请码，避免无邀请码请求探测已存在用户名；若用户名冲突则整个事务回滚不扣减邀请码
@@ -247,6 +268,9 @@ def register_user(username: str, password: str, invite_code: str) -> dict[str, A
             password_hash=pw_hash,
             is_active=True,
             invite_code_id=invite.id,
+            account_type="invited",
+            run_quota=invite.max_runs,
+            runs_used=0,
         )
         try:
             db.add(user)
@@ -255,7 +279,12 @@ def register_user(username: str, password: str, invite_code: str) -> dict[str, A
             db.rollback()
             raise AuthError(409, "该用户名已被占用")
         db.refresh(user)
-        return {"id": int(user.id), "username": user.username}
+        return {
+            "id": int(user.id),
+            "username": user.username,
+            "role": "user",
+            "usage": usage_dict(user),
+        }
 
 
 def install_env_credentials(
@@ -488,6 +517,8 @@ def read_session(request: Request) -> dict[str, Any] | None:
                 return None
             payload["user_id"] = int(user.id)
             payload["username"] = user.username
+            payload["role"] = "admin" if is_admin_account(user) else "user"
+            payload["usage"] = usage_dict(user)
         payload["_token_key"] = tkey
         return payload
     except Exception:
@@ -509,6 +540,21 @@ def require_session(request: Request) -> dict[str, Any]:
     session = read_session(request)
     if session is None:
         raise HTTPException(status_code=401, detail="未登录或会话已过期，请重新登录")
+    return session
+
+
+def require_admin(request: Request) -> dict[str, Any]:
+    session = require_session(request)
+    if session.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="仅管理员可访问")
+    return session
+
+
+def require_user(request: Request) -> dict[str, Any]:
+    """业务会话：管理员账号不进入业务接口，避免管理员产生业务数据。"""
+    session = require_session(request)
+    if session.get("role") == "admin":
+        raise HTTPException(status_code=403, detail="管理员账号请使用管理页面")
     return session
 
 

@@ -971,7 +971,7 @@ class IndexConstituentEvent(Base):
 # 业务隔离：不修改既有交易表；新表由 create_all 注册（plan §6.2）。
 # ============================================================
 
-from sqlalchemy import LargeBinary  # noqa: E402
+from sqlalchemy import LargeBinary, event  # noqa: E402
 from sqlalchemy.dialects.postgresql import JSONB  # noqa: E402
 
 _JSONB = JSON().with_variant(JSONB(), "postgresql")
@@ -991,6 +991,8 @@ class LivermoreInstrument(Base):
     exchange: Mapped[str] = mapped_column(String(8), nullable=False)  # SHSE / SZSE
     code: Mapped[str] = mapped_column(String(6), nullable=False)
     name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # 归一名称（NFKC、去空白、大写），仅用于目录搜索；显示名仍用 name
+    name_key: Mapped[str | None] = mapped_column(String(160))
     asset_type: Mapped[str] = mapped_column(String(8), nullable=False)  # stock / etf / lof
     board: Mapped[str | None] = mapped_column(String(32))
     listed_date: Mapped[date | None] = mapped_column(Date)
@@ -1023,7 +1025,7 @@ class LivermoreCatalogVersion(Base):
 
 
 class LivermoreInviteCode(Base):
-    """邀请码门禁表：预留注册核验与核销入口，本期不做生成端、不内置默认邀请码。"""
+    """邀请码表：仅管理员可生成；max_uses 为可注册账号数，max_runs 为每个注册账号的运行额度。"""
 
     __tablename__ = "livermore_invite_codes"
     __table_args__ = (
@@ -1036,6 +1038,8 @@ class LivermoreInviteCode(Base):
     used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    max_runs: Mapped[int | None] = mapped_column(Integer)  # 每账号运行额度，空=不限
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     note: Mapped[str | None] = mapped_column(String(128))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
@@ -1058,6 +1062,19 @@ class LivermoreUser(Base):
     invite_code_id: Mapped[int | None] = mapped_column(
         ForeignKey("livermore_invite_codes.id")
     )
+    # admin 管理员 / trial 试用（不限额）/ invited 邀请码注册
+    account_type: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="invited", server_default="invited"
+    )
+    run_quota: Mapped[int | None] = mapped_column(Integer)  # 空=不限
+    runs_used: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    run_blocked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    blocked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    blocked_reason: Mapped[str | None] = mapped_column(String(16))  # admin / invite_revoked
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
@@ -1212,6 +1229,21 @@ class LivermoreResult(Base):
     input_snapshot_id: Mapped[int | None] = mapped_column(
         ForeignKey("livermore_market_snapshots.id")
     )
+    # 未通过的不同规则数（unavailable 为 NULL）；供排序与“接近命中”筛选
+    fail_count: Mapped[int | None] = mapped_column(Integer)
+    # gzip JSON 走势（最近 N 根日线 + EMA20/60），仅命中与“仅差 1–2 项”证券保存；列表查询不加载
+    chart_body: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now
     )
+
+
+def _livermore_sync_name_key(mapper, connection, target) -> None:
+    """name_key 随 name 统一维护：任何写入路径（目录刷新、定点核验、迁移）都不会漏。"""
+    from app.domain.livermore.names import name_key
+
+    target.name_key = name_key(target.name)
+
+
+event.listen(LivermoreInstrument, "before_insert", _livermore_sync_name_key)
+event.listen(LivermoreInstrument, "before_update", _livermore_sync_name_key)

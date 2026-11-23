@@ -22,7 +22,7 @@ from typing import Any
 
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app.db.engine import SessionLocal, engine
 from app.db.models import (
@@ -31,6 +31,7 @@ from app.db.models import (
     LivermoreResult,
     LivermoreRun,
 )
+from app.domain.livermore import chart as chart_mod
 from app.domain.livermore import etf_engine, stock_engine
 from app.domain.livermore.contracts import unavailable_result, validate_bars
 from app.domain.livermore.windows import (
@@ -40,6 +41,7 @@ from app.domain.livermore.windows import (
     stock_fetch_start,
 )
 from app.services import livermore_limits as L
+from app.services import livermore_quota as quota_mod
 from app.services.livermore_data import (
     BJ_TZ,
     CalendarService,
@@ -1036,6 +1038,16 @@ class LivermoreWorker:
             return qrun.id
         return None
 
+    def _reject_unstarted(self, db, run: LivermoreRun, reason: str) -> None:
+        """账号被暂停或额度用尽：在领取事务内把排队运行结案为 cancelled，不执行、不计次。"""
+        run.status = "cancelled"
+        run.business_reason = reason
+        run.error_category = None
+        run.retry_not_before = None
+        run.finished_at = now_bj().astimezone(timezone.utc)
+        self.service._fill_unprocessed(db, run, reason)
+        db.commit()
+
     def _claim_next(self) -> int | None:
         self._assert_lock_held()
         with self._owner_session() as db:
@@ -1069,6 +1081,10 @@ class LivermoreWorker:
                         .with_for_update()
                     ).scalar_one_or_none()
                     if mrun is None or mrun.status != "queued":
+                        continue
+                    reject = quota_mod.charge_run_start(db, mrun)
+                    if reject:
+                        self._reject_unstarted(db, mrun, reject)
                         continue
                     token = uuid.uuid4().hex
                     mrun.status = "running"
@@ -1139,6 +1155,10 @@ class LivermoreWorker:
                             db, srun, "超过当日 21:30 截止时刻，未分析"
                         )
                         db.commit()
+                        continue
+                    reject = quota_mod.charge_run_start(db, srun)
+                    if reject:
+                        self._reject_unstarted(db, srun, reject)
                         continue
                     token = uuid.uuid4().hex
                     srun.status = "running"
@@ -1219,9 +1239,10 @@ class LivermoreWorker:
             rule_version = rule_version_for(kind)
             reused: dict[tuple[str, str], dict] = {}
             prefetched: dict[tuple[str, str], list[dict]] = {}
+            chunk_plan: dict = {}
             if cal is not None and snapshot:
                 try:
-                    reused, prefetched, pre_stop = self._prepare_inputs(
+                    reused, chunk_plan, pre_stop = self._prepare_inputs(
                         run_id,
                         token,
                         snapshot,
@@ -1241,7 +1262,7 @@ class LivermoreWorker:
                         run_id,
                         exc_info=True,
                     )
-                    reused, prefetched, pre_stop = {}, {}, None
+                    reused, chunk_plan, pre_stop = {}, {}, None
                 if pre_stop:
                     stop_mode = pre_stop
             for i, member in enumerate(snapshot):
@@ -1266,6 +1287,23 @@ class LivermoreWorker:
                         stop_mode = "user_cancelled"
                         break
                 mkey = (member["exchange"], member["code"])
+                if mkey in chunk_plan and mkey not in reused:
+                    plan_ws, plan_chunk = chunk_plan[mkey]
+                    for ck in plan_chunk:
+                        chunk_plan.pop(ck, None)
+                    pf_stop = self._prefetch_chunk(
+                        run_id,
+                        token,
+                        plan_ws,
+                        plan_chunk,
+                        d_date,
+                        counters,
+                        started,
+                        prefetched,
+                    )
+                    if pf_stop:
+                        stop_mode = pf_stop
+                        break
                 try:
                     if mkey in reused:
                         outcome = reused[mkey]
@@ -1376,7 +1414,7 @@ class LivermoreWorker:
         counters: dict,
         started: float,
     ) -> tuple[dict, dict, str | None]:
-        """同日结果复用 + 批量 GM 预取（plan §5.2）。不改变裁决路径，只减少重复取数与计算。
+        """同日结果复用 + 批量 GM 预取计划（plan §5.2）。不改变裁决路径，只减少重复取数与计算。
 
         复用条件：已存在的有效成功快照内容摘要（含交易所/代码/来源/窗口/R/D/字段版本）、
         规则版本、名称与类型均相同的已持久结果。
@@ -1401,6 +1439,7 @@ class LivermoreWorker:
                 rows = (
                     db.execute(
                         select(LivermoreResult)
+                        .options(undefer(LivermoreResult.chart_body))
                         .join(LivermoreRun, LivermoreRun.id == LivermoreResult.run_id)
                         .where(
                             LivermoreResult.input_hash.in_(hashes),
@@ -1434,6 +1473,14 @@ class LivermoreWorker:
                     )
                     if src is None:
                         continue
+                    if src.chart_body is None and chart_mod.wants_chart(
+                        src.outcome,
+                        src.fail_count
+                        if src.fail_count is not None
+                        else chart_mod.fail_count(src.outcome, src.conditions),
+                    ):
+                        # 旧版本生成、没有保存走势的命中/接近命中结果：重新计算（快照在库，不取数）
+                        continue
                     reused[key] = {
                         "outcome": src.outcome,
                         "primary_reason": src.primary_reason,
@@ -1454,6 +1501,8 @@ class LivermoreWorker:
                         "source": src.source,
                         "input_hash": src.input_hash,
                         "snapshot_id": src.input_snapshot_id,
+                        "fail_count": src.fail_count,
+                        "chart_body": src.chart_body,
                     }
 
         # 批量预取：既无复用结果、也无有效快照、也未命中 60 秒失败短缓存的成员
@@ -1466,43 +1515,59 @@ class LivermoreWorker:
             if self.gateway.has_recent_failure(base):
                 continue
             groups.setdefault(ident["window_start"], []).append(key)
-        prefetched: dict[tuple[str, str], list[dict]] = {}
+        # 懒取计划：每个成员映射到其所在批（同一 list 对象）。_execute 处理到该批第一个成员时才发
+        # 一次批量请求，成员分析后即释放，内存只积压一批（全市场 5200 只不会一次读入内存）。
+        chunk_plan: dict[tuple[str, str], tuple[str, list[tuple[str, str]]]] = {}
         for ws, keys in groups.items():
             if len(keys) < 2:
                 # 单只不值得批量：直接走逐只路径，避免批量失败/超时后对同一请求再发一次
                 continue
             for i in range(0, len(keys), L.GM_BATCH_SIZE):
-                self._assert_lock_held()
-                if self._stop.is_set():
-                    return reused, prefetched, "server_stopping"
-                if time.monotonic() - started > L.RUN_BUDGET_SECONDS:
-                    return reused, prefetched, "budget_exceeded"
-                with self._owner_session() as db:
-                    run = db.get(LivermoreRun, run_id)
-                    if (
-                        run is None
-                        or run.status != "running"
-                        or run.owner_token != token
-                    ):
-                        raise LostOwnership("run ownership lost during prefetch")
-                    if run.cancel_requested:
-                        return reused, prefetched, "user_cancelled"
                 chunk = keys[i : i + L.GM_BATCH_SIZE]
-                syms = [f"{ex}.{code}" for ex, code in chunk]
-                res = self.gm.history_batch(syms, ws, d_date)
-                if res.get("network_called"):
-                    counters["prefetch_batches"] += 1
-                    counters["network_requests"] += 1
-                counters["prefetch_symbols_requested"] += len(chunk)
-                if res["status"] != "ok":
-                    counters["prefetch_batch_failures"] += 1
+                if len(chunk) < 2:
                     continue
-                for (ex, code), sym in zip(chunk, syms):
-                    bars = res["by_symbol"].get(sym)
-                    if bars:
-                        prefetched[(ex, code)] = bars
-                        counters["prefetch_symbols_returned"] += 1
-        return reused, prefetched, None
+                for k in chunk:
+                    chunk_plan[k] = (ws, chunk)
+        return reused, chunk_plan, None
+
+    def _prefetch_chunk(
+        self,
+        run_id: int,
+        token: str | None,
+        ws: str,
+        chunk: list[tuple[str, str]],
+        d_date: str,
+        counters: dict,
+        started: float,
+        prefetched: dict,
+    ) -> str | None:
+        """取一批 GM 日线放入 prefetched；返回停止原因（取消/预算/停机）或 None。"""
+        self._assert_lock_held()
+        if self._stop.is_set():
+            return "server_stopping"
+        if time.monotonic() - started > L.RUN_BUDGET_SECONDS:
+            return "budget_exceeded"
+        with self._owner_session() as db:
+            run = db.get(LivermoreRun, run_id)
+            if run is None or run.status != "running" or run.owner_token != token:
+                raise LostOwnership("run ownership lost during prefetch")
+            if run.cancel_requested:
+                return "user_cancelled"
+        syms = [f"{ex}.{code}" for ex, code in chunk]
+        res = self.gm.history_batch(syms, ws, d_date)
+        if res.get("network_called"):
+            counters["prefetch_batches"] += 1
+            counters["network_requests"] += 1
+        counters["prefetch_symbols_requested"] += len(chunk)
+        if res["status"] != "ok":
+            counters["prefetch_batch_failures"] += 1
+            return None
+        for (ex, code), sym in zip(chunk, syms):
+            bars = res["by_symbol"].get(sym)
+            if bars:
+                prefetched[(ex, code)] = bars
+                counters["prefetch_symbols_returned"] += 1
+        return None
 
     def _analyze_member(
         self,
@@ -1587,6 +1652,7 @@ class LivermoreWorker:
                 weekly_asof=win["weekly_asof"],
                 source=fetch["provider"],
             )
+            chart_src = win["daily"]
         else:
             daily_start = (
                 date.fromisoformat(r_date) - timedelta(days=ETF_DAILY_LOOKBACK_DAYS)
@@ -1617,10 +1683,22 @@ class LivermoreWorker:
                 weekly_partial=win["weekly_partial"],
                 source=fetch["provider"],
             )
+            chart_src = win["daily"]
+        self._attach_chart(result, kind_of=("stock" if at == "stock" else "etf"), daily=chart_src)
         result["snapshot_id"] = fetch.get("snapshot_id")
         result["input_hash"] = fetch.get("input_hash")
         result["reason_key"] = result.get("unavailable_reason")
         return result
+
+    @staticmethod
+    def _attach_chart(result: dict, *, kind_of: str, daily: list[dict]) -> None:
+        """未通过规则数 + 走势（仅命中与“仅差 1–2 项”）；与裁决同一输入窗口，前端不重算。"""
+        fc = chart_mod.fail_count(result.get("outcome"), result.get("conditions"))
+        result["fail_count"] = fc
+        if chart_mod.wants_chart(result.get("outcome"), fc):
+            result["chart_body"] = chart_mod.encode_chart(
+                chart_mod.build_chart(kind_of, daily)
+            )
 
     @staticmethod
     def _upsert_result(
@@ -1654,6 +1732,10 @@ class LivermoreWorker:
             source=outcome.get("source"),
             input_hash=outcome.get("input_hash"),
             input_snapshot_id=outcome.get("snapshot_id"),
+            fail_count=outcome.get("fail_count", chart_mod.fail_count(
+                outcome["outcome"], outcome.get("conditions")
+            )),
+            chart_body=outcome.get("chart_body"),
         )
         if existing is None:
             db.add(

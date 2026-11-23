@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>利弗莫尔选股 · 管理后台</title>
+<link rel="stylesheet" href="/livermore/static/style.css">
+<link rel="stylesheet" href="/livermore/static/admin.css">
+</head>
+<body>
+<div id="admin-view" class="hidden">
+  <header class="top">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+      <div class="brand-text">
+        <h1>利弗莫尔选股</h1>
+        <span class="brand-sub" aria-hidden="true">ADMIN CONSOLE</span>
+      </div>
+    </div>
+    <nav class="tabs" id="nav" aria-label="管理导航">
+      <button data-tab="overview" class="active">概览</button>
+      <button data-tab="invites">邀请码</button>
+      <button data-tab="users">注册账号</button>
+      <i class="tab-ink" aria-hidden="true"></i>
+    </nav>
+    <div class="top-right">
+      <span class="user" id="user-label"></span>
+      <button id="logout-btn" class="ghost sm">退出登录</button>
+    </div>
+  </header>
+  <main>
+    <section id="tab-overview"></section>
+    <section id="tab-invites" class="hidden"></section>
+    <section id="tab-users" class="hidden"></section>
+  </main>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+<script src="/livermore/static/admin.js"></script>
+</body>
+</html>

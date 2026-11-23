@@ -138,6 +138,12 @@ app.mount(
 )
 
 
+@app.get("/livermore/admin", include_in_schema=False)
+@app.get("/livermore/admin/", include_in_schema=False)
+def livermore_admin_page() -> FileResponse:
+    return FileResponse(STATIC_DIR / "livermore" / "admin.html")
+
+
 @app.get("/livermore", include_in_schema=False)
 @app.get("/livermore/", include_in_schema=False)
 def livermore_page() -> FileResponse:

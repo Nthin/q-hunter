@@ -24,6 +24,11 @@
 		dataDay: null,
 		dataDayAt: 0,
 	};
+	// 业务限额以后端 /auth/session 回显为准，页面不再写死（A2）
+	function lim(key, dflt) {
+		var l = state.session && state.session.limits;
+		return l && l[key] != null ? l[key] : dflt;
+	}
 	function newScreener(kind) {
 		return {
 			kind: kind,
@@ -31,6 +36,10 @@
 			exchange: "",
 			board: "",
 			includeLof: false,
+			hideRisk: false,
+			indexCode: "",
+			poolPage: 1,
+			poolQuery: "",
 			page: 1,
 			loadedPage: 1,
 			items: [],
@@ -320,6 +329,7 @@
 		api("/auth/session")
 			.then(function (s) {
 				if (s.authenticated) {
+					if (s.role === "admin") return goAdmin();
 					state.session = s;
 					showApp();
 				} else {
@@ -339,10 +349,49 @@
 		closeDrawer(true);
 		stopPoll();
 	}
+	// 管理员账号（admin-lm）登录后直接进入独立管理页，不渲染业务界面
+	function goAdmin() {
+		location.replace("/livermore/admin");
+	}
+	// 额度与暂停提示：仅受限账号显示；暂停时历史结果仍可查看
+	function renderUsage() {
+		var u = (state.session && state.session.usage) || null;
+		var el = $("usage-chip");
+		var bar = $("usage-banner");
+		if (!el || !bar) return;
+		if (!u || u.account_type !== "invited") {
+			el.classList.add("hidden");
+			bar.classList.add("hidden");
+			return;
+		}
+		var text =
+			u.run_quota == null
+				? "已运行 " + u.runs_used + " 次"
+				: "运行 " + u.runs_used + " / " + u.run_quota;
+		el.textContent = text;
+		el.classList.remove("hidden");
+		var msg = "";
+		if (u.run_blocked) msg = "账号已被暂停运行，历史任务与结果仍可查看。如有疑问请联系管理员。";
+		else if (u.run_quota != null && u.runs_used >= u.run_quota)
+			msg = "运行次数已用尽（手动与定时运行合计 " + u.run_quota + " 次），历史任务与结果仍可查看。";
+		bar.textContent = msg;
+		bar.classList.toggle("hidden", !msg);
+	}
+	function refreshUsage() {
+		return api("/auth/session")
+			.then(function (s) {
+				if (s.authenticated && state.session) {
+					state.session.usage = s.usage;
+					renderUsage();
+				}
+			})
+			.catch(function () {});
+	}
 	function showApp() {
 		$("login-view").classList.add("hidden");
 		$("app-view").classList.remove("hidden");
 		var u = state.session.username || "";
+		renderUsage();
 		$("user-label").textContent = u;
 		$("user-label").setAttribute("data-initial", u.slice(0, 1));
 		switchTab(state.tab);
@@ -362,6 +411,7 @@
 			},
 		})
 			.then(function (s) {
+				if (s.role === "admin") return goAdmin();
 				resetUserState();
 				state.session = s;
 				$("login-pass").value = "";
@@ -475,7 +525,10 @@
 				sec.classList.add("enter");
 			}
 		});
-		if (changed) window.scrollTo(0, 0);
+		if (changed) {
+			window.scrollTo(0, 0);
+			refreshUsage();
+		}
 		if (tab !== "history" && state.rv.runId) {
 			state.rv = newRunView();
 			if (location.hash)
@@ -583,7 +636,11 @@
 			"&board=" +
 			encodeURIComponent(s.board) +
 			"&include_lof=" +
-			(s.includeLof ? "true" : "false");
+			(s.includeLof ? "true" : "false") +
+			"&hide_risk=" +
+			(s.hideRisk ? "true" : "false") +
+			"&index_code=" +
+			encodeURIComponent(s.indexCode);
 		api("/instruments" + q)
 			.then(function (r) {
 				if (seq !== s.catSeq) return;
@@ -696,6 +753,15 @@
 					})
 					.join("") +
 				"</select>";
+			html +=
+				'<select id="idx-' +
+				k +
+				'" aria-label="指数成分"><option value="">全部指数</option></select>' +
+				'<label class="check-label"><input type="checkbox" id="risk-' +
+				k +
+				'"' +
+				(s.hideRisk ? " checked" : "") +
+				"> 隐藏 ST/退</label>";
 		} else {
 			html +=
 				'<label class="check-label"><input type="checkbox" id="lof-' +
@@ -710,15 +776,21 @@
 		html += "</div>";
 		$("tab-" + k).innerHTML = html;
 		$("ex-" + k).value = s.exchange;
-		if (k === "stock") $("board-" + k).value = s.board;
+		if (k === "stock") {
+			$("board-" + k).value = s.board;
+			loadIndexOptions(s);
+		}
 
 		var timer = null;
 		function applySearch() {
 			clearTimeout(timer);
 			s.query = $("q-" + k).value.trim();
 			s.exchange = $("ex-" + k).value;
-			if (k === "stock") s.board = $("board-" + k).value;
-			else s.includeLof = $("lof-" + k).checked;
+			if (k === "stock") {
+				s.board = $("board-" + k).value;
+				s.indexCode = $("idx-" + k).value;
+				s.hideRisk = $("risk-" + k).checked;
+			} else s.includeLof = $("lof-" + k).checked;
 			s.page = 1;
 			s.resetCatScroll = true;
 			loadCatalog(s);
@@ -734,8 +806,29 @@
 			}, 350);
 		});
 		$("ex-" + k).onchange = applySearch;
-		if (k === "stock") $("board-" + k).onchange = applySearch;
-		else $("lof-" + k).onchange = applySearch;
+		if (k === "stock") {
+			$("board-" + k).onchange = applySearch;
+			$("idx-" + k).onchange = applySearch;
+			$("risk-" + k).onchange = applySearch;
+		} else $("lof-" + k).onchange = applySearch;
+	}
+	function loadIndexOptions(s) {
+		api("/catalog/indexes")
+			.then(function (r) {
+				var sel = $("idx-" + s.kind);
+				if (!sel) return;
+				sel.innerHTML =
+					'<option value="">全部指数</option>' +
+					r.items
+						.map(function (x) {
+							return (
+								'<option value="' + esc(x.code) + '">' + esc(x.name) + "成分</option>"
+							);
+						})
+						.join("");
+				sel.value = s.indexCode;
+			})
+			.catch(function () {});
 	}
 
 	function renderCatalogMeta(s) {
@@ -843,6 +936,13 @@
 			'<span class="small muted" id="selinfo-' +
 			k +
 			'"></span><div class="spacer"></div>' +
+			'<button id="addall-' +
+			k +
+			'"' +
+			(s.total === 0 || s.loadingCatalog ? " disabled" : "") +
+			' title="按当前搜索与筛选条件，把全部在市证券一次加入工作池">添加筛选结果全部（' +
+			s.total +
+			"）</button>" +
 			'<button id="addsel-' +
 			k +
 			'" class="primary"' +
@@ -938,6 +1038,9 @@
 		$("addsel-" + k).onclick = function () {
 			addSelected(s);
 		};
+		$("addall-" + k).onclick = function () {
+			addAllFiltered(s);
+		};
 		var prev = $("cat-prev-" + k),
 			next = $("cat-next-" + k);
 		if (prev)
@@ -959,13 +1062,32 @@
 		var el = $("poolp-" + k);
 		if (!el) return;
 		var cn = kindCn(k);
-		var members = s.pool ? s.pool.members : [];
+		var all = s.pool ? s.pool.members : [];
+		var q = (s.poolQuery || "").trim().toUpperCase();
+		var members = q
+			? all.filter(function (m) {
+					return (
+						m.code.indexOf(q) === 0 ||
+						String(m.name || "")
+							.replace(/\s+/g, "")
+							.toUpperCase()
+							.indexOf(q.replace(/\s+/g, "")) >= 0
+					);
+				})
+			: all;
+		var psz = lim("pool_page_size", 100);
+		var pages = Math.max(1, Math.ceil(members.length / psz));
+		if (s.poolPage > pages) s.poolPage = pages;
+		if (s.poolPage < 1) s.poolPage = 1;
+		var pageRows = members.slice((s.poolPage - 1) * psz, s.poolPage * psz);
 		var html =
 			'<div class="panel-head"><h3><span class="ph-badge active">工作池</span>我的' +
 			cn +
 			'池<span class="meta">' +
-			members.length +
-			'/300</span></h3><div class="spacer"></div>' +
+			all.length +
+			"/" +
+			lim("max_pool_members", 6000) +
+			'</span></h3><div class="spacer"></div>' +
 			'<button id="import-' +
 			k +
 			'">导入名单</button><button id="tpl-' +
@@ -975,15 +1097,26 @@
 			'<input type="file" id="file-' +
 			k +
 			'" accept=".txt,text/plain" class="hidden">';
+		if (all.length > psz || s.poolQuery) {
+			html +=
+				'<div class="panel-tools"><label class="search"><input id="poolq-' +
+				k +
+				'" placeholder="在池中查找代码或名称" value="' +
+				esc(s.poolQuery) +
+				'" style="width:200px" autocomplete="off" aria-label="在池中查找"></label>' +
+				'<span class="small muted">' +
+				(q ? "匹配 " + members.length + " 只" : "共 " + all.length + " 只") +
+				"</span></div>";
+		}
 		if (!s.pool) {
 			html +=
 				'<div class="panel-body scroll"><div class="empty-state">正在读取工作池…</div></div>';
-		} else if (members.length) {
+		} else if (pageRows.length) {
 			html +=
 				'<div class="panel-body scroll table-wrap"><table><thead><tr><th class="chk"><input type="checkbox" id="poolselall-' +
 				k +
-				'" aria-label="全选池成员"></th><th>代码</th><th>名称</th><th>类型</th><th class="act"></th></tr></thead><tbody>';
-			members.forEach(function (m) {
+				'" aria-label="全选本页成员"></th><th>代码</th><th>名称</th><th>类型</th><th class="act"></th></tr></thead><tbody>';
+			pageRows.forEach(function (m) {
 				var key = m.exchange + "." + m.code;
 				var meta = findCatalogMeta(s, m);
 				var mName = m.name || (meta ? meta.name : m.code);
@@ -1007,17 +1140,24 @@
 					'">移除</button></td></tr>';
 			});
 			html += "</tbody></table></div>";
+		} else if (all.length) {
+			html +=
+				'<div class="panel-body scroll"><div class="empty-state"><strong>没有匹配的成员</strong>换个代码或名称试试。</div></div>';
 		} else {
 			html +=
-				'<div class="panel-body scroll"><div class="empty-state"><div class="ill"></div><strong>工作池为空</strong>从左侧目录勾选后点“添加已选”，或导入 TXT 名单（可先下载模板）。</div></div>';
+				'<div class="panel-body scroll"><div class="empty-state"><div class="ill"></div><strong>工作池为空</strong>从左侧目录勾选后点“添加已选”，或点“添加筛选结果全部”，或导入 TXT 名单（可先下载模板）。</div></div>';
 		}
 		html +=
-			'<div class="panel-foot"><span class="small muted" id="poolselinfo-' +
-			k +
-			'">' +
-			(members.length ? "勾选后可批量移除" : "更改立即保存") +
-			'</span><div class="spacer"></div>' +
-			(members.length
+			'<div class="panel-foot">' +
+			(members.length > psz
+				? pagerHtml(k, s.poolPage, members.length, psz, "pool", false)
+				: '<span class="small muted" id="poolselinfo-' +
+					k +
+					'">' +
+					(all.length ? "勾选后可批量移除" : "更改立即保存") +
+					"</span>") +
+			'<div class="spacer"></div>' +
+			(all.length
 				? '<button id="rinsel-' +
 					k +
 					'" disabled>移除已选</button><button id="clear-' +
@@ -1034,6 +1174,30 @@
 		$("tpl-" + k).onclick = function () {
 			downloadAuthed("/templates/" + k, k + "_pool.txt");
 		};
+		var pq = $("poolq-" + k);
+		if (pq) {
+			var pqTimer = null;
+			pq.addEventListener("input", function () {
+				clearTimeout(pqTimer);
+				pqTimer = setTimeout(function () {
+					s.poolQuery = pq.value;
+					s.poolPage = 1;
+					renderPool(s);
+				}, 250);
+			});
+		}
+		var pprev = $("pool-prev-" + k),
+			pnext = $("pool-next-" + k);
+		if (pprev)
+			pprev.onclick = function () {
+				s.poolPage--;
+				renderPool(s);
+			};
+		if (pnext)
+			pnext.onclick = function () {
+				s.poolPage++;
+				renderPool(s);
+			};
 		$("import-" + k).onclick = function () {
 			$("file-" + k).click();
 		};
@@ -1231,10 +1395,13 @@
 			renderScreener(s);
 			return;
 		}
-		if (s.pool.member_count + add.length > 300) {
+		var cap = lim("max_pool_members", 6000);
+		if (s.pool.member_count + add.length > cap) {
 			toast(
-				"超过300上限：还可添加 " +
-					Math.max(0, 300 - s.pool.member_count) +
+				"超过" +
+					cap +
+					"上限：还可添加 " +
+					Math.max(0, cap - s.pool.member_count) +
 					" 只，请减少选择",
 				true,
 			);
@@ -1243,6 +1410,59 @@
 		putMembers(s, s.pool.members.concat(add), function () {
 			s.selected = {};
 		});
+	}
+	function addAllFiltered(s) {
+		var n = s.total;
+		if (!n) return;
+		var scope =
+			(s.query ? "“" + s.query + "”" : "全部") +
+			(s.exchange ? " · " + (s.exchange === "SHSE" ? "上海" : "深圳") : "") +
+			(s.board ? " · " + (BOARD_CN[s.board] || s.board) : "") +
+			(s.indexCode ? " · 指数成分" : "") +
+			(s.hideRisk ? " · 不含 ST/退" : "");
+		if (
+			!confirm(
+				"将当前筛选（" +
+					scope +
+					"）下约 " +
+					n +
+					" 只在市证券加入" +
+					kindCn(s.kind) +
+					"工作池，已在池中的自动跳过。确认？",
+			)
+		)
+			return;
+		var btn = $("addall-" + s.kind);
+		if (btn) btn.disabled = true;
+		api("/pools/" + s.kind + "/add-filtered", {
+			method: "POST",
+			json: {
+				expected_version: s.pool.version,
+				query: s.query,
+				exchange: s.exchange,
+				board: s.board,
+				include_lof: s.includeLof,
+				hide_risk: s.hideRisk,
+				index_code: s.indexCode,
+			},
+		})
+			.then(function (p) {
+				s.pool = p;
+				s.poolPage = 1;
+				toast("已加入 " + p.added + " 只");
+				renderScreener(s);
+			})
+			.catch(function (e) {
+				if (btn) btn.disabled = false;
+				showErr(e);
+				if (e.status === 409)
+					api("/pools/" + s.kind)
+						.then(function (p) {
+							s.pool = p;
+							renderScreener(s);
+						})
+						.catch(function () {});
+			});
 	}
 	function downloadAuthed(path, filename) {
 		fetch(API + path, { credentials: "same-origin" })
@@ -1345,6 +1565,8 @@
 		};
 		var chipCn = { unverified: "暂无法核验" };
 		var addableList = pv.groups.addable || [];
+		var selectAllOnly = Boolean(pv.select_all_only);
+		var addableTotal = (pv.counts && pv.counts.addable) || addableList.length;
 		var html =
 			'<div class="modal-mask"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="pv-title">';
 		html +=
@@ -1358,7 +1580,7 @@
 			" · 预览 15 分钟内有效。确认前不改变任何池成员。</p></div>";
 		html += '<div class="modal-body"><div class="summary-strip">';
 		Object.keys(groupCn).forEach(function (g) {
-			var n = (pv.groups[g] || []).length;
+			var n = (pv.counts && pv.counts[g]) || (pv.groups[g] || []).length;
 			if (n)
 				html +=
 					'<span class="chip ' +
@@ -1385,16 +1607,20 @@
 				"><summary>" +
 				groupCn[g] +
 				"（" +
-				items.length +
-				'）</summary><div class="items"><table><thead><tr>' +
-				(g === "addable"
+				((pv.counts && pv.counts[g]) || items.length) +
+				"）" +
+				(pv.truncated && pv.truncated[g]
+					? "· 仅显示前 " + items.length + " 行"
+					: "") +
+				'</summary><div class="items"><table><thead><tr>' +
+				(g === "addable" && !selectAllOnly
 					? '<th class="chk"><input type="checkbox" id="pv-all" checked aria-label="全选可添加项"></th>'
 					: "") +
 				'<th class="num">行号</th><th>原文</th><th>代码</th><th>名称</th><th>说明</th></tr></thead><tbody>';
 			items.forEach(function (it, i) {
 				html +=
 					"<tr>" +
-					(g === "addable"
+					(g === "addable" && !selectAllOnly
 						? '<td class="chk"><input type="checkbox" class="pv-check" data-i="' +
 							i +
 							'" checked></td>'
@@ -1415,10 +1641,17 @@
 		});
 		html +=
 			'</div><div class="foot"><span class="small muted" id="pv-count"></span><div class="spacer"></div><button id="pv-cancel">取消</button><button id="pv-confirm" class="primary"' +
-			(addableList.length === 0 ? " disabled" : "") +
-			">确认添加</button></div></div></div>";
+			(addableTotal === 0 ? " disabled" : "") +
+			">" +
+			(selectAllOnly ? "确认添加全部 " + addableTotal + " 项" : "确认添加") +
+			"</button></div></div></div>";
 		setModal(html);
 		function syncCount() {
+			if (selectAllOnly) {
+				$("pv-count").textContent =
+					"可添加项共 " + addableTotal + " 项，将全部加入（数量较多，不逐行勾选）";
+				return;
+			}
 			var n = document.querySelectorAll(".pv-check:checked").length;
 			$("pv-count").textContent = addableList.length
 				? "已勾选 " + n + " / " + addableList.length + " 项"
@@ -1448,7 +1681,7 @@
 				var it = addableList[Number(c.dataset.i)];
 				selected.push({ exchange: it.exchange, code: it.code });
 			});
-			if (!selected.length) {
+			if (!selected.length && !selectAllOnly) {
 				toast("请至少勾选一个可添加项", true);
 				return;
 			}
@@ -1457,7 +1690,8 @@
 			api("/imports/" + pv.preview_id + "/confirm", {
 				method: "POST",
 				json: {
-					selected: selected,
+					selected: selectAllOnly ? [] : selected,
+					select_all: selectAllOnly,
 					target: "work",
 					expected_version: s.pool.version,
 				},
@@ -1505,9 +1739,11 @@
 				);
 				openRun(r.run.id, r.run);
 				startPoll();
+				refreshUsage();
 			})
 			.catch(function (e) {
 				showErr(e);
+				if (e && e.status === 403) refreshUsage();
 				if (btn) btn.disabled = false;
 				if (state.tab === kind) renderRunbar(s);
 			});
@@ -1556,8 +1792,17 @@
 					if (!isActive(run)) autoTab();
 					if (state.tab === "history") {
 						renderRvHead();
-						loadDiag();
-						loadRunResults();
+						var nowMs = Date.now();
+						if (
+							!isActive(run) ||
+							!v.diagAt ||
+							nowMs - v.diagAt >= lim("diag_poll_seconds", 15) * 1000
+						) {
+							v.diagAt = nowMs;
+							loadDiag();
+							loadRunResults();
+							if (!isActive(run)) loadCompare();
+						}
 					}
 				})
 				.catch(function () {});
@@ -1620,11 +1865,15 @@
 			kindCn(k) +
 			'工作池</div><div class="rb-big">' +
 			n +
-			"<small>/300</small></div>" +
+			"<small>/" +
+			lim("max_pool_members", 6000) +
+			"</small></div>" +
 			'<div class="cap' +
-			(n >= 300 ? " full" : "") +
+			(n >= lim("max_pool_members", 6000) ? " full" : "") +
 			'"><i style="width:' +
-			(n > 0 ? Math.max(2, Math.min(100, n / 3)) : 0) +
+			(n > 0
+				? Math.max(2, Math.min(100, (n * 100) / lim("max_pool_members", 6000)))
+				: 0) +
 			'%"></i></div></div>';
 		html += '<div class="rb-status">';
 		if (!run) {
@@ -1731,6 +1980,11 @@
 			failedRule: "",
 			reason: "",
 			filterLabel: "",
+			maxFail: "",
+			sort: "",
+			order: "desc",
+			cmp: null,
+			cmpTab: "new_matched",
 			page: 1,
 			data: null,
 			loading: false,
@@ -1784,6 +2038,7 @@
 				autoTab();
 				renderRunView();
 				loadDiag();
+				loadCompare();
 				loadRunResults();
 				if (isActive(run)) startPoll();
 			})
@@ -1800,7 +2055,19 @@
 			.then(function (d) {
 				if (v !== state.rv || seq !== v.dseq) return;
 				v.diag = d;
+				renderRvHead();
 				renderRvDiag();
+			})
+			.catch(function () {});
+	}
+	function loadCompare() {
+		var v = state.rv,
+			id = v.runId;
+		api("/runs/" + id + "/compare")
+			.then(function (c) {
+				if (v !== state.rv) return;
+				v.cmp = c;
+				renderRvCompare();
 			})
 			.catch(function () {});
 	}
@@ -1821,6 +2088,8 @@
 			encodeURIComponent(v.failedRule) +
 			"&reason=" +
 			encodeURIComponent(v.reason) +
+			(v.maxFail !== "" ? "&max_fail=" + v.maxFail : "") +
+			(v.sort ? "&sort=" + v.sort + "&order=" + v.order : "") +
 			"&page=" +
 			v.page +
 			"&page_size=50";
@@ -1839,11 +2108,16 @@
 	}
 	function setResultFilter(tab, f) {
 		var v = state.rv;
+		if (v.tab !== tab) {
+			v.sort = "";
+			v.maxFail = "";
+		}
 		v.tab = tab;
 		v.tabTouched = true;
 		v.ruleId = (f && f.rule_id) || "";
 		v.failedRule = (f && f.failed_rule) || "";
 		v.reason = (f && f.reason) || "";
+		v.maxFail = f && f.max_fail != null ? String(f.max_fail) : "";
 		v.filterLabel = (f && f.label) || "";
 		v.page = 1;
 		v.data = null;
@@ -1864,12 +2138,13 @@
 				'<div class="crumbs"><button class="link" id="rv-back">‹ 全部筛选结果</button><span class="faint">/</span><span>运行 #' +
 				v.runId +
 				"</span></div>" +
-				'<div id="rv-head"></div><div id="rv-diag"></div><div id="rv-table"></div>';
+				'<div id="rv-head"></div><div id="rv-cmp"></div><div id="rv-diag"></div><div id="rv-table"></div>';
 			$("rv-back").onclick = function () {
 				closeRun();
 			};
 		}
 		renderRvHead();
+		renderRvCompare();
 		renderRvDiag();
 		renderRvTable();
 	}
@@ -1900,7 +2175,9 @@
 			'<div class="sub">' +
 			(run.kind === "etf" ? "ETF" : "股票") +
 			" · " +
-			esc(ORIGIN_CN[run.origin] || run.origin) +
+			(run.rerun_of
+				? "补取 · 源运行 #" + run.rerun_of
+				: esc(ORIGIN_CN[run.origin] || run.origin)) +
 			(run.pool_name ? " · " + esc(run.pool_name) : " · 工作池") +
 			" · 数据截至 <b>" +
 			esc(run.d_date) +
@@ -1911,7 +2188,11 @@
 			'<div class="spacer"></div>' +
 			(active
 				? '<button id="rv-cancel" class="danger">取消运行</button>'
-				: "") +
+				: v.diag && v.diag.recoverable_count > 0
+					? '<button id="rv-rerun" title="用本次运行冻结的成员重新取数，仅含可恢复的暂无法判断项，生成新的运行，不覆盖本报告">补取暂无法判断项（' +
+						v.diag.recoverable_count +
+						"）</button>"
+					: "") +
 			'<button id="export-run"' +
 			(active ? " disabled" : "") +
 			">导出结果 CSV</button></div>";
@@ -1934,7 +2215,7 @@
 			["unmatched", "未命中", run.unmatched_count, "fail", "被至少一项规则拦截"],
 			["unavailable", "暂无法判断", run.unavailable_count, "warn", "数据未到或历史不足"],
 		];
-		html += '<div class="rv-kpis" aria-hidden="true">';
+		html += '<div class="rv-kpis">';
 		seg.forEach(function (t) {
 			var pctVal = total ? Math.round((t[2] * 100) / total) + "%" : "0%";
 			var isCur = v.tab === t[0];
@@ -2033,6 +2314,30 @@
 					"livermore_run_" + run.id + ".csv",
 				);
 			};
+		var rerun = $("rv-rerun");
+		if (rerun)
+			rerun.onclick = function () {
+				rerun.disabled = true;
+				api("/runs/" + run.id + "/rerun", {
+					method: "POST",
+					json: { request_key: newRequestKey() },
+				})
+					.then(function (r) {
+						toast(
+							r.reused
+								? "已有进行中的补取，运行 #" + r.run.id
+								: "已入队补取，运行 #" + r.run.id,
+						);
+						openRun(r.run.id, r.run);
+						startPoll();
+						refreshUsage();
+					})
+					.catch(function (e) {
+						rerun.disabled = false;
+						showErr(e);
+						if (e && e.status === 403) refreshUsage();
+					});
+			};
 		var cancel = $("rv-cancel");
 		if (cancel)
 			cancel.onclick = function () {
@@ -2049,6 +2354,88 @@
 						showErr(e);
 					});
 			};
+	}
+
+	function renderRvCompare() {
+		var v = state.rv,
+			c = v.cmp,
+			el = $("rv-cmp");
+		if (!el) return;
+		if (!c) {
+			patch(el, "");
+			return;
+		}
+		if (!c.baseline) {
+			patch(
+				el,
+				c.reason
+					? '<div class="cmp-note small muted">与上一次对比：' + esc(c.reason) + "</div>"
+					: "",
+			);
+			return;
+		}
+		var n = c.counts,
+			dec = priceDec(v.run && v.run.kind, "stock");
+		var tabs = [
+			["new_matched", "新增命中", n.new_matched, "hit"],
+			["dropped", "掉出命中", n.dropped, "miss"],
+			["kept", "持续命中", n.kept, "keep"],
+		];
+		var html =
+			'<div class="panel cmp-panel"><div class="panel-head"><h3><span class="ph-badge">与上次对比</span>基线运行 #' +
+			c.baseline.run_id +
+			"（数据日 " +
+			esc(c.baseline.d_date) +
+			"，命中 " +
+			c.baseline.matched_count +
+			'）</h3></div><div class="cmp-tabs" role="tablist">';
+		tabs.forEach(function (t) {
+			html +=
+				'<button class="cmp-tab ' +
+				t[3] +
+				(v.cmpTab === t[0] ? " active" : "") +
+				'" role="tab" aria-selected="' +
+				(v.cmpTab === t[0]) +
+				'" data-cmp="' +
+				t[0] +
+				'">' +
+				t[1] +
+				" <b>" +
+				t[2] +
+				"</b></button>";
+		});
+		html += "</div>";
+		var items = c.items[v.cmpTab] || [];
+		html += '<div class="cmp-list">';
+		if (!items.length) html += '<span class="faint small">无</span>';
+		items.forEach(function (it) {
+			html +=
+				'<span class="cmp-chip"><span class="code">' +
+				esc(it.code) +
+				"</span> " +
+				esc(it.name) +
+				"</span>";
+		});
+		if (n[v.cmpTab] > items.length)
+			html += '<span class="faint small">… 另 ' + (n[v.cmpTab] - items.length) + " 只</span>";
+		html += "</div>";
+		var extra = [];
+		if (n.new_member_matched)
+			extra.push("新加入成员中命中 " + n.new_member_matched + " 只（不计入新增命中）");
+		if (n.baseline_unavailable_matched)
+			extra.push("上次暂无法判断、本次命中 " + n.baseline_unavailable_matched + " 只");
+		if (n.dropped_now_unavailable)
+			extra.push("上次命中、本次暂无法判断 " + n.dropped_now_unavailable + " 只");
+		if (n.removed_members) extra.push("已移出池 " + n.removed_members + " 只");
+		if (extra.length) html += '<div class="cmp-extra small muted">' + extra.join("；") + "</div>";
+		html += "</div>";
+		patch(el, html);
+		each("#rv-cmp .cmp-tab", function (b) {
+			b.onclick = function () {
+				v.cmpTab = b.dataset.cmp;
+				renderRvCompare();
+			};
+		});
 	}
 
 	function renderRvDiag() {
@@ -2074,7 +2461,17 @@
 				'<div class="f-row f-start" role="row"><span class="f-label">参与判定</span><span class="f-bar"></span><span></span><span class="num f-rem"><span class="rem-track" aria-hidden="true"><i style="width:100%"></i></span><b>' +
 				d.evaluated +
 				"</b></span></div>";
+			var zeroRows = d.funnel.filter(function (f) {
+				return !f.first_fail && !f.any_fail;
+			}).length;
+			var showZero = Boolean(v.showZeroRules);
+			if (zeroRows > 0)
+				html +=
+					'<div class="f-zero-toggle"><button class="link" id="f-zero-btn">' +
+					(showZero ? "收起无淘汰规则" : "另有 " + zeroRows + " 项规则无淘汰，点击展开") +
+					"</button></div>";
 			d.funnel.forEach(function (f, idx) {
+				if (!showZero && !f.first_fail && !f.any_fail) return;
 				var onFirst = v.tab === "unmatched" && v.ruleId === f.rule_id;
 				var onAny = v.tab === "unmatched" && v.failedRule === f.rule_id;
 				var stepNo = (idx + 1 < 10 ? "0" : "") + (idx + 1);
@@ -2150,6 +2547,12 @@
 		}
 		html += "</div>";
 		patch(el, html);
+		var zb = $("f-zero-btn");
+		if (zb)
+			zb.onclick = function () {
+				v.showZeroRules = !v.showZeroRules;
+				renderRvDiag();
+			};
 		each("#rv-diag .f-hit", function (b) {
 			b.onclick = function () {
 				setResultFilter("unmatched", {
@@ -2223,6 +2626,25 @@
 		);
 	}
 
+	function sortTh(label, key, cls) {
+		var v = state.rv;
+		var on = v.sort === key;
+		return (
+			'<th class="' +
+			(cls || "") +
+			' sortable' +
+			(on ? " sorted" : "") +
+			'" data-sort="' +
+			key +
+			'" aria-sort="' +
+			(on ? (v.order === "desc" ? "descending" : "ascending") : "none") +
+			'"><button type="button" class="th-sort">' +
+			label +
+			'<span class="sort-ind">' +
+			(on ? (v.order === "desc" ? "▼" : "▲") : "") +
+			"</span></button></th>"
+		);
+	}
 	function renderRvTable() {
 		var v = state.rv,
 			run = v.run,
@@ -2261,6 +2683,28 @@
 				'<span class="filter-chip">' +
 				esc(v.filterLabel) +
 				'<button id="rv-clear" aria-label="清除筛选">×</button></span>';
+		if (v.tab === "unmatched") {
+			html +=
+				'<span class="near-group" role="group" aria-label="接近命中"><span class="small muted">接近命中</span>' +
+				[
+					["", "全部"],
+					["1", "仅差 1 项"],
+					["2", "差 ≤2 项"],
+				]
+					.map(function (o) {
+						return (
+							'<button class="near-btn' +
+							(v.maxFail === o[0] ? " active" : "") +
+							'" data-near="' +
+							o[0] +
+							'">' +
+							o[1] +
+							"</button>"
+						);
+					})
+					.join("") +
+				'<span class="small faint" title="关键点距离、结构止损范围、盈亏比由同一结构止损连带，各自计数">连带规则分别计数</span></span>';
+		}
 		html += '<div class="spacer"></div>';
 		if (v.tab !== "matched")
 			html +=
@@ -2271,14 +2715,22 @@
 		var cols;
 		if (v.tab === "matched")
 			cols =
-				'<th>排名</th><th>代码</th><th>名称</th><th>类型</th><th class="num">参考收盘</th><th class="num">评分</th><th class="num">EMA20偏离%</th><th class="num">缩量比</th><th class="num">' +
-				(k === "etf" ? "脚本关键点距离%" : "关键点距离%") +
-				'</th><th class="num">' +
+				"<th>排名</th>" +
+				sortTh("代码", "code", "") +
+				'<th>名称</th><th>类型</th><th class="num">参考收盘</th>' +
+				sortTh("评分", "score", "num") +
+				sortTh("EMA20偏离%", "ema20_dev", "num") +
+				'<th class="num">缩量比</th>' +
+				sortTh(k === "etf" ? "脚本关键点距离%" : "关键点距离%", "key_dist", "num") +
+				'<th class="num">' +
 				(k === "etf" ? "脚本止损比率%" : "止损比率%") +
-				'</th><th class="num">盈亏比</th>';
+				"</th>" +
+				sortTh("盈亏比", "rr", "num");
 		else if (v.tab === "unmatched")
 			cols =
-				'<th>代码</th><th>名称</th><th>类型</th><th class="num">参考收盘</th><th>首个未通过</th><th>实际值 / 阈值</th><th>其他未通过</th>';
+				sortTh("代码", "code", "") +
+				'<th>名称</th><th>类型</th><th class="num">参考收盘</th><th>首个未通过</th><th>实际值 / 阈值</th><th>其他未通过</th>' +
+				sortTh("未通过项", "fail_count", "num");
 		else
 			cols =
 				'<th>代码</th><th>名称</th><th>类型</th><th>原因</th><th>行情截至</th>';
@@ -2337,6 +2789,9 @@
 						fmtNear(m.vol_ratio, 0.8) +
 						'</td><td class="num">' +
 						fmt(m.key_dist_pct) +
+						(k === "etf" && m.key_dist_pct != null && m.key_dist_pct < 0
+							? ' <span class="below-key" title="现价低于脚本关键点；脚本判定不取绝对值，负值也通过">低于关键点</span>'
+							: "") +
 						'</td><td class="num">' +
 						fmt(m.stop_pct) +
 						'</td><td class="num rr-cell">' +
@@ -2381,6 +2836,8 @@
 						(first ? condFailExpr(first) : esc(it.primary_reason || "—")) +
 						'</td><td class="others">' +
 						otherHtml +
+						'</td><td class="num">' +
+						(it.fail_count != null ? it.fail_count : "—") +
 						"</td>";
 				} else {
 					row =
@@ -2417,6 +2874,30 @@
 			b.onclick = function () {
 				if (v.tab === b.dataset.outcome && !v.filterLabel && !v.reason) return;
 				setResultFilter(b.dataset.outcome, null);
+			};
+		});
+		each("#rv-table th.sortable", function (th) {
+			th.onclick = function () {
+				var key = th.dataset.sort;
+				if (v.sort === key) v.order = v.order === "desc" ? "asc" : "desc";
+				else {
+					v.sort = key;
+					v.order = key === "score" || key === "rr" ? "desc" : "asc";
+				}
+				v.page = 1;
+				v.data = null;
+				renderRvTable();
+				loadRunResults();
+			};
+		});
+		each("#rv-table .near-btn", function (b) {
+			b.onclick = function () {
+				v.maxFail = b.dataset.near;
+				v.filterLabel = "";
+				v.page = 1;
+				v.data = null;
+				renderRvTable();
+				loadRunResults();
 			};
 		});
 		var clr = $("rv-clear");
@@ -2482,6 +2963,154 @@
 		);
 	}
 
+	function chartSvg(ch, rp, keyPrice, dec) {
+		var n = ch.c.length;
+		if (!n) return '<span class="faint small">无走势</span>';
+		var W = 520,
+			H = 210,
+			padL = 8,
+			padR = 52,
+			padT = 8,
+			volH = 38,
+			gap = 6,
+			plotH = H - padT - volH - gap - 4;
+		var lo = Infinity,
+			hi = -Infinity;
+		var lines = [];
+		if (rp) {
+			[
+				["参考止损", rp.stop, "stop"],
+				["参考买入", rp.entry, "entry"],
+				["第一止盈", rp.first_tp, "tp"],
+			].forEach(function (x) {
+				if (x[1]) lines.push(x);
+			});
+		}
+		if (keyPrice) lines.push(["关键点", keyPrice, "key"]);
+		for (var i = 0; i < n; i++) {
+			[ch.l[i], ch.h[i], ch.e20[i], ch.e60[i]].forEach(function (v) {
+				if (v != null) {
+					lo = Math.min(lo, v);
+					hi = Math.max(hi, v);
+				}
+			});
+		}
+		lines.forEach(function (x) {
+			lo = Math.min(lo, x[1]);
+			hi = Math.max(hi, x[1]);
+		});
+		var span = hi - lo || 1;
+		lo -= span * 0.04;
+		hi += span * 0.04;
+		function X(i) {
+			return padL + ((W - padL - padR) * (i + 0.5)) / n;
+		}
+		function Y(v) {
+			return padT + plotH * (1 - (v - lo) / (hi - lo));
+		}
+		var bw = Math.max(1.2, ((W - padL - padR) / n) * 0.62);
+		var vmax = 0;
+		ch.v.forEach(function (v) {
+			if (v != null && v > vmax) vmax = v;
+		});
+		var svg =
+			'<svg class="chart-svg" viewBox="0 0 ' +
+			W +
+			" " +
+			H +
+			'" role="img" aria-label="近' +
+			n +
+			'日走势：收盘、EMA20、EMA60、成交量">';
+		for (var g = 0; g <= 3; g++) {
+			var gv = lo + ((hi - lo) * g) / 3;
+			svg +=
+				'<line class="c-grid" x1="' +
+				padL +
+				'" x2="' +
+				(W - padR) +
+				'" y1="' +
+				Y(gv).toFixed(1) +
+				'" y2="' +
+				Y(gv).toFixed(1) +
+				'"/><text class="c-axis" x="' +
+				(W - padR + 4) +
+				'" y="' +
+				(Y(gv) + 3).toFixed(1) +
+				'">' +
+				gv.toFixed(dec) +
+				"</text>";
+		}
+		// 成交量
+		var vy0 = padT + plotH + gap;
+		for (var j = 0; j < n; j++) {
+			if (ch.v[j] == null || !vmax) continue;
+			var vh = (volH * ch.v[j]) / vmax;
+			var up = j === 0 ? true : ch.c[j] >= ch.c[j - 1];
+			svg +=
+				'<rect class="c-vol ' +
+				(up ? "u" : "d") +
+				'" x="' +
+				(X(j) - bw / 2).toFixed(1) +
+				'" y="' +
+				(vy0 + volH - vh).toFixed(1) +
+				'" width="' +
+				bw.toFixed(1) +
+				'" height="' +
+				Math.max(0.5, vh).toFixed(1) +
+				'"/>';
+		}
+		// 水平参考线
+		lines.forEach(function (x) {
+			svg +=
+				'<line class="c-ref ' +
+				x[2] +
+				'" x1="' +
+				padL +
+				'" x2="' +
+				(W - padR) +
+				'" y1="' +
+				Y(x[1]).toFixed(1) +
+				'" y2="' +
+				Y(x[1]).toFixed(1) +
+				'"/><text class="c-ref-t ' +
+				x[2] +
+				'" x="' +
+				(W - padR - 2) +
+				'" y="' +
+				(Y(x[1]) - 2).toFixed(1) +
+				'" text-anchor="end">' +
+				x[0] +
+				" " +
+				Number(x[1]).toFixed(dec) +
+				"</text>";
+		});
+		function path(arr, cls) {
+			var d = "",
+				started = false;
+			for (var q = 0; q < n; q++) {
+				if (arr[q] == null) continue;
+				d += (started ? "L" : "M") + X(q).toFixed(1) + " " + Y(arr[q]).toFixed(1);
+				started = true;
+			}
+			return '<path class="' + cls + '" d="' + d + '"/>';
+		}
+		svg += path(ch.e60, "c-e60") + path(ch.e20, "c-e20") + path(ch.c, "c-close");
+		var lastC = ch.c[n - 1];
+		svg +=
+			'<circle class="c-last" cx="' +
+			X(n - 1).toFixed(1) +
+			'" cy="' +
+			Y(lastC).toFixed(1) +
+			'" r="3"/>';
+		svg += "</svg>";
+		svg +=
+			'<div class="chart-legend small"><span class="lg-close">收盘</span><span class="lg-e20">EMA20</span><span class="lg-e60">EMA60</span><span class="muted">' +
+			esc(ch.d[0]) +
+			" ~ " +
+			esc(ch.d[n - 1]) +
+			"（图中数值为前复权）</span></div>";
+		return svg;
+	}
 	function openDetail(s, it) {
 		var m = it.metrics || {},
 			rp = it.reference_plan,
@@ -2494,9 +3123,9 @@
 					: "股票";
 		var oc =
 			it.outcome === "matched"
-				? "ok"
+				? "hit"
 				: it.outcome === "unmatched"
-					? "fail"
+					? "miss"
 					: "warn";
 		var html =
 			'<div class="drawer-mask" id="drawer-mask"></div><aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">';
@@ -2628,6 +3257,13 @@
 				"</li>";
 		});
 		html += "</ol>";
+		if (s.kind === "etf" && m.key_dist_pct != null && m.key_dist_pct < 0)
+			html +=
+				'<div class="banner" style="margin-bottom:14px">现价低于脚本关键点 ' +
+				fmt(Math.abs(m.key_dist_pct), 2) +
+				"%。脚本按 P/关键点−1 判定且不取绝对值，负值同样通过；这表示价格已在关键点下方，未必是“在支撑上方回踩”。</div>";
+		html +=
+			'<h3>近 120 日走势</h3><div id="dr-chart" class="dr-chart"><span class="faint small">正在读取走势…</span></div>';
 		html += '<h3>数据说明</h3><div class="kv">';
 		html +=
 			'<div class="k">数据来源</div><div class="v">' +
@@ -2655,6 +3291,28 @@
 		html +=
 			'<div class="foot"><button id="drawer-close">关闭</button></div></aside>';
 		setDrawer(html);
+		if (state.rv && state.rv.runId) {
+			var rid = state.rv.runId;
+			api(
+				"/runs/" +
+					rid +
+					"/chart?exchange=" +
+					encodeURIComponent(it.exchange) +
+					"&code=" +
+					encodeURIComponent(it.code),
+			)
+				.then(function (r) {
+					var host = $("dr-chart");
+					if (!host) return;
+					host.innerHTML = r.available
+						? chartSvg(r.chart, rp, m.key_price, dec)
+						: '<span class="faint small">' + esc(r.reason || "无走势") + "</span>";
+				})
+				.catch(function () {
+					var host = $("dr-chart");
+					if (host) host.innerHTML = '<span class="faint small">走势读取失败</span>';
+				});
+		}
 		$("drawer-close").onclick = closeDrawer;
 		$("drawer-mask").onclick = closeDrawer;
 		try {
@@ -2696,9 +3354,13 @@
 			'<div class="page-head"><div><div class="page-eyebrow">03 / AUTOMATED POST-MARKET SCHEDULES</div><h2>定时任务</h2><div class="sub">每个任务保存一份独立的成员快照，不跟随工作池变动；在目标交易日 <b>18:05</b>（北京时间）自动筛选，使用当日收盘数据。</div></div>' +
 			'<div class="spacer"></div><div class="quota"><div class="quota-item"><span>未归档</span><b>' +
 			state.tasks.length +
-			'</b><small>/ 20</small></div><div class="quota-item"><span>自动运行</span><b>' +
+			"</b><small>/ " +
+			lim("max_tasks_total", 20) +
+			'</small></div><div class="quota-item"><span>自动运行</span><b>' +
 			enabled +
-			"</b><small>/ 5</small></div></div></div>";
+			"</b><small>/ " +
+			lim("max_tasks_enabled", 5) +
+			"</small></div></div></div>";
 		html +=
 			'<div class="panel"><div class="panel-body table-wrap" style="border-top:none"><table><thead><tr><th>任务</th><th class="num">成员</th><th>周期与时刻</th><th>下次运行</th><th>最近结果</th><th>状态</th><th class="act">操作</th></tr></thead><tbody>';
 		if (!state.tasksLoaded)
@@ -2938,7 +3600,9 @@
 		html +=
 			'<div class="section-label" style="margin-top:18px">任务成员（<span id="te-member-count">' +
 			t.members.length +
-			"</span>/300）</div>";
+			"</span>/" +
+			lim("max_pool_members", 6000) +
+			"）</div>";
 		html += '<div id="te-members" class="member-box"></div>';
 		html +=
 			'<div class="adder"><label class="search"><input id="te-q" placeholder="代码或名称搜索目录" style="width:100%"></label><button id="te-search">搜索</button><select id="te-pick" aria-label="搜索结果"><option value="">先搜索</option></select><button id="te-add">添加</button>';
@@ -3037,8 +3701,8 @@
 				toast("已在任务中", true);
 				return;
 			}
-			if (members.length >= 300) {
-				toast("已达300上限", true);
+			if (members.length >= lim("max_pool_members", 6000)) {
+				toast("已达" + lim("max_pool_members", 6000) + "上限", true);
 				return;
 			}
 			members.push({
@@ -3058,7 +3722,11 @@
 			f.arrayBuffer()
 				.then(function (buf) {
 					return api(
-						"/imports/preview?kind=" + t.kind + "&target=task:" + t.id,
+						"/imports/preview?kind=" +
+							t.kind +
+							"&target=task:" +
+							t.id +
+							"&full=true",
 						{
 							method: "POST",
 							headers: { "Content-Type": "text/plain" },
@@ -3075,7 +3743,7 @@
 							return m.exchange === it.exchange && m.code === it.code;
 						});
 					});
-					var room = 300 - members.length;
+					var room = lim("max_pool_members", 6000) - members.length;
 					var added = 0;
 					eligible.forEach(function (it) {
 						if (added >= room) return;
@@ -3101,7 +3769,9 @@
 						" 项，已加入 " +
 						added +
 						" 项" +
-						(eligible.length > room ? "（受300上限限制，其余未加入）" : "") +
+						(eligible.length > room
+							? "（受" + lim("max_pool_members", 6000) + "上限限制，其余未加入）"
+							: "") +
 						(unv ? "；另有 " + unv + " 项因核验服务暂不可用未能确认" : "") +
 						"，保存后生效";
 					toast(note, unv > 0 && added === 0);
@@ -3161,7 +3831,7 @@
 								localAdded.forEach(function (m) {
 									var k = memberKey(m);
 									if (mergedMap[k]) return;
-									if (merged.length >= 300) {
+									if (merged.length >= lim("max_pool_members", 6000)) {
 										droppedOverflow++;
 										return;
 									}
@@ -3192,7 +3862,9 @@
 								}
 								if (droppedOverflow > 0) {
 									notes.push(
-										"合并后超过 300 上限，最后 " +
+										"合并后超过 " +
+											lim("max_pool_members", 6000) +
+											" 上限，最后 " +
 											droppedOverflow +
 											" 项未加入",
 									);
@@ -3354,12 +4026,12 @@
 			h.total +
 			" 次运行</span></div>";
 		html +=
-			'<div class="panel-body table-wrap"><table><thead><tr><th>运行</th><th>类型</th><th>来源</th><th>数据日</th><th>状态</th><th>结果构成</th><th class="num">命中</th><th class="num">未命中</th><th class="num">暂无法判断</th><th>完成时间</th><th class="act"></th></tr></thead><tbody>';
+			'<div class="panel-body table-wrap"><table><thead><tr><th>运行</th><th>类型</th><th>来源</th><th>数据日</th><th>状态</th><th>结果构成</th><th>命中前 3</th><th class="num">命中</th><th class="num">未命中</th><th class="num">暂无法判断</th><th>完成时间</th><th class="act"></th></tr></thead><tbody>';
 		if (!h.loaded)
-			html += '<tr><td colspan="11" class="empty">正在读取运行记录…</td></tr>';
+			html += '<tr><td colspan="12" class="empty">正在读取运行记录…</td></tr>';
 		else if (!h.items.length)
 			html +=
-				'<tr><td colspan="11" class="empty">没有符合条件的运行记录</td></tr>';
+				'<tr><td colspan="12" class="empty">没有符合条件的运行记录</td></tr>';
 		h.items.forEach(function (r) {
 			html +=
 				'<tr class="clickable h-row" data-id="' +
@@ -3387,7 +4059,21 @@
 					: "") +
 				"</td><td>" +
 				miniBar(r) +
-				'</td><td class="num" style="color:var(--down);font-weight:600">' +
+				'</td><td class="top3">' +
+				(r.top_matched && r.top_matched.length
+					? r.top_matched
+							.map(function (t) {
+								return (
+									'<span class="top3-chip"><span class="code">' +
+									esc(t.code) +
+									"</span> " +
+									esc(t.name) +
+									"</span>"
+								);
+							})
+							.join("")
+					: '<span class="faint small">—</span>') +
+				'</td><td class="num" style="color:var(--oc-hit);font-weight:600">' +
 				r.matched_count +
 				'</td><td class="num">' +
 				r.unmatched_count +

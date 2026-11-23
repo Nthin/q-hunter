@@ -470,6 +470,38 @@ def init_db() -> None:
         )
     _migrate_billboard_row_identity()
     _migrate_livermore_users()
+    _migrate_livermore_v2()
+
+
+def _ensure_livermore_admin_columns(conn) -> None:
+    """管理员/额度模块新增列的幂等 DDL（create_all 不会向前迁移既有表）。"""
+    user_cols = [
+        ("account_type", "VARCHAR(8) NOT NULL DEFAULT 'invited'"),
+        ("run_quota", "INTEGER"),
+        ("runs_used", "INTEGER NOT NULL DEFAULT 0"),
+        ("run_blocked", "BOOLEAN NOT NULL DEFAULT false"),
+        ("blocked_at", "TIMESTAMP WITH TIME ZONE"),
+        ("blocked_reason", "VARCHAR(16)"),
+    ]
+    invite_cols = [
+        ("max_runs", "INTEGER"),
+        ("revoked_at", "TIMESTAMP WITH TIME ZONE"),
+    ]
+    for table, cols in (("livermore_users", user_cols), ("livermore_invite_codes", invite_cols)):
+        if conn.dialect.name == "postgresql":
+            for name, ddl in cols:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {name} {ddl}"))
+        else:
+            existing = {r[1] for r in conn.execute(text(f"PRAGMA table_info({table})")).all()}
+            for name, ddl in cols:
+                if name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_livermore_users_invite "
+            "ON livermore_users (invite_code_id)"
+        )
+    )
 
 
 def _migrate_livermore_users(target_engine=None) -> int:
@@ -487,7 +519,16 @@ def _migrate_livermore_users(target_engine=None) -> int:
         else ""
     )
 
+    admin_username = (settings.livermore_admin_username or "admin-lm").strip() or "admin-lm"
+    admin_hash = (
+        settings.livermore_admin_password_hash
+        if _parse_stored_hash(settings.livermore_admin_password_hash) is not None
+        else ""
+    )
+
     with eng.begin() as conn:
+        # 先补齐账号额度/邀请码新列，再走 ORM 读取（旧库没有这些列）
+        _ensure_livermore_admin_columns(conn)
         with Session(bind=conn) as db:
             legacy_user = db.execute(
                 select(LivermoreUser).where(
@@ -499,13 +540,40 @@ def _migrate_livermore_users(target_engine=None) -> int:
                     username=legacy_username,
                     password_hash=env_hash,
                     is_active=True,
+                    account_type="trial",
                 )
                 db.add(legacy_user)
                 db.flush()
-            elif env_hash and legacy_user.password_hash != env_hash:
-                legacy_user.password_hash = env_hash
+            else:
+                if env_hash and legacy_user.password_hash != env_hash:
+                    legacy_user.password_hash = env_hash
+                # 现有 livermore 账号标记为试用账号：不限额、不受暂停约束
+                if legacy_user.account_type != "trial":
+                    legacy_user.account_type = "trial"
                 db.flush()
             legacy_uid = int(legacy_user.id)
+
+            if admin_hash and admin_username.lower() != legacy_username.lower():
+                admin_user = db.execute(
+                    select(LivermoreUser).where(
+                        func.lower(LivermoreUser.username) == admin_username.lower()
+                    )
+                ).scalar_one_or_none()
+                if admin_user is None:
+                    db.add(
+                        LivermoreUser(
+                            username=admin_username,
+                            password_hash=admin_hash,
+                            is_active=True,
+                            account_type="admin",
+                        )
+                    )
+                else:
+                    admin_user.password_hash = admin_hash
+                    admin_user.account_type = "admin"
+                    admin_user.is_active = True
+                    admin_user.run_blocked = False
+                db.flush()
 
         conn.execute(
             text(
@@ -643,7 +711,92 @@ def _migrate_livermore_users(target_engine=None) -> int:
                 )
             )
 
+        # 试用账号既有运行回填累计已用次数（手动+定时已开始执行的运行，补跑不计）；仅在尚为 0 时执行，幂等
+        conn.execute(
+            text(
+                "UPDATE livermore_users SET runs_used = ("
+                "SELECT COUNT(*) FROM livermore_runs r WHERE r.user_id = livermore_users.id "
+                "AND r.started_at IS NOT NULL AND r.origin IN ('manual', 'scheduled')) "
+                "WHERE id = :uid AND runs_used = 0"
+            ),
+            {"uid": legacy_uid},
+        )
+
     return legacy_uid
+
+
+def _migrate_livermore_v2(target_engine=None) -> None:
+    """D4 增量列：目录归一名称 name_key、结果 fail_count / chart_body（幂等，含历史行回填）。
+
+    models 里新增列不会被 create_all 自动加到已有表（约束 #242），这里显式 ALTER。
+    """
+
+    from app.domain.livermore.names import name_key
+
+    eng = target_engine or engine
+    with eng.begin() as conn:
+        dialect = conn.dialect.name
+        if dialect == "postgresql":
+            conn.execute(
+                text("ALTER TABLE livermore_instruments ADD COLUMN IF NOT EXISTS name_key VARCHAR(160)")
+            )
+            conn.execute(
+                text("ALTER TABLE livermore_results ADD COLUMN IF NOT EXISTS fail_count INTEGER")
+            )
+            conn.execute(
+                text("ALTER TABLE livermore_results ADD COLUMN IF NOT EXISTS chart_body BYTEA")
+            )
+        elif dialect == "sqlite":
+            for tbl, col, ddl in (
+                ("livermore_instruments", "name_key", "VARCHAR(160)"),
+                ("livermore_results", "fail_count", "INTEGER"),
+                ("livermore_results", "chart_body", "BLOB"),
+            ):
+                cols = {r[1] for r in conn.execute(text(f"PRAGMA table_info({tbl})")).all()}
+                if col not in cols:
+                    conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}"))
+        else:
+            return
+
+        # 历史目录行回填归一名称（逐行 Python 归一，保证与写入事件同一实现）
+        rows = conn.execute(
+            text("SELECT id, name FROM livermore_instruments WHERE name_key IS NULL")
+        ).all()
+        for rid, nm in rows:
+            conn.execute(
+                text("UPDATE livermore_instruments SET name_key = :k WHERE id = :i"),
+                {"k": name_key(nm), "i": rid},
+            )
+
+        # 历史结果回填 fail_count：不同 rule_id 且 status=fail 的个数；unavailable 保持 NULL
+        if dialect == "postgresql":
+            conn.execute(
+                text(
+                    "UPDATE livermore_results SET fail_count = ("
+                    "SELECT COUNT(DISTINCT c->>'rule_id') FROM jsonb_array_elements(conditions::jsonb) c "
+                    "WHERE c->>'status' = 'fail') "
+                    "WHERE fail_count IS NULL AND outcome <> 'unavailable'"
+                )
+            )
+        else:
+            import json as _json
+
+            pend = conn.execute(
+                text(
+                    "SELECT id, conditions FROM livermore_results "
+                    "WHERE fail_count IS NULL AND outcome <> 'unavailable'"
+                )
+            ).all()
+            for rid, cj in pend:
+                try:
+                    conds = _json.loads(cj) if isinstance(cj, str) else (cj or [])
+                except Exception:
+                    conds = []
+                n = len({c.get("rule_id") for c in conds if c.get("status") == "fail"})
+                conn.execute(
+                    text("UPDATE livermore_results SET fail_count = :n WHERE id = :i"),
+                    {"n": n, "i": rid},
+                )
 
 
 def _migrate_billboard_row_identity() -> None:

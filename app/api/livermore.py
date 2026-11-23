@@ -9,6 +9,7 @@ from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from app.services import livermore_admin as admin_svc
 from app.services import livermore_auth as auth
 from app.services import livermore_limits as L
 from app.services.livermore_runtime import get_runtime
@@ -36,9 +37,28 @@ def _catalog():
 
 
 def _mutating(request: Request) -> dict:
-    session = auth.require_session(request)
+    session = auth.require_user(request)
     auth.require_csrf(request, session)
     return session
+
+
+def _admin_mutating(request: Request) -> dict:
+    session = auth.require_admin(request)
+    auth.require_csrf(request, session)
+    return session
+
+
+def _auth_payload(user: dict, csrf: str) -> dict:
+    return {
+        "authenticated": True,
+        "user_id": user["id"],
+        "username": user["username"],
+        "role": user.get("role", "user"),
+        "usage": user.get("usage"),
+        "csrf": csrf,
+        "expires_in": L.SESSION_TTL,
+        "limits": L.BUSINESS_LIMITS,
+    }
 
 
 # ---------------- 认证与邀请码注册 ----------------
@@ -78,14 +98,7 @@ async def login(request: Request, response: Response):
         payload = auth.create_session(
             response, request, user["username"], user_id=user["id"]
         )
-        return {
-            "authenticated": True,
-            "user_id": user["id"],
-            "username": user["username"],
-            "csrf": payload["csrf"],
-            "expires_in": L.SESSION_TTL,
-            "limits": L.BUSINESS_LIMITS,
-        }
+        return _auth_payload(user, payload["csrf"])
 
     return await run_in_threadpool(_do_login)
 
@@ -123,14 +136,7 @@ async def register(request: Request, response: Response):
         payload = auth.create_session(
             response, request, user["username"], user_id=user["id"]
         )
-        return {
-            "authenticated": True,
-            "user_id": user["id"],
-            "username": user["username"],
-            "csrf": payload["csrf"],
-            "expires_in": L.SESSION_TTL,
-            "limits": L.BUSINESS_LIMITS,
-        }
+        return _auth_payload(user, payload["csrf"])
 
     return await run_in_threadpool(_do_register)
 
@@ -149,6 +155,8 @@ async def session_status(request: Request):
             "authenticated": True,
             "user_id": session["user_id"],
             "username": session["username"],
+            "role": session.get("role", "user"),
+            "usage": session.get("usage"),
             "csrf": session["csrf"],
             "account_configured": True,
             "limits": L.BUSINESS_LIMITS,
@@ -180,26 +188,79 @@ async def instruments(
     exchange: str = "",
     board: str = "",
     include_lof: bool = False,
+    hide_risk: bool = False,
+    index_code: str = "",
     page: int = 1,
 ):
     if kind not in ("stock", "etf"):
         return JSONResponse(
             status_code=422, content={"detail": "kind 必须是 stock 或 etf"}
         )
+    if index_code and index_code not in _catalog().INDEXES:
+        return JSONResponse(status_code=422, content={"detail": "不支持的指数"})
 
     def _do_search():
-        auth.require_session(request)
+        auth.require_user(request)
         return _catalog().search(
             kind,
             query=query,
             exchange=exchange,
             board=board,
             include_lof=include_lof,
+            hide_risk=hide_risk,
+            index_code=index_code,
             page=page,
         )
 
     try:
         return await run_in_threadpool(_do_search)
+    except RuntimeError:
+        return JSONResponse(
+            status_code=503, content={"detail": "指数成分暂不可用，请稍后重试"}
+        )
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.get("/catalog/indexes")
+async def catalog_indexes(request: Request):
+    await run_in_threadpool(auth.require_user, request)
+    return {"items": [{"code": k, "name": v} for k, v in _catalog().INDEXES.items()]}
+
+
+@router.post("/pools/{kind}/add-filtered")
+async def pool_add_filtered(request: Request, kind: str):
+    session = await run_in_threadpool(_mutating, request)
+    if kind not in ("stock", "etf"):
+        return JSONResponse(
+            status_code=422, content={"detail": "池类型必须是 stock 或 etf"}
+        )
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=422, content={"detail": "请求体必须是 JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=422, content={"detail": "请求体必须是 JSON 对象"})
+    expected = body.get("expected_version")
+    if not isinstance(expected, int) or isinstance(expected, bool):
+        return JSONResponse(status_code=422, content={"detail": "需要整数 expected_version"})
+    index_code = str(body.get("index_code") or "")
+    if index_code and index_code not in _catalog().INDEXES:
+        return JSONResponse(status_code=422, content={"detail": "不支持的指数"})
+    try:
+        return await run_in_threadpool(
+            lambda: _svc().add_catalog_filtered(
+                session["user_id"],
+                kind,
+                expected,
+                query=str(body.get("query") or ""),
+                exchange=str(body.get("exchange") or ""),
+                board=str(body.get("board") or ""),
+                include_lof=bool(body.get("include_lof")),
+                hide_risk=bool(body.get("hide_risk")),
+                index_code=index_code,
+            )
+        )
     except ServiceError as exc:
         return _err(exc)
 
@@ -207,7 +268,7 @@ async def instruments(
 @router.get("/catalog/info")
 async def catalog_info(request: Request, kind: str = "stock"):
     def _do_info():
-        auth.require_session(request)
+        auth.require_user(request)
         return _catalog().catalog_info(kind)
 
     return await run_in_threadpool(_do_info)
@@ -215,7 +276,7 @@ async def catalog_info(request: Request, kind: str = "stock"):
 
 @router.get("/templates/{kind}")
 async def template(request: Request, kind: str):
-    await run_in_threadpool(auth.require_session, request)
+    await run_in_threadpool(auth.require_user, request)
     if kind not in ("stock", "etf"):
         return JSONResponse(
             status_code=422, content={"detail": "模板类型必须是 stock 或 etf"}
@@ -239,7 +300,7 @@ async def get_pool(request: Request, kind: str):
         )
 
     def _do_get():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().get_work_pool(session["user_id"], kind)
 
     return await run_in_threadpool(_do_get)
@@ -294,7 +355,9 @@ async def put_members(request: Request, kind: str):
 
 
 @router.post("/imports/preview")
-async def import_preview(request: Request, kind: str = "stock", target: str = "work"):
+async def import_preview(
+    request: Request, kind: str = "stock", target: str = "work", full: bool = False
+):
     session = await run_in_threadpool(_mutating, request)
     if kind not in ("stock", "etf"):
         return JSONResponse(
@@ -303,7 +366,7 @@ async def import_preview(request: Request, kind: str = "stock", target: str = "w
     raw = await request.body()
     try:
         return await run_in_threadpool(
-            lambda: _svc().preview_import(session, kind, raw, target=target)
+            lambda: _svc().preview_import(session, kind, raw, target=target, full=full)
         )
     except ServiceError as exc:
         return _err(exc)
@@ -321,6 +384,7 @@ async def import_confirm(request: Request, preview_id: str):
             status_code=422, content={"detail": "请求体必须是 JSON 对象"}
         )
     selected = body.get("selected")
+    select_all = bool(body.get("select_all"))
     target = str(body.get("target") or "work")
     expected = body.get("expected_version")
     if (
@@ -335,7 +399,7 @@ async def import_confirm(request: Request, preview_id: str):
     try:
         return await run_in_threadpool(
             lambda: _svc().confirm_import(
-                session, preview_id, selected, target, expected
+                session, preview_id, selected, target, expected, select_all
             )
         )
     except ServiceError as exc:
@@ -384,7 +448,7 @@ async def list_runs(
     page: int = 1,
 ):
     def _do_list():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().list_runs(
             session["user_id"],
             kind=kind,
@@ -404,7 +468,7 @@ async def list_runs(
 @router.get("/runs/{run_id}")
 async def get_run(request: Request, run_id: int):
     def _do_get():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().get_run(session["user_id"], run_id)
 
     try:
@@ -416,7 +480,7 @@ async def get_run(request: Request, run_id: int):
 @router.get("/runs/{run_id}/diagnosis")
 async def run_diagnosis(request: Request, run_id: int):
     def _do_diag():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().run_diagnosis(session["user_id"], run_id)
 
     try:
@@ -428,7 +492,7 @@ async def run_diagnosis(request: Request, run_id: int):
 @router.get("/data-day")
 async def data_day(request: Request):
     def _do_dd():
-        auth.require_session(request)
+        auth.require_user(request)
         return _svc().data_day_preview()
 
     try:
@@ -445,11 +509,17 @@ async def run_results(
     reason: str = "",
     rule_id: str = "",
     failed_rule: str = "",
+    max_fail: int | None = None,
+    sort: str = "",
+    order: str = "asc",
     page: int = 1,
     page_size: int = 50,
 ):
+    if order not in ("asc", "desc"):
+        return JSONResponse(status_code=422, content={"detail": "order 必须是 asc 或 desc"})
+
     def _do_results():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().run_results(
             session["user_id"],
             run_id,
@@ -457,8 +527,11 @@ async def run_results(
             reason=reason,
             rule_id=rule_id,
             failed_rule=failed_rule,
+            max_fail=max_fail,
+            sort=sort,
+            order=order,
             page=page,
-            page_size=page_size,
+            page_size=min(max(page_size, 1), 200),
         )
 
     try:
@@ -467,10 +540,53 @@ async def run_results(
         return _err(exc)
 
 
+@router.get("/runs/{run_id}/compare")
+async def run_compare(request: Request, run_id: int):
+    def _do():
+        session = auth.require_user(request)
+        return _svc().compare_run(session["user_id"], run_id)
+
+    try:
+        return await run_in_threadpool(_do)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.get("/runs/{run_id}/chart")
+async def run_chart(request: Request, run_id: int, exchange: str, code: str):
+    def _do():
+        session = auth.require_user(request)
+        return _svc().result_chart(session["user_id"], run_id, exchange, code)
+
+    try:
+        return await run_in_threadpool(_do)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.post("/runs/{run_id}/rerun", status_code=202)
+async def run_rerun(request: Request, run_id: int):
+    session = await run_in_threadpool(_mutating, request)
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=422, content={"detail": "请求体必须是 JSON"})
+    request_key = str((body or {}).get("request_key") or "") if isinstance(body, dict) else ""
+    if not request_key or len(request_key) > 64:
+        return JSONResponse(status_code=422, content={"detail": "需要合法的 request_key"})
+    try:
+        run, reused = await run_in_threadpool(
+            _svc().create_rerun, session["user_id"], run_id, request_key
+        )
+        return JSONResponse(status_code=202, content={"run": run, "reused": reused})
+    except ServiceError as exc:
+        return _err(exc)
+
+
 @router.get("/runs/{run_id}/export")
 async def run_export(request: Request, run_id: int):
     def _do_export():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().export_csv(session["user_id"], run_id)
 
     try:
@@ -504,7 +620,7 @@ async def run_cancel(request: Request, run_id: int):
 @router.get("/tasks")
 async def list_tasks(request: Request):
     def _do_tasks():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return {"items": _svc().list_tasks(session["user_id"])}
 
     return await run_in_threadpool(_do_tasks)
@@ -536,7 +652,7 @@ async def create_task(request: Request):
 @router.get("/tasks/{task_id}")
 async def get_task(request: Request, task_id: int):
     def _do_get():
-        session = auth.require_session(request)
+        session = auth.require_user(request)
         return _svc().get_task(session["user_id"], task_id)
 
     try:
@@ -572,5 +688,131 @@ async def delete_task(request: Request, task_id: int):
 
     try:
         return await run_in_threadpool(_do_delete)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+# ---------------- 管理员（仅 admin-lm） ----------------
+
+
+async def _json_body(request: Request) -> dict | JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse(status_code=422, content={"detail": "请求体必须是 JSON"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=422, content={"detail": "请求体必须是 JSON 对象"})
+    return body
+
+
+@router.get("/admin/overview")
+async def admin_overview(request: Request):
+    def _do():
+        auth.require_admin(request)
+        return admin_svc.overview()
+
+    return await run_in_threadpool(_do)
+
+
+@router.get("/admin/invites")
+async def admin_list_invites(request: Request, status: str = "", query: str = "", page: int = 1):
+    def _do():
+        auth.require_admin(request)
+        return admin_svc.list_invites(status=status, query=query, page=page)
+
+    return await run_in_threadpool(_do)
+
+
+@router.post("/admin/invites", status_code=201)
+async def admin_create_invites(request: Request):
+    await run_in_threadpool(_admin_mutating, request)
+    body = await _json_body(request)
+    if isinstance(body, JSONResponse):
+        return body
+    try:
+        return await run_in_threadpool(admin_svc.create_invites, body)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.post("/admin/invites/{invite_id}/revoke")
+async def admin_revoke_invite(request: Request, invite_id: int):
+    await run_in_threadpool(_admin_mutating, request)
+    body = await _json_body(request)
+    if isinstance(body, JSONResponse):
+        return body
+    try:
+        return await run_in_threadpool(
+            lambda: admin_svc.revoke_invite(invite_id, block_users=bool(body.get("block_users")))
+        )
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.post("/admin/invites/{invite_id}/restore")
+async def admin_restore_invite(request: Request, invite_id: int):
+    await run_in_threadpool(_admin_mutating, request)
+    try:
+        return await run_in_threadpool(admin_svc.restore_invite, invite_id)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.get("/admin/users")
+async def admin_list_users(
+    request: Request,
+    query: str = "",
+    invite_id: int | None = None,
+    status: str = "",
+    account_type: str = "",
+    page: int = 1,
+):
+    def _do():
+        auth.require_admin(request)
+        return admin_svc.list_users(
+            query=query, invite_id=invite_id, status=status, account_type=account_type, page=page
+        )
+
+    return await run_in_threadpool(_do)
+
+
+@router.get("/admin/users/{user_id}/runs")
+async def admin_user_runs(request: Request, user_id: int, page: int = 1):
+    def _do():
+        auth.require_admin(request)
+        return admin_svc.user_runs(user_id, page=page)
+
+    try:
+        return await run_in_threadpool(_do)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.post("/admin/users/{user_id}/block")
+async def admin_block_user(request: Request, user_id: int):
+    await run_in_threadpool(_admin_mutating, request)
+    try:
+        return await run_in_threadpool(admin_svc.block_user, user_id)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.post("/admin/users/{user_id}/unblock")
+async def admin_unblock_user(request: Request, user_id: int):
+    await run_in_threadpool(_admin_mutating, request)
+    try:
+        return await run_in_threadpool(admin_svc.unblock_user, user_id)
+    except ServiceError as exc:
+        return _err(exc)
+
+
+@router.patch("/admin/users/{user_id}/quota")
+async def admin_set_quota(request: Request, user_id: int):
+    await run_in_threadpool(_admin_mutating, request)
+    body = await _json_body(request)
+    if isinstance(body, JSONResponse):
+        return body
+    try:
+        return await run_in_threadpool(admin_svc.set_quota, user_id, body)
     except ServiceError as exc:
         return _err(exc)

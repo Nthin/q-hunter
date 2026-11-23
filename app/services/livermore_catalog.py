@@ -17,7 +17,9 @@ from sqlalchemy.orm import Session
 
 from app.db.engine import SessionLocal, engine
 from app.db.models import LivermoreCatalogVersion, LivermoreInstrument
+from app.domain.livermore.names import name_key as _name_key
 from app.services import livermore_limits as L
+from app.services.livermore_redis import get_client
 from app.services.livermore_data import (
     BJ_TZ, ChildRunner, GmAdapter, SourceBreaker, UpstreamLimiter, now_bj,
 )
@@ -143,27 +145,105 @@ class CatalogService:
                 "published_at": info["published_at"] if info else None, "stale": stale,
                 "available": info is not None}
 
+    INDEXES = {
+        "000300": "沪深300",
+        "000905": "中证500",
+        "000852": "中证1000",
+        "932000": "中证2000",
+        "000016": "上证50",
+        "000688": "科创50",
+    }
+    _INDEX_PREFIX = "livermore:index:"
+
+    def index_codes(self, index_code: str) -> set[str]:
+        """指数成分（中证指数官网经 AkShare，本模块有界子进程；Redis 缓存 12 小时）。
+
+        GM /indices/constituents 在 qh 对这些指数均返回 0 条（plan §3.2），不作来源。
+        取不到抛 RuntimeError，由调用方返回 503，不静默忽略筛选条件。
+        """
+        if index_code not in self.INDEXES:
+            raise ValueError("unsupported index")
+        c = get_client()
+        key = self._INDEX_PREFIX + index_code
+        if c is not None:
+            try:
+                raw = c.get(key)
+                if raw:
+                    import json as _json
+
+                    return set(_json.loads(raw))
+            except Exception:
+                pass
+        res = self._runner.run(
+            {"kind": "akshare", "fn": "index_stock_cons_csindex",
+             "kwargs": {"symbol": index_code}},
+            budget=30.0,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "index constituents unavailable")
+        codes = {
+            str(r.get("成分券代码") or "").strip()
+            for r in res["data"].get("rows", [])
+            if str(r.get("成分券代码") or "").strip()
+        }
+        if not codes:
+            raise RuntimeError("index constituents empty")
+        if c is not None:
+            try:
+                import json as _json
+
+                c.set(key, _json.dumps(sorted(codes)), ex=L.INDEX_CACHE_TTL)
+            except Exception:
+                pass
+        return codes
+
+    def _filtered_stmt(self, kind: str, *, query: str = "", exchange: str = "",
+                       board: str = "", include_lof: bool = False,
+                       hide_risk: bool = False, index_code: str = "",
+                       listed_only: bool = False, db_bind=None):
+        types = ["stock"] if kind == "stock" else (["etf", "lof"] if include_lof else ["etf"])
+        stmt = select(LivermoreInstrument).where(
+            LivermoreInstrument.asset_type.in_(types),
+            LivermoreInstrument.status.in_(["listed"] if listed_only else ["listed", "delisted"]),
+        )
+        if db_bind is not None and db_bind.dialect.name == "postgresql":
+            stmt = stmt.where(_SQL_CONFIRMED_INSTRUMENT_PREDICATE)
+        q = (query or "").strip()
+        if q:
+            qk = _name_key(q)
+            conds = [LivermoreInstrument.code.startswith(q)]
+            if qk:
+                conds.append(LivermoreInstrument.name_key.like(f"%{qk}%"))
+            conds.append(LivermoreInstrument.name.ilike(f"%{q}%"))
+            stmt = stmt.where(or_(*conds))
+        if exchange:
+            stmt = stmt.where(LivermoreInstrument.exchange == exchange)
+        if board and kind == "stock":
+            stmt = stmt.where(LivermoreInstrument.board == board)
+        if hide_risk and kind == "stock":
+            # 与 stock_engine.is_st_or_delisted 同一规则（名称含 ST/退/*），不对名称做 NFKC，避免口径漂移
+            stmt = stmt.where(
+                ~or_(
+                    func.upper(LivermoreInstrument.name).like("%ST%"),
+                    LivermoreInstrument.name.like("%退%"),
+                    LivermoreInstrument.name.like("%*%"),
+                )
+            )
+        if index_code and kind == "stock":
+            codes = self.index_codes(index_code)
+            stmt = stmt.where(LivermoreInstrument.code.in_(sorted(codes)))
+        return stmt
+
     def search(self, kind: str, *, query: str = "", exchange: str = "",
                board: str = "", include_lof: bool = False,
+               hide_risk: bool = False, index_code: str = "",
                page: int = 1, page_size: int = 50) -> dict:
-        types = ["stock"] if kind == "stock" else (["etf", "lof"] if include_lof else ["etf"])
         with SessionLocal() as db:
-            stmt = select(LivermoreInstrument).where(
-                LivermoreInstrument.asset_type.in_(types),
-                LivermoreInstrument.status.in_(["listed", "delisted"]),
+            stmt = self._filtered_stmt(
+                kind, query=query, exchange=exchange, board=board,
+                include_lof=include_lof, hide_risk=hide_risk, index_code=index_code,
+                db_bind=db.bind,
             )
-            if db.bind is not None and db.bind.dialect.name == "postgresql":
-                stmt = stmt.where(_SQL_CONFIRMED_INSTRUMENT_PREDICATE)
-            if query:
-                q = query.strip()
-                stmt = stmt.where(or_(
-                    LivermoreInstrument.code.startswith(q),
-                    LivermoreInstrument.name.ilike(f"%{q}%"),
-                ))
-            if exchange:
-                stmt = stmt.where(LivermoreInstrument.exchange == exchange)
-            if board and kind == "stock":
-                stmt = stmt.where(LivermoreInstrument.board == board)
             total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0
             rows = db.execute(
                 stmt.order_by(LivermoreInstrument.code)
@@ -181,6 +261,17 @@ class CatalogService:
                 "catalog_date": info["published_at"] if info else None,
                 "catalog_stale": stale}
 
+    def search_keys(self, kind: str, **filters) -> list[tuple[str, str]]:
+        """当前筛选条件下全部在市且有独立证据的成员键（整池添加用，按代码序）。"""
+        with SessionLocal() as db:
+            stmt = self._filtered_stmt(kind, listed_only=True, db_bind=db.bind, **filters)
+            rows = db.execute(stmt.order_by(LivermoreInstrument.code)).scalars().all()
+            return [
+                (r.exchange, r.code)
+                for r in rows
+                if has_independent_evidence(r.asset_type, r.status, r.source_evidence)
+            ]
+
     def get_member(self, exchange: str, code: str) -> dict | None:
         with SessionLocal() as db:
             row = db.execute(
@@ -193,16 +284,23 @@ class CatalogService:
     def get_members(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], dict]:
         if not keys:
             return {}
+        by_ex: dict[str, list[str]] = {}
+        for e, c in keys:
+            by_ex.setdefault(e, []).append(c)
+        out: dict[tuple[str, str], dict] = {}
         with SessionLocal() as db:
-            rows = db.execute(
-                select(LivermoreInstrument).where(
-                    or_(*[
-                        (LivermoreInstrument.exchange == e) & (LivermoreInstrument.code == c)
-                        for e, c in keys
-                    ])
-                )
-            ).scalars().all()
-            return {(r.exchange, r.code): self._row_dict(r) for r in rows}
+            for ex, codes in by_ex.items():
+                # 全市场池 6000 个键：按交易所分组 + 分块 IN，避免展开成上千个 OR 条件
+                for i in range(0, len(codes), 1000):
+                    rows = db.execute(
+                        select(LivermoreInstrument).where(
+                            LivermoreInstrument.exchange == ex,
+                            LivermoreInstrument.code.in_(codes[i:i + 1000]),
+                        )
+                    ).scalars().all()
+                    for r in rows:
+                        out[(r.exchange, r.code)] = self._row_dict(r)
+        return out
 
     @staticmethod
     def _row_dict(r: LivermoreInstrument) -> dict:

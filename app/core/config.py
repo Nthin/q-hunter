@@ -272,6 +272,9 @@ class Settings(BaseSettings):
     # ---------- 利弗莫尔独立选股（固定单账号；未配置只影响新入口） ----------
     livermore_username: str = "livermore"
     livermore_password_hash: str | None = None
+    # 利弗莫尔管理员：固定用户名，密码哈希未配置则不创建管理员账号。
+    livermore_admin_username: str = "admin-lm"
+    livermore_admin_password_hash: str | None = None
 
     @property
     def resolved_database_url(self) -> str:

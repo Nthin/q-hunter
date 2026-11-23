@@ -550,15 +550,13 @@ function renderPaperTradingCandidatePanel() {
 	panel.innerHTML = `
 		<div class="candidate-summary-head">
 			<div>
-				<p class="section-kicker">运行池概览</p>
-				<h4>当前模拟交易监控范围</h4>
-				<p class="detail-copy compact">执行候选仅使用 /strategy-groups/candidate-summary；基础市场快照不参与候选裁决。</p>
+				<h4>运行池与候选监控</h4>
+				<p class="detail-copy compact">执行候选来自策略组候选摘要快照，基础市场快照不参与候选裁决。</p>
 			</div>
 			<div class="candidate-summary-stats">
 				<span>截至交易日 ${fmt(latestSummaryDate)}</span>
 				<span>陈旧快照 ${fmt(staleCount)}</span>
-				<span>权威来源 candidate-summary</span>
-			<span title="当前处于进行中状态的策略组数量。">运行中策略组 ${fmt(activeSessions.length)}</span>
+				<span title="当前处于进行中状态的策略组数量。">运行中策略组 ${fmt(activeSessions.length)}</span>
 			</div>
 		</div>
 		${summaryCards}
@@ -930,13 +928,34 @@ function togglePanel(headerEl) {
 // Navigation
 // ═══════════════════════════════════════════════════════════
 const PAGE_META = {
-	overview: "总览",
-	strategies: "策略库",
-	"strategy-groups": "策略组",
-	"paper-trading": "模拟交易",
-	comparison: "多组对比",
-	"profit-sweep": "浮盈落袋",
-	settings: "系统接入",
+	overview: {
+		title: "总览",
+		desc: "策略组、模拟会话与主链运行概览",
+	},
+	strategies: {
+		title: "策略库",
+		desc: "内置 Hunt 获利与 Avoid 规避策略目录（逻辑只读，通过策略组组合调用）",
+	},
+	"strategy-groups": {
+		title: "策略组",
+		desc: "组合 Hunt 与 Avoid 策略，独立配置权重、筛选与风控参数",
+	},
+	"paper-trading": {
+		title: "模拟交易",
+		desc: "挂载交易桥接执行模拟盘，盘中按 5 秒、待机按 30 秒刷新",
+	},
+	comparison: {
+		title: "多组对比",
+		desc: "截至最近结算交易日的日级净值曲线与核心指标对比",
+	},
+	"profit-sweep": {
+		title: "浮盈落袋",
+		desc: "账户级利润锁定、提现核销与事件流（真实出金需在掘金侧完成）",
+	},
+	settings: {
+		title: "系统接入",
+		desc: "交易、行情、调度与本地数据库各链路独立取证",
+	},
 };
 
 function navigateTo(page) {
@@ -951,7 +970,10 @@ function navigateTo(page) {
 	state.currentPage = page;
 	saveUIState({ page });
 	const pageLabel = document.getElementById("topbar-page-label");
-	if (pageLabel && PAGE_META[page]) pageLabel.textContent = PAGE_META[page];
+	const pageDesc = document.getElementById("topbar-page-desc");
+	const meta = PAGE_META[page];
+	if (pageLabel && meta) pageLabel.textContent = meta.title;
+	if (pageDesc && meta) pageDesc.textContent = meta.desc;
 	document.querySelectorAll(".page-view").forEach((el) => {
 		el.classList.toggle("hidden", el.dataset.pageName !== page);
 		el.classList.toggle("page-view--active", el.dataset.pageName === page);
@@ -1065,11 +1087,15 @@ function renderOverviewActions() {
 			action: "查看运行池",
 		});
 	}
+	const panel = document.getElementById("ov-action-panel");
 	if (count) {
-		count.textContent = items.length ? `${items.length} 项待处理` : "无待办";
+		count.textContent = items.length ? `${items.length} 项待处理` : "全部正常";
+	}
+	if (panel) {
+		panel.classList.toggle("is-all-clear", items.length === 0);
 	}
 	if (!items.length) {
-		list.innerHTML = `<div class="action-all-ok"><i data-lucide="circle-check-big"></i><span>主链、会话与候选快照均无待办事项</span></div>`;
+		list.innerHTML = "";
 	} else {
 		list.innerHTML = items
 			.map(
@@ -5842,10 +5868,6 @@ function syncMarketSessionPill() {
 		pill.textContent = live ? "盘中交易窗" : "待机观测";
 		pill.classList.toggle("is-live", live);
 	}
-	const hudPhase = document.getElementById("hero-hud-phase");
-	if (hudPhase) {
-		hudPhase.textContent = live ? "INTRADAY · 5S" : "STANDBY · 30S";
-	}
 }
 
 function openMobileSidebar() {
@@ -5901,173 +5923,6 @@ function resolveConfirmDialog(result) {
 		_confirmResolver = null;
 		fn(Boolean(result));
 	}
-}
-
-// 全局指令面板 (Command Palette · ⌘K / /)
-let _cmdItems = [];
-let _cmdActiveIdx = 0;
-
-function isCommandPaletteOpen() {
-	const el = document.getElementById("command-palette");
-	return Boolean(el && el.style.display !== "none");
-}
-
-function buildCommandPaletteItems(query = "") {
-	const q = query.trim().toLowerCase();
-	const items = [];
-	const pages = [
-		{
-			id: "overview",
-			label: "01 · 总览",
-			sub: "Page · 快捷键 1",
-			icon: "gauge",
-		},
-		{
-			id: "strategies",
-			label: "02 · 策略库",
-			sub: "Page · 快捷键 2",
-			icon: "crosshair",
-		},
-		{
-			id: "strategy-groups",
-			label: "03 · 策略组管理",
-			sub: "Page · 快捷键 3",
-			icon: "layers",
-		},
-		{
-			id: "paper-trading",
-			label: "04 · 模拟实盘监控",
-			sub: "Page · 快捷键 4",
-			icon: "arrow-right-left",
-		},
-		{
-			id: "comparison",
-			label: "05 · 多策略组对比",
-			sub: "Page · 快捷键 5",
-			icon: "git-compare",
-		},
-		{
-			id: "profit-sweep",
-			label: "06 · 浮盈落袋",
-			sub: "Page · 快捷键 6",
-			icon: "banknote",
-		},
-		{
-			id: "settings",
-			label: "07 · 系统接入与健康总览",
-			sub: "Page · 快捷键 7",
-			icon: "server",
-		},
-	];
-	pages.forEach((p) => {
-		if (!q || `${p.label} ${p.id}`.toLowerCase().includes(q)) {
-			items.push({
-				group: "导航页面",
-				label: p.label,
-				sub: p.sub,
-				icon: p.icon,
-				run: () => navigateTo(p.id),
-			});
-		}
-	});
-	(state.strategyGroups || []).forEach((g) => {
-		const text = `${g.name || ""} #${g.id} ${g.description || ""}`;
-		if (!q || text.toLowerCase().includes(q)) {
-			items.push({
-				group: "策略组",
-				label: g.name || `Group #${g.id}`,
-				sub: `策略组 #${g.id}`,
-				icon: "layers",
-				run: () =>
-					navigateTo("strategy-groups").then(() => showGroupDetail(g.id)),
-			});
-		}
-	});
-	(state.sessions || []).forEach((s) => {
-		const text = `${s.group_name || ""} session #${s.id} ${s.status || ""}`;
-		if (!q || text.toLowerCase().includes(q)) {
-			items.push({
-				group: "模拟交易会话",
-				label: `${s.group_name || `Group #${s.group_id}`} · 会话 #${s.id}`,
-				sub: `${s.status || "-"} · ${fmtCurrency(s.current_equity)}`,
-				icon: "arrow-right-left",
-				run: () =>
-					navigateTo("paper-trading").then(() => showSessionDetail(s.id)),
-			});
-		}
-	});
-	(state.strategies || []).forEach((s) => {
-		const text = `${s.name || ""} ${s.code || ""} ${s.category || ""}`;
-		if (!q || text.toLowerCase().includes(q)) {
-			items.push({
-				group: "内置量化策略",
-				label: s.name || s.code,
-				sub: `${s.category === "hunt" ? "Hunt" : "Avoid"} · ${s.code}`,
-				icon: s.category === "hunt" ? "crosshair" : "shield-alert",
-				run: () =>
-					navigateTo("strategies").then(() => showStrategyDetail(s.code)),
-			});
-		}
-	});
-	return items.slice(0, 24);
-}
-
-function renderCommandPaletteList() {
-	const listEl = document.getElementById("command-palette-list");
-	const inputEl = document.getElementById("command-palette-input");
-	if (!listEl) return;
-	_cmdItems = buildCommandPaletteItems(inputEl?.value || "");
-	if (_cmdActiveIdx >= _cmdItems.length) _cmdActiveIdx = 0;
-	if (_cmdItems.length === 0) {
-		listEl.innerHTML = '<div class="empty-state">无匹配页面、策略或会话</div>';
-		return;
-	}
-	let currentGroup = "";
-	const html = [];
-	_cmdItems.forEach((it, idx) => {
-		if (it.group !== currentGroup) {
-			currentGroup = it.group;
-			html.push(
-				`<div class="command-palette-group-label">${escapeHtml(currentGroup)}</div>`,
-			);
-		}
-		html.push(`
-			<button type="button" class="command-palette-item${idx === _cmdActiveIdx ? " is-selected" : ""}" data-cmd-idx="${idx}">
-				<span class="command-palette-item-main">
-					<i data-lucide="${escapeHtml(it.icon)}"></i>
-					<span>${escapeHtml(it.label)}</span>
-				</span>
-				<span class="command-palette-item-sub">${escapeHtml(it.sub)}</span>
-			</button>
-		`);
-	});
-	listEl.innerHTML = html.join("");
-	refreshIcons();
-}
-
-async function openCommandPalette() {
-	const el = document.getElementById("command-palette");
-	const backdrop = document.getElementById("command-palette-backdrop");
-	const input = document.getElementById("command-palette-input");
-	if (!el || !backdrop) return;
-	if (!state.strategies.length) {
-		ensureStrategiesLoaded().then(() => {
-			if (isCommandPaletteOpen()) renderCommandPaletteList();
-		});
-	}
-	_cmdActiveIdx = 0;
-	if (input) input.value = "";
-	renderCommandPaletteList();
-	el.style.display = "";
-	backdrop.style.display = "";
-	requestAnimationFrame(() => input?.focus());
-}
-
-function closeCommandPalette() {
-	const el = document.getElementById("command-palette");
-	const backdrop = document.getElementById("command-palette-backdrop");
-	if (el) el.style.display = "none";
-	if (backdrop) backdrop.style.display = "none";
 }
 
 function setupFilters() {
@@ -6128,226 +5983,6 @@ function setupFilters() {
 			renderSessionList(filtered);
 		});
 	});
-}
-
-// ═══════════════════════════════════════════════════════════
-// Hero 生成式画布（总览页）：行情波谱 × 雷达扫描 × 漂浮粒子
-// 纯装饰性渲染，不映射任何真实行情数据
-// ═══════════════════════════════════════════════════════════
-function initHeroCanvas() {
-	const canvas = document.getElementById("hero-canvas");
-	const hero = document.getElementById("ov-hero");
-	if (!canvas || !hero) return;
-	const ctx = canvas.getContext("2d");
-	const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-	let w = 0;
-	let h = 0;
-	let t = Math.random() * 100;
-	const pointer = { x: 0.5, y: 0.5, tx: 0.5, ty: 0.5 };
-	const heroInner = hero.querySelector(".hero-inner");
-
-	const particles = Array.from({ length: 42 }, () => ({
-		x: Math.random(),
-		y: Math.random(),
-		r: 0.6 + Math.random() * 1.4,
-		v: 0.008 + Math.random() * 0.02,
-		p: Math.random() * Math.PI * 2,
-	}));
-	const blips = Array.from({ length: 5 }, () => ({
-		a: Math.random() * Math.PI * 2,
-		r: 0.28 + Math.random() * 0.62,
-		p: Math.random() * Math.PI * 2,
-	}));
-
-	function resize() {
-		const rect = hero.getBoundingClientRect();
-		if (rect.width === 0 || rect.height === 0) {
-			w = 0;
-			return;
-		}
-		const dpr = Math.min(window.devicePixelRatio || 1, 2);
-		w = rect.width;
-		h = rect.height;
-		canvas.width = Math.round(w * dpr);
-		canvas.height = Math.round(h * dpr);
-		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-		if (reduced) draw(12);
-	}
-
-	function drawWave(
-		time,
-		baseY,
-		ampA,
-		ampB,
-		freqA,
-		freqB,
-		speed,
-		color,
-		alpha,
-	) {
-		ctx.beginPath();
-		for (let x = -4; x <= w + 4; x += 5) {
-			const y =
-				baseY +
-				Math.sin(x * freqA + time * speed) * ampA +
-				Math.sin(x * freqB - time * speed * 0.62) * ampB;
-			if (x === -4) ctx.moveTo(x, y);
-			else ctx.lineTo(x, y);
-		}
-		ctx.strokeStyle = color;
-		ctx.globalAlpha = alpha;
-		ctx.lineWidth = 1.4;
-		ctx.stroke();
-		ctx.globalAlpha = 1;
-	}
-
-	function drawRadar(cx, cy, R, time) {
-		// 同心环 + 十字线
-		ctx.save();
-		ctx.strokeStyle = "rgba(166,124,26,0.6)";
-		for (let i = 1; i <= 3; i++) {
-			ctx.globalAlpha = 0.2 - i * 0.04;
-			ctx.beginPath();
-			ctx.arc(cx, cy, (R * i) / 3, 0, Math.PI * 2);
-			ctx.lineWidth = 1;
-			ctx.stroke();
-		}
-		ctx.globalAlpha = 0.14;
-		ctx.beginPath();
-		ctx.moveTo(cx - R, cy);
-		ctx.lineTo(cx + R, cy);
-		ctx.moveTo(cx, cy - R);
-		ctx.lineTo(cx, cy + R);
-		ctx.stroke();
-		// 扫描拖尾
-		const sweep = time * 0.55;
-		for (let i = 0; i < 26; i++) {
-			const a0 = sweep - i * 0.035;
-			ctx.globalAlpha = 0.3 * (1 - i / 26);
-			ctx.strokeStyle = "rgba(166,124,26,1)";
-			ctx.lineWidth = 2.2;
-			ctx.beginPath();
-			ctx.moveTo(cx, cy);
-			ctx.lineTo(cx + Math.cos(a0) * R, cy + Math.sin(a0) * R);
-			ctx.stroke();
-		}
-		// 目标光点：扫描经过时增亮 + 精确锁定准星框
-		for (const b of blips) {
-			const ang = b.a + Math.sin(time * 0.1 + b.p) * 0.15;
-			const bx = cx + Math.cos(ang) * R * b.r;
-			const by = cy + Math.sin(ang) * R * b.r;
-			let diff = (sweep - ang) % (Math.PI * 2);
-			if (diff < 0) diff += Math.PI * 2;
-			const flash = Math.max(0, 1 - diff * 1.6);
-			const glow = 0.22 + flash * 0.7;
-			ctx.globalAlpha = glow;
-			ctx.fillStyle = flash > 0.4 ? "#C19226" : "#9E7313";
-			ctx.beginPath();
-			ctx.arc(bx, by, 2 + flash * 2.2, 0, Math.PI * 2);
-			ctx.fill();
-			if (flash > 0.25) {
-				const s = 6 + (1 - flash) * 4;
-				ctx.strokeStyle = "rgba(158,115,19,0.75)";
-				ctx.lineWidth = 1;
-				ctx.beginPath();
-				ctx.moveTo(bx - s, by - s + 3);
-				ctx.lineTo(bx - s, by - s);
-				ctx.lineTo(bx - s + 3, by - s);
-				ctx.moveTo(bx + s - 3, by - s);
-				ctx.lineTo(bx + s, by - s);
-				ctx.lineTo(bx + s, by - s + 3);
-				ctx.moveTo(bx - s, by + s - 3);
-				ctx.lineTo(bx - s, by + s);
-				ctx.lineTo(bx - s + 3, by + s);
-				ctx.moveTo(bx + s - 3, by + s);
-				ctx.lineTo(bx + s, by + s);
-				ctx.lineTo(bx + s, by + s - 3);
-				ctx.stroke();
-			}
-		}
-		ctx.restore();
-	}
-
-	function draw(time) {
-		if (!w || !h) return;
-		ctx.clearRect(0, 0, w, h);
-		const px = (pointer.x - 0.5) * 10;
-		const py = (pointer.y - 0.5) * 7;
-		ctx.save();
-		ctx.translate(px, py);
-		// 三层波谱
-		drawWave(time, h * 0.66, 26, 12, 0.0075, 0.021, 0.7, "#9E7313", 0.52);
-		drawWave(time, h * 0.74, 20, 9, 0.006, 0.017, 0.5, "#D9383E", 0.28);
-		drawWave(time, h * 0.58, 30, 14, 0.005, 0.013, 0.42, "#0A8A62", 0.25);
-		// 金色主波下面积分渐变
-		ctx.beginPath();
-		for (let x = -4; x <= w + 4; x += 5) {
-			const y =
-				h * 0.66 +
-				Math.sin(x * 0.0075 + time * 0.7) * 26 +
-				Math.sin(x * 0.021 - time * 0.44) * 12;
-			if (x === -4) ctx.moveTo(x, y);
-			else ctx.lineTo(x, y);
-		}
-		ctx.lineTo(w + 4, h + 4);
-		ctx.lineTo(-4, h + 4);
-		ctx.closePath();
-		const grad = ctx.createLinearGradient(0, h * 0.5, 0, h);
-		grad.addColorStop(0, "rgba(158,115,19,0.14)");
-		grad.addColorStop(1, "rgba(158,115,19,0)");
-		ctx.fillStyle = grad;
-		ctx.fill();
-		// 漂浮粒子
-		for (const p of particles) {
-			const driftY = (p.y - time * p.v) % 1;
-			const yy = (driftY < 0 ? driftY + 1 : driftY) * h;
-			const tw = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(time * 1.4 + p.p));
-			ctx.globalAlpha = tw * 0.5;
-			ctx.fillStyle = "#9E7313";
-			ctx.beginPath();
-			ctx.arc(p.x * w, yy, p.r, 0, Math.PI * 2);
-			ctx.fill();
-		}
-		ctx.globalAlpha = 1;
-		ctx.restore();
-		// 雷达（位于标题与右侧 HUD 之间的视觉走廊）
-		const radarX = w > 960 ? w * 0.61 : w * 0.82;
-		drawRadar(
-			radarX + px * 0.5,
-			h * 0.44 + py * 0.5,
-			Math.min(w, h) * 0.34,
-			time,
-		);
-	}
-
-	function frame() {
-		if (state.currentPage === "overview" && !document.hidden) {
-			if (!w) resize();
-			t += 0.016;
-			pointer.x += (pointer.tx - pointer.x) * 0.05;
-			pointer.y += (pointer.ty - pointer.y) * 0.05;
-			if (heroInner) {
-				heroInner.style.transform = `translate(${(pointer.x - 0.5) * 8}px, ${(pointer.y - 0.5) * 6}px)`;
-			}
-			draw(t);
-		}
-		requestAnimationFrame(frame);
-	}
-
-	hero.addEventListener("mousemove", (ev) => {
-		const rect = hero.getBoundingClientRect();
-		pointer.tx = (ev.clientX - rect.left) / rect.width;
-		pointer.ty = (ev.clientY - rect.top) / rect.height;
-	});
-	hero.addEventListener("mouseleave", () => {
-		pointer.tx = 0.5;
-		pointer.ty = 0.5;
-	});
-	window.addEventListener("resize", resize);
-	resize();
-	if (!reduced) {
-		requestAnimationFrame(frame);
-	}
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -6464,44 +6099,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 		.getElementById("snapshot-drawer-backdrop")
 		?.addEventListener("click", closeSnapshotDrawer);
 	document.addEventListener("keydown", (event) => {
-		// Cmd/Ctrl + K 打开或关闭全局指令面板
-		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-			event.preventDefault();
-			if (isCommandPaletteOpen()) closeCommandPalette();
-			else openCommandPalette();
-			return;
-		}
-		if (isCommandPaletteOpen()) {
-			if (event.key === "Escape") {
-				event.preventDefault();
-				closeCommandPalette();
-				return;
-			}
-			if (event.key === "ArrowDown") {
-				event.preventDefault();
-				if (_cmdItems.length) {
-					_cmdActiveIdx = (_cmdActiveIdx + 1) % _cmdItems.length;
-					renderCommandPaletteList();
-				}
-				return;
-			}
-			if (event.key === "ArrowUp") {
-				event.preventDefault();
-				if (_cmdItems.length) {
-					_cmdActiveIdx =
-						(_cmdActiveIdx - 1 + _cmdItems.length) % _cmdItems.length;
-					renderCommandPaletteList();
-				}
-				return;
-			}
-			if (event.key === "Enter" && _cmdItems[_cmdActiveIdx]) {
-				event.preventDefault();
-				const item = _cmdItems[_cmdActiveIdx];
-				closeCommandPalette();
-				item.run();
-				return;
-			}
-		}
 		if (event.key === "Escape") {
 			if (_confirmResolver) {
 				resolveConfirmDialog(false);
@@ -6545,23 +6142,19 @@ document.addEventListener("DOMContentLoaded", async () => {
 				return;
 			}
 		}
-		// 快捷键 1-7 切页 & / 唤起全局指令面板（输入控件聚焦或修饰键按下时豁免）
+		// 快捷键 1-7 切页（输入控件聚焦、弹窗打开或修饰键按下时豁免）
 		const tag = (event.target?.tagName || "").toLowerCase();
 		if (
 			tag === "input" ||
 			tag === "textarea" ||
 			tag === "select" ||
-			event.target?.isContentEditable
+			event.target?.isContentEditable ||
+			_confirmResolver
 		) {
 			return;
 		}
 		if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
 			return;
-		if (event.key === "/") {
-			event.preventDefault();
-			openCommandPalette();
-			return;
-		}
 		const pageKeys = [
 			"overview",
 			"strategies",
@@ -6622,34 +6215,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 		.getElementById("mobile-sidebar-backdrop")
 		?.addEventListener("click", closeMobileSidebar);
 
-	// 全局指令面板 (⌘K)
-	document
-		.getElementById("btn-command-palette")
-		?.addEventListener("click", openCommandPalette);
-	document
-		.getElementById("command-palette-close")
-		?.addEventListener("click", closeCommandPalette);
-	document
-		.getElementById("command-palette-backdrop")
-		?.addEventListener("click", closeCommandPalette);
-	document
-		.getElementById("command-palette-input")
-		?.addEventListener("input", () => {
-			_cmdActiveIdx = 0;
-			renderCommandPaletteList();
-		});
-	document
-		.getElementById("command-palette-list")
-		?.addEventListener("click", (ev) => {
-			const btn = ev.target.closest("[data-cmd-idx]");
-			if (!btn) return;
-			const item = _cmdItems[Number(btn.dataset.cmdIdx)];
-			if (item) {
-				closeCommandPalette();
-				item.run();
-			}
-		});
-
 	// 工业级确认弹窗按钮
 	document
 		.getElementById("confirm-dialog-ok")
@@ -6696,7 +6261,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 		});
 	});
 
-	// KPI 卡片回车/空格无障碍跳转 + 卡片聚光灯跟随
+	// KPI 卡片回车/空格无障碍跳转
 	document
 		.querySelectorAll(".kpi-card--link[data-page-target]")
 		.forEach((card) => {
@@ -6707,25 +6272,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 				}
 			});
 		});
-	document.addEventListener(
-		"pointermove",
-		(ev) => {
-			const card = ev.target.closest?.(
-				".kpi-card, .strategy-card, .health-card, .pt-candidate-card",
-			);
-			if (!card) return;
-			const rect = card.getBoundingClientRect();
-			card.style.setProperty(
-				"--spot-x",
-				`${Math.round(ev.clientX - rect.left)}px`,
-			);
-			card.style.setProperty(
-				"--spot-y",
-				`${Math.round(ev.clientY - rect.top)}px`,
-			);
-		},
-		{ passive: true },
-	);
 
 	// 会话列表表头排序（浮动盈亏 / 收益率）
 	document.querySelectorAll("th[data-session-sort]").forEach((th) => {
@@ -6745,10 +6291,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 	API.get("/system/config")
 		.then((config) => {
 			state.systemConfig = config;
-			_setText("sidebar-version", `Q Hunter v${config.app_version || "未知"}`);
+			_setText("sidebar-version", config.app_version ? `v${config.app_version}` : "v未知");
 		})
 		.catch(() => {
-			_setText("sidebar-version", "Q Hunter v未知");
+			_setText("sidebar-version", "v未知");
 		});
 
 	// 页面不可见时停止全部轮询；恢复可见时立即补一次观测
@@ -6766,7 +6312,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 	// Initial load
 	checkHealth();
 	scheduleHealthRefresh();
-	initHeroCanvas();
 	const savedUI = loadUIState();
 	const targetPage = savedUI.page || "overview";
 	await Promise.resolve(navigateTo(targetPage)).catch(() => {});

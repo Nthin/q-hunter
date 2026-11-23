@@ -4,7 +4,7 @@
 真实生效值与执行计数写入 run.execution_manifest 供验收读回。
 """
 
-MAX_POOL_MEMBERS = 300
+MAX_POOL_MEMBERS = 6000  # D4：全市场（A 股目录约 5200、ETF/LOF 约 2100）
 MAX_TASKS_TOTAL = 20  # 未归档任务（股票+ETF 合计）
 MAX_TASKS_ENABLED = 5  # 启用任务（股票+ETF 合计）
 ANALYSIS_CONCURRENCY = 1  # 全局分析并发；目录刷新共用同一 worker
@@ -16,7 +16,7 @@ UPSTREAM_MIN_INTERVAL = 1.0  # 上游实际 HTTP 启动间隔（含目录/主源
 BRIDGE_TIMEOUT = 10  # bridge 单请求（仅新模块传入）
 SINA_TOTAL_BUDGET = 30  # 股票新浪整段获取总预算
 SINA_HTTP_TIMEOUT = 10  # 子进程内单 HTTP
-RUN_BUDGET_SECONDS = 20 * 60
+RUN_BUDGET_SECONDS = 40 * 60  # D4：全市场规模，qh 实测后回填
 SOURCE_FAIL_THRESHOLD = 5  # 同源连续网络/服务失败
 SOURCE_COOLDOWN_SECONDS = 5 * 60
 MANUAL_DEDUP_SECONDS = 60
@@ -46,10 +46,18 @@ GM_BATCH_SIZE = 50  # 批量预取：单次 /market/history 最多证券数
 GM_BATCH_TIMEOUT = 30  # 批量单请求超时（qh 实测 50 只 2.2–3.0 秒）；超时整批改走逐只路径
 
 MAX_FILE_BYTES = 1 * 1024 * 1024
-MAX_IMPORT_ITEMS = 5000
+MAX_IMPORT_ITEMS = 20000
 TASK_NAME_MAX = 40
 
 POLL_INTERVAL_SECONDS = 3
+DIAG_POLL_SECONDS = 15  # 运行中诊断汇总轮询间隔（全市场规模下降频）
+
+POOL_PAGE_SIZE = 100
+PREVIEW_DISPLAY_CAP = 200  # 导入预览每组最多回传行数
+PREVIEW_ROW_SELECT_MAX = 500  # 可添加项超过该数改为“确认添加全部”
+CHART_BARS = 120
+CHART_MAX_FAIL = 2  # 仅保存命中与“仅差 1–2 项”证券的走势
+INDEX_CACHE_TTL = 12 * 3600
 
 BUSINESS_LIMITS = {
     "max_pool_members": MAX_POOL_MEMBERS,
@@ -62,4 +70,8 @@ BUSINESS_LIMITS = {
     "max_file_bytes": MAX_FILE_BYTES,
     "max_import_items": MAX_IMPORT_ITEMS,
     "task_name_max": TASK_NAME_MAX,
+    "pool_page_size": POOL_PAGE_SIZE,
+    "diag_poll_seconds": DIAG_POLL_SECONDS,
+    "preview_row_select_max": PREVIEW_ROW_SELECT_MAX,
+    "chart_bars": CHART_BARS,
 }

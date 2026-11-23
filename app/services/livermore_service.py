@@ -15,21 +15,23 @@ import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import cast, func, or_, select, text, update
+from sqlalchemy import cast, func, or_, select, text
+from sqlalchemy.orm import undefer
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 
 from app.db.engine import SessionLocal
 from app.db.models import (
-    LivermoreCatalogVersion,
     LivermorePool,
     LivermoreResult,
     LivermoreRun,
 )
+from app.domain.livermore import chart as chart_mod
 from app.domain.livermore import etf_engine, stock_engine
 from app.domain.livermore.contracts import ETF_RULE_VERSION, STOCK_RULE_VERSION
 from app.domain.livermore.windows import last_closed_trading_day
 from app.services import livermore_limits as L
+from app.services import livermore_quota as quota_mod
 from app.services.livermore_catalog import has_independent_evidence
 from app.services.livermore_data import (
     BJ_TZ,
@@ -119,6 +121,25 @@ UNAVAILABLE_CN = {
     "not_processed": "未分析",
     "run_error": "运行异常",
 }
+
+
+# 补取：这些暂无法判断是数据/运行层面的，可用冻结成员重取；历史长度不足、行情数据异常不属于可恢复
+RECOVERABLE_RULES = {
+    "target_date",
+    "data_fetch",
+    "budget_exceeded",
+    "not_processed",
+    "run_error",
+    "calendar",
+    "member_error",
+}
+NOT_RECOVERABLE_REASON_PREFIX = ("数据源无该证券行情",)
+
+
+def is_recoverable(rule_id: str | None, reason: str | None) -> bool:
+    if rule_id not in RECOVERABLE_RULES:
+        return False
+    return not any((reason or "").startswith(p) for p in NOT_RECOVERABLE_REASON_PREFIX)
 
 
 def rule_version_for(kind: str) -> str:
@@ -422,7 +443,13 @@ class LivermoreService:
         return pool, f"work:{kind}", "工作池已有该成员"
 
     def preview_import(
-        self, session: dict, kind: str, raw: bytes, *, target: str = "work"
+        self,
+        session: dict,
+        kind: str,
+        raw: bytes,
+        *,
+        target: str = "work",
+        full: bool = False,
     ) -> dict:
         user_id = int(session["user_id"])
         if len(raw) > L.MAX_FILE_BYTES:
@@ -607,14 +634,30 @@ class LivermoreService:
             )
         except Exception:
             raise ServiceError(503, "预览服务暂不可用（Redis），请稍后重试")
+        shown: dict[str, list] = {}
+        truncated: dict[str, bool] = {}
+        for g, v in groups.items():
+            # 可添加项在不超过逐行勾选上限时完整回传（要能逐行选择）；其余分组与超大可添加项只回传前 N 行
+            cap = (
+                None
+                if (g == "addable" and len(v) <= L.PREVIEW_ROW_SELECT_MAX) or full
+                else L.PREVIEW_DISPLAY_CAP
+            )
+            if cap is not None and len(v) > cap:
+                shown[g] = v[:cap]
+                truncated[g] = True
+            else:
+                shown[g] = v
         return {
             "preview_id": preview_id,
             "kind": kind,
             "target": target_norm,
             "file_hash": file_hash,
             "catalog_version": catalog_version,
-            "groups": groups,
+            "groups": shown,
             "counts": {g: len(v) for g, v in groups.items()},
+            "truncated": truncated,
+            "select_all_only": len(groups["addable"]) > L.PREVIEW_ROW_SELECT_MAX and not full,
             "expires_in": L.PREVIEW_TTL,
         }
 
@@ -625,6 +668,7 @@ class LivermoreService:
         selected: list[dict],
         target: str,
         expected_version: int,
+        select_all: bool = False,
     ) -> dict:
         user_id = int(session["user_id"])
         c = get_client()
@@ -650,6 +694,9 @@ class LivermoreService:
             )
         addable = {(e["exchange"], e["code"]): e for e in payload["groups"]["addable"]}
         keys: list[tuple[str, str]] = []
+        if select_all:
+            # 全部可添加项：服务端按预览中保存的完整分组取，不依赖浏览器回传
+            keys = list(addable.keys())
         for s in selected:
             key = (s.get("exchange"), s.get("code"))
             if key not in addable:
@@ -827,6 +874,7 @@ class LivermoreService:
                     LivermoreRun.d_date == d_date,
                     LivermoreRun.rule_version == rule_version,
                     LivermoreRun.status.in_(["queued", "running"]),
+                    ~cast(LivermoreRun.params_snapshot, JSONB).has_key("rerun_of"),
                 )
                 .order_by(LivermoreRun.id.desc())
                 .limit(1)
@@ -846,6 +894,7 @@ class LivermoreService:
                     LivermoreRun.finished_at
                     >= now.astimezone(timezone.utc)
                     - timedelta(seconds=L.MANUAL_DEDUP_SECONDS),
+                    ~cast(LivermoreRun.params_snapshot, JSONB).has_key("rerun_of"),
                 )
                 .order_by(LivermoreRun.id.desc())
                 .limit(1)
@@ -854,6 +903,9 @@ class LivermoreService:
                 recent = self._record_accepted_request_key(db, recent.id, effective_key)
                 return self._enrich_run_dict(db, recent), True
             if origin == "manual":
+                reject = quota_mod.check_can_submit(db, user_id)
+                if reject:
+                    raise ServiceError(403, reject)
                 queued = (
                     db.execute(
                         select(func.count())
@@ -956,6 +1008,7 @@ class LivermoreService:
             else None,
             "kind": ps.get("kind"),
             "pool_name": ps.get("pool_name"),
+            "rerun_of": ps.get("rerun_of"),
         }
 
     @classmethod
@@ -1034,6 +1087,42 @@ class LivermoreService:
                 .all()
             )
             items = [self._enrich_run_dict(db, r) for r in rows]
+            ids = [r.id for r in rows]
+            top: dict[int, list[dict]] = {i: [] for i in ids}
+            if ids:
+                rk = (
+                    func.row_number()
+                    .over(
+                        partition_by=LivermoreResult.run_id,
+                        order_by=(
+                            LivermoreResult.score.desc().nulls_last(),
+                            LivermoreResult.pool_order,
+                        ),
+                    )
+                    .label("rk")
+                )
+                sub = (
+                    select(
+                        LivermoreResult.run_id,
+                        LivermoreResult.code,
+                        LivermoreResult.name,
+                        LivermoreResult.score,
+                        rk,
+                    )
+                    .where(
+                        LivermoreResult.run_id.in_(ids),
+                        LivermoreResult.outcome == "matched",
+                    )
+                    .subquery()
+                )
+                for rid, code, nm, sc, _rk in db.execute(
+                    select(sub.c.run_id, sub.c.code, sub.c.name, sub.c.score, sub.c.rk)
+                    .where(sub.c.rk <= 3)
+                    .order_by(sub.c.run_id, sub.c.rk)
+                ).all():
+                    top[rid].append({"code": code, "name": nm, "score": sc})
+            for it in items:
+                it["top_matched"] = top.get(it["id"], [])
             return {"total": total, "page": page, "items": items}
 
     def run_results(
@@ -1045,9 +1134,22 @@ class LivermoreService:
         reason: str = "",
         rule_id: str = "",
         failed_rule: str = "",
+        max_fail: int | None = None,
+        sort: str = "",
+        order: str = "asc",
         page: int = 1,
         page_size: int = 50,
     ) -> dict:
+        sort_cols = {
+            "code": LivermoreResult.code,
+            "score": LivermoreResult.score,
+            "fail_count": LivermoreResult.fail_count,
+            "ema20_dev": LivermoreResult.metrics["ema20_dev_pct"].as_float(),
+            "key_dist": LivermoreResult.metrics["key_dist_pct"].as_float(),
+            "rr": LivermoreResult.metrics["rr"].as_float(),
+        }
+        if sort and sort not in sort_cols:
+            raise ServiceError(422, "不支持的排序列")
         with SessionLocal() as db:
             run = db.get(LivermoreRun, run_id)
             if run is None or run.user_id != user_id:
@@ -1055,6 +1157,11 @@ class LivermoreService:
             base_stmt = select(LivermoreResult).where(LivermoreResult.run_id == run_id)
             if outcome:
                 base_stmt = base_stmt.where(LivermoreResult.outcome == outcome)
+            if max_fail is not None:
+                base_stmt = base_stmt.where(
+                    LivermoreResult.fail_count.is_not(None),
+                    LivermoreResult.fail_count <= max_fail,
+                )
             f_rule = failed_rule.strip() if failed_rule else ""
             if f_rule and db.bind is not None and db.bind.dialect.name == "postgresql":
                 # 该项规则不通过（不论是否首个）：直接按持久条件明细匹配
@@ -1118,7 +1225,11 @@ class LivermoreService:
                     ).scalar()
                     or 0
                 )
-                if outcome == "matched":
+                if sort:
+                    col = sort_cols[sort]
+                    ordered = col.desc() if order == "desc" else col.asc()
+                    stmt = stmt.order_by(ordered.nulls_last(), LivermoreResult.pool_order)
+                elif outcome == "matched":
                     stmt = stmt.order_by(
                         LivermoreResult.score.desc().nulls_last(),
                         LivermoreResult.pool_order,
@@ -1169,7 +1280,10 @@ class LivermoreService:
         any_fail: dict[str, int] = {}
         evaluated = 0
         unavailable: dict[tuple[str, str], int] = {}
+        recoverable = 0
         for oc, rid, reason, conds in rows:
+            if oc == "unavailable" and is_recoverable(rid, reason):
+                recoverable += 1
             for c in conds or []:
                 cid = c.get("rule_id")
                 if cid and cid not in labels and c.get("label"):
@@ -1227,6 +1341,7 @@ class LivermoreService:
             "evaluated": evaluated,
             "matched": sum(1 for r in rows if r[0] == "matched"),
             "unmatched": sum(1 for r in rows if r[0] == "unmatched"),
+            "recoverable_count": recoverable,
             "funnel": funnel,
             "unavailable": [
                 {"rule_id": k[0], "label": k[1], "count": v}
@@ -1254,7 +1369,30 @@ class LivermoreService:
             "weekly_partial": r.weekly_partial,
             "source": r.source,
             "input_hash": r.input_hash,
+            "fail_count": r.fail_count,
         }
+
+    def result_chart(self, user_id: int, run_id: int, exchange: str, code: str) -> dict:
+        """抽屉按需读取走势；无走势（旧报告或不在保存范围）明确返回 available=False，不用现网行情补画。"""
+        with SessionLocal() as db:
+            run = db.get(LivermoreRun, run_id)
+            if run is None or run.user_id != user_id:
+                raise ServiceError(404, "运行不存在")
+            row = db.execute(
+                select(LivermoreResult)
+                .options(undefer(LivermoreResult.chart_body))
+                .where(
+                    LivermoreResult.run_id == run_id,
+                    LivermoreResult.exchange == exchange,
+                    LivermoreResult.code == code,
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                raise ServiceError(404, "结果不存在")
+            ch = chart_mod.decode_chart(row.chart_body)
+            if ch is None:
+                return {"available": False, "reason": "该报告生成时未保存走势，或该证券不在走势保存范围（仅命中与仅差 1–2 项）"}
+            return {"available": True, "chart": ch}
 
     def export_csv(self, user_id: int, run_id: int) -> bytes:
         with SessionLocal() as db:
@@ -1270,6 +1408,7 @@ class LivermoreService:
                 .scalars()
                 .all()
             )
+        etf_kind = run.rule_version == ETF_RULE_VERSION
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(
@@ -1284,8 +1423,8 @@ class LivermoreService:
                 "收盘/参考价",
                 "EMA20偏离%",
                 "缩量比",
-                "关键点距离%",
-                "止损比率%",
+                "脚本关键点距离%" if etf_kind else "关键点距离%",
+                "脚本止损比率%" if etf_kind else "止损比率%",
                 "盈亏比",
                 "参考买入",
                 "参考止损",
@@ -1297,6 +1436,8 @@ class LivermoreService:
                 "数据来源",
                 "规则版本",
                 "输入摘要",
+                "未通过规则数",
+                "全部未通过规则（规则=实际值/阈值）",
             ]
         )
         for r in rows:
@@ -1332,9 +1473,264 @@ class LivermoreService:
                     r.source or "",
                     run.rule_version,
                     r.input_hash or "",
+                    r.fail_count if r.fail_count is not None else "",
+                    _safe_csv(_fail_expr_text(r.conditions)),
                 ]
             )
         return buf.getvalue().encode("utf-8-sig")
+
+    # ---------------- 与上一次对比 / 补取 / 整池添加 ----------------
+
+    def compare_run(self, user_id: int, run_id: int) -> dict:
+        """与“同池/任务、数据日更早的最近一次已终结完整运行”对比（plan §3.4 增强 1）。"""
+        with SessionLocal() as db:
+            run = db.get(LivermoreRun, run_id)
+            if run is None or run.user_id != user_id:
+                raise ServiceError(404, "运行不存在")
+            if (run.params_snapshot or {}).get("rerun_of"):
+                return {"baseline": None, "reason": "补取运行只含部分成员，不做对比"}
+            if run.status in ("queued", "running"):
+                return {"baseline": None, "reason": "运行尚未结束"}
+            base = None
+            if run.pool_id:
+                cands = (
+                    db.execute(
+                        select(LivermoreRun)
+                        .where(
+                            LivermoreRun.user_id == user_id,
+                            LivermoreRun.pool_id == run.pool_id,
+                            LivermoreRun.id != run.id,
+                            LivermoreRun.d_date < run.d_date,
+                            LivermoreRun.status.in_(["completed", "partial"]),
+                            ~cast(LivermoreRun.params_snapshot, JSONB).has_key("rerun_of"),
+                        )
+                        .order_by(LivermoreRun.d_date.desc(), LivermoreRun.id.desc())
+                        .limit(1)
+                    )
+                    .scalars()
+                    .all()
+                )
+                base = cands[0] if cands else None
+            if base is None:
+                return {"baseline": None, "reason": "没有数据日更早的同池已完成运行可对比"}
+            cur: dict[tuple[str, str], tuple[str, str, float | None]] = {}
+            for ex, cd, oc, nm, sc in db.execute(
+                select(
+                    LivermoreResult.exchange,
+                    LivermoreResult.code,
+                    LivermoreResult.outcome,
+                    LivermoreResult.name,
+                    LivermoreResult.score,
+                ).where(LivermoreResult.run_id == run.id)
+            ).all():
+                cur[(ex, cd)] = (oc, nm, sc)
+            old = {
+                (ex, cd): oc
+                for ex, cd, oc in db.execute(
+                    select(
+                        LivermoreResult.exchange,
+                        LivermoreResult.code,
+                        LivermoreResult.outcome,
+                    ).where(LivermoreResult.run_id == base.id)
+                ).all()
+            }
+        groups: dict[str, list[dict]] = {
+            "new_matched": [],
+            "dropped": [],
+            "kept": [],
+        }
+        counts = {
+            "new_member_matched": 0,
+            "baseline_unavailable_matched": 0,
+            "dropped_now_unavailable": 0,
+            "removed_members": len([k for k in old if k not in cur]),
+        }
+        for key, (oc, nm, sc) in cur.items():
+            prev = old.get(key)
+            item = {"exchange": key[0], "code": key[1], "name": nm, "score": sc}
+            if oc == "matched":
+                if prev is None:
+                    counts["new_member_matched"] += 1
+                elif prev == "unavailable":
+                    counts["baseline_unavailable_matched"] += 1
+                elif prev == "unmatched":
+                    groups["new_matched"].append(item)
+                else:
+                    groups["kept"].append(item)
+            elif prev == "matched":
+                if oc == "unavailable":
+                    counts["dropped_now_unavailable"] += 1
+                else:
+                    groups["dropped"].append(item)
+        for g in groups.values():
+            g.sort(key=lambda x: (-(x["score"] or 0), x["code"]))
+        return {
+            "baseline": {
+                "run_id": base.id,
+                "d_date": base.d_date.isoformat(),
+                "matched_count": base.matched_count,
+            },
+            "counts": {
+                "new_matched": len(groups["new_matched"]),
+                "dropped": len(groups["dropped"]),
+                "kept": len(groups["kept"]),
+                **counts,
+            },
+            "items": {k: v[:200] for k, v in groups.items()},
+        }
+
+    def create_rerun(self, user_id: int, run_id: int, request_key: str) -> tuple[dict, bool]:
+        """补取暂无法判断项：沿用源运行冻结的成员/参数/R/D，只含可恢复项，新建运行不覆盖原报告。"""
+        effective_key = f"u:{user_id}:{request_key}"
+        with SessionLocal() as db:
+            existing_early = self._find_run_by_request_key(db, effective_key, user_id=user_id)
+            if existing_early is not None:
+                return self._enrich_run_dict(db, existing_early), True
+        with SessionLocal() as db:
+            _lock_caps(db)
+            src = db.get(LivermoreRun, run_id)
+            if src is None or src.user_id != user_id:
+                raise ServiceError(404, "运行不存在")
+            if src.status in ("queued", "running"):
+                raise ServiceError(409, "运行尚未结束，不能补取")
+            existing = self._find_run_by_request_key(db, effective_key, user_id=user_id)
+            if existing is not None:
+                return self._enrich_run_dict(db, existing), True
+            active = db.execute(
+                select(LivermoreRun)
+                .where(
+                    LivermoreRun.user_id == user_id,
+                    LivermoreRun.status.in_(["queued", "running"]),
+                    cast(LivermoreRun.params_snapshot, JSONB)["rerun_of"].astext
+                    == str(src.id),
+                )
+                .order_by(LivermoreRun.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            if active is not None:
+                active = self._record_accepted_request_key(db, active.id, effective_key)
+                return self._enrich_run_dict(db, active), True
+            rows = db.execute(
+                select(
+                    LivermoreResult.exchange,
+                    LivermoreResult.code,
+                    LivermoreResult.primary_rule_id,
+                    LivermoreResult.primary_reason,
+                ).where(
+                    LivermoreResult.run_id == src.id,
+                    LivermoreResult.outcome == "unavailable",
+                )
+            ).all()
+            keep = {(ex, cd) for ex, cd, rid, rsn in rows if is_recoverable(rid, rsn)}
+            members = [
+                dict(m)
+                for m in (src.members_snapshot or [])
+                if (m["exchange"], m["code"]) in keep
+            ]
+            if not members:
+                raise ServiceError(422, "没有可补取的暂无法判断项（历史不足、行情数据异常等不属于可恢复项）")
+            reject = quota_mod.check_can_submit(db, user_id)
+            if reject:
+                raise ServiceError(403, reject)
+            queued = (
+                db.execute(
+                    select(func.count())
+                    .select_from(LivermoreRun)
+                    .where(
+                        LivermoreRun.user_id == user_id,
+                        LivermoreRun.origin == "manual",
+                        LivermoreRun.status == "queued",
+                    )
+                ).scalar()
+                or 0
+            )
+            if queued >= L.MANUAL_QUEUE_MAX:
+                raise ServiceError(429, f"手动排队已达 {L.MANUAL_QUEUE_MAX} 条上限，请稍后再试")
+            ps = {
+                k: v
+                for k, v in json.loads(json.dumps(src.params_snapshot or {})).items()
+                if k != "_accepted_request_keys"
+            }
+            ps["rerun_of"] = src.id
+            ps["_accepted_request_keys"] = [effective_key]
+            run = LivermoreRun(
+                user_id=user_id,
+                pool_id=src.pool_id,
+                origin="manual",
+                pool_version=src.pool_version,
+                members_snapshot=members,
+                params_snapshot=ps,
+                catalog_version=src.catalog_version,
+                rule_version=src.rule_version,
+                r_date=src.r_date,
+                d_date=src.d_date,
+                request_key=effective_key,
+                status="queued",
+                total_count=len(members),
+            )
+            try:
+                db.add(run)
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                existing = self._find_run_by_request_key(db, effective_key, user_id=user_id)
+                if existing is not None:
+                    return self._enrich_run_dict(db, existing), True
+                raise
+            db.refresh(run)
+            return self._enrich_run_dict(db, run), False
+
+    def add_catalog_filtered(
+        self,
+        user_id: int,
+        kind: str,
+        expected_version: int,
+        *,
+        query: str = "",
+        exchange: str = "",
+        board: str = "",
+        include_lof: bool = False,
+        hide_risk: bool = False,
+        index_code: str = "",
+    ) -> dict:
+        """整池添加：服务端按同一筛选条件取目录成员并入工作池（不由浏览器回传几千个代码）。"""
+        if self.catalog.is_stale(kind):
+            raise ServiceError(
+                422, "证券目录已超过 7 天未刷新，暂不支持整批添加；请等待每日 19:00 刷新后重试"
+            )
+        try:
+            keys = self.catalog.search_keys(
+                kind,
+                query=query,
+                exchange=exchange,
+                board=board,
+                include_lof=include_lof,
+                hide_risk=hide_risk,
+                index_code=index_code,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ServiceError(503, f"指数成分暂不可用，未做任何修改：{exc}")
+        if not keys:
+            raise ServiceError(422, "当前筛选条件下没有可添加的在市证券")
+        pool = self.ensure_work_pool(user_id, kind)
+        if pool.version != expected_version:
+            raise ServiceError(
+                409, f"池版本冲突：当前版本 {pool.version}，请刷新后重试"
+            )
+        current = [(m["exchange"], m["code"]) for m in pool.members]
+        have = set(current)
+        new = [k for k in keys if k not in have]
+        room = L.MAX_POOL_MEMBERS - len(current)
+        if len(new) > room:
+            raise ServiceError(
+                422,
+                f"单池最多 {L.MAX_POOL_MEMBERS} 个成员：当前 {len(current)}，筛选结果新增 {len(new)}，还可添加 {max(room, 0)}",
+            )
+        if not new:
+            raise ServiceError(422, "筛选结果均已在池中")
+        result = self.set_members(user_id, pool.id, current + new, expected_version)
+        result["added"] = len(new)
+        return result
 
     def cancel_run(self, user_id: int, run_id: int) -> dict:
         with SessionLocal() as db:
@@ -1756,6 +2152,34 @@ class LivermoreService:
             db.commit()
             db.refresh(t)
             return self._pool_dict(t)
+
+
+def _fmt_num(v: Any) -> str:
+    if isinstance(v, bool) or v is None:
+        return "" if v is None else str(v)
+    if isinstance(v, (int, float)):
+        return f"{v:.6g}"
+    return str(v)
+
+
+def _fail_expr_text(conditions: list[dict] | None) -> str:
+    """全部 status=fail 的规则：规则名=实际值 算符 阈值；与页面、抽屉同一份持久条件明细。"""
+    parts: list[str] = []
+    seen: set[str] = set()
+    for c in conditions or []:
+        rid = c.get("rule_id")
+        if c.get("status") != "fail" or not rid or rid in seen:
+            continue
+        seen.add(rid)
+        th = c.get("threshold")
+        if isinstance(th, list):
+            th = "~".join(_fmt_num(x) for x in th)
+        else:
+            th = _fmt_num(th)
+        parts.append(
+            f"{c.get('label') or rid}={_fmt_num(c.get('actual'))} {c.get('operator') or ''} {th}".strip()
+        )
+    return "；".join(parts)
 
 
 def _safe_csv(v: Any) -> str:
