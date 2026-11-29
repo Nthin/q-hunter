@@ -157,6 +157,7 @@ def intraday_lane_call(
     trade_date: str,
     lane_enabled: bool,
     fetch: Callable[[], T | None],
+    cache_covers: Callable[[T], bool] | None = None,
     is_timeout_result: Callable[[Any], bool] | None = None,
     is_timeout_exception: Callable[[BaseException], bool] | None = None,
     default: T | None = None,
@@ -177,7 +178,7 @@ def intraday_lane_call(
     返回非空值则被视为成功并写入缓存。
     """
     cached = cache.get(trade_date)
-    if cached is not None:
+    if cached is not None and (cache_covers is None or cache_covers(cached)):
         return IntradayLaneResult(value=cached, source="cache")
 
     if not lane_enabled:
@@ -190,9 +191,7 @@ def intraday_lane_call(
         stale = cache.get_stale(trade_date)
         if stale is not None:
             return IntradayLaneResult(value=stale, source="short_circuit_open_stale")
-        return IntradayLaneResult(
-            value=default, source="short_circuit_open_default"
-        )
+        return IntradayLaneResult(value=default, source="short_circuit_open_default")
 
     provider_timed_out = False
     try:
@@ -277,9 +276,7 @@ class IntradayLaneRegistry:
         self._caches: dict[str, IntradayLaneCache[Any]] = {}
         self._short_circuits: dict[str, IntradayLaneShortCircuit] = {}
 
-    def cache(
-        self, lane: str, *, ttl_seconds: float | None
-    ) -> IntradayLaneCache[Any]:
+    def cache(self, lane: str, *, ttl_seconds: float | None) -> IntradayLaneCache[Any]:
         existing = self._caches.get(lane)
         if existing is None:
             existing = IntradayLaneCache(name=lane, ttl_seconds=ttl_seconds)

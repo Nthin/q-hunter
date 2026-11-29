@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import UTC, date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -580,7 +582,8 @@ class MarketFlowProvider(BaseAkshareProvider):
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                explanation = row.get("EXPLANATION") or row.get("EXPLAIN") or ""
+                # EXPLAIN 是席位解读，不是统计期间或上榜原因。
+                explanation = row.get("EXPLANATION") or ""
                 mapped_rows.append(
                     {
                         "代码": str(row.get("SECURITY_CODE", "")).strip(),
@@ -795,82 +798,104 @@ class MarketFlowProvider(BaseAkshareProvider):
         - AkShare/Eastmoney 主源；StockDB MCP 镜像已于 2026-08-20 退役，无镜像 fallback。
         """
         raw_result = self.get_dragon_tiger(trade_date, force_refresh=force_refresh)
-        if raw_result.available and raw_result.data is not None:
-            df = raw_result.data
-            if not df.empty:
-                standardized = self._standardize_dragon_tiger_df(df)
-                if standardized:
-                    return ProviderResult(
-                        status=ProviderStatus.OK,
-                        data=standardized,
-                        query_info={
-                            **raw_result.query_info,
-                            "standardized_count": len(standardized),
-                        },
-                    )
-
-        return raw_result
+        if not raw_result.available:
+            return raw_result
+        data, audit = self._standardize_dragon_tiger_df(raw_result.data)
+        uncertain = (
+            audit["unknown_period_rows"]
+            or audit["invalid_rows"]
+            or audit["conflicting_symbols"]
+        )
+        return ProviderResult(
+            status=(ProviderStatus.DEGRADED if data else ProviderStatus.MISSING_DATA)
+            if uncertain
+            else raw_result.status,
+            data=data,
+            query_info={
+                **raw_result.query_info,
+                "standardized_count": len(data),
+                "single_day_audit": audit,
+            },
+            degrade_reason="部分龙虎榜行无法确认单日金额"
+            if uncertain
+            else raw_result.degrade_reason,
+        )
 
     @staticmethod
-    def _standardize_dragon_tiger_df(df: Any) -> list[dict[str, Any]]:
-        """AkShare 龙虎榜 DataFrame → 标准契约行列表。"""
-        import pandas as pd  # noqa: F401
+    def _standardize_dragon_tiger_df(
+        df: pd.DataFrame | None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """同一报表的证券级单日总额。多个原因不是多个席位，不能相加。"""
+        audit = {
+            "raw_rows": 0,
+            "multi_day_rows": 0,
+            "unknown_period_rows": 0,
+            "duplicate_rows": 0,
+            "invalid_rows": 0,
+            "conflicting_symbols": [],
+        }
+        by_symbol: dict[str, dict[str, Any]] = {}
+        conflicts: set[str] = set()
 
-        standardized: list[dict[str, Any]] = []
-        # 寻找关键列
-        code_col = name_col = buy_col = sell_col = net_col = None
-        for col in df.columns:
-            col_str = str(col)
-            # 排除占比 / 百分比类列（如 "净买额占总成交比"、"成交额占总成交比"）：
-            # 这些列同样含 "净/额"，按列序排在金额列之后会覆盖 net_col，导致
-            # net_buy 取成占比（~12.78）而非金额（~944927），归一化后恒≈0。
-            is_ratio = "占" in col_str or "比" in col_str or "%" in col_str
-            if "代码" in col_str or col_str == "code":
-                code_col = col
-            elif "名称" in col_str or col_str == "name":
-                name_col = col
-            elif "买入" in col_str and "净" not in col_str and not is_ratio:
-                buy_col = col
-            elif "卖出" in col_str and "净" not in col_str and not is_ratio:
-                sell_col = col
-            elif (
-                "净" in col_str
-                and ("买" in col_str or "额" in col_str)
-                and not is_ratio
-            ):
-                net_col = col
-
-        if code_col is None:
-            return standardized
-
-        for _, row in df.iterrows():
-            code = str(row[code_col]).strip().zfill(6)
-            name = str(row[name_col]).strip() if name_col else ""
-            buy_amt = (
-                float(row[buy_col]) if buy_col and row[buy_col] is not None else 0.0
-            )
-            sell_amt = (
-                float(row[sell_col]) if sell_col and row[sell_col] is not None else 0.0
-            )
-            if net_col and row[net_col] is not None:
+        def amount(row, *names):
+            for name in names:
                 try:
-                    net_buy = float(row[net_col])
-                except (ValueError, TypeError):
-                    net_buy = buy_amt - sell_amt
-            else:
-                net_buy = buy_amt - sell_amt
-            standardized.append(
-                {
-                    "symbol": code,
-                    "code": code,
-                    "name": name,
-                    "net_buy": net_buy,
-                    "net_buy_amount": net_buy,
-                    "buy_amount": buy_amt,
-                    "sell_amount": sell_amt,
-                }
-            )
-        return standardized
+                    value = float(row[name])
+                    if math.isfinite(value):
+                        return value
+                except (KeyError, ValueError, TypeError):
+                    continue
+            return None
+
+        for row in df.to_dict(orient="records") if df is not None else []:
+            audit["raw_rows"] += 1
+            reason = str(row.get("上榜原因") or "").strip()
+            if any(word in reason for word in ("连续", "累计", "期间")) or re.search(
+                r"(?:[2-9]\d*|[二三四五六七八九十]+)个?(?:交易)?日", reason
+            ):
+                audit["multi_day_rows"] += 1
+                continue
+            if not re.search(
+                r"当日|首日|单日|日(?:收盘|涨|跌|价格|振幅|换手|成交)", reason
+            ):
+                audit["unknown_period_rows"] += 1
+                continue
+            code = str(row.get("代码", row.get("code", ""))).strip()
+            buy = amount(row, "龙虎榜买入额", "买入额")
+            sell = amount(row, "龙虎榜卖出额", "卖出额")
+            net = amount(row, "龙虎榜净买额", "净买额")
+            if net is None and buy is not None and sell is not None:
+                net = buy - sell
+            if not code.isdigit() or len(code) > 6 or net is None:
+                audit["invalid_rows"] += 1
+                continue
+            code = code.zfill(6)
+            old = by_symbol.get(code)
+            if old is not None:
+                if (old["buy_amount"], old["sell_amount"], old["net_buy"]) != (
+                    buy,
+                    sell,
+                    net,
+                ):
+                    conflicts.add(code)
+                else:
+                    audit["duplicate_rows"] += 1
+                    if reason not in old["listing_reasons"]:
+                        old["listing_reasons"].append(reason)
+                continue
+            by_symbol[code] = {
+                "symbol": code,
+                "code": code,
+                "name": str(row.get("名称", row.get("name", ""))),
+                "net_buy": net,
+                "net_buy_amount": net,
+                "buy_amount": buy,
+                "sell_amount": sell,
+                "period": "single_day",
+                "listing_reasons": [reason],
+            }
+        audit["conflicting_symbols"] = sorted(conflicts)
+        return [v for k, v in by_symbol.items() if k not in conflicts], audit
 
     # ------------------------------------------------------------------
     # 公告

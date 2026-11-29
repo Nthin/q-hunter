@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from app.domain.factors.base import FactorContext, FactorResult, missing, ok_result
@@ -80,7 +81,9 @@ def compute_turnover_rate(ctx: FactorContext) -> FactorResult:
             return missing(
                 "turnover_rate", "daily_bars 中无 turnover_rate 字段，T6 确认字段名"
             )
-        value = float(last["turnover_rate"])
+        raw = last["turnover_rate"]
+        if raw is None or not math.isfinite(value := float(raw)) or value < 0:
+            return missing("turnover_rate", "无有效当日换手率")
         return ok_result("turnover_rate", value)
     except Exception as e:
         from app.domain.factors.base import FactorStatus

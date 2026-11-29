@@ -83,9 +83,14 @@ class SzseAnnouncementProvider:
         """
         # 原始页按 trade_date 缓存（与 target_symbols 解耦）：不同策略组 target 集
         # 不同也能复用同一份网络抓取结果，避免每个调用方都付全额网络成本。
-        raw_items = self._get_raw_items(trade_date)
+        return self.query_with_coverage(trade_date, target_symbols)[0]
+
+    def query_with_coverage(
+        self, trade_date: str, target_symbols: set[str] | None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        raw_items, complete = self._get_raw_items(trade_date)
         if not raw_items:
-            return []
+            return [], complete
 
         from app.services.data.event_provider import (
             _classify_event,
@@ -95,19 +100,24 @@ class SzseAnnouncementProvider:
 
         events: list[dict[str, Any]] = []
         for item in raw_items:
-            event = self._row_to_event(
-                item,
-                trade_date,
-                target_symbols,
-                _make_fingerprint,
-                _classify_event,
-                _normalize_symbol_text,
-            )
-            if event is not None:
-                events.append(event)
-        return events
+            # 完整市场覆盖不能漏掉同一公告关联的第二只目标股票。
+            raw_codes = item.get("secCode")
+            codes = raw_codes if isinstance(raw_codes, (list, tuple)) else [raw_codes]
+            for raw_code in dict.fromkeys(codes):
+                event = self._row_to_event(
+                    item,
+                    raw_code,
+                    trade_date,
+                    target_symbols,
+                    _make_fingerprint,
+                    _classify_event,
+                    _normalize_symbol_text,
+                )
+                if event is not None:
+                    events.append(event)
+        return events, complete
 
-    def _get_raw_items(self, trade_date: str) -> list[dict[str, Any]]:
+    def _get_raw_items(self, trade_date: str) -> tuple[list[dict[str, Any]], bool]:
         """抓取深交所单日全部页原始行，按 trade_date 缓存 4h；带熔断保护。"""
         cache_key = ("szse_ann_raw", trade_date)
         cached = self._get_cache(cache_key)
@@ -116,7 +126,7 @@ class SzseAnnouncementProvider:
 
         if self._breaker.is_open:
             logger.debug("SZSE 公告 provider 熔断中，跳过 | trade_date=%s", trade_date)
-            return []
+            return [], False
 
         try:
             raw_items: list[dict[str, Any]] = []
@@ -159,17 +169,25 @@ class SzseAnnouncementProvider:
             # 否则页内 except + 无条件 record_success 会让熔断永不打开。
             if page_error and not raw_items:
                 self._breaker.record_failure()
-                return []
+                return [], False
 
             self._breaker.record_success()
-            self._set_cache(cache_key, ttl=4 * 60 * 60, value=raw_items)
-            return raw_items
+            complete = (
+                not page_error
+                and announce_count is not None
+                and len(raw_items) >= announce_count
+            )
+            result = (raw_items, complete)
+            self._set_cache(
+                cache_key, ttl=4 * 60 * 60 if complete else 60, value=result
+            )
+            return result
         except Exception:
             self._breaker.record_failure()
             logger.debug(
                 "SZSE 公告查询整体失败 | trade_date=%s", trade_date, exc_info=True
             )
-            return []
+            return [], False
 
     # ------------------------------------------------------------------
     # 内部
@@ -209,6 +227,7 @@ class SzseAnnouncementProvider:
     @staticmethod
     def _row_to_event(
         row: dict[str, Any],
+        raw_code: Any,
         trade_date: str,
         target_symbols: set[str] | None,
         _make_fingerprint,
@@ -216,13 +235,7 @@ class SzseAnnouncementProvider:
         _normalize_symbol_text,
     ) -> dict[str, Any] | None:
         """单行 → RawEventItem 兼容 dict。"""
-        # qh 实测 secCode 返回的是列表（如 ['301009']），单公告可能挂多个代码；
-        # 取第一个用于归属，避免 str(list) 抽数字时把多代码拼接后取错。
-        raw_sec = row.get("secCode")
-        if isinstance(raw_sec, (list, tuple)):
-            sec_code_raw = str(raw_sec[0]).strip() if raw_sec else ""
-        else:
-            sec_code_raw = str(raw_sec or "").strip()
+        sec_code_raw = str(raw_code or "").strip()
         if not sec_code_raw:
             return None
 

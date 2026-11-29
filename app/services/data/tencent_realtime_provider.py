@@ -112,12 +112,14 @@ class TencentRealtimeProvider:
             high_price = _coerce_float(parts[33] if len(parts) > 33 else None)
             low_price = _coerce_float(parts[34] if len(parts) > 34 else None)
             quote_ts = now_ts
+            turnover_pct = None
             raw_quote_time = parts[30].strip() if len(parts) > 30 else ""
             if len(raw_quote_time) == 14 and raw_quote_time.isdigit():
                 try:
                     quote_ts = datetime.strptime(
                         raw_quote_time, "%Y%m%d%H%M%S"
                     ).isoformat()
+                    turnover_pct = _coerce_float(parts[38]) if len(parts) > 38 else None
                 except ValueError:
                     quote_ts = now_ts
 
@@ -131,6 +133,9 @@ class TencentRealtimeProvider:
                 "low_price": low_price,
                 "volume": volume_hand * 100.0 if volume_hand is not None else None,
                 "amount": amount,
+                "turnover_rate": turnover_pct / 100
+                if turnover_pct is not None
+                else None,
                 "quote_ts": quote_ts,
                 "quote_source": self.provider_name,
             }

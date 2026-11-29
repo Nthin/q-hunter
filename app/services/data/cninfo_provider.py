@@ -191,6 +191,7 @@ class CninfoProvider:
         def _query_column(column: str) -> dict[str, Any]:
             ann_total: list[CninfoAnnouncement] = []
             pages_fetched = 0
+            complete = False
             last_status = "empty"
             last_error: Exception | None = None
             for page_num in range(1, max_pages + 1):
@@ -208,6 +209,7 @@ class CninfoProvider:
                     pages_fetched += 1
                     has_more = bool(data.get("hasMore"))
                     if not ann_items:
+                        complete = data.get("hasMore") is False
                         last_status = "ok" if ann_total else "empty"
                         break
                     ann_total.extend(ann_items)
@@ -215,6 +217,7 @@ class CninfoProvider:
                     # 巨潮 API 不响应客户端 pageSize（实际固定 ~30 条），故不能用 len < page_size
                     # 作为终止条件；以接口返回的 hasMore=False 或空页为准
                     if not has_more:
+                        complete = data.get("hasMore") is False
                         break
                 except Exception as exc:
                     last_error = exc
@@ -228,12 +231,16 @@ class CninfoProvider:
                     "column": column,
                     "status": "error",
                     "error": last_error,
-                    "error_type": type(last_error).__name__ if last_error else "Unknown",
+                    "error_type": type(last_error).__name__
+                    if last_error
+                    else "Unknown",
                     "pages_fetched": pages_fetched,
                 }
             return {
                 "column": column,
                 "status": last_status,
+                "complete": complete,
+                "interrupted": last_error is not None,
                 "announcements": ann_total,
                 "count": len(ann_total),
                 "pages_fetched": pages_fetched,
@@ -264,6 +271,7 @@ class CninfoProvider:
                 error_messages.append(f"{column}:{type(exc).__name__}: {exc}")
 
         pagination_info = {
+            "complete_columns": [o["column"] for o in outcomes if o.get("complete")],
             "pages_max": max_pages,
             "pages_per_column": pages_per_column,
             "pages_fetched": sum(pages_per_column.values()),
@@ -331,6 +339,10 @@ class CninfoProvider:
             degrade_reason=degrade_reason,
         )
         self._set_cache(
-            cache_key, ttl=3600 if status == ProviderStatus.OK else 1800, result=result
+            cache_key,
+            ttl=60
+            if any(o.get("interrupted") or o["status"] == "error" for o in outcomes)
+            else (3600 if status == ProviderStatus.OK else 1800),
+            result=result,
         )
         return result

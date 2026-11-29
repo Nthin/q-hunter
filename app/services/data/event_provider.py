@@ -958,6 +958,8 @@ class EventDataProvider:
         except Exception:
             logger.debug("巨潮全市场公告获取失败", exc_info=True)
             cninfo_status = None
+            # 抓到终页但事件转换中断，不能把未转换的标的当作已查无公告。
+            cninfo_query_info = {**cninfo_query_info, "complete_columns": []}
 
         # 判定是否需要 SZSE 补充深市公告
         need_szse = self._should_trigger_szse_supplement(
@@ -973,11 +975,14 @@ class EventDataProvider:
         ):
             need_szse = False
 
+        complete_columns = set(cninfo_query_info.get("complete_columns", []))
         if need_szse:
             szse_supplement_triggered = True
             try:
                 szse = self._get_szse()
-                szse_rows = szse.query_announcements(trade_date, normalized_targets)
+                szse_rows, szse_complete = szse.query_with_coverage(
+                    trade_date, normalized_targets
+                )
                 if szse_rows:
                     # 构建已有指纹集合，按指纹去重
                     existing_fps = {e.event_fingerprint for e in cninfo_events}
@@ -1006,10 +1011,21 @@ class EventDataProvider:
                         szse_supplement_count,
                         len(cninfo_events),
                     )
+                if szse_complete:
+                    complete_columns.add("szse")
             except Exception:
                 logger.debug("SZSE 公告补充失败", exc_info=True)
 
-        if cninfo_events:
+        confirmed_targets = {
+            s
+            for s in normalized_targets or ()
+            if (s.startswith(("0", "3")) and "szse" in complete_columns)
+            or (s.startswith("6") and "sse" in complete_columns)
+        }
+        query_info["coverage_complete_symbols"] = sorted(confirmed_targets)
+        if cninfo_events or (
+            normalized_targets and normalized_targets == confirmed_targets
+        ):
             # 状态以数据质量为准，而非"是否触发过 SZSE"：CnInfo OK 且 SZSE 实际未补入
             # 任何新公告（count==0）时仍视为 OK，避免触发即降级造成的状态噪声；
             # 仅当 CnInfo 本身非 OK，或 SZSE 真实补入了 CnInfo 缺失的公告时才标 DEGRADED。
@@ -1035,6 +1051,7 @@ class EventDataProvider:
             data=[],
             query_info={
                 **query_info,
+                **cninfo_query_info,
                 "szse_supplement_triggered": szse_supplement_triggered,
             },
             degrade_reason=f"{trade_date} 全市场公告获取失败",
@@ -1975,11 +1992,7 @@ class EventDataProvider:
         - szse 在 empty_columns 中
         - szse 分页撞上限（pages_per_column["szse"] >= max_pages），大概率还有后续被丢
 
-        注意：CnInfo `_query_column` 在 szse 中途 5xx 但已有数据时会把状态记为
-        "ok"（不进 error_columns），且 query_info 不暴露 hasMore；因此 szse 取到
-        page 上限（registry 记录约第 24 页 5xx，默认 max_pages=20 会先撞上限）是
-        判定"后段被截断/丢失"的唯一可用信号——必须用 `>= max_pages` 而非
-        `< 某固定值`，否则真实截断（szse_pages≈20）反而检测不到。
+        新响应以实际终页为准；旧缓存没有 complete_columns 时仍按分页上限保守判断。
         """
         if cninfo_status is None:
             return True
@@ -1996,7 +2009,10 @@ class EventDataProvider:
         if "szse" in empty_columns:
             return True
 
-        # 分页截断检测：szse 撞 max_pages 上限即视为可能还有后段被丢
+        if "complete_columns" in cninfo_query_info:
+            return "szse" not in cninfo_query_info["complete_columns"]
+
+        # 旧响应没有终页回显：撞上限时保守补取
         pages_per_column = cninfo_query_info.get("pages_per_column") or {}
         szse_pages = int(pages_per_column.get("szse", 0))
         if szse_pages >= effective_max_pages:

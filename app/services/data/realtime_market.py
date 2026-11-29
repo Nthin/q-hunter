@@ -426,7 +426,11 @@ class RealtimeMarketDataProvider:
         return self._can_attempt_pytdx()
 
     def prefetch_snapshots(
-        self, symbols: list[str], *, bridge_symbols: list[str] | None = None
+        self,
+        symbols: list[str],
+        *,
+        bridge_symbols: list[str] | None = None,
+        turnover_trade_date: str | None = None,
     ) -> None:
         """批量预加载行情到缓存；优先走 HTTP 批量源，不阻断盘中执行。
 
@@ -441,6 +445,7 @@ class RealtimeMarketDataProvider:
         self._bridge_prefetched_codes = set()
         codes = [str(s).strip().zfill(6) for s in symbols]
         self._prefetched_codes = set(codes)
+        self._turnover_trade_date = turnover_trade_date
 
         # 持仓标的 bridge 批量预取（P3）：失败 / 旧 bridge 无端点时保持空缓存，
         # get_snapshot 仍会逐只回退，行为不变。
@@ -470,12 +475,32 @@ class RealtimeMarketDataProvider:
             code
             for code in codes
             if not self._payload_has_daily_prices(self._sina_cache.get(code))
+            or (
+                turnover_trade_date
+                and not any(
+                    self._current_turnover(payload, turnover_trade_date) is not None
+                    for payload in (
+                        self._bridge_cache.get(code),
+                        self._sina_cache.get(code),
+                    )
+                )
+            )
         ]
         if missing_codes:
             self._tencent_cache = self._tencent.batch_get_quote_snapshots(missing_codes)
 
+    @staticmethod
+    def _current_turnover(payload, trade_date):
+        if not payload or not str(
+            payload.get("quote_ts") or payload.get("ts") or ""
+        ).startswith(trade_date):
+            return None
+        rate = _coerce_float(payload.get("turnover_rate"))
+        return rate if rate is not None and rate >= 0 else None
+
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
+        self._turnover_trade_date = None
         self._pytdx_cache.clear()
         self._sina_cache.clear()
         self._tencent_cache.clear()
@@ -553,6 +578,38 @@ class RealtimeMarketDataProvider:
             tencent_result = self._tencent.get_quote_snapshot(code)
             if tencent_result.available and isinstance(tencent_result.data, dict):
                 snapshot.merge(tencent_result.data, "tencent")
+
+        # 按字段自身来源的报价时间判断，不能借用另一个源的当天时间。
+        day = getattr(self, "_turnover_trade_date", None)
+        if day:
+            original_source = snapshot.field_sources.pop("turnover_rate", None)
+            original_rate = snapshot.turnover_rate
+            snapshot.turnover_rate = None
+            for source in snapshot.sources:
+                value = self._current_turnover(
+                    {
+                        "quote_ts": snapshot.extra.get(f"{source}.quote_ts")
+                        or snapshot.extra.get(f"{source}.ts"),
+                        "turnover_rate": snapshot.extra.get(f"{source}.turnover_rate"),
+                    },
+                    day,
+                )
+                if value is not None:
+                    snapshot.turnover_rate = value
+                    snapshot.field_sources["turnover_rate"] = source
+                    break
+            if (
+                snapshot.turnover_rate is None
+                and original_source == "volume/pytdx_cached_float_shares"
+            ):
+                volume_source = snapshot.field_sources.get("volume")
+                if str(
+                    snapshot.extra.get(f"{volume_source}.quote_ts")
+                    or snapshot.extra.get(f"{volume_source}.ts")
+                    or ""
+                ).startswith(day):
+                    snapshot.turnover_rate = original_rate
+                    snapshot.field_sources["turnover_rate"] = original_source
 
         snapshot.extra["price_contract"] = {
             "price_basis": "raw",

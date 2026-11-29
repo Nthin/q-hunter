@@ -719,7 +719,14 @@ def _dragon_tiger_provider(monkeypatch):
     monkeypatch.setattr(mod, "dragon_tiger_breaker", _ApiCircuitBreaker())
     monkeypatch.setattr(mod, "dragon_tiger_eastmoney_breaker", _ApiCircuitBreaker())
     calls = []
-    rows = [{"代码": "600408", "名称": "样本", "龙虎榜净买额": 50000000.0}]
+    rows = [
+        {
+            "代码": "600408",
+            "名称": "样本",
+            "龙虎榜净买额": 50000000.0,
+            "上榜原因": "日换手率达到20%的前5只证券",
+        }
+    ]
 
     def fetch(fn, **kwargs):
         calls.append(kwargs)
@@ -764,7 +771,14 @@ def test_dragon_tiger_force_bypasses_both_caches_and_failed_refresh_not_certifie
     provider, disk, calls, rows = _dragon_tiger_provider(monkeypatch)
     first = provider.get_dragon_tiger_standardized("2026-11-10")
     reads = disk.reads
-    rows.append({"代码": "603955", "名称": "新增", "龙虎榜净买额": 60000000.0})
+    rows.append(
+        {
+            "代码": "603955",
+            "名称": "新增",
+            "龙虎榜净买额": 60000000.0,
+            "上榜原因": "日振幅值达到15%的前5只证券",
+        }
+    )
     refreshed = provider.get_dragon_tiger_standardized("2026-11-10", force_refresh=True)
     assert len(refreshed.data) == 2 and len(calls) == 2
     assert disk.reads == reads
@@ -814,6 +828,7 @@ def test_dragon_tiger_fallback_uses_primary_report_and_preserves_pagination(
                 "BILLBOARD_BUY_AMT": 60000000,
                 "BILLBOARD_SELL_AMT": 10000000,
                 "BILLBOARD_NET_AMT": 50000000,
+                "EXPLANATION": "日振幅值达到15%的前5只证券",
                 "TRADE_DATE": "2026-11-10",
             }
         ]
@@ -828,7 +843,9 @@ def test_dragon_tiger_fallback_uses_primary_report_and_preserves_pagination(
     assert result.data[0]["net_buy"] == 50000000
     assert result.query_info["pagination"]["pagination_verified"] is True
     assert disk.values["dragon_tiger_20261110"]["provenance"] == {
-        k: v for k, v in result.query_info.items() if k != "standardized_count"
+        k: v
+        for k, v in result.query_info.items()
+        if k not in {"standardized_count", "single_day_audit"}
     }
 
 
@@ -961,3 +978,393 @@ def test_missing_price_alignment_diagnostics_remain_persistable(previous_close):
     )
     assert stats["price_alignment_missing_details"][0]["hfq_prev_close"] is None
     json.dumps(stats, allow_nan=False)
+
+
+def test_event_coverage_after_dragon_reorder_and_across_ticks(monkeypatch, tmp_path):
+    """真实预加载顺序；隔离外部源、验证增量参数以及失败后的再次获取。"""
+    from datetime import datetime
+    from time import monotonic
+    from types import SimpleNamespace as NS
+    from zoneinfo import ZoneInfo
+
+    from app.domain.strategies.registry import get_registry
+    from app.services import paper_trading_intraday as m
+    import json
+    import sqlite3
+    import pandas as pd
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from app.core.config import settings
+    from app.db.models import EventScoreSnapshot, DecisionSnapshot
+    from app.services.data.event_provider import RawEventItem, EventDataProvider
+    from app.services.data.realtime_market import RealtimeMarketSnapshot
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+    from app.services.intraday_load_guard import (
+        IntradayLoadDecision,
+        IntradayLoadGuard,
+        IntradayLoadMode,
+        IntradayLoadState,
+    )
+
+    target, other = "000678", "600000"
+    event = RawEventItem("risk", target, "regulatory", "股票交易异常波动暨风险提示公告")
+    calls = []
+
+    def fetch(day, *, target_symbols, **kw):
+        calls.append(set(target_symbols))
+        if len(calls) == 2:
+            return ProviderResult(ProviderStatus.ERROR)
+        return ProviderResult(
+            ProviderStatus.OK,
+            [event] if target in target_symbols else [],
+            {"coverage_complete_symbols": list(target_symbols)},
+        )
+
+    path = tmp_path / "event-decisions.sqlite"
+    engine = create_engine(f"sqlite:///{path}")
+    for model in (EventScoreSnapshot, DecisionSnapshot):
+        model.__table__.create(engine)
+    sessions = sessionmaker(bind=engine)
+    monkeypatch.setattr("app.db.engine.SessionLocal", sessions)
+    monkeypatch.setattr(type(settings), "llm_enabled", property(lambda self: False))
+    provider = EventDataProvider()
+    monkeypatch.setattr(provider, "fetch_market_events", fetch)
+    monkeypatch.setattr(
+        provider, "load_index_rebalance_events", lambda *a, **kw: ([], {})
+    )
+    registry = get_registry()
+    service = NS(
+        registry=registry,
+        _get_event_provider=lambda: provider,
+        provider=NS(
+            market_flow=NS(
+                get_dragon_tiger_standardized=lambda *a: ProviderResult(
+                    ProviderStatus.OK, [{"symbol": target, "net_buy": 1e8}]
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(m, "_get_intraday_daily_bars_for_tick", lambda *a, **k: {})
+    monkeypatch.setattr(m, "_get_prev_trade_date_cached", lambda *a: "2026-11-26")
+    for key in ("_dragon_tiger_lane_cache", "_event_lane_cache"):
+        monkeypatch.setattr(m, key, m.IntradayLaneCache(key))
+    monkeypatch.setattr(m, "_symbol_event_view_cache", {})
+    monkeypatch.setattr(
+        m, "_event_lane_short_circuit", m.IntradayLaneShortCircuit("events")
+    )
+    guard = object.__new__(IntradayLoadGuard)
+
+    def run(initial, pool, holdings):
+        s = m._IntradayTickState(
+            service,
+            5,
+            datetime(2026, 11, 27, 9, 45, tzinfo=ZoneInfo("Asia/Shanghai")),
+            False,
+            monotonic(),
+            60,
+            "2026-11-27",
+            "test",
+            session=NS(id=5),
+            strategies={
+                c: registry.get_instance(c)
+                for c in ("regulatory_risk_suppression", "dragon_tiger")
+            },
+            gateway=NS(prefetch_snapshots=lambda *a, **kw: None),
+            local_positions=holdings,
+            load_guard=guard,
+            load_decision=IntradayLoadDecision(
+                IntradayLoadState.closed,
+                IntradayLoadMode.normal,
+                "test",
+                1,
+                disabled_data_lanes=("xueqiu_hot_stock",),
+            ),
+            candidates=initial,
+            execution_candidates=pool,
+            requirements=NS(need_minute_bars=False, need_sector_data=False),
+        )
+        m._step_warmup_intraday_lanes(s)
+        return s
+
+    rounds = [
+        ([other], [other], {}),
+        ([other], [other, target], {}),
+        ([other], [other, target], {}),
+        ([target], [target], {target: NS(quantity=600)}),
+    ]
+
+    # 不执行派单：走真实单票事件视图、策略聚合及决策写入，另开连接读回。
+    service.candidates = NS(build_strategy_extra_context=lambda *a, **kw: {})
+    monkeypatch.setattr(m, "_decision_write_fingerprints", {})
+    with sessions() as service.db:
+        for minute, inputs in enumerate(rounds, 45):
+            state = run(*inputs)
+            symbol = state.candidates[0]
+            state.cross_section_factors = {}
+            state.intraday_daily_bars_cache = {
+                symbol: pd.DataFrame([{"date": "2026-11-26", "close": 21.96}])
+            }
+            state.gateway.get_snapshot = lambda s, **kw: RealtimeMarketSnapshot(
+                s,
+                last_price=22,
+                open_price=23,
+                high_price=23.31,
+                low_price=21.28,
+                prev_close=21.96,
+            )
+            state.group = NS(
+                signal_threshold=0.52,
+                avoid_policy="block_only",
+                weight_mode="triggered_relative",
+                action_policy={},
+            )
+            state.decision_time = state.now_cst.replace(minute=minute)
+            m._step_evaluate_intraday_symbols(state)
+            assert state.decision_rows_written == 1
+    with sqlite3.connect(path) as db:
+        rows = db.execute(
+            "select symbol, final_action, extra, avoid_hits from decision_snapshots order by decision_time"
+        ).fetchall()
+        coverage = [
+            json.loads(r[2])["market_data_quality"]["announcement_coverage"]
+            for r in rows
+        ]
+        assert [r[0] for r in rows] == [other, target, target, target]
+        assert calls == [{other}, {target}, {target}]
+        assert [c["lane_source"] for c in coverage] == [
+            "fresh",
+            "fetch_empty_stale",
+            "fresh",
+            "cache",
+        ]
+        assert [c["confirmed"] for c in coverage] == [True, False, True, True]
+        assert [c["scores"] for c in coverage] == [
+            {},
+            {},
+            {"risk": -0.45},
+            {"risk": -0.45},
+        ]
+        assert [r[1] for r in rows[2:]] == ["block_new_entry", "exit"]
+        assert all(
+            json.loads(r[3])[0]["strategy_code"] == "regulatory_risk_suppression"
+            for r in rows[2:]
+        )
+        assert db.execute(
+            "select symbol,score,frozen from event_score_snapshots"
+        ).fetchall() == [(target, -0.45, 1)]
+    engine.dispose()
+
+
+def test_single_day_amounts_do_not_sum_listing_reasons():
+    import pandas as pd
+    from app.services.data.akshare_market_flow_provider import MarketFlowProvider
+
+    frame = pd.DataFrame(
+        [
+            {"代码": code, "上榜原因": reason, "净买额": net, "净买额占总成交比": 99}
+            for code, reason, net in [
+                ("000678", "日涨幅偏离值达到7%的前5只证券", 286557511.27),
+                ("000678", "日振幅值达到15%的前5只证券", 286557511.27),
+                ("000678", "连续三个交易日累计上涨", 115530000),
+                ("002197", "连续三个交易日累计上涨", 1),
+                ("600000", "日换手率", 286557511.27),
+                ("600001", "原因未知", 42),
+                ("600002", "日涨幅", 15),
+                ("600002", "日振幅", 14),
+            ]
+        ]
+    )
+    rows, audit = MarketFlowProvider._standardize_dragon_tiger_df(frame)
+    assert [(r["symbol"], r["net_buy"]) for r in rows] == [
+        ("000678", 286557511.27),
+        ("600000", 286557511.27),
+    ]
+    assert audit == {
+        "raw_rows": 8,
+        "multi_day_rows": 2,
+        "unknown_period_rows": 1,
+        "duplicate_rows": 1,
+        "invalid_rows": 0,
+        "conflicting_symbols": ["600002"],
+    }
+
+
+@pytest.mark.parametrize(
+    ("ts", "pct", "expected"),
+    [
+        ("20261127102600", "19.64", 0.1964),
+        ("20261127102600", "0", 0.0),
+        ("20261126150000", "26.3974", None),
+        ("", "22", None),
+    ],
+)
+def test_final_prefetch_turnover_replaces_neither_price_nor_missing_with_t1(
+    monkeypatch, ts, pct, expected
+):
+    import pandas as pd
+    from types import SimpleNamespace as NS
+    from app.core.config import settings
+    from app.services.data.realtime_market import RealtimeMarketDataProvider
+    from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
+    from app.services.paper_trading_intraday import _build_intraday_daily_bars
+    from app.domain.factors.base import FactorContext
+    from app.domain.factors.momentum import compute_turnover_rate
+
+    monkeypatch.setattr(settings, "pytdx_enabled", False)
+    gateway = RealtimeMarketDataProvider(
+        bridge=None, akshare_provider=None, baostock_factory=lambda: None
+    )
+    code = "000678"
+    day = "2026-11-27"
+    prices = dict(
+        last_price=22,
+        prev_close=21.96,
+        open_price=23,
+        high_price=23.31,
+        low_price=21.28,
+    )
+    gateway._sina = NS(batch_get_quote_snapshots=lambda codes: {code: prices})
+    cells = [""] * 39
+    cells[3] = "21.99"
+    cells[30] = ts
+    cells[38] = pct
+    actual = TencentRealtimeProvider()._parse_response(
+        'v_sz000678="' + "~".join(cells) + '";'
+    )
+    calls = []
+    gateway._tencent = NS(
+        batch_get_quote_snapshots=lambda codes: calls.append(codes) or actual
+    )
+    gateway.prefetch_snapshots([code], turnover_trade_date=day)
+    snap = gateway.get_snapshot(code, include_bridge=False)
+    stats = {}
+    bars = _build_intraday_daily_bars(
+        None,
+        code,
+        "2026-11-26",
+        day,
+        snap,
+        {
+            code: pd.DataFrame(
+                [{"date": "2026-11-26", "close": 100, "turnover_rate": 0.263974}]
+            )
+        },
+        stats=stats,
+    )
+    factor = compute_turnover_rate(
+        FactorContext(symbol=code, trade_date=day, daily_bars=bars)
+    )
+    assert (
+        calls == [[code]]
+        and snap.last_price == 22
+        and bars.iloc[0]["turnover_rate"] == 0.263974
+    )
+    if expected is None:
+        assert (
+            not factor.available
+            and pd.isna(bars.iloc[-1]["turnover_rate"])
+            and stats["turnover_missing"] == 1
+        )
+    else:
+        assert (
+            factor.available
+            and factor.value == pytest.approx(expected)
+            and snap.field_sources["turnover_rate"] == "tencent"
+        )
+
+
+@pytest.mark.parametrize("total,complete", [(1, True), (2, False)])
+def test_partial_cninfo_and_szse_pages_only_confirm_complete_market(
+    monkeypatch, total, complete
+):
+    from types import SimpleNamespace as NS
+    from app.services.data.event_provider import EventDataProvider
+    from app.services.data import (
+        cninfo_provider as cn,
+        szse_announcement_provider as sz,
+    )
+
+    ep = EventDataProvider()
+    monkeypatch.setattr(ep._get_cninfo(), "_throttle", lambda: None)
+    monkeypatch.setattr(sz.time, "sleep", lambda _: None)
+
+    def post(url, **kwargs):
+        if "data" in kwargs:  # 巨潮沪市已取完，深市被页数上限截断
+            is_sz = kwargs["data"]["column"] == "szse"
+            payload = {
+                "announcements": [
+                    {"secCode": "000001", "announcementTitle": "无关公告"}
+                ]
+                if is_sz
+                else [],
+                "hasMore": is_sz,
+            }
+        else:
+            rows = (
+                [
+                    {
+                        "secCode": ["000001", "000678"],
+                        "title": "股票交易异常波动暨风险提示公告",
+                        "id": "test",
+                    }
+                ]
+                if kwargs["json"]["pageNum"] == 1
+                else []
+            )
+            payload = {"announceCount": total, "data": rows}
+        return NS(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(cn.requests, "post", post)
+    result = ep.fetch_market_events(
+        "2026-11-27", max_pages=1, target_symbols={"000678", "600000"}
+    )
+    assert result.available and [e.symbol for e in result.data] == ["000678"]
+    assert result.query_info["coverage_complete_symbols"] == (
+        ["000678", "600000"] if complete else ["600000"]
+    )
+
+
+@pytest.mark.parametrize("source", ["cninfo", "szse"])
+def test_complete_pages_do_not_certify_interrupted_event_conversion(
+    monkeypatch, source
+):
+    from types import SimpleNamespace as NS
+    from app.services.data.event_provider import EventDataProvider
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    provider = EventDataProvider()
+    target = "000678" if source == "szse" else "600000"
+    # 终页已经收到，但后一条源记录不能转换；已转换的阳性记录仍然可用。
+    good = NS(
+        sec_code=target,
+        title="风险提示公告",
+        pdf_url=None,
+        announcement_time="2026-11-27",
+        announcement_id="1",
+    )
+    primary = ProviderResult(
+        ProviderStatus.OK,
+        [good, NS()] if source == "cninfo" else [],
+        {"complete_columns": ["sse"]},
+    )
+    monkeypatch.setattr(
+        provider._get_cninfo(), "query_announcements", lambda **kw: primary
+    )
+    monkeypatch.setattr(
+        provider._get_szse(),
+        "query_with_coverage",
+        lambda *args: (
+            [
+                {
+                    "event_fingerprint": "ok",
+                    "symbol": target,
+                    "raw_text": "风险提示公告",
+                },
+                {"event_fingerprint": "bad"},
+            ],
+            True,
+        ),
+    )
+    result = provider.fetch_market_events("2026-11-27", target_symbols={target})
+    assert [e.symbol for e in result.data] == [target]
+    assert result.query_info["coverage_complete_symbols"] == []
