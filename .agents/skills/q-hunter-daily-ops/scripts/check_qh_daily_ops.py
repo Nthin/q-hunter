@@ -58,6 +58,7 @@ def assess_tick_prefetch(
     interval: int = 60,
     overrun: float = 1.2,
     expected: bool = True,
+    cycle_evidence: dict | None = None,
 ) -> dict:
     """调用、数据、预算、负载四维独立判断；未知不能压成健康零值。"""
     import math
@@ -153,15 +154,37 @@ def assess_tick_prefetch(
     # 不嵌套在预取分支：禁用、未调用、缺字段均不能屏蔽调度 partial。
     load_keys = ("partial_evaluation", "load_shed_applied", "intraday_load_state")
     load_status = "complete" if all(k in manifest for k in load_keys) else "unknown"
-    if (
-        manifest.get("partial_evaluation")
-        or manifest.get("load_shed_applied")
-        or manifest.get("intraday_load_state") in {"open", "half_open"}
-    ):
+    partial = manifest.get("partial_evaluation")
+    reason = manifest.get("partial_evaluation_reason")
+    shed = manifest.get("load_shed_applied") or manifest.get("intraday_load_state") in {
+        "open",
+        "half_open",
+    }
+    evidence = cycle_evidence or {}
+    if partial is True and reason == "deadline_reserved_for_orders" and not shed:
+        load_status = "order_reserve_partial"
+        held = evidence.get("missing_held_symbols")
+        if held:
+            load_status = "degraded"
+            verdicts.append(f"must_handle: 委托预留周期持仓未评估 {held}")
+        else:
+            verdicts.append(
+                "observe: 为委托预留而未评全；"
+                + (
+                    "持仓已核实，待核下一充足周期"
+                    if held == []
+                    else "持仓评估证据不足，恢复未知"
+                )
+            )
+    elif partial or shed:
         load_status = "degraded"
         verdicts.append(
             "must_handle: 本周期降载/评估不完整，reason="
-            + str(manifest.get("intraday_load_reason"))
+            + str(
+                (reason or "unknown")
+                if partial
+                else manifest.get("intraday_load_reason")
+            )
         )
     elif load_status == "unknown":
         verdicts.append("unknown: 缺负载/评估完整性回显")
@@ -170,6 +193,13 @@ def assess_tick_prefetch(
         load_status = "degraded"
         verdicts.append(f"must_handle: deadline_ratio={ratio:.3f} 超 overrun={overrun}")
     duration = number(manifest.get("cycle_duration_seconds"))
+    if (
+        duration is not None
+        and duration > interval
+        and load_status == "order_reserve_partial"
+    ):
+        load_status = "degraded"
+        verdicts.append("must_handle: 已启用委托预留但周期实际超出调度间隔")
     if duration is not None and duration >= 0.85 * interval:
         verdicts.append(
             "observe: 周期耗时偏高；0.85×interval 仅观察线，不是负载守卫实际熔断条件"
@@ -214,6 +244,7 @@ def assess_tick_prefetch(
                 "intraday_load_state",
                 "intraday_load_reason",
                 "partial_evaluation",
+                "partial_evaluation_reason",
                 "load_shed_applied",
                 "ewma_duration_seconds",
             )
@@ -322,6 +353,80 @@ def assess_quote_price_fields(stats: dict, manifest: dict) -> dict:
     }
 
 
+def assess_cycle_inputs(manifest, probe):
+    """只联结同一次提交的 manifest 和同一会话/分钟的实际策略决策。"""
+    from collections import Counter
+
+    cycle = (manifest.get("tick_data_coordinator") or {}).get("cycle_id")
+    completed = manifest.get("last_intraday_tick_completed_at")
+    if not (
+        cycle
+        and completed
+        and probe
+        and probe.get("id") == cycle
+        and probe.get("completed_at") == completed
+        and probe.get("started_at") == manifest.get("last_intraday_tick_started_at")
+    ):
+        return {"status": "unknown", "reason": "无匹配的已完成周期", "cycle_id": cycle}
+    evaluated, ann, turnover = set(), Counter(), Counter()
+    rows = probe["rows"]
+    for r in rows:
+        q = r.get("quality") or {}
+        if q:
+            evaluated.add(r["symbol"])
+        a = q.get("announcement_coverage") or {}
+        if a.get("confirmed") is True and isinstance(a.get("event_count"), int):
+            ann["confirmed_empty" if a["event_count"] == 0 else "confirmed_events"] += 1
+        else:
+            ann["uncovered" if a.get("confirmed") is False else "unknown"] += 1
+        price = q.get("quote_price_contract") or {}
+        source = (price.get("field_sources") or {}).get("turnover_rate")
+        turnover[source or ("missing" if price else "unknown")] += 1
+    d = manifest.get("dragon_tiger_runtime") or {}
+    prov = d.get("provenance") or {}
+    audit = prov.get("single_day_audit")
+    slot = manifest.get("entry_slot") or {}
+    stored = manifest.get("decision_rows_written")
+    dedup = manifest.get("decision_rows_deduped")
+    counted = (
+        isinstance(stored, int)
+        and isinstance(dedup, int)
+        and len(rows) == stored + dedup
+    )
+    held = (
+        slot.get("positions")
+        if slot.get("query_ok") and probe.get("holdings_stable") and counted
+        else None
+    )
+    bars = manifest.get("intraday_bars_stats") or {}
+    return {
+        "status": "observed" if counted else "incomplete",
+        "cycle_id": cycle,
+        "completed_at": completed,
+        "decision_rows": len(rows),
+        "evaluated_symbols": sorted(evaluated),
+        "missing_held_symbols": sorted(set(held) - evaluated)
+        if isinstance(held, list) and all(r.get("quality") for r in rows)
+        else None,
+        "target_count": manifest.get("candidate_count_after_budget"),
+        "announcement_counts": dict(ann),
+        "turnover_field_sources": dict(turnover),
+        "turnover_missing_in_frames": bars.get("turnover_missing"),
+        "t1_fallback_legacy": bars.get("turnover_t1_fallback"),
+        "dragon_tiger": {
+            "trade_date": d.get("trade_date"),
+            "lane": d.get("lane_source"),
+            "status": d.get("provider_status"),
+            "report": prov.get("report_name"),
+            "raw_rows": prov.get("source_row_count"),
+            "single_day_audit": audit,
+            "single_day_symbols": prov.get("standardized_count")
+            if isinstance(audit, dict)
+            else None,
+        },
+    }
+
+
 def build_remote_script(timeout: int, session_id: int | None) -> str:
     session_expr = "None" if session_id is None else str(session_id)
     template = r"""
@@ -334,7 +439,7 @@ import subprocess
 import time
 import urllib.parse
 import urllib.request
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 
 __ASSESSMENTS__
 
@@ -451,6 +556,8 @@ def to_cst_now(system_config):
 
 
 def in_trading_window(now_cst):
+    if now_cst.weekday() >= 5:
+        return False
     hhmm = now_cst.hour * 100 + now_cst.minute
     in_morning = 930 <= hhmm <= 1130
     in_afternoon = 1300 <= hhmm <= 1500
@@ -471,53 +578,107 @@ def pick_session(sessions_payload):
     return items[0] if items else None
 
 
-def summarize_trades(trades_data):
-    items = []
-    if isinstance((trades_data or {}).get("data"), dict):
-        items = trades_data["data"].get("items") or []
-    latest = items[:10]
-    anomalies = []
-    rejected_count = 0
-    submission_unknown_count = 0
-    for item in latest:
+def summarize_trades(trades_data, order_flags=None):
+    # 最近十笔用于频率；在途、不确定和未识别状态始终扫描整个会话。
+    response = trades_data or {}
+    payload = response.get("data")
+    items = payload.get("items") if isinstance(payload, dict) else None
+    ok = response.get("ok") is True and isinstance(items, list) and all(isinstance(t, dict) for t in items)
+    if ok and payload.get("total", len(items)) != len(items):
+        ok = False
+    if not ok:
+        return {"query_ok": False, "error": response.get("error") or "订单未取得或清单不完整",
+                **dict.fromkeys(("latest_count", "recent", "filled_recent", "anomalies", "recent_counts", "open_orders", "open_order_count", "rejected_count_recent", "submission_unknown_count_recent", "submission_unknown_ratio_recent"))}
+    recent, open_orders, anomalies, counts = [], [], [], {}
+    for index, item in enumerate(items):
         status = item.get("order_status")
-        submission_status = item.get("submission_status")
-        reason = item.get("rejection_reason") or item.get("ord_rej_reason_detail") or ""
-        if status == "rejected":
-            rejected_count += 1
-        if status == "submission_unknown" or submission_status == "unknown":
-            submission_unknown_count += 1
-        if status in {"pending_cancel", "rejected", "partially_cancelled", "unknown_12", "submission_unknown"}:
-            anomalies.append({
-                "id": item.get("id"),
-                "symbol": item.get("symbol"),
-                "direction": item.get("direction"),
-                "order_status": status,
-                "submission_status": submission_status,
-                "reason": reason,
-            })
-    filled_recent = [
-        {
-            "id": item.get("id"),
-            "symbol": item.get("symbol"),
-            "direction": item.get("direction"),
-            "filled_quantity": item.get("filled_quantity"),
-            "filled_price": item.get("filled_price"),
-            "submitted_at": item.get("submitted_at"),
-            "filled_at": item.get("filled_at"),
-            "trigger_strategy_name": item.get("trigger_strategy_name"),
-        }
-        for item in latest
-        if item.get("order_status") == "filled"
-    ]
-    return {
-        "latest_count": len(latest),
-        "filled_recent": filled_recent,
-        "anomalies": anomalies,
-        "rejected_count_recent": rejected_count,
-        "submission_unknown_count_recent": submission_unknown_count,
-        "submission_unknown_ratio_recent": round(submission_unknown_count / max(len(latest), 1), 4),
-    }
+        extra = (order_flags or {}).get(str(item.get("id")), item.get("extra") or {})
+        reason = item.get("rejection_reason") or item.get("ord_rej_reason_detail")
+        if status == "price_rejected":
+            category = "local_price_rejected"
+        elif status == "rejected":
+            category = "broker_rejected"
+        elif status == "pending_cancel":
+            category = "pending_cancel"
+        elif status in {"bridge_error", "submission_unknown", "unknown_12"} or item.get("submission_status") == "unknown":
+            category = "submission_unknown"
+        elif status in {"submitted", "pending", "pending_new", "pending_trigger", "triggered", "partially_filled"}:
+            category = "limit_up_queue" if item.get("direction") == "buy" and extra.get("limit_up_buy_hold") is True else "working"
+        elif status in {"filled", "cancelled", "partially_cancelled", "expired"}:
+            category = status
+        else:
+            category = "unclassified"
+        row = {k: item.get(k) for k in ("id", "symbol", "direction", "order_status", "submitted_price", "filled_quantity", "filled_price", "submitted_at", "created_at", "filled_at", "trigger_strategy_name")}
+        row.update(category=category, reason=reason, queue_flag_known=str(item.get('id')) in (order_flags or {}) or 'limit_up_buy_hold' in extra,
+                   limit_up_buy_hold=extra.get('limit_up_buy_hold'), cancel_requested_at=extra.get("open_buy_cancel_requested_at"))
+        if category in {"working", "limit_up_queue", "pending_cancel", "submission_unknown", "unclassified"}:
+            open_orders.append(row)
+        if index < 10:
+            recent.append(row)
+            counts[category] = counts.get(category, 0) + 1
+            if category in {"broker_rejected", "local_price_rejected", "submission_unknown", "unclassified"}:
+                anomalies.append(row)
+    unknown = counts.get("submission_unknown", 0)
+    return {"query_ok": True, "latest_count": len(recent), "total": len(items), "recent": recent,
+            "recent_counts": counts, "open_orders": open_orders, "open_order_count": len(open_orders),
+            "filled_recent": [r for r in recent if r["category"] == "filled"], "anomalies": anomalies,
+            "rejected_count_recent": counts.get("local_price_rejected", 0) + counts.get("broker_rejected", 0),
+            "submission_unknown_count_recent": unknown,
+            "submission_unknown_ratio_recent": round(unknown / len(recent), 4) if recent else 0.0}
+
+
+def audit_price_rejections(summary):
+    # 仅当最近订单有价格争议才直连只读 GM；不触发业务行情缓存或真实报单。
+    import math, struct
+    cache = {}
+    def query(path, params):
+        key = (path, tuple(params.items()))
+        if key not in cache:
+            resp = bridge_fetch(bridge_base_url, path, bridge_token, params)
+            data = resp.get('data') if resp.get('ok') else None
+            cache[key] = (data.get('items') or ([data['item']] if data.get('item') else [])) if isinstance(data, dict) else []
+        return cache[key]
+    audits = []
+    for row in summary.get('recent') or []:
+        if row['category'] != 'local_price_rejected':
+            continue
+        rec = {'id': row['id'], 'symbol': row['symbol'], 'status': 'unknown', 'reason': row['reason']}
+        audits.append(rec)
+        reason = row['reason'] or ''
+        rate = re.search(r'限幅\s*([\d.]+)%', reason)
+        stamp = parse_iso(row['created_at'] or row['submitted_at'])
+        symbol = row['symbol'] or ''
+        if not rate or not stamp or not symbol.startswith(('60','00')) or not any(x in reason for x in ('高于涨停价','低于跌停价')):
+            continue
+        exchange = 'SHSE' if symbol.startswith('60') else 'SZSE'
+        day = stamp.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
+        days = query('/instruments/trading-dates', {'exchange':exchange, 'start_date':(day-dt.timedelta(days=32)).isoformat(), 'end_date':day.isoformat()})
+        dates = sorted({str((v.get('trade_date') or v.get('date') or v.get('value')) if isinstance(v,dict) else v)[:10] for v in days})
+        if day.isoformat() not in dates or dates.index(day.isoformat()) < 1:
+            continue
+        prev = dates[dates.index(day.isoformat())-1]
+        gm_symbol = exchange+'.'+symbol
+        bars = query('/market/history', {'symbol':gm_symbol, 'frequency':'1d', 'start_time':prev+' 00:00:00', 'end_time':prev+' 23:59:59', 'adjust':0, 'df':'false'})
+        values = [b.get('close') for b in bars if isinstance(b,dict) and str(b.get('eob') or b.get('bob'))[:10]==prev and b.get('symbol',gm_symbol)==gm_symbol]
+        if len(values)!=1:
+            continue
+        try:
+            close, price, ratio, tick = Decimal(str(values[0])), Decimal(str(row['submitted_price'])), Decimal(rate[1])/100, Decimal('.01')
+            if not (close.is_finite() and price.is_finite() and close > 0 and 0 < ratio < 1):
+                continue
+            prev_cent = close.quantize(tick, rounding=ROUND_HALF_UP)
+            lo = max(tick, min(prev_cent-tick, (prev_cent*(1-ratio)).quantize(tick, rounding=ROUND_HALF_UP)))
+            hi = max(prev_cent+tick, (prev_cent*(1+ratio)).quantize(tick, rounding=ROUND_HALF_UP))
+            cent = price.quantize(tick, rounding=ROUND_HALF_UP)
+            # 独立核报价分档，只接受整分或可证的浮点表示，不把真实亚分四舍五入为合法单。
+            f = float(cent)
+            # qh 宿主 Python 3.8 没有 math.ulp；正的整分价均为正规 binary64 数，ULP=2**(exp-53)。
+            valid_tick = price == cent or float(price)==struct.unpack('f',struct.pack('f',f))[0] or (f>0 and abs(float(price)-f)<=4*math.ldexp(1.0, math.frexp(f)[1]-53))
+            rec.update(previous_trade_date=prev, raw_close=str(close), previous_close_cent=str(prev_cent), adjust=0, tick=str(tick), limit_rate_from_order=str(ratio), bounds=[str(lo),str(hi)],
+                       status=('invalid_tick' if not valid_tick else 'legal_price_rejected' if lo<=cent<=hi else 'outside_bound'))
+        except (ValueError, OverflowError, struct.error, InvalidOperation):
+            continue
+    return audits
 
 
 def summarize_positions(positions_data):
@@ -589,10 +750,12 @@ import sys
 from sqlalchemy import text
 from app.db.engine import SessionLocal
 
+from datetime import datetime, timezone, timedelta
 session_id = int(sys.argv[1])
 result = {"strategy_status": [], "index_events": {}}
 db = SessionLocal()
 try:
+    db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
     if session_id > 0:
         strategy_sql = (
             "WITH expanded AS ("
@@ -617,6 +780,20 @@ try:
         )
         rows = db.execute(text(strategy_sql), {"session_id": session_id}).mappings().all()
         result["strategy_status"] = [dict(row) for row in rows]
+        flags = db.execute(text("SELECT id, extra->'limit_up_buy_hold' AS limit_up_buy_hold, extra->>'open_buy_cancel_requested_at' AS open_buy_cancel_requested_at FROM paper_trades_v2 WHERE session_id=:sid AND order_status IN ('submitted','pending','pending_new','pending_trigger','triggered','partially_filled','pending_cancel')"), {"sid": session_id}).mappings()
+        result['order_flags'] = {str(r['id']): dict(r) for r in flags}
+        m = db.execute(text('SELECT input_manifest FROM paper_trading_sessions WHERE id=:sid'), {'sid': session_id}).scalar() or {}
+        cycle_id = (m.get('tick_data_coordinator') or {}).get('cycle_id') or ''
+        start, end = (m.get(k) for k in ('last_intraday_tick_started_at', 'last_intraday_tick_completed_at'))
+        cst = timezone(timedelta(hours=8))
+        if start and end and datetime.fromisoformat(start) <= datetime.fromisoformat(end) and cycle_id.startswith(str(session_id)+':'):
+            stamp = datetime.strptime(cycle_id.split(':',1)[1], '%Y-%m-%d:%H%M').replace(tzinfo=cst)
+            if stamp <= datetime.fromisoformat(start) and (datetime.fromisoformat(start)-stamp).total_seconds() < 120:
+                params = {'sid': session_id, 'stamp': stamp, 'end': datetime.fromisoformat(end)}
+                rows = db.execute(text("SELECT symbol, extra->'market_data_quality' AS quality FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp ORDER BY id"), params).mappings()
+                result['cycle'] = {'id': cycle_id, 'started_at': start, 'completed_at': end, 'rows': [dict(r) for r in rows]}
+                # 末态仓位不能冒充开评仓位；本时段有成交则不作漏评判定。
+                result['cycle']['holdings_stable'] = not db.execute(text("SELECT EXISTS(SELECT 1 FROM paper_trades_v2 WHERE session_id=:sid AND filled_at BETWEEN :stamp AND :end)"), params).scalar()
 
     index_sql = (
         "WITH latest AS (SELECT MAX(effective_date) AS latest_date FROM index_constituent_events)"
@@ -810,7 +987,8 @@ if group_summary and group_summary.get("ok") and isinstance(group_summary.get("d
     if items:
         group_summary_item = items[0]
 
-trade_summary = summarize_trades(session_trades)
+trade_summary = summarize_trades(session_trades, strategy_data_db_probe.get("order_flags"))
+trade_summary['price_checks'] = audit_price_rejections(trade_summary) if selected_session_is_active else []
 position_summary = summarize_positions(session_positions)
 position_book_summary = summarize_position_book(position_summary)
 risks = []
@@ -978,18 +1156,21 @@ quote_price_quality = assess_quote_price_fields(session_input_manifest.get("intr
 suggestions.extend(eastmoney_error_history["observations"])
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
-active_trading_window = in_trading_window(now_cst)
+active_trading_window = (
+    in_trading_window(now_cst) and runtime_phase != "standby_non_trading_day"
+)
 
 # 判断函数与本地回归测试共用；远端嵌入同一实现，不维护第二份口径。
 minute_bars_cache_effect = assess_minute_bars_cache(
     minute_bars_cache_stats, intraday_perf_stats,
     active=active_trading_window and runtime_phase == "intraday_active",
 )
+cycle_inputs = assess_cycle_inputs(session_input_manifest, strategy_data_db_probe.get('cycle'))
 tick_prefetch_effect = assess_tick_prefetch(
     tick_coordinator_stats, session_input_manifest,
     interval=int(runtime_data.get("interval_seconds") or config_data.get("paper_trading_intraday_interval_seconds") or 60),
     overrun=float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2),
-    expected=bool(tick_enabled_members),
+    expected=bool(tick_enabled_members), cycle_evidence=cycle_inputs,
 )
 index_event_db = (
     strategy_data_db_probe.get("index_events")
@@ -1135,9 +1316,18 @@ else:
         lag = (now_cst.astimezone(last_tick.tzinfo) - last_tick).total_seconds()
         if lag > stale_seconds:
             risks.append(f"盘中心跳滞后 {int(lag)} 秒，超过阈值 {stale_seconds} 秒")
-    if trade_summary["anomalies"]:
-        risks.append(f"最近交易中存在 {len(trade_summary['anomalies'])} 笔异常订单状态")
-    if trade_summary.get("submission_unknown_ratio_recent", 0) > 0.05:
+    if not trade_summary["query_ok"]:
+        risks.append("订单查询未知，不能断言无拒单或在途：" + trade_summary["error"])
+    elif any(r["category"] in {"submission_unknown", "unclassified"} for r in trade_summary["open_orders"]):
+        risks.append("会话仍有送达或终态未确认的委托，核对券商对账")
+    for check in trade_summary['price_checks']:
+        if check['status'] == 'legal_price_rejected':
+            risks.append(f"本地价格拒单 {check['id']}：按同股上一交易日未复权昨收和订单限幅是合法价")
+        elif check['status'] == 'unknown':
+            suggestions.append(f"本地拒单 {check['id']} 的真实价格边界缺证，不能定性误拒")
+    if trade_summary["query_ok"] and trade_summary["recent_counts"].get("broker_rejected"):
+        suggestions.append("最近有券商拒单，按具体订单及拒因核对，不与本地价格保护合并")
+    if trade_summary["query_ok"] and trade_summary["submission_unknown_ratio_recent"] > 0.05:
         suggestions.append(
             f"最近交易 submission_unknown 占比 {trade_summary['submission_unknown_ratio_recent']:.2%}，"
             "需观察 gm-api agent 下单确认与 /orders/query 找回链路"
@@ -1149,6 +1339,15 @@ if candidate_summary_all.get("ok"):
 else:
     risks.append("candidate-summary 全量接口不可用")
 
+tick_candidate_note_consistency = {
+    "status": "unknown",
+    "reason": "group_summary_unavailable",
+    "summary_derived": None,
+    "summary_candidate_total": None,
+    "note_counts": None,
+    "coverage_note_count": 0,
+    "consistent": None,
+}
 if group_summary_item:
     selection_status = group_summary_item.get("selection_filter_status")
     if selection_status == "selection_filters_contract_degraded":
@@ -1194,6 +1393,10 @@ if group_summary_item:
         suggestions.append(
             f"候选池摘要出现 {len(_coverage_notes)} 条市值覆盖文案，应只有 1 条（重算后未去重）"
         )
+else:
+    suggestions.append(
+        "策略组候选池摘要不可用，候选池市值覆盖文案一致性未知"
+    )
 
 # tick 预取专项结论：只要 manifest 带协调器快照就报，不依赖 tick 策略成员或交易时段。
 # 预取由盘中调度在每个 tick 调用（只受 tick_data lane 门禁），与 tick 策略是否入组无关。
@@ -1861,6 +2064,7 @@ result = {
     "data_source_quality": {
         "provider_manifest": provider_manifest,
         "stockdb": stockdb_probe_summary,
+        "completed_cycle_inputs": cycle_inputs,
         "tick": data_source_strategy_summary.get("tick"),
         "index_rebalance": data_source_strategy_summary.get("index_rebalance"),
         "main_money_flow": data_source_strategy_summary.get("main_money_flow"),
@@ -1915,7 +2119,9 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
             + "\n"
             + inspect.getsource(assess_source_error_history)
             + "\n\n"
-            + inspect.getsource(assess_quote_price_fields),
+            + inspect.getsource(assess_quote_price_fields)
+            + "\n\n"
+            + inspect.getsource(assess_cycle_inputs),
         )
     )
 
@@ -1934,11 +2140,100 @@ def run_remote_python(script: str) -> str:
     return proc.stdout
 
 
+def observe_reserve_recovery(payload, cache_dir):
+    """只在本机保留待复核周期；绝不把同一周期或隔日、跨代观察算作恢复。"""
+    import os
+    import tempfile
+    from datetime import datetime
+
+    trade = payload["trading_business"]
+    cycle = payload["data_source_quality"]["completed_cycle_inputs"]
+    effect = payload["data_source_quality"]["tick"]["prefetch_effect"]
+    session = trade["selected_session"]
+    if not session.get("is_active") or cycle.get("status") != "observed":
+        return
+    key = cycle["cycle_id"]
+    group = trade["entry_gate"].get("config_generation_id")
+    target = cycle.get("target_count")
+    if not group or not isinstance(target, int) or target <= 0:
+        return
+    path = cache_dir / ("reserve-%s.json" % session["id"])
+    prior = json.loads(path.read_text()) if path.is_file() else None
+    now = datetime.fromisoformat(cycle["completed_at"])
+    scope = [group, key.split(":")[1], target]
+    if (
+        prior
+        and prior["scope"] == scope
+        and prior["cycle_id"] != key
+        and now > datetime.fromisoformat(prior["completed_at"])
+    ):
+        # 仅判读确实观察到的下一充足轮；跳过了中间周期就不能断言立即恢复。
+        lag = (
+            datetime.strptime(key.rsplit(":", 1)[1], "%H%M")
+            - datetime.strptime(prior["cycle_id"].rsplit(":", 1)[1], "%H%M")
+        ).total_seconds()
+        ample = (
+            effect["load_status"] == "complete"
+            and effect.get("partial_evaluation") is False
+        )
+        if ample and 0 < lag <= effect["interval_seconds"]:
+            n = len(cycle["evaluated_symbols"])
+            effect["reserve_followup"] = {
+                "from": prior["cycle_id"],
+                "to": key,
+                "evaluated": n,
+                "target": target,
+                "held_previously_verified": prior["missing_held_symbols"] == [],
+            }
+            if n < target and cycle["decision_rows"] == n:
+                msg = f"委托预留后的充足周期仍只评估 {n}/{target} 只，需核对缺票"
+                payload["actions"]["must_handle"].append(msg)
+                payload["actions"]["status"] = "blocked"
+        elif ample:
+            effect["reserve_followup"] = {
+                "from": prior["cycle_id"],
+                "to": key,
+                "immediate_recovery": "unknown_not_consecutively_observed",
+            }
+    if (
+        effect.get("partial_evaluation_reason") == "deadline_reserved_for_orders"
+        and effect.get("partial_evaluation") is True
+    ):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=cache_dir, delete=False) as f:
+            json.dump(
+                {
+                    **{
+                        k: cycle[k]
+                        for k in ("cycle_id", "completed_at", "missing_held_symbols")
+                    },
+                    "scope": scope,
+                },
+                f,
+            )
+        os.replace(f.name, path)
+    elif prior and prior["cycle_id"] != key:
+        path.unlink(missing_ok=True)
+
+
 def main() -> int:
+    import os
+    from pathlib import Path
+
     args = parse_args()
     try:
         output = run_remote_python(build_remote_script(args.timeout, args.session_id))
         payload: Any = json.loads(output)
+        try:
+            observe_reserve_recovery(
+                payload,
+                Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+                / "q-hunter-daily-ops",
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            payload["actions"]["observe"].append(f"委托预留的跨轮证据未知：{exc}")
+            if payload["actions"]["status"] == "healthy":
+                payload["actions"]["status"] = "attention"
     except Exception as exc:
         print(
             json.dumps(

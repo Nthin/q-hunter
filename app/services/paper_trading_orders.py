@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from typing import Any
@@ -42,7 +43,10 @@ from app.services.paper_trading_helpers import (
     RETRY_ROOT_TRADE_ID_KEY,
     RETRY_TRIGGER_REASON_KEY,
     _coerce_positive_int,
+    _format_order_price_text,
     _is_limit_up_buy_price,
+    _normalize_order_price,
+    _quantize_internal_order_price,
     _resolve_retry_trigger_reason,
     _utc_now,
     _validate_price_limit,
@@ -89,27 +93,188 @@ class OrderPlacementService(BasePaperSubService):
 
     # ---- 价格 helper --------------------------------------------------------
 
-    def get_close_price(self, symbol: str, trade_date: str) -> float | None:
-        result = self._service.provider.bars.get_daily_bars(
-            symbol, trade_date, trade_date
+    def _resolve_verified_prev_trade_date(
+        self, trade_date: str, symbol: str | None = None
+    ) -> tuple[bool, str | None]:
+        """用局部交易日历证明解析 < trade_date 的真实前一交易日。
+
+        返回 ``(supported, prev_date)``：当 provider 支持局部日历证明时 ``supported=True``
+        （即使因日历缺失/截断无法证实而返回 ``prev_date=None``）。宽窗日历不可覆盖时，
+        若指定了 ``symbol`` 且未复权缓存存在最近候选日，仍需局部日历证实中间无其他交易日。
+        """
+        bars = getattr(getattr(self._service, "provider", None), "bars", None)
+        resolve_fn = getattr(bars, "_resolve_verified_adjacent_trade_date", None)
+        if not callable(resolve_fn):
+            return False, None
+        target = trade_date[:10]
+        shared_primary_fn = getattr(
+            bars, "_resolve_shared_primary_prev_trade_date", None
         )
-        if not result.available or result.data is None:
-            return None
-        df = result.data
-        if df.empty or "close" not in df.columns:
-            return None
+        if callable(shared_primary_fn):
+            try:
+                primary_prev = shared_primary_fn(target, direction=-1)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                primary_prev = None
+            if (
+                isinstance(primary_prev, str)
+                and len(primary_prev) >= 10
+                and primary_prev[:10] < target
+            ):
+                return True, primary_prev[:10]
         try:
-            return float(df["close"].iloc[-1])
-        except (IndexError, ValueError):
+            prev_td = resolve_fn(trade_date, direction=-1)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            prev_td = None
+        cal_prev = (
+            prev_td[:10] if isinstance(prev_td, str) and len(prev_td) >= 10 else None
+        )
+        if symbol:
+            cached_raw_fn = getattr(
+                bars, "_resolve_verified_prev_from_cached_raw", None
+            )
+            if callable(cached_raw_fn):
+                try:
+                    try:
+                        cand_td = cached_raw_fn(
+                            symbol, trade_date, after_date=cal_prev
+                        )
+                    except TypeError:
+                        cand_td = cached_raw_fn(symbol, trade_date)
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    cand_td = None
+                if isinstance(cand_td, str) and len(cand_td) >= 10:
+                    cand_norm = cand_td[:10]
+                    if cand_norm < target and (
+                        cal_prev is None or cand_norm > cal_prev
+                    ):
+                        return True, cand_norm
+        return True, cal_prev
+
+    def _resolve_verified_sell_dates(
+        self, end_date: str, symbol: str | None = None
+    ) -> tuple[bool, list[str] | None]:
+        """与昨收共用局部日历证明，解析卖出兜底允许尝试的目标/前一交易日列表。"""
+        bars = getattr(getattr(self._service, "provider", None), "bars", None)
+        resolve_fn = getattr(bars, "_resolve_verified_sell_fallback_dates", None)
+        if not callable(resolve_fn):
+            return False, None
+        target = end_date[:10]
+        shared_primary_fn = getattr(
+            bars, "_resolve_shared_primary_prev_trade_date", None
+        )
+        if callable(shared_primary_fn):
+            try:
+                primary_prev = shared_primary_fn(target, direction=-1)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                primary_prev = None
+            if (
+                isinstance(primary_prev, str)
+                and len(primary_prev) >= 10
+                and primary_prev[:10] < target
+            ):
+                return True, [target, primary_prev[:10]]
+        try:
+            dates = resolve_fn(end_date)
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            return True, None
+        if isinstance(dates, list) and all(
+            isinstance(d, str) and len(d) >= 10 for d in dates
+        ):
+            resolved = [d[:10] for d in dates]
+            prev_in_resolved = max((d for d in resolved if d < target), default=None)
+            if symbol:
+                cached_raw_fn = getattr(
+                    bars, "_resolve_verified_prev_from_cached_raw", None
+                )
+                if callable(cached_raw_fn):
+                    try:
+                        try:
+                            cand_td = cached_raw_fn(
+                                symbol, target, after_date=prev_in_resolved
+                            )
+                        except TypeError:
+                            cand_td = cached_raw_fn(symbol, target)
+                    except (AttributeError, RuntimeError, TypeError, ValueError):
+                        cand_td = None
+                    if isinstance(cand_td, str) and len(cand_td) >= 10:
+                        cand_norm = cand_td[:10]
+                        if cand_norm < target and (
+                            prev_in_resolved is None or cand_norm > prev_in_resolved
+                        ):
+                            resolved = [d for d in resolved if d >= target]
+                            resolved.append(cand_norm)
+            return True, resolved
+        return True, None
+
+    @staticmethod
+    def _extract_exact_date_close(result: Any, target_date: str) -> float | None:
+        if result is None or not getattr(result, "available", False):
+            return None
+        df = getattr(result, "data", None)
+        if df is None or df.empty or "close" not in df.columns:
+            return None
+        target = target_date[:10]
+        try:
+            date_col = "__bt_date_key" if "__bt_date_key" in df.columns else "date"
+            if date_col in df.columns:
+                matched = df[df[date_col].astype(str).str[:10] == target]
+                if matched.empty:
+                    return None
+                val = float(matched["close"].iloc[-1])
+            elif len(df) == 1:
+                val = float(df["close"].iloc[-1])
+            else:
+                return None
+            return val if math.isfinite(val) and val > 0 else None
+        except (IndexError, TypeError, ValueError):
             return None
 
+    def get_close_price(self, symbol: str, trade_date: str) -> float | None:
+        """委托和持仓估值只使用目标交易日实际报价，不使用分析用的后复权价格。"""
+        result = self._service.provider.bars.get_daily_bars(
+            symbol, trade_date, trade_date, adjust="", persist_to_db=False
+        )
+        return self._extract_exact_date_close(result, trade_date)
+
     def get_prev_close(self, symbol: str, trade_date: str) -> float | None:
-        """获取前一交易日未复权收盘价，用于涨跌停预校验。"""
+        """获取真实前一交易日未复权收盘价，用于涨跌停预校验。
+
+        优先按局部已验证交易日历定位 ``< trade_date`` 的最近交易日（验证候选日至目标日
+        之间无其他交易日即可，不被更早期 30/10 天历史覆盖缺失绑架）并精确取该日未复权收盘价：
+        - 不依赖 ``trade_date`` 当日收盘发布（盘中或当日上游异常不影响已缓存昨收）；
+        - 不要求 10/30 天历史全量覆盖，跨周末/长假均由日历证实，不猜节假日；
+        - 前一交易日缺失或邻接无法证实时返回 None，不拿更早陈旧交易日冒充昨收。
+        """
         td = date_type.fromisoformat(trade_date)
-        lookback = (td - timedelta(days=10)).isoformat()
+        supported, target_prev_date = self._resolve_verified_prev_trade_date(
+            trade_date, symbol=symbol
+        )
+        if target_prev_date is not None:
+            result = self._service.provider.bars.get_daily_bars(
+                symbol,
+                target_prev_date,
+                target_prev_date,
+                adjust="",
+                persist_to_db=False,
+            )
+            return self._extract_exact_date_close(result, target_prev_date)
+
+        # 日历不可验证或单测桩场景：仅当自然日前一日存在精确行情（间隔 1 自然日，中间不可能
+        # 插入其他交易日）时采信前收；真实 provider 下绝不猜跨周末/节假日。
+        if td.weekday() in (1, 2, 3, 4):
+            yesterday = (td - timedelta(days=1)).isoformat()
+            yest_result = self._service.provider.bars.get_daily_bars(
+                symbol, yesterday, yesterday, adjust="", persist_to_db=False
+            )
+            yest_close = self._extract_exact_date_close(yest_result, yesterday)
+            if yest_close is not None:
+                return yest_close
+        if supported:
+            return None
+
         result = self._service.provider.bars.get_daily_bars(
             symbol,
-            lookback,
+            (td - timedelta(days=10)).isoformat(),
             trade_date,
             adjust="",
             persist_to_db=False,
@@ -119,15 +284,25 @@ class OrderPlacementService(BasePaperSubService):
         df = result.data
         if df.empty or "close" not in df.columns:
             return None
+        info = getattr(result, "query_info", None) or {}
         try:
             date_col = "__bt_date_key" if "__bt_date_key" in df.columns else "date"
             if date_col in df.columns:
                 prev_df = df[df[date_col].astype(str).str[:10] < trade_date]
-                if not prev_df.empty:
-                    return float(prev_df["close"].iloc[-1])
+                if prev_df.empty:
+                    return None
+                prev_row_date = str(prev_df[date_col].iloc[-1])[:10]
+                if (
+                    info.get("coverage_complete") is not True
+                    and (td - date_type.fromisoformat(prev_row_date)).days != 1
+                ):
+                    return None
+                val = float(prev_df["close"].iloc[-1])
+                return val if math.isfinite(val) and val > 0 else None
             if len(df) < 2:
                 return None
-            return float(df["close"].iloc[-2])
+            val = float(df["close"].iloc[-2])
+            return val if math.isfinite(val) and val > 0 else None
         except (IndexError, TypeError, ValueError):
             return None
 
@@ -138,8 +313,12 @@ class OrderPlacementService(BasePaperSubService):
         prev_close: float | None,
         trade_date: str | None = None,
     ) -> float | None:
-        """卖出价格兜底链：本地持仓 avg_cost → prev_close → bridge 持仓市价 → 最近一日收盘价。"""
-        # 1. 本地持仓 avg_cost
+        """卖出价格兜底链：本地持仓 avg_cost → prev_close → bridge 持仓市价 → 最近一日收盘价。
+
+        由内部记账均价或持仓市值/数量推导申报价时，按交易所分档（ROUND_HALF_UP）取整分，
+        不修改持久持仓 avg_cost 与成交归因 cost_basis_at_fill。
+        """
+        # 1. 本地持仓 avg_cost（记账均价仅在构造申报价时取合法整分）
         pos = (
             self.db.query(PaperPosition)
             .filter(
@@ -149,31 +328,55 @@ class OrderPlacementService(BasePaperSubService):
             .first()
         )
         if pos is not None and pos.avg_cost is not None and pos.avg_cost > 0:
-            return float(pos.avg_cost)
+            quantized = _quantize_internal_order_price(pos.avg_cost)
+            if quantized is not None:
+                return quantized
         # 2. 前收盘价
         if prev_close is not None and prev_close > 0:
-            return float(prev_close)
-        # 3. bridge 持仓推导市价
+            normalized = _normalize_order_price(prev_close)
+            if normalized is not None:
+                return normalized
+        # 3. bridge 持仓推导市价（仅在构造申报价时取合法整分）
         if pos is not None and pos.market_value and pos.quantity and pos.quantity > 0:
             derived = pos.market_value / pos.quantity
             if derived > 0:
-                return float(derived)
+                quantized = _quantize_internal_order_price(derived)
+                if quantized is not None:
+                    return quantized
 
-        # 4. 最近一日收盘价
+        # 4. 最近一日收盘价（与昨收共用局部日历证明，不拿多日陈旧缓存冒充）
         try:
             end_date = trade_date
             if end_date is None:
                 end_date = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
             parsed_end_date = date_type.fromisoformat(end_date)
-            lookback_start = (parsed_end_date - timedelta(days=30)).isoformat()
-            daily_result = self._service.provider.bars.get_daily_bars(
-                symbol, lookback_start, end_date
+            _, candidate_dates = self._resolve_verified_sell_dates(
+                end_date, symbol=symbol
             )
-            if daily_result.available and daily_result.data is not None:
-                daily_bars = daily_result.data
-                if not daily_bars.empty and "close" in daily_bars.columns:
-                    close_price = float(daily_bars["close"].iloc[-1])
-                    if close_price > 0:
+            if candidate_dates is not None:
+                for cand_date in candidate_dates:
+                    daily_result = self._service.provider.bars.get_daily_bars(
+                        symbol, cand_date, cand_date, adjust="", persist_to_db=False
+                    )
+                    close_price = self._extract_exact_date_close(
+                        daily_result, cand_date
+                    )
+                    if close_price is not None:
+                        return close_price
+            else:
+                cand_fallback = [end_date]
+                if parsed_end_date.weekday() in (1, 2, 3, 4):
+                    cand_fallback.append(
+                        (parsed_end_date - timedelta(days=1)).isoformat()
+                    )
+                for cand_date in cand_fallback:
+                    daily_result = self._service.provider.bars.get_daily_bars(
+                        symbol, cand_date, cand_date, adjust="", persist_to_db=False
+                    )
+                    close_price = self._extract_exact_date_close(
+                        daily_result, cand_date
+                    )
+                    if close_price is not None:
                         return close_price
         except Exception:
             logger.debug(
@@ -302,19 +505,22 @@ class OrderPlacementService(BasePaperSubService):
             if isinstance(sizing_basis, dict)
             else {}
         )
+        normalized_price = _normalize_order_price(price)
+        effective_price = normalized_price if normalized_price is not None else price
+
         limit_up_hold_extra = (
             {_LIMIT_UP_BUY_HOLD_KEY: True}
-            if _is_limit_up_buy_price(symbol, price, prev_close)
+            if _is_limit_up_buy_price(symbol, effective_price, prev_close)
             else {}
         )
 
         # 涨跌停预校验
-        valid, reason = _validate_price_limit(symbol, price, prev_close)
+        valid, reason = _validate_price_limit(symbol, effective_price, prev_close)
         if not valid:
             logger.warning(
-                "buy order price_rejected: symbol=%s price=%.2f reason=%s",
+                "buy order price_rejected: symbol=%s price=%s reason=%s",
                 symbol,
-                price,
+                _format_order_price_text(effective_price),
                 reason,
             )
             rejection_category, recommended_action = classify_trade_submission_result(
@@ -327,7 +533,7 @@ class OrderPlacementService(BasePaperSubService):
                 direction="buy",
                 idempotency_key=idempotency_key,
                 quantity=quantity,
-                submitted_price=price,
+                submitted_price=effective_price,
                 trigger_strategy_code=trigger_code,
                 submitted_at=_utc_now(),
                 order_status="price_rejected",
@@ -355,7 +561,7 @@ class OrderPlacementService(BasePaperSubService):
             side="BUY",
             quantity=quantity,
             price_mode="LIMIT",
-            limit_price=price,
+            limit_price=effective_price,
         )
 
         bridge_raw_extra = self._extract_bridge_raw_extra(resp)
@@ -378,7 +584,7 @@ class OrderPlacementService(BasePaperSubService):
             direction="buy",
             idempotency_key=idempotency_key,
             quantity=quantity,
-            submitted_price=price,
+            submitted_price=effective_price,
             trigger_strategy_code=trigger_code,
             submitted_at=_utc_now(),
             extra={
@@ -562,13 +768,16 @@ class OrderPlacementService(BasePaperSubService):
         if retry_extra_patch:
             trade_extra.update(retry_extra_patch)
 
+        normalized_price = _normalize_order_price(price)
+        effective_price = normalized_price if normalized_price is not None else price
+
         # 涨跌停预校验
-        valid, reason = _validate_price_limit(symbol, price, prev_close)
+        valid, reason = _validate_price_limit(symbol, effective_price, prev_close)
         if not valid:
             logger.warning(
-                "sell order price_rejected: symbol=%s price=%.2f reason=%s",
+                "sell order price_rejected: symbol=%s price=%s reason=%s",
                 symbol,
-                price,
+                _format_order_price_text(effective_price),
                 reason,
             )
             rejection_category, recommended_action = classify_trade_submission_result(
@@ -581,7 +790,7 @@ class OrderPlacementService(BasePaperSubService):
                 direction="sell",
                 idempotency_key=idempotency_key,
                 quantity=quantity,
-                submitted_price=price,
+                submitted_price=effective_price,
                 trigger_strategy_code=trigger_code,
                 submitted_at=_utc_now(),
                 order_status="price_rejected",
@@ -606,7 +815,7 @@ class OrderPlacementService(BasePaperSubService):
             side="SELL",
             quantity=quantity,
             price_mode="LIMIT",
-            limit_price=price,
+            limit_price=effective_price,
         )
 
         bridge_raw_extra = self._extract_bridge_raw_extra(resp)
@@ -630,7 +839,7 @@ class OrderPlacementService(BasePaperSubService):
             direction="sell",
             idempotency_key=idempotency_key,
             quantity=quantity,
-            submitted_price=price,
+            submitted_price=effective_price,
             trigger_strategy_code=trigger_code,
             submitted_at=_utc_now(),
             extra=trade_extra,

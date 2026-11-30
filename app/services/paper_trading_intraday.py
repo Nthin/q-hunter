@@ -42,6 +42,7 @@ import json
 import logging
 import math
 import time as _time_mod
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_type, timedelta
 from typing import TYPE_CHECKING, Any
@@ -221,7 +222,14 @@ _symbol_event_view_cache: dict[
 # ---------------------------------------------------------------------------
 _intraday_bars_day_cache: dict[str, Any] = {
     "trade_date": "",
+    "window": None,
     "frames": {},
+    "raw_frames": {},
+    "frame_bar_revs": {},
+    "frame_verified_dates": {},
+    "fallback_expires": {},
+    "cal_rev": None,
+    "cal_facts": None,
     "db_missing": set(),
     "provider_verified": set(),
 }
@@ -239,7 +247,14 @@ def _reset_intraday_day_caches_if_needed(trade_date: str) -> None:
     if _intraday_bars_day_cache["trade_date"] == trade_date:
         return
     _intraday_bars_day_cache["trade_date"] = trade_date
+    _intraday_bars_day_cache["window"] = None
     _intraday_bars_day_cache["frames"] = {}
+    _intraday_bars_day_cache["raw_frames"] = {}
+    _intraday_bars_day_cache["frame_bar_revs"] = {}
+    _intraday_bars_day_cache["frame_verified_dates"] = {}
+    _intraday_bars_day_cache["fallback_expires"] = {}
+    _intraday_bars_day_cache["cal_rev"] = None
+    _intraday_bars_day_cache["cal_facts"] = None
     _intraday_bars_day_cache["db_missing"] = set()
     _intraday_bars_day_cache["provider_verified"] = set()
     _crowding_xs_cache["trade_date"] = ""
@@ -1221,12 +1236,38 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     state.gateway.prefetch_snapshots(
         candidates, bridge_symbols=list(local_positions), turnover_trade_date=trade_date
     )
+    held_symbols = frozenset(
+        str(s).strip().zfill(6) for s in local_positions if str(s).strip()
+    )
+
+    def _allow_intraday_bar_backfill(_sym: str, is_held: bool) -> bool:
+        remaining = _remaining_cycle_seconds(
+            state.cycle_monotonic_start, interval_seconds
+        )
+        return load_guard.should_continue_candidate_loop(
+            state.evaluated_count,
+            remaining,
+            has_position=is_held,
+        )
+
     state.intraday_daily_bars_cache = _get_intraday_daily_bars_for_tick(
         service,
         candidates,
         start_date=state.lookback_start,
         end_date=(td - timedelta(days=1)).isoformat(),
+        prev_trade_date=state.prev_trade_date,
+        stats=state.intraday_bars_stats,
+        held_symbols=held_symbols,
+        can_start_provider_fetch=_allow_intraday_bar_backfill,
     )
+    if (
+        isinstance(state.intraday_daily_bars_cache, _FrozenIntradayPool)
+        and state.intraday_daily_bars_cache.deferred_symbols
+    ):
+        state.partial_evaluation = True
+        state.partial_evaluation_reason = "deadline_reserved_for_orders"
+        load_decision.partial_evaluation = True
+        load_decision.partial_evaluation_reason = state.partial_evaluation_reason
     state.need_events = intraday_strategies_need_lane(
         service.registry, strategies.keys(), "events"
     )
@@ -2850,6 +2891,21 @@ def _drop_strategies_for_disabled_lanes(
     return removed
 
 
+class _FrozenIntradayPool(dict):
+    """单轮备池冻结视图：区分“本轮已备齐（含已证无数据）”“因委托预留延后”与“未备池”。"""
+
+    def __init__(
+        self,
+        mapping: dict[str, pd.DataFrame] | None = None,
+        *,
+        prepared_symbols: frozenset[str] = frozenset(),
+        deferred_symbols: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(mapping or {})
+        self.prepared_symbols = prepared_symbols
+        self.deferred_symbols = deferred_symbols
+
+
 def _build_intraday_daily_bars(
     service: "PaperTradingService",
     symbol: str,
@@ -2865,41 +2921,76 @@ def _build_intraday_daily_bars(
     from datetime import date as _date
 
     yesterday = (_date.fromisoformat(trade_date) - timedelta(days=1)).isoformat()
-    cached = bars_cache.get(symbol) if bars_cache is not None else None
-    if cached is not None:
-        df = cached.copy()
-        # P5：缓存尾行必须落在前一交易日，否则 adj_factor（尾 close ÷ 快照
-        # prev_close）会错位（停牌 / 缓存缺尾）。校验失败则弃用缓存回退
-        # provider 重拉，并回写到当日帧缓存（标记 provider_verified 避免重复重拉）。
+    if isinstance(bars_cache, _FrozenIntradayPool):
+        sym_key = str(symbol).strip().zfill(6)
         if (
-            prev_trade_date
-            and not df.empty
-            and "date" in df.columns
-            and str(df["date"].iloc[-1])[:10] != prev_trade_date
-            and symbol not in _intraday_bars_day_cache["provider_verified"]
+            symbol in bars_cache.deferred_symbols
+            or sym_key in bars_cache.deferred_symbols
         ):
-            if stats is not None:
-                stats["stale_tail_refetch"] = stats.get("stale_tail_refetch", 0) + 1
+            return None
+        if (
+            symbol in bars_cache.prepared_symbols
+            or sym_key in bars_cache.prepared_symbols
+        ):
+            cached = bars_cache.get(symbol)
+            if cached is None and sym_key != symbol:
+                cached = bars_cache.get(sym_key)
+            if cached is None:
+                return None
+            df = cached.copy()
+        else:
             daily_result = service.provider.bars.get_daily_bars(
                 symbol, start_date, yesterday
             )
-            _intraday_bars_day_cache["provider_verified"].add(symbol)
-            if daily_result.available and daily_result.data is not None:
-                df = daily_result.data.copy()
-                _intraday_bars_day_cache["frames"][symbol] = daily_result.data
-            # provider 也拉不到更新数据时保留缓存序列（可能确实停牌）
+            if not daily_result.available or daily_result.data is None:
+                return None
+            df = daily_result.data.copy()
     else:
-        daily_result = service.provider.bars.get_daily_bars(
-            symbol, start_date, yesterday
-        )
-        if not daily_result.available or daily_result.data is None:
-            return None
-        df = daily_result.data.copy()
-        # 回写当日帧缓存，后续 tick 不再重复走 provider（P1 增量路径）。
-        if bars_cache is not None:
-            _intraday_bars_day_cache["frames"][symbol] = daily_result.data
-            _intraday_bars_day_cache["db_missing"].discard(symbol)
-            _intraday_bars_day_cache["provider_verified"].add(symbol)
+        cached = bars_cache.get(symbol) if bars_cache is not None else None
+        if cached is not None:
+            df = cached.copy()
+            # P5：缓存尾行必须落在前一交易日，否则 adj_factor（尾 close ÷ 快照
+            # prev_close）会错位（停牌 / 缓存缺尾）。校验失败则弃用缓存回退
+            # provider 重拉，并回写到当日帧缓存（标记 provider_verified 避免重复重拉）。
+            if (
+                prev_trade_date
+                and not df.empty
+                and "date" in df.columns
+                and str(df["date"].iloc[-1])[:10] != prev_trade_date
+                and symbol not in _intraday_bars_day_cache["provider_verified"]
+            ):
+                if stats is not None:
+                    stats["stale_tail_refetch"] = stats.get("stale_tail_refetch", 0) + 1
+                daily_result = service.provider.bars.get_daily_bars(
+                    symbol, start_date, yesterday
+                )
+                _intraday_bars_day_cache["provider_verified"].add(symbol)
+                if daily_result.available and daily_result.data is not None:
+                    df = daily_result.data.copy()
+                    _intraday_bars_day_cache["frames"][symbol] = daily_result.data
+                    _intraday_bars_day_cache.setdefault("raw_frames", {}).pop(
+                        symbol, None
+                    )
+                    _intraday_bars_day_cache.setdefault("frame_bar_revs", {}).pop(
+                        symbol, None
+                    )
+                # provider 也拉不到更新数据时保留缓存序列（可能确实停牌）
+        else:
+            daily_result = service.provider.bars.get_daily_bars(
+                symbol, start_date, yesterday
+            )
+            if not daily_result.available or daily_result.data is None:
+                return None
+            df = daily_result.data.copy()
+            # 回写当日帧缓存，后续 tick 不再重复走 provider（P1 增量路径）。
+            if bars_cache is not None:
+                _intraday_bars_day_cache["frames"][symbol] = daily_result.data
+                _intraday_bars_day_cache.setdefault("raw_frames", {}).pop(symbol, None)
+                _intraday_bars_day_cache.setdefault("frame_bar_revs", {}).pop(
+                    symbol, None
+                )
+                _intraday_bars_day_cache["db_missing"].discard(symbol)
+                _intraday_bars_day_cache["provider_verified"].add(symbol)
     if df.empty:
         return None
     if "date" not in df.columns:
@@ -3027,35 +3118,603 @@ def _get_prev_trade_date_cached(
     return prev_td
 
 
+def _get_intraday_pool_revisions(
+    service: PaperTradingService,
+    symbols: list[str],
+) -> tuple[Any, str, dict[str, str]] | None:
+    """备池入口单次批量管道核对已发布日历版本与整池各标的规范后复权行情版本。"""
+    bars = getattr(getattr(service, "provider", None), "bars", None)
+    if bars is None:
+        return None
+    pool_rev_fn = getattr(bars, "get_intraday_pool_revisions", None)
+    state_fn = getattr(bars, "get_published_intraday_calendar_state", None)
+    proj_fn = getattr(bars, "project_intraday_history_frame", None)
+    if not (callable(pool_rev_fn) and callable(state_fn) and callable(proj_fn)):
+        return None
+    try:
+        raw_revs = pool_rev_fn(symbols, adjust="hfq", exchange="SSE")
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not (isinstance(raw_revs, tuple) and len(raw_revs) == 2):
+        return None
+    cur_cal_rev, bar_revs = raw_revs
+    if not (isinstance(cur_cal_rev, str) and isinstance(bar_revs, dict)):
+        return None
+    clean_bar_revs = {
+        str(k): v for k, v in bar_revs.items() if isinstance(v, str)
+    }
+    return bars, cur_cal_rev, clean_bar_revs
+
+
+def _resolve_intraday_calendar_facts(
+    bars: Any,
+    cur_cal_rev: str,
+    start_date: str,
+    end_date: str,
+) -> tuple[str, list[str] | None, dict[str, str], frozenset[str]] | None:
+    """在日历版本变更或有缺票需要投影时读取已发布日历事实，同版本/同区间直接复用缓存。"""
+    cached_facts = _intraday_bars_day_cache.get("cal_facts")
+    if (
+        isinstance(cached_facts, tuple)
+        and len(cached_facts) == 6
+        and cached_facts[0] == cur_cal_rev
+        and cached_facts[1] == start_date
+        and cached_facts[2] == end_date
+    ):
+        return (
+            cached_facts[0],
+            cached_facts[3],
+            cached_facts[4],
+            cached_facts[5],
+        )
+    try:
+        state = bars.get_published_intraday_calendar_state(start_date, end_date)
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        return None
+    if not (isinstance(state, tuple) and len(state) == 4):
+        return None
+    state_rev, expected_dates, proven_prev_map, proven_open_dates = state
+    if not (
+        isinstance(state_rev, str)
+        and (expected_dates is None or isinstance(expected_dates, list))
+        and isinstance(proven_prev_map, dict)
+        and isinstance(proven_open_dates, (set, frozenset))
+    ):
+        return None
+    frozen_open = frozenset(proven_open_dates)
+    _intraday_bars_day_cache["cal_facts"] = (
+        state_rev,
+        start_date,
+        end_date,
+        expected_dates,
+        proven_prev_map,
+        frozen_open,
+    )
+    return (state_rev, expected_dates, proven_prev_map, frozen_open)
+
+
+def _resolve_intraday_pool_expected_tail(
+    *,
+    end_date: str,
+    prev_trade_date: str | None,
+    expected_dates: list[str] | None,
+    proven_prev_map: dict[str, str],
+) -> str | None:
+    """推导本轮备池用于识别缺尾行的目标尾日（优先采用已证完整日历，不猜节假日）。"""
+    if expected_dates is not None:
+        return expected_dates[-1] if expected_dates else None
+    end_key = str(end_date or "").strip()[:10]
+    cand = str(prev_trade_date or "").strip()[:10]
+    if cand and (not end_key or cand <= end_key):
+        in_closed_gap = any(
+            prev_d and target_d and prev_d < cand < target_d
+            for target_d, prev_d in proven_prev_map.items()
+        )
+        if not in_closed_gap:
+            return cand
+    if not end_key:
+        return None
+    for target_d, prev_d in proven_prev_map.items():
+        if prev_d and target_d and prev_d < end_key < target_d:
+            return prev_d
+    try:
+        if datetime.strptime(end_key, "%Y-%m-%d").weekday() >= 5:
+            return None
+    except ValueError:
+        return None
+    return end_key
+
+
+def _is_canonical_sina_daily_result(bars_provider: Any, daily_res: Any) -> bool:
+    """判断 provider 返回的日线结果是否属于可共享落库的规范新浪后复权序列。"""
+    shareable_fn = getattr(bars_provider, "_shareable_daily_prices", None)
+    if callable(shareable_fn):
+        try:
+            return bool(shareable_fn(daily_res, "hfq"))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+    source = (getattr(daily_res, "query_info", None) or {}).get("source")
+    return source in ("sina", "disk_cache", "disk_cache+akshare_incremental")
+
+
+def _resolve_fallback_mem_ttl(bars_provider: Any, daily_res: Any) -> float:
+    """为只读备源与无数据结果计算有界短内存 TTL（绝不冻结全天）。"""
+    ttl_fn = getattr(bars_provider, "_resolve_daily_mem_ttl", None)
+    ttl_sec = 60.0
+    if callable(ttl_fn):
+        try:
+            raw_ttl = float(ttl_fn(daily_res))
+            if math.isfinite(raw_ttl) and raw_ttl > 0:
+                ttl_sec = raw_ttl
+        except (AttributeError, KeyError, TypeError, ValueError):
+            ttl_sec = 60.0
+    return min(ttl_sec, 300.0)
+
+
 def _get_intraday_daily_bars_for_tick(
     service: "PaperTradingService",
     symbols: list[str],
     *,
     start_date: str,
     end_date: str,
+    prev_trade_date: str | None = None,
+    stats: dict[str, Any] | None = None,
+    held_symbols: set[str] | frozenset[str] | None = None,
+    can_start_provider_fetch: Callable[[str, bool], bool] | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """P1：按 trade_date 复用盘中 T-1 日线帧缓存。
+    """P1：在每轮备池入口统一采样已发布日历与各股规范行情版本，补齐缺票/缺尾/重开缺日与只读备源后返回本轮冻结视图。
 
-    - 首 tick：全量 symbol 批量查 daily_bars；
-    - 后续 tick：仅对新出现的 symbol（不在 frames 且未标记 db_missing）增量查库；
-    - `db_missing` 记录当日查过但无覆盖的 symbol，避免每 tick 重复查空；
-      这些 symbol 后续由 `_build_intraday_daily_bars` 走 provider 单票回退。
-    返回 dict 为缓存内部 frames 的引用；消费方只读（copy 后使用）。
+    - 备池入口单次批量管道获取日历版本与整池后复权行情版本（稳定全 PG 热池与稳定只读备源热池下 Redis 往返数近似恒定）；
+    - 行情版本变化的标的仅重读对应 PG 行，并核对其全部 7 个持久源字段与规范 `sina-v2` 一致后才登记新版本与已核验可见日期集合；
+      旧日历下被休市隐藏而未核验的原始行在重开扩大可见范围时自动重读 PG 并补齐 7 字段核验；
+    - 备池阶段优先持仓，并在每次发起可跳过的慢补取（含准备期二次收敛）前按既有负载守卫检查委托预留，
+      非持仓预算不足时延后至下一充足轮（不缓存为空数据、不把慢 I/O 移回消费期）；
+    - 返回 `_FrozenIntradayPool` 冻结视图，本轮逐票消费仅复制历史并追加当日快照，消费期零 Redis/PG/上游请求。
     """
     frames: dict[str, pd.DataFrame] = _intraday_bars_day_cache["frames"]
+    raw_frames: dict[str, pd.DataFrame] = _intraday_bars_day_cache.setdefault(
+        "raw_frames", {}
+    )
+    frame_bar_revs: dict[str, str | None] = _intraday_bars_day_cache.setdefault(
+        "frame_bar_revs", {}
+    )
+    frame_verified_dates: dict[str, frozenset[str]] = (
+        _intraday_bars_day_cache.setdefault("frame_verified_dates", {})
+    )
+    fallback_expires: dict[str, float] = _intraday_bars_day_cache.setdefault(
+        "fallback_expires", {}
+    )
     db_missing: set[str] = _intraday_bars_day_cache["db_missing"]
+    provider_verified: set[str] = _intraday_bars_day_cache["provider_verified"]
+
     normalized = [str(s).strip().zfill(6) for s in symbols if str(s).strip()]
     normalized = [s for s in dict.fromkeys(normalized) if len(s) == 6 and s.isdigit()]
-    missing = [s for s in normalized if s not in frames and s not in db_missing]
-    if missing:
+    if not normalized:
+        return _FrozenIntradayPool({}, prepared_symbols=frozenset())
+
+    held_set = frozenset(
+        str(s).strip().zfill(6) for s in (held_symbols or ()) if str(s).strip()
+    )
+
+    window = (start_date, end_date)
+    prev_window = _intraday_bars_day_cache.get("window")
+    if prev_window is not None and prev_window != window:
+        frames.clear()
+        raw_frames.clear()
+        frame_bar_revs.clear()
+        frame_verified_dates.clear()
+        fallback_expires.clear()
+        db_missing.clear()
+        provider_verified.clear()
+        _intraday_bars_day_cache["cal_facts"] = None
+    _intraday_bars_day_cache["window"] = window
+
+    now_mono = _time_mod.monotonic()
+    for sym in normalized:
+        exp = fallback_expires.get(sym)
+        if exp is not None and now_mono >= exp:
+            frames.pop(sym, None)
+            raw_frames.pop(sym, None)
+            frame_bar_revs.pop(sym, None)
+            frame_verified_dates.pop(sym, None)
+            fallback_expires.pop(sym, None)
+            db_missing.discard(sym)
+            provider_verified.discard(sym)
+
+    budget_deferred: set[str] = set()
+
+    for _prep_pass in range(2):
+        budget_deferred.clear()
+        pool_rev_ctx = _get_intraday_pool_revisions(service, normalized)
+        cal_facts: (
+            tuple[str, list[str] | None, dict[str, str], frozenset[str]] | None
+        ) = None
+        bars_provider: Any = getattr(getattr(service, "provider", None), "bars", None)
+        pool_bar_revs: dict[str, str] = {}
+
+        if pool_rev_ctx is not None:
+            bars_provider, cur_cal_rev, pool_bar_revs = pool_rev_ctx
+            # 1. 先按单次批量管道返回的行情版本淘汰价量已变更（或此前 PG 滞后未盖章）的标的。
+            for sym in normalized:
+                live_bar_rev = pool_bar_revs.get(sym)
+                if live_bar_rev is None:
+                    continue
+                if (sym in frames or sym in db_missing) and frame_bar_revs.get(
+                    sym
+                ) != live_bar_rev:
+                    frames.pop(sym, None)
+                    raw_frames.pop(sym, None)
+                    frame_bar_revs.pop(sym, None)
+                    frame_verified_dates.pop(sym, None)
+                    fallback_expires.pop(sym, None)
+                    db_missing.discard(sym)
+                    provider_verified.discard(sym)
+
+            cal_changed = _intraday_bars_day_cache.get("cal_rev") != cur_cal_rev
+            need_cal_facts = cal_changed or any(
+                s not in frames and s not in db_missing for s in normalized
+            )
+            if need_cal_facts:
+                cal_facts = _resolve_intraday_calendar_facts(
+                    bars_provider, cur_cal_rev, start_date, end_date
+                )
+                if cal_facts is not None:
+                    eff_cal_rev, expected_dates, proven_prev_map, proven_open_dates = (
+                        cal_facts
+                    )
+                    if _intraday_bars_day_cache.get("cal_rev") != eff_cal_rev:
+                        _intraday_bars_day_cache["cal_rev"] = eff_cal_rev
+                        db_missing.clear()
+                        provider_verified.clear()
+                        _prev_trade_date_cache.clear()
+                        req_open = (
+                            set(expected_dates)
+                            if expected_dates is not None
+                            else set(proven_open_dates)
+                        )
+                        for sym in list(frames.keys()):
+                            raw_df = raw_frames.get(sym)
+                            if (
+                                raw_df is None
+                                or raw_df.empty
+                                or "date" not in raw_df.columns
+                            ):
+                                frames.pop(sym, None)
+                                frame_bar_revs.pop(sym, None)
+                                frame_verified_dates.pop(sym, None)
+                                fallback_expires.pop(sym, None)
+                                continue
+                            raw_dates = set(raw_df["date"].astype(str).str.slice(0, 10))
+                            if req_open and not req_open.issubset(raw_dates):
+                                raw_frames.pop(sym, None)
+                                frames.pop(sym, None)
+                                frame_bar_revs.pop(sym, None)
+                                frame_verified_dates.pop(sym, None)
+                                fallback_expires.pop(sym, None)
+                                continue
+                            projected = bars_provider.project_intraday_history_frame(
+                                sym,
+                                raw_df,
+                                start_date,
+                                end_date,
+                                expected_trade_dates=expected_dates,
+                                proven_prev_map=proven_prev_map,
+                            )
+                            if projected.empty:
+                                frames.pop(sym, None)
+                                frame_verified_dates.pop(sym, None)
+                                fallback_expires.pop(sym, None)
+                            else:
+                                proj_dates = (
+                                    frozenset(
+                                        projected["date"].astype(str).str.slice(0, 10)
+                                    )
+                                    if "date" in projected.columns
+                                    else frozenset()
+                                )
+                                verified_dates = frame_verified_dates.get(sym)
+                                if verified_dates is None or not proj_dates.issubset(
+                                    verified_dates
+                                ):
+                                    # 交易日重开纳入了旧日历下未核验的原始行：淘汰并重读 PG 做全 7 字段核验。
+                                    raw_frames.pop(sym, None)
+                                    frames.pop(sym, None)
+                                    frame_bar_revs.pop(sym, None)
+                                    frame_verified_dates.pop(sym, None)
+                                    fallback_expires.pop(sym, None)
+                                else:
+                                    frames[sym] = projected
+                        for sym in list(fallback_expires.keys()):
+                            if sym not in frames:
+                                fallback_expires.pop(sym, None)
+
+        missing = [s for s in normalized if s not in frames and s not in db_missing]
+        if not missing:
+            break
+
+        expected_dates = cal_facts[1] if cal_facts is not None else None
+        proven_prev_map = cal_facts[2] if cal_facts is not None else {}
+        proven_open_dates = cal_facts[3] if cal_facts is not None else frozenset()
+        req_open = (
+            set(expected_dates) if expected_dates is not None else set(proven_open_dates)
+        )
+        expected_tail = _resolve_intraday_pool_expected_tail(
+            end_date=end_date,
+            prev_trade_date=prev_trade_date,
+            expected_dates=expected_dates,
+            proven_prev_map=proven_prev_map,
+        )
+        confirmed_holiday_window = expected_dates is not None and not expected_dates
+        get_daily_bars_fn = getattr(bars_provider, "get_daily_bars", None)
+        can_use_provider = callable(get_daily_bars_fn) and not confirmed_holiday_window
+        raw_loader = getattr(
+            bars_provider, "_get_daily_bars_partial_raw_with_bar_rev", None
+        )
+        matcher = getattr(
+            bars_provider, "intraday_frame_matches_canonical_sina", None
+        )
+
         fetched = _load_intraday_daily_bars_cache(
             service, missing, start_date=start_date, end_date=end_date
         )
-        frames.update(fetched)
+        need_provider: list[str] = []
+        stale_tail_symbols: set[str] = set()
+
         for s in missing:
-            if s not in fetched:
+            raw_df = fetched.get(s)
+            if raw_df is None or raw_df.empty:
+                if can_use_provider and s not in provider_verified:
+                    need_provider.append(s)
+                else:
+                    db_missing.add(s)
+                    if s in pool_bar_revs:
+                        frame_bar_revs[s] = pool_bar_revs[s]
+                continue
+
+            raw_dates = (
+                set(raw_df["date"].astype(str).str.slice(0, 10))
+                if "date" in raw_df.columns
+                else set()
+            )
+            raw_tail = max(raw_dates) if raw_dates else ""
+
+            if bars_provider is not None and cal_facts is not None:
+                raw_frames[s] = raw_df
+                live_bar_rev = pool_bar_revs.get(s)
+                has_canonical_redis = (
+                    isinstance(live_bar_rev, str) and ":1:" in live_bar_rev
+                )
+                canon_df: pd.DataFrame | None = None
+                canon_bar_rev: str | None = live_bar_rev
+                if has_canonical_redis and callable(raw_loader):
+                    try:
+                        loaded_canon, loaded_rev = raw_loader(
+                            s, start_date, end_date, "hfq"
+                        )
+                        if isinstance(loaded_canon, pd.DataFrame) and isinstance(
+                            loaded_rev, str
+                        ):
+                            canon_df = loaded_canon
+                            canon_bar_rev = loaded_rev
+                    except (
+                        AttributeError,
+                        KeyError,
+                        OSError,
+                        RuntimeError,
+                        TypeError,
+                        ValueError,
+                    ):
+                        canon_df = None
+                projected = bars_provider.project_intraday_history_frame(
+                    s,
+                    raw_df,
+                    start_date,
+                    end_date,
+                    expected_trade_dates=expected_dates,
+                    proven_prev_map=proven_prev_map,
+                    preloaded_verified_df=canon_df,
+                )
+                if not projected.empty:
+                    frames[s] = projected
+                    proj_dates = (
+                        frozenset(projected["date"].astype(str).str.slice(0, 10))
+                        if "date" in projected.columns
+                        else frozenset()
+                    )
+                    if has_canonical_redis and callable(matcher):
+                        if canon_df is not None and matcher(
+                            raw_df,
+                            canon_df,
+                            start_date,
+                            end_date,
+                            expected_trade_dates=expected_dates,
+                            proven_prev_map=proven_prev_map,
+                        ):
+                            frame_bar_revs[s] = canon_bar_rev
+                            frame_verified_dates[s] = proj_dates
+                        else:
+                            # PG 滞后于规范 sina-v2 时不盖新版本章，留待下轮恢复。
+                            frame_bar_revs[s] = None
+                            frame_verified_dates.pop(s, None)
+                    else:
+                        frame_bar_revs[s] = live_bar_rev
+                        frame_verified_dates[s] = proj_dates
+                else:
+                    frame_verified_dates.pop(s, None)
+            else:
+                raw_frames[s] = raw_df
+                frames[s] = raw_df
+                frame_verified_dates[s] = frozenset(raw_dates)
+
+            missing_proven_open = bool(req_open and not req_open.issubset(raw_dates))
+            stale_tail = bool(expected_tail and raw_tail < expected_tail)
+            if (
+                can_use_provider
+                and s not in provider_verified
+                and (missing_proven_open or stale_tail or s not in frames)
+            ):
+                if stale_tail:
+                    stale_tail_symbols.add(s)
+                need_provider.append(s)
+            elif s not in frames:
                 db_missing.add(s)
-    return frames
+                if s in pool_bar_revs:
+                    frame_bar_revs[s] = pool_bar_revs[s]
+
+        if not need_provider:
+            break
+
+        if held_set:
+            need_provider = [s for s in need_provider if s in held_set] + [
+                s for s in need_provider if s not in held_set
+            ]
+
+        fetched_any = False
+        for s in need_provider:
+            is_held = s in held_set
+            if can_start_provider_fetch is not None and not can_start_provider_fetch(
+                s, is_held
+            ):
+                # 触发既有委托预留守卫：延后至下一充足轮，不缓存为空数据也不保留半截帧。
+                frames.pop(s, None)
+                raw_frames.pop(s, None)
+                frame_bar_revs.pop(s, None)
+                frame_verified_dates.pop(s, None)
+                fallback_expires.pop(s, None)
+                db_missing.discard(s)
+                provider_verified.discard(s)
+                budget_deferred.add(s)
+                continue
+            if s in stale_tail_symbols and stats is not None:
+                stats["stale_tail_refetch"] = stats.get("stale_tail_refetch", 0) + 1
+            fetched_any = True
+            daily_res = get_daily_bars_fn(s, start_date, end_date)
+            provider_verified.add(s)
+            live_bar_rev = pool_bar_revs.get(s)
+            if (
+                daily_res.available
+                and isinstance(daily_res.data, pd.DataFrame)
+                and not daily_res.data.empty
+            ):
+                if _is_canonical_sina_daily_result(bars_provider, daily_res):
+                    canon_raw = daily_res.data.copy()
+                    canon_dates = (
+                        set(canon_raw["date"].astype(str).str.slice(0, 10))
+                        if "date" in canon_raw.columns
+                        else set()
+                    )
+                    canon_tail = max(canon_dates) if canon_dates else ""
+                    if bars_provider is not None and cal_facts is not None:
+                        projected = bars_provider.project_intraday_history_frame(
+                            s,
+                            canon_raw,
+                            start_date,
+                            end_date,
+                            expected_trade_dates=expected_dates,
+                            proven_prev_map=proven_prev_map,
+                            preloaded_verified_df=canon_raw,
+                        )
+                    else:
+                        projected = canon_raw
+                    raw_frames[s] = canon_raw
+                    db_missing.discard(s)
+                    if not projected.empty:
+                        frames[s] = projected
+                    else:
+                        frames.pop(s, None)
+                    # 仅通过原子读回 (canon, rev) 且全 7 字段核对一致才认领新版本，绝不事后贴标签。
+                    stamped_rev: str | None = None
+                    if callable(raw_loader) and callable(matcher):
+                        try:
+                            loaded_canon, loaded_rev = raw_loader(
+                                s, start_date, end_date, "hfq"
+                            )
+                            if (
+                                isinstance(loaded_canon, pd.DataFrame)
+                                and isinstance(loaded_rev, str)
+                                and matcher(
+                                    canon_raw,
+                                    loaded_canon,
+                                    start_date,
+                                    end_date,
+                                    expected_trade_dates=expected_dates,
+                                    proven_prev_map=proven_prev_map,
+                                )
+                            ):
+                                stamped_rev = loaded_rev
+                        except (
+                            AttributeError,
+                            KeyError,
+                            OSError,
+                            RuntimeError,
+                            TypeError,
+                            ValueError,
+                        ):
+                            stamped_rev = None
+                    frame_bar_revs[s] = stamped_rev
+                    if stamped_rev is not None and not projected.empty:
+                        frame_verified_dates[s] = (
+                            frozenset(projected["date"].astype(str).str.slice(0, 10))
+                            if "date" in projected.columns
+                            else frozenset()
+                        )
+                    else:
+                        frame_verified_dates.pop(s, None)
+                    still_incomplete = bool(
+                        req_open and not req_open.issubset(canon_dates)
+                    ) or bool(expected_tail and canon_tail < expected_tail)
+                    if still_incomplete:
+                        fallback_expires[s] = (
+                            _time_mod.monotonic()
+                            + _resolve_fallback_mem_ttl(bars_provider, daily_res)
+                        )
+                    else:
+                        fallback_expires.pop(s, None)
+                else:
+                    # 只读备源（GM / StockDB 等）：保留在进程内短 TTL 内存，绝不写 PG/Redis。
+                    raw_frames.pop(s, None)
+                    frame_verified_dates.pop(s, None)
+                    frames[s] = daily_res.data.copy()
+                    db_missing.discard(s)
+                    if live_bar_rev is not None:
+                        frame_bar_revs[s] = live_bar_rev
+                    else:
+                        frame_bar_revs.pop(s, None)
+                    fallback_expires[s] = (
+                        _time_mod.monotonic()
+                        + _resolve_fallback_mem_ttl(bars_provider, daily_res)
+                    )
+            else:
+                if s in frames:
+                    fallback_expires[s] = _time_mod.monotonic() + 60.0
+                else:
+                    frames.pop(s, None)
+                    raw_frames.pop(s, None)
+                    frame_verified_dates.pop(s, None)
+                    db_missing.add(s)
+                    if live_bar_rev is not None:
+                        frame_bar_revs[s] = live_bar_rev
+                    else:
+                        frame_bar_revs.pop(s, None)
+                    fallback_expires[s] = _time_mod.monotonic() + 60.0
+
+        # 备池准备期间若共享日历版本发生真实变更，在交付本轮消费前统一按最终日历收敛一次。
+        if (
+            _prep_pass == 0
+            and fetched_any
+            and cal_facts is not None
+            and bars_provider is not None
+        ):
+            post_rev_ctx = _get_intraday_pool_revisions(service, [])
+            if post_rev_ctx is not None and post_rev_ctx[1] != cal_facts[0]:
+                continue
+        break
+
+    return _FrozenIntradayPool(
+        {s: frames[s] for s in normalized if s in frames and s not in budget_deferred},
+        prepared_symbols=frozenset(s for s in normalized if s not in budget_deferred),
+        deferred_symbols=frozenset(budget_deferred),
+    )
 
 
 def _load_intraday_daily_bars_cache(

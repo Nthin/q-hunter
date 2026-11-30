@@ -8,6 +8,8 @@ import json
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import text
+
 from app.db.engine import SessionLocal
 from app.db.models import DecisionSnapshot
 
@@ -28,6 +30,7 @@ def main() -> int:
 
     db = SessionLocal()
     try:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         rows = (
             db.query(DecisionSnapshot)
             .filter(
@@ -45,6 +48,7 @@ def main() -> int:
                 "session_id": row.context_id,
                 "symbol": row.symbol,
                 "decision_time": row.decision_time.isoformat(),
+                "created_at": row.created_at.isoformat() if row.created_at else None,
                 "final_action": row.final_action,
                 "final_score": row.final_score,
                 "reason_summary": row.reason_summary,

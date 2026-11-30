@@ -41,84 +41,119 @@ ssh -f -N -L 44000:127.0.0.1:44000 qh
 # 后续 BASE=http://127.0.0.1:44000
 ```
 
-- 模拟盘组：group 4，会话 5。信号门槛 `open_threshold=0.52`；2026-11-20 00:50 起代际 `gen-0006-021632b8232f9d57`：同时最多 5 只（按证券去重，含持仓和在途/不确定买单）、无全天单票上限、买入冷却 0、不额外留现金，09:35 到 10:00 前每票累计新增买入最多用首批可交易现金的 1/5。`gen-0006` 之前是 10 只/10%/冷却 1，两代结果不可直接合并比较。当前值以 manifest 的 `config_generation` 和 `action_policy_snapshot` 回显为准，不以本行为准。
+- 模拟盘组：group 4，会话 5。信号门槛 `open_threshold=0.52`；2026-11-20 00:50 起代际 `gen-0006-021632b8232f9d57`：同时最多 5 只（按证券去重，含持仓和在途/不确定买单）、无全天单票上限、买入冷却 0、不额外留现金，09:35 到 10:00 前每票累计新增买入最多用首批可交易现金的 1/5。`gen-0006` 之前是 10 只/10%/冷却 1，两代结果不可直接合并比较。R18 于 11-30 上线；gen-0007 → gen-0008 是实现变化，实核业务参数未变。收益按实现与组快照分层，不能把换代写成调参。当前值以 manifest 的 `config_generation` 和 `action_policy_snapshot` 回显为准。
 - ABR mutex：`impact_sweep_recovery` / `liquidity_crash_recovery` / `intraday_execution_follow`，`mutex_group=abr_tick`。
 - 每日原始证据目录：`docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/`。
 - 累计索引：`docs/harness/postmarket-evidence/index.json`；只保存派生统计、成熟度、原始文件 SHA-256 与分析窗口，不替代原始证据。
 
 ## Phase 0 — 前置发现与完整证据导出
 
-1. 确认时间 ≥15:00、`GET /health` 正常，动态发现 active session 并读取 `input_manifest/group_snapshot`。
+1. 当日采集须在收盘后确认服务健康、动态发现 active session。**往日复核先找目标日/会话的本地目录**：已有原件只读回放；不要重新发现今天的会话或读实时 manifest、Sweep、归因来补昨天。仅补导数据库中确有日期的事实，并保留实际读取时间。
 2. 创建当日原始目录，保存以下 API 原始响应：
    - `session.json`、`trades.json`、`positions.json`；
-   - `daily-freeze.json`（按日冻结：当日 trades 切片 + 当日 decisions 聚合 + manifest 切片，见 5.6）；
+   - `daily-freeze.json`（按日冻结：当日 trades 切片 + 当日 decisions 聚合 + manifest 切片，见第 5 步）；
    - `attribution-strategy_contribution.json`、`attribution-signal_family.json`、`attribution-entry_route.json`、`attribution-daily.json`；
    - `sweep-status.json`、`sweep-ledger.json`。
 3. 通过 qh 容器内 SQLAlchemy **只读**导出完整 DecisionSnapshot（包含 `linked_trade_id=NULL`）。该文件展开 `hunt_signals`/`avoid_hits` 后可达数百 MB（10-12 约 240 MB）；裸管道 300 s 曾留下约 111 MB 的**截断 JSON**。固定在 **qh 端先 gzip 再经 SSH 传输**（在本机 gzip 不会减少网络传输量），执行工具超时设为 **2,400,000 ms（40 分钟）**。远端启用 pipefail，全部校验后才落盘：
 
 ```bash
-# 使用 bash 执行；DAY/SID 根据目标日和已发现会话填写，DEST 已存在时按第 4 步选 revision-N。
-DAY=YYYY-MM-DD; SID={S}
-DEST=docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json
-TMP=$(mktemp -d)
+# 仅读取第 2 步已采集的 session.json；往日可预设 DAY，多会话可预设 SID。没有唯一目标就停止。
+set -e
+DAY=${DAY:-$(TZ=Asia/Shanghai date +%F)}
+SID=${SID:-$(python3 - "$DAY" <<'PY'
+import sys
+from pathlib import Path
+base=Path('docs/harness/postmarket-evidence/raw'); prefix=sys.argv[1].replace('-','')+'-session-'
+ids=[p.name[len(prefix):] for p in base.glob(prefix+'*') if p.name[len(prefix):].isdigit() and (p/'session.json').is_file()]
+if len(ids)!=1: raise SystemExit('没有唯一的目标日冻结会话，请先完成第 2 步或指定 SID')
+print(ids[0])
+PY
+)}
+DEST="docs/harness/postmarket-evidence/raw/${DAY//-/}-session-${SID}/decisions.json"
+(
+set -e
+validate_decisions() {
+  PYTHONPATH=.agents/skills/q-hunter-postmarket-review/scripts python3 - "$1" "$DAY" "$SID" <<'PY'
+import sys
+from pathlib import Path
+from frozen_evidence import decision_rows, read_object
+print(sys.argv[2], '已核决策行:', len(decision_rows(read_object(Path(sys.argv[1])), sys.argv[2], int(sys.argv[3]))))
+PY
+}
+if test -f "$DEST"; then validate_decisions "$DEST"; exit 0; fi
+TMP=$(mktemp -d "$(dirname "$DEST")/.decision-export.XXXXXXXX")
 if ssh qh "bash -o pipefail -c 'docker exec -i q_hunter_app python - --date $DAY --session-id $SID | gzip -1'" \
   < .agents/skills/q-hunter-postmarket-review/scripts/export_decision_snapshots.py \
   > "$TMP/decisions.json.gz" 2> "$TMP/decisions.err" \
+  && ! grep -Fq 'Exited due to signal' "$TMP/decisions.err" \
   && gzip -t "$TMP/decisions.json.gz" \
   && gzip -dc "$TMP/decisions.json.gz" > "$TMP/decisions.json" \
-  && python3 - "$TMP/decisions.json" "$DAY" "$SID" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    d = json.load(f)
-assert d['date'] == sys.argv[2] and d['session_id'] == int(sys.argv[3])
-assert d['total'] == len(d['items'])
-print(d['date'], d['total'], len(d['items']))
-PY
+  && validate_decisions "$TMP/decisions.json"
 then
-  # 不覆盖已有冻结证据；先校验 JSON，再发布最终文件。
-  test ! -e "$DEST" && mv "$TMP/decisions.json" "$DEST"
+  # 已有原件不覆盖；不同则保留本次候选，按第 4 步登记修订。
+  if test -e "$DEST"; then cmp -s "$TMP/decisions.json" "$DEST" || { echo "不同版本保留于 $TMP" >&2; exit 1; }; else ln "$TMP/decisions.json" "$DEST"; fi
+  rm "$TMP/decisions.json" "$TMP/decisions.json.gz" "$TMP/decisions.err"; rmdir "$TMP"
 else
   echo "导出失败，保留 $TMP 中的错误与截断文件供排查；不得用于验证" >&2
   exit 1
 fi
+)
 ```
 
-   判定规则：SSH/远端 Python/gzip 任一失败、错误文件出现 `Exited due to signal`、gzip 校验失败、JSON 不可解析、date/session 不符或 `total != len(items)` 一律视为**导出失败**，不得发布最终文件或继续 A2/A9/A10/tail 分析。错误文件留在独立临时目录，避免并行任务混用；排查后可重跑。`entry_funnel.latest` 是最近一次运行口径，仅在覆盖同一目标窗口时与导出条数核对，不把相近量级当完整性证明。
+   判定规则：SSH/远端 Python/gzip 任一失败、错误文件出现 `Exited due to signal`、gzip 校验失败、JSON 不可解析、逐行日期/会话不符、ID 重复或 `total != len(items)` 一律视为**导出失败**，不得发布最终文件或继续 A2/A9/A10/tail 分析。错误文件留在独立临时目录，避免并行任务混用；排查后可重跑。`entry_funnel.latest` 是最近一次运行口径，仅在覆盖同一目标窗口时与导出条数核对，不把相近量级当完整性证明。
 
-4. 幂等规则：同 date/session 再执行时先计算 SHA-256；相同则不重复写；不同则保留 `revision-N` 并在报告列出变化原因，禁止静默覆盖历史证据。
-5. 从全部原始证据完整重建累计索引并读回；禁止仅凭哈希或追加调用成功声称计数正确：
+4. 幂等规则：同 date/session 再执行时直接校验、复用已有原件，不再导出带有新读取时间的副本。确需补采修订时另存 `revision-N`，核对 SHA-256 并在报告列出变化原因，禁止静默覆盖历史证据。
+   **往日只认目标日证据**：检查器按 `--raw-root`、日期和会话定位原件。有目录即离线；往日即使目录不存在也不回退实时。滚动键只认采集/完成时点属于目标日的冻结材料；带明确交易日的 `entry_funnel.latest` 可单独核对。缺失标未知，不把今天的账户、动作分布或漏数补成昨天的零。
+
+5. **按日期冻结证据（2026-10-20 裁决，R6）**：`trades.json` 是会话级累计快照、`session.json` 的 `input_manifest` 是最近一次运行口径，两者均不按日冻结（历史反例：10-08/10-09/10-16 三目录 trades.json sha 相同）。因此每日采集时**必须**追加导出按日冻结文件：
 
 ```bash
-python .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
+# 与前面决策导出共用 DAY、SID 和 DEST；先校验临时件，不直接重定向覆盖历史。
+(
+  set -eu
+  dir=$(dirname "$DEST"); original="$dir/daily-freeze.json"; candidate="$original"
+  if ! test -f "$original"; then
+    candidate=$(mktemp "$dir/.daily-freeze.XXXXXXXX")
+    ssh qh "docker exec -i q_hunter_app python - --date $DAY --session-id $SID" \
+      < .agents/skills/q-hunter-postmarket-review/scripts/export_daily_freeze.py > "$candidate"
+  fi
+  PYTHONPATH=.agents/skills/q-hunter-postmarket-review/scripts python3 - "$dir" "$candidate" "$DAY" "$SID" <<'PY'
+import sys
+from pathlib import Path
+from frozen_evidence import read_object, decision_rows, cumulative_rows, check_freeze, frozen_sell_costs
+d, tmp, day, sid = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+f = read_object(tmp); orders = cumulative_rows(read_object(d/'trades.json'), sid)
+check_freeze(f, day, sid, orders, decision_rows(read_object(d/'decisions.json'), day, sid))
+frozen_sell_costs(f, orders)
+PY
+  if test "$candidate" != "$original"; then
+    if ln "$candidate" "$original" || cmp -s "$candidate" "$original"; then rm "$candidate"; else
+      printf '原件未覆盖；候选 %s 已保留，按第 4 步核查\n' "$candidate" >&2; exit 1
+    fi
+  fi
+)
+```
+
+- 同一只读事务导出：按 CST 创建日的订单（含撤单受理、费用、冻结成本）、决策动作计数、日末现金/权益/各票库存、截至日末的累计卖单成本小表，以及注明读取时间的 manifest。数据库里没有该日收盘资金快照时留空，不能拿现在的持仓替代。
+- 按日订单对累计清单的**同日逐单**，包括数量、价、终态、费用和时间；按日决策数及动作分布对独立全决策导出，不要求订单数等于决策数。索引登记四份主原件和已有辅助原件哈希；缺件标未知、实体或哈希冲突报错，不覆盖历史件。累计实费与历史样本保留。
+- 幂等规则同第 4 步：已有原件就地核对，不重导；显式补采另存修订，不覆盖原件。
+
+6. **冻结并核对完成后**，从全体原始证据重建索引并读回。进程非零退出时不得继续用旧索引宣称通过。原终端 CSV 不在场时，仅可用 `--fee-recovery-baseline-index` 沿用整文件哈希相同的已验收恢复层（`previously_verified_overlay`，不等于本轮重验原件）；源变动、哈希不符或未登记仍失败。首建且原件齐全时可不传该参数。
+
+```bash
+python3 .agents/skills/q-hunter-postmarket-review/scripts/rebuild_postmarket_index.py \
   --evidence-root docs/harness/postmarket-evidence/raw \
   --fee-recovery-json docs/harness/postmarket-evidence/raw/20260916-session-5/fee-recovery-with-terminal-export-audit.json \
   --fee-recovery-baseline-index docs/harness/postmarket-evidence/index.json \
   --output docs/harness/postmarket-evidence/index.json
 ```
 
-索引进程非零退出时不得继续用旧索引宣称本次重建通过。`--fee-recovery-baseline-index` 用于读取重建前已验收的哈希登记：当前工作区原终端 CSV 不在场时，仅可沿用整文件哈希相同的恢复层，输出 `previously_verified_overlay` 和缺失源路径；不等于本轮重验原件。恢复层变动、现存源哈希不符或未登记仍硬失败；首建且原件齐全时可不传该参数。
-
-5.5 **补执行（往日）时必须冻结 manifest**：`entry_funnel.latest` / `signal_ensemble.*` / `entry_dispatch` 等均为「最近一次运行」口径，次日盘中 tick 会将其滚动覆盖。若在次日或之后补做往日验证，必须在采集完 `session.json` 后**立即**基于本地快照运行检查脚本，或让脚本优先读取本地 `session.json`；不得让脚本从实时 API 重读 manifest。否则 `latest.trade_date != --date`，A9 等依赖 `latest` 的检查会落入「缺少目标交易日 funnel」WARN，产生与当日真实状态不符的假象（09-15 补做于 09-16 的实测反例：实时 `latest` 已滚动为 2026-09-16，本地快照复跑则 A9 为 PASS）。此判定逻辑本身正确（防止用滚动后的 `latest` 冒充目标日），**不得因此修改脚本**，只修正采集时点。
-
-5.6 **按日期冻结证据（2026-10-20 裁决，R6）**：`trades.json` 是会话级累计快照、`session.json` 的 `input_manifest` 是最近一次运行口径，两者均不按日冻结（历史反例：10-08/10-09/10-16 三目录 trades.json sha 相同）。因此每日采集时**必须**追加导出按日冻结文件：
-
-```bash
-# DAY/SID 同上；与 Phase 0 其余采集同批执行
-ssh qh "docker exec -i q_hunter_app python - --date $DAY --session-id $SID" \
-  < .agents/skills/q-hunter-postmarket-review/scripts/export_daily_freeze.py \
-  > docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/daily-freeze.json
-```
-
-- 导出内容：当日 trades 切片（`created_at` 落在目标日 CST 窗口）、当日 decisions 按动作聚合、当前 manifest 关键键切片（显式标注 `read_at`，不冒充当日时点）。
-- 索引重建时区分「文件存在」与「按日冻结」：`trades-daily.total` 可直接与当日 `decisions_daily` 交叉核对，不再依赖累计文件重复计数；按日分层归因一律读 `daily-freeze.json`，累计归因才读 `trades.json`。
-- 幂等规则同第 4 步：同 date/session 重复导出先比对 SHA-256，不同则保留 `revision-N`。
-
-6. 运行检查脚本；必须传入完整决策文件和重建后的索引：
+7. 用相同目标日运行检查；自动发现本地目录内的 `decisions.json`，无需服务在线。索引必须是本轮成功重建的版本：
 
 ```bash
 python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
-  --date YYYY-MM-DD --base-url "$BASE" --session-id {S} \
-  --decisions-json docs/harness/postmarket-evidence/raw/YYYYMMDD-session-{S}/decisions.json \
+  --date "$DAY" --session-id "$SID" \
+  --raw-root docs/harness/postmarket-evidence/raw \
   --index-json docs/harness/postmarket-evidence/index.json
 ```
 
@@ -137,7 +172,7 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 - 每笔必须满足：链接到同 session/symbol 的真实 **buy**，或 `detail.dispatch.outcome` 属于合法收口枚举；任何错误链接另报 FAIL，不能靠卖单链接掩盖非法 outcome。
 - **A2x 防空集（2026-10-20 X1）**：退出侧不得因 `exit/reduce=0` 空集判 PASS——X3 修复后 time-stop/avoid 退出派单写在 hold/block_new_entry 行的 `detail.dispatch.action="exit"`。脚本已反向核对：当日每笔卖单必须能经 `exit 行 linked_trade_id ∪ 任意行 detail.dispatch.trade_id` 追溯，否则 FAIL。
 - 当日 outcome 分布写入证据；`pending_after_finalize=0`。
-- `limit_up_hold_expired`（T8a）是合法收口：当日该证券的涨停排队买单已超时被真实撤单，OPEN/ADD 不再下单。只在对应买单 `extra.open_buy_cancel_reason=limit_up_hold_timeout` 且 `open_buy_cancel_requested_at` 非空时才合法；无此撤单依据却出现该 outcome 是 FAIL；`postmarket_check.py` 目前只校验该 outcome 属于合法枚举，撤单依据要按本项 O5 人工读订单核对。
+- `limit_up_hold_expired`（T8a）不是自证。检查器关联**同日、同会话、同证券**的真实排队买单和已受理撤单，按 `dispatch.resolved_at` 而非评估分钟判断先后，核时限、终态、后续是否新买。完整来源没有对应受理却称超时，是 FAIL；缺冻结、时序不清或终态待核是 WARN。撤单后的窗口拦截等合法门禁不算违规买入。
 - manifest 最近一次运行守恒：`actionable = ordered + submission_unknown + Σ blocked.values()`。
 
 ### A3/A4 · 槽位与计数守恒
@@ -182,12 +217,13 @@ python .agents/skills/q-hunter-postmarket-review/scripts/postmarket_check.py \
 
 ### A11 · 索引一致性
 
-- 只接受 `rebuild_postmarket_index.py` 重建的 schema v5 索引（v4仍保留其费用/历史收益证据，但实现同质性未验证，不以方法升级清空收益数据）：lot 明细数、eligible CLOSED、按日分桶、final_score 四分位、历史费用恢复层及原始文件哈希必须读回一致；各生产 full_lifecycle 卖单的 FIFO 数量、毛利、买卖实费与净额必须守恒。金额容差按口径建模，不取固定值：费用残差 ≤0.01 元；毛利/净额容差 = `0.00005 × 数量 + 0.005`（成本基准快照 `round(avg_cost,4)` 的舍入上界）与 `+0.01`（净额另含费用分摊）。**不得用固定 0.01 元比较全精度 FIFO 重算结果**：数量越大残差越大（2026-10-14 实例：卖单 15498/700 股残差 0.019966 元被判硬失败，而生产侧 89/89 卖单的 `gross=(filled_price-round(avg_cost,4))*qty` 与 `net=gross-fee` 精确自洽）。
+- 完整验收使用重建的 **schema v6**。读回目标日原件、逐行范围与哈希、lot 明细/合格样本/分桶/四分位及历史费用恢复层。旧日缺按日冻结不报完整，也不清空其有据可查的累计费用或收益。
+- **分别核账与归因**：逐笔核成交数量、买卖两边实费及账面毛净关系；有成交时冻结均价时，再独立重算账面毛额、净额。FIFO 按各次入场成交成本归因，未必等于账面均价。沿用原数量相关的舍入容差（费用 0.01 元，毛额 `0.00005 × 数量 + 0.005`，净额再加 0.01）；不得扩大容差。只有冻结均价账面和实费均独立核对后，超出容差的 FIFO 差异才可列为成本口径差；列卖单及受影响买单，并另报排除这些入场后的合格 lot 数和净额。无冻结成本列未知，无法解释的差额绝不放行。
 - 不一致是数据 FAIL，阻断样本成熟度/调参裁决；保留原始证据并修正派生索引，不覆盖历史原始文件。
 
 ### E1 · 经济结果
 
-- 单独报告 baseline/current equity、已实现/浮动结果、提现口径、费用状态和 generation；未配置经济阈值时输出 `NOT_EVALUABLE`，不得用结构 PASS 掩盖。
+- 同日 `sweep-status.json` 的 `components.ledger.data` 与会话 `equity_metrics` 交叉核对：累计提现 − 返投 = 净提现；当前权益 + 净提现 − 本金 = 现金流调整后损益。缺值、异日或台账不可读为未知，不是零或 PASS；有证矛盾为 FAIL。只验证可观测性和账实关系，不把它当成盈利或风险达标。
 - 会话 5 含 2026-11-19 的 106,000 外部入金（100,000 新本金加 6,000 返投，收据 `fe999f90-4a10-473b-afb1-45a2cc165dcb`）。看累计损益用 `equity_metrics.cash_flow_adjusted_pnl`；`total_return`、`max_drawdown` 为 null 属预期（跨资金流不可比），不要用 11-19 前的净值曲线或旧本金 100,000 计算收益率。当日收益需扣除仅一次的 106,000 外部流。
 - `FAIL`/`WARN` 都不是自动停盘、平仓、改参数或部署授权。
 
@@ -400,19 +436,19 @@ action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocke
 **有效期**：至部署后首个含真实卖单交易日（10-21）验收完成为止；最晚 2026-11-03
 盘后仍未出现真实卖单则在本项标注「样本未出现」并结案。
 
-### O5 · 涨停排队买单 30 分钟撤单（T8a，2026-11-20 部署，待首次真实场景验收）
+### O5 · 涨停排队买单 30 分钟撤单（首次真实场景已验收）
 
 **背景**：11-20 的 002579（09:47，限价 13.39，前收 +10.02%）和 002086（10:00 ADD，3.75）涨停价买单整天未成交，占满第 5 个名额，其间 1,835 次 OPEN 因 `capacity_blocked` 被拦。方案 §8.6 第 3 条与 T8 的 T8a 修订已改为：涨停排队满 30 分钟真实撤单，撤单受理后当日同证券不再买入。镜像 `q-hunter:20261120-232332-0abed35`。
 
-**采集**：部署后首个出现 `limit_up_buy_hold=true` 买单的交易日，读订单与完整决策：
-- 订单年龄 <30 分钟无撤单请求；≥30 分钟 `open_buy_cancel_reason=limit_up_hold_timeout` 且 `open_buy_cancel_requested_at` 非空；
-- 撤单受理后同证券 OPEN/ADD 的 `dispatch.outcome=limit_up_hold_expired`，且无新买单；
-- 订单终态后名额数回落，`capacity_blocked` 不再被该单占用；
-- manifest `limit_up_hold_cancel.max_age_seconds=1800`；普通价格买单仍 20 分钟撤单。
+**已结案（11-27 实单，11-30 复核）**：会话 5 的 `002261` 买单 `16101` 排队 1,823 秒，10:30:55.795726 受理超时撤单，终态已撤。按派单完成时点其后有 109 次超时收口（含 10:30 同分钟、10:30:56 才完成的一次；仅按后续评估分钟计为 108），另有 2 次窗口拦截，无新买单。槽位快照已无该股在途单，日末仍持有此前成交的 600 股，故该股继续占槽是正确的。
 
-**关闭条件**：以上全部属实则结案。**升级条件**：满 30 分钟后仍无撤单请求，或 `limit_up_hold_expired` 出现在无撤单依据的证券上，立即按实现违约上报。
+不再等待首次场景。A2 继续自动核验新样本：识别无受理却报超时、受理后重新派买、终态未证；按证券核持仓与在途并集，不要求总槽数减一。普通价格买单的撤单政策不变。
 
-**有效期**：至首个真实涨停排队单场景验收完成；最晚 2026-12-31 仍未出现该场景则标注「样本未出现」并结案。
+### O6 · 同日旧信号重复加仓（11-30 至 12-25，取证中）
+
+按下单行为修正方案 §3.9.3，只比较已登记的一个候选。每天保留完整决策（包括未成交/被拦截）、委托、当日资金库存和原件哈希；读取决策当时的触发集合、逐笔可用性与新鲜度、盘口/申报价、派单时间、数量、槽位、现金占用和代际。缺实际可成交输入就标不可判，不拿收盘价事后补，也不改变实盘下单。
+
+到 12-25 按前后各 10 个交易日、同实现/组快照分别复评一次；核对现金再投、撤单占款、T+1 库存、双边实费及期末权益。未到终点不试参、不到期不报策略有效；到期缺关键证据就以不可判定结束，不追加窗口。R18 的实现变化单列，17 根未回补的历史异常不要算成新回归。
 
 ### 执行纪律
 
@@ -425,6 +461,6 @@ action 并写 linked_trade_id，dispatch 记录 `original_final_action`；blocke
 
 - `references/api-cheatsheet.md` — API、字段语义及完整 DecisionSnapshot 只读导出说明。
 - `scripts/export_decision_snapshots.py` — 在 q_hunter_app 容器内运行的只读全决策导出器。
-- `scripts/export_daily_freeze.py` — 在容器内运行的按日冻结证据导出器（5.6 节）。
-- `scripts/postmarket_check.py` — P0 检查脚本；A2 完整 PASS 必须传 `--decisions-json`；A2x 含防空集反向追溯（X1）。
+- `scripts/export_daily_freeze.py` — 在容器内运行的按日冻结证据导出器（Phase 0 第 5 步）。
+- `scripts/postmarket_check.py` — P0 检查脚本；A2 完整 PASS 必须取得目标日全决策及交叉核对过的订单；A2x 含防空集反向追溯（X1）。
 - `docs/harness/paper-trading-order-behavior-correction-plan-20260831.md` — 验收矩阵、失败阻断、回滚与 §8 分析口径。

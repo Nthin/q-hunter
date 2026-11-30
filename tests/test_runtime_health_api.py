@@ -767,3 +767,237 @@ def test_ops_quote_missing_needs_entity_evidence_and_survives_postmarket(
         )
         == 1
     )
+
+
+@pytest.mark.parametrize(
+    "case_name,runtime_now,runtime_phase,has_group_summary,expect_phase_risk,expect_consistent",
+    [
+        (
+            "missing_group_summary_sunday",
+            "2026-11-29T13:49:50+08:00",
+            "standby_non_trading_day",
+            False,
+            False,
+            None,
+        ),
+        (
+            "sunday_with_group_summary",
+            "2026-11-29T13:49:50+08:00",
+            "standby_non_trading_day",
+            True,
+            False,
+            True,
+        ),
+        (
+            "weekday_holiday_standby",
+            "2026-10-01T10:15:00+08:00",
+            "standby_non_trading_day",
+            True,
+            False,
+            True,
+        ),
+        (
+            "weekday_trading_stopped",
+            "2026-11-30T10:15:00+08:00",
+            "stopped",
+            True,
+            True,
+            True,
+        ),
+        (
+            "weekday_trading_stale_heartbeat",
+            "2026-11-30T10:15:00+08:00",
+            "intraday_active",
+            True,
+            True,
+            True,
+        ),
+    ],
+)
+def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
+    tmp_path,
+    case_name,
+    runtime_now,
+    runtime_phase,
+    has_group_summary,
+    expect_phase_risk,
+    expect_consistent,
+):
+    import http.server
+    import json
+    import subprocess
+    import sys
+    import threading
+    from urllib.parse import urlsplit
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+
+    class _OpsStub(http.server.BaseHTTPRequestHandler):
+        def _send(self, code: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/health":
+                return self._send(200, {"status": "ok"})
+            if path == "/api/system/config":
+                return self._send(
+                    200,
+                    {
+                        "paper_trading_runtime_now": runtime_now,
+                        "paper_trading_runtime_phase": runtime_phase,
+                        "paper_trading_intraday_interval_seconds": 60,
+                    },
+                )
+            if path == "/api/system/startup-config":
+                return self._send(200, {"env": "prod", "llm_enabled": True})
+            if path == "/api/bridge/health" or path in {
+                "/account",
+                "/terminal/health",
+                "/session",
+                "/agent/health",
+                "/agent/commands",
+                "/stockdb/health",
+                "/stockdb/daily-bars",
+                "/stockdb/share-info",
+            }:
+                return self._send(503, {"status": "error"})
+            if path == "/api/paper-trading/intraday/runtime":
+                return self._send(200, {"interval_seconds": 60})
+            if path == "/api/paper-trading/sessions":
+                return self._send(
+                    200,
+                    {
+                        "items": [
+                            {
+                                "id": 5,
+                                "group_id": 1,
+                                "group_name": "main",
+                                "status": "active",
+                                "last_intraday_tick_at": "2026-11-27T14:59:00+08:00",
+                            }
+                        ]
+                    },
+                )
+            if path == "/api/paper-trading/sessions/5":
+                return self._send(
+                    200,
+                    {
+                        "id": 5,
+                        "group_id": 1,
+                        "status": "active",
+                        "last_intraday_tick_at": "2026-11-27T14:59:00+08:00",
+                        "input_manifest": {},
+                        "group_snapshot": {"members": []},
+                        "provider_manifest": {},
+                    },
+                )
+            if path == "/api/paper-trading/sessions/5/trades":
+                return self._send(200, {"items": []})
+            if path == "/api/paper-trading/sessions/5/positions":
+                return self._send(200, {"items": []})
+            if path == "/api/strategy-groups/candidate-summary":
+                if not has_group_summary:
+                    return self._send(503, {"detail": "summary unavailable"})
+                return self._send(
+                    200,
+                    {
+                        "items": [
+                            {
+                                "group_id": 1,
+                                "trade_date": "2026-11-27",
+                                "market_cap_coverage_summary": {
+                                    "derived_count": 3044,
+                                    "candidate_total": 3044,
+                                },
+                                "notes": ["当前市值派生覆盖 3044 / 3044"],
+                            }
+                        ]
+                    },
+                )
+            return self._send(200, {"items": []})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            return self._send(503, {"error": "bridge unreachable"})
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OpsStub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            f"GMTRADE_BRIDGE_BASE_URL=http://127.0.0.1:{server.server_port}\n"
+            "GMTRADE_BRIDGE_ACCOUNT_ID=qh-test-only\n"
+            "GMTRADE_BRIDGE_BEARER_TOKEN=dummy-token\n",
+            encoding="utf-8",
+        )
+        remote_code = mod.build_remote_script(5, 5)
+        remote_code = remote_code.replace(
+            "http://127.0.0.1:44000", f"http://127.0.0.1:{server.server_port}"
+        ).replace(
+            "/root/services/q-hunter/.env", str(env_file)
+        )
+        script_path = tmp_path / "ops_remote.py"
+        script_path.write_text(remote_code, encoding="utf-8")
+        # 隔离本地子进程：不接触真实 docker/外网，完整执行 build_remote_script 全部主路径。
+        runner = (
+            "import runpy, subprocess, sys\n"
+            "def _fake_check_output(cmd, **kw):\n"
+            "    if cmd[:2] == ['docker', 'exec']:\n"
+            "        return '{\"ok\": true, \"strategy_status\": [], \"index_events\": {}}\\n'\n"
+            "    return ''\n"
+            "subprocess.check_output = _fake_check_output\n"
+            "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", runner, str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+            env={
+                "PATH": "",
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
+                "HTTP_PROXY": "http://127.0.0.1:1",
+                "HTTPS_PROXY": "http://127.0.0.1:1",
+            },
+        )
+        payload = json.loads(proc.stdout)
+        assert payload["service_connectivity"]["app_health"]["status"] == 200
+        assert payload["service_connectivity"]["account_api"]["ok"] is False
+        assert any(
+            "bridge" in r for r in payload["actions"]["must_handle"]
+        ), payload["actions"]
+        consistency = payload["trading_business"]["candidate_pool"][
+            "market_cap_note_consistency"
+        ]
+        assert consistency["consistent"] is expect_consistent
+        if not has_group_summary:
+            assert consistency["status"] == "unknown"
+            assert any(
+                "一致性未知" in item for item in payload["actions"]["observe"]
+            )
+        phase_or_stale = [
+            r
+            for r in payload["actions"]["must_handle"]
+            if ("连续竞价时段" in r or "盘中心跳滞后" in r)
+        ]
+        assert bool(phase_or_stale) is expect_phase_risk, (
+            case_name,
+            phase_or_stale,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -27,6 +27,19 @@ from math import isfinite
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from frozen_evidence import (
+    check_freeze,
+    cumulative_rows,
+    decision_rows,
+    instant,
+    local_day,
+    read_object,
+    same_scope,
+    session_row,
+    target_manifest,
+)
+
 DEFAULT_BASE = "http://192.168.100.2:44000"
 ABR_CODES = (
     "impact_sweep_recovery",
@@ -110,20 +123,7 @@ def discover_active_session(base: str) -> dict | None:
 
 
 def load_decisions(path: str, *, date_str: str, session_id: int) -> list[dict]:
-    with open(path, encoding="utf-8") as fh:
-        payload = json.load(fh)
-    if not isinstance(payload, dict):
-        raise ValueError("决策快照文件必须是 JSON object")
-    if payload.get("date") != date_str or payload.get("session_id") != session_id:
-        raise ValueError(
-            "决策快照文件的 date/session_id 与本次检查不一致："
-            f"file={payload.get('date')}/{payload.get('session_id')} "
-            f"expected={date_str}/{session_id}"
-        )
-    items = _as_items(payload)
-    if payload.get("total") != len(items):
-        raise ValueError("决策快照 total 与 items 数量不一致，不能作为完整证据")
-    return [row for row in items if in_cst_date(row.get("decision_time"), date_str)]
+    return decision_rows(read_object(Path(path)), date_str, session_id)
 
 
 def manifest_value(manifest: dict, dotted_key: str):
@@ -277,7 +277,11 @@ def load_index(path: str) -> dict:
 
 
 def audit_actionable_closure(
-    decisions: list[dict], trades: list[dict], session_id: int
+    decisions: list[dict],
+    trades: list[dict],
+    session_id: int,
+    *,
+    trade_source_known: bool = True,
 ):
     """有效买单链接或合法 outcome 可收口；错误链接另行报错，不能掩盖静默失败。"""
     trade_map = {trade["id"]: trade for trade in trades}
@@ -298,11 +302,214 @@ def audit_actionable_closure(
         evidence = f"decision={snapshot.get('id')} symbol={snapshot.get('symbol')} time={snapshot.get('decision_time')}"
         if outcome:
             outcomes[outcome] += 1
-        if linked_id is not None and not valid_link:
+        if linked_id is not None and not valid_link and trade_source_known:
             invalid_links.append(f"{evidence} linked_trade_id={linked_id}")
-        if not valid_link and outcome not in DISPATCH_OUTCOMES:
+        if (
+            not valid_link
+            and (linked_id is None or trade_source_known)
+            and outcome not in DISPATCH_OUTCOMES
+        ):
             silent_failures.append(evidence)
     return outcomes, silent_failures, invalid_links
+
+
+def audit_queue_cancellations(
+    decisions,
+    trades,
+    day,
+    sid,
+    max_age,
+    *,
+    orders_complete,
+    slot,
+    cycle_at=None,
+    capital=None,
+):
+    """对每张已受理撤单反向校验，不能只验证碰巧有 expired 枚举的决策。"""
+    failures, gaps, actual = [], [], []
+    later_outcomes = Counter()
+    accepted = defaultdict(list)
+    buys = [
+        r
+        for r in trades
+        if r.get("session_id") == sid
+        and r.get("direction") == "buy"
+        and local_day(r.get("created_at")) == day
+    ]
+    for r in buys:
+        extra = r.get("extra") or {}
+        start = instant(r.get("submitted_at") or r.get("created_at"))
+        if extra.get("open_buy_cancel_reason") != "limit_up_hold_timeout":
+            if (
+                extra.get("limit_up_buy_hold") is True
+                and r.get("order_status")
+                in (
+                    "submitted",
+                    "pending",
+                    "pending_new",
+                    "partially_filled",
+                    "pending_cancel",
+                )
+                and max_age is not None
+                and start
+                and local_day(cycle_at) == day
+                and (instant(cycle_at) - start).total_seconds() >= max_age
+            ):
+                gaps.append(
+                    f"trade={r['id']} 上一完成周期已达时限且仍在途，缺超时撤单受理凭据"
+                )
+            continue
+        at = instant(extra.get("open_buy_cancel_requested_at"))
+        rid, symbol = r["id"], r["symbol"]
+        if not at and extra.get("open_buy_cancel_submission_status") != "accepted":
+            gaps.append(f"trade={rid} 已尝试撤单但未见受理，不能证明该证券禁买")
+            continue
+        if not (
+            extra.get("limit_up_buy_hold") is True
+            and at
+            and start
+            and local_day(extra.get("open_buy_cancel_requested_at")) == day
+            and extra.get("open_buy_cancel_submission_status") == "accepted"
+        ):
+            failures.append(f"trade={rid} 无同日涨停撤单受理证据")
+            continue
+        age = (at - start).total_seconds()
+        if max_age is None:
+            gaps.append(f"trade={rid} 缺当日撤单时限")
+        elif age < max_age:
+            failures.append(f"trade={rid} 提前撤单 {age:.0f}/{max_age}s")
+        accepted[symbol].append(at)
+        later = [
+            b["id"]
+            for b in buys
+            if b["symbol"] == symbol
+            and b["id"] != rid
+            and instant(b.get("submitted_at") or b.get("created_at")) >= at
+        ]
+        if later:
+            failures.append(f"trade={rid} 受理后有新买单 {later}")
+        terminal = r.get("order_status")
+        if terminal not in ("cancelled", "partially_cancelled"):
+            gaps.append(f"trade={rid} 实际终态待核 {terminal}")
+        owned, working = (
+            slot.get("positions"),
+            slot.get("open_or_uncertain_buy_symbols"),
+        )
+        occupied = (
+            (symbol in set(owned) | set(working))
+            if slot.get("query_ok") is True
+            and isinstance(owned, list)
+            and isinstance(working, list)
+            else None
+        )
+        if occupied is None:
+            gaps.append(f"trade={rid} 缺可验证的槽位快照")
+        elif (
+            not instant(cycle_at)
+            or local_day(cycle_at) != day
+            or instant(cycle_at) < at
+        ):
+            gaps.append(f"trade={rid} 槽位观察早于受理或缺有效时点")
+        elif symbol in working and not any(
+            b["id"] != rid
+            and b["symbol"] == symbol
+            and b.get("order_status")
+            not in {
+                "filled",
+                "cancelled",
+                "partially_cancelled",
+                "rejected",
+                "price_rejected",
+                "expired",
+            }
+            for b in buys
+        ):
+            gaps.append(
+                f"trade={rid} 槽位快照仍列在途，未找到可解释它的另一笔在途单，需核对终态时点"
+            )
+        cap = capital or {}
+        positions = cap.get("position_snapshot")
+        eod_qty = None
+        if (
+            cap.get("session_id") == sid
+            and cap.get("trade_date") == day
+            and isinstance(positions, dict)
+        ):
+            eod_qty = (
+                as_finite_number((positions.get(symbol) or {}).get("qty"))
+                if symbol in positions
+                else 0
+            )
+        if occupied is False and eod_qty is not None and eod_qty > 0:
+            gaps.append(
+                f"trade={rid} 日末仍持有 {eod_qty:g} 股但槽位快照无该票，需核对快照时点"
+            )
+        actual.append(
+            {
+                "trade": rid,
+                "symbol": symbol,
+                "age_seconds": round(age),
+                "accepted_at": at.isoformat(),
+                "terminal": terminal,
+                "later_buys": later,
+                "occupied_at_snapshot": occupied,
+                "held_at_slot_snapshot": symbol in owned
+                if isinstance(owned, list)
+                else None,
+                "working_at_slot_snapshot": symbol in working
+                if isinstance(working, list)
+                else None,
+                "end_of_day_quantity": eod_qty,
+            }
+        )
+    expired = 0
+    for r in decisions:
+        d = (r.get("detail") or {}).get("dispatch") or {}
+        # decision_time 是评估分钟；记录可能先创建、后受理撤单，最后才写 dispatch。
+        # resolved_at 才是派单收口时间（现网精确到秒）。缺失或精度重叠不推定先后。
+        resolved = instant(d.get("resolved_at"))
+        clock = (
+            resolved or instant(r.get("created_at")) or instant(r.get("decision_time"))
+        )
+        times = accepted.get(r["symbol"], [])
+        after = bool(clock and any(t <= clock for t in times))
+        outcome = d.get("outcome")
+        if after:
+            later_outcomes[outcome or "missing"] += 1
+            if outcome in {"ordered", "submission_unknown"}:
+                failures.append(
+                    f"decision={r['id']} {r['symbol']} 撤单受理后仍派买单: {outcome}"
+                )
+        if outcome != "limit_up_hold_expired":
+            continue
+        expired += 1
+        if not after:
+            msg = f"decision={r['id']} {r['symbol']} 无先于派单的受理记录"
+            if not orders_complete or (
+                times
+                and (
+                    not clock
+                    or not resolved
+                    or any(t.replace(microsecond=0) == resolved for t in times)
+                )
+            ):
+                gaps.append(msg)
+            else:
+                failures.append(msg)
+    return {
+        "status": "FAIL"
+        if failures
+        else "WARN"
+        if gaps or (not orders_complete and expired)
+        else "PASS"
+        if actual
+        else "SKIP",
+        "expired_decisions": expired,
+        "post_accept_outcomes": dict(later_outcomes),
+        "accepted_orders": actual,
+        "failures": failures[:5],
+        "unknown": gaps[:5],
+    }
 
 
 def valid_time_stop_snapshot(trade: dict, trades: list[dict]) -> bool:
@@ -360,49 +567,106 @@ def main() -> int:
         help="A11逐文件读回原始证据的目录",
     )
     args = parser.parse_args()
+    results.clear()
 
-    # ---- Phase 0: 前置 ----
-    try:
-        health = get_json(args.base_url, "/health")
-    except (urllib.error.URLError, OSError) as exc:
-        print(f"[FAIL] 服务不可达 {args.base_url} — {exc}")
-        return 2
-    record(
-        "PASS" if health.get("status") == "ok" else "FAIL",
-        "A0 服务健康",
-        json.dumps(health),
+    # 往日可完全离线复跑。只有采集当日且没有本地目录时才允许从 API 看当前态。
+    historical = args.date != datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    prefix = args.date.replace("-", "") + "-session-"
+    dirs = sorted(
+        p
+        for p in args.raw_root.glob(prefix + "*")
+        if p.is_dir() and p.name[len(prefix) :].isdigit()
     )
-
-    if args.session_id is not None:
-        session_id = args.session_id
-        record("PASS", "A0 session 指定", f"id={session_id}")
-    else:
+    session_id = args.session_id
+    if session_id is None and len(dirs) == 1:
+        session_id = int(dirs[0].name[len(prefix) :])
+    if session_id is None and (historical or dirs):
+        record("WARN", "A0 目标日会话", "没有唯一冻结会话；不拿当前 active 会话补证")
+        return 2
+    if session_id is None:
         session = discover_active_session(args.base_url)
         if session is None:
-            record("FAIL", "A0 活跃 session 发现", "无 status=active 的 session")
-            return 1
+            record("FAIL", "A0 活跃会话", "无 active 会话")
+            return 2
         session_id = session["id"]
-        record(
-            "PASS",
-            "A0 活跃 session 发现",
-            f"id={session_id} status={session.get('status')}",
-        )
-
-    detail = get_json(args.base_url, f"/api/paper-trading/sessions/{session_id}")
-    manifest = detail.get("input_manifest") or {}
-
-    # ---- 当日交易与完整决策快照 ----
-    trades = _as_items(
-        get_json(args.base_url, f"/api/paper-trading/sessions/{session_id}/trades")
+    directory = args.raw_root / (prefix + str(session_id))
+    offline = directory.is_dir() or historical
+    freeze, detail, manifest, trades = {}, {}, {}, []
+    orders_known = False
+    try:
+        if offline:
+            record(
+                "SKIP", "A0 实时服务健康", "按目标日冻结证据离线复跑，不访问当前服务"
+            )
+            sp, tp, fp = (
+                directory / n
+                for n in ("session.json", "trades.json", "daily-freeze.json")
+            )
+            detail = session_row(read_object(sp), session_id) if sp.exists() else {}
+            trades = cumulative_rows(read_object(tp), session_id) if tp.exists() else []
+            freeze = read_object(fp) if fp.exists() else {}
+            if fp.exists():
+                same_scope(freeze, args.date, session_id, "daily-freeze")
+            if fp.exists() and tp.exists():
+                today_frozen = check_freeze(freeze, args.date, session_id, trades, None)
+                orders_known = True
+            manifest = target_manifest(freeze, detail, args.date)
+            if not orders_known:
+                record(
+                    "WARN",
+                    "A0 按日冻结未知",
+                    "缺当日冻结或累计订单，不能确认当日无委托",
+                )
+            canonical = directory / "decisions.json"
+            if canonical.is_file():
+                if args.decisions_json and not canonical.samefile(args.decisions_json):
+                    with (
+                        canonical.open("rb") as f,
+                        Path(args.decisions_json).open("rb") as other,
+                    ):
+                        if (
+                            hashlib.file_digest(f, "sha256").digest()
+                            != hashlib.file_digest(other, "sha256").digest()
+                        ):
+                            raise ValueError("指定的决策与目标日冻结原件 SHA-256 不同")
+                args.decisions_json = str(canonical)
+        else:
+            health = get_json(args.base_url, "/health")
+            record(
+                "PASS" if health.get("status") == "ok" else "FAIL",
+                "A0 服务健康",
+                json.dumps(health),
+            )
+            detail = get_json(
+                args.base_url, f"/api/paper-trading/sessions/{session_id}"
+            )
+            manifest = detail.get("input_manifest") or {}
+            trades = cumulative_rows(
+                get_json(
+                    args.base_url, f"/api/paper-trading/sessions/{session_id}/trades"
+                ),
+                session_id,
+            )
+            record(
+                "WARN",
+                "A0 当日尚无冻结",
+                "实时订单 DTO 不含撤单受理凭据；不得作历史验收",
+            )
+    except (OSError, ValueError) as exc:
+        record("FAIL", "A0 证据读取", str(exc))
+        return 2
+    record(
+        "PASS",
+        "A0 session 指定",
+        f"id={session_id} source={'local' if offline else 'live'}",
     )
-    today_trades = [
-        trade
-        for trade in trades
-        if in_cst_date(trade.get("submitted_at") or trade.get("created_at"), args.date)
-    ]
-    today_buys = [trade for trade in today_trades if trade.get("direction") == "buy"]
-    today_sells = [trade for trade in today_trades if trade.get("direction") == "sell"]
-
+    today_trades = (
+        today_frozen
+        if orders_known
+        else [r for r in trades if local_day(r["created_at"]) == args.date]
+    )
+    today_buys = [r for r in today_trades if r.get("direction") == "buy"]
+    today_sells = [r for r in today_trades if r.get("direction") == "sell"]
     full_decision_source = args.decisions_json is not None
     if full_decision_source:
         try:
@@ -414,6 +678,14 @@ def main() -> int:
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             record("FAIL", "A0 完整决策快照读取", str(exc))
             return 2
+        if orders_known:
+            try:
+                today_trades = check_freeze(
+                    freeze, args.date, session_id, trades, decision_snapshots
+                )
+            except ValueError as exc:
+                record("FAIL", "A0 当日冻结与原件冲突", str(exc))
+                return 2
         record(
             "PASS",
             "A0 完整决策快照读取",
@@ -432,7 +704,29 @@ def main() -> int:
         )
 
     if not today_trades and not decision_snapshots:
-        record("SKIP", "当日无交易/决策（非交易日或无信号）", f"date={args.date}")
+        record(
+            "SKIP" if orders_known and full_decision_source else "WARN",
+            "目标日交易/决策分母",
+            "已证均为空"
+            if orders_known and full_decision_source
+            else "来源不足，不能断言无交易或无决策",
+        )
+    if "2026-11-30" <= args.date <= "2026-12-25":
+        capital = freeze.get("daily_capital") or {}
+        cap_ok = (
+            capital.get("session_id") == session_id
+            and capital.get("trade_date") == args.date
+            and all(
+                as_finite_number(capital.get(k)) is not None
+                for k in ("cash", "portfolio_value")
+            )
+            and isinstance(capital.get("position_snapshot"), (dict, list))
+        )
+        record(
+            "PASS" if orders_known and full_decision_source and cap_ok else "WARN",
+            "独立窗口 · 仅登记原始材料",
+            f"完整决策={full_decision_source} 按日订单={orders_known} 当日现金/库存={cap_ok}；缺决策时盘口/资金再分配不可判定，不按日试参",
+        )
     print(
         f"\n当日交易：buy={len(today_buys)} sell={len(today_sells)}；"
         f"决策快照={len(decision_snapshots)} source={'full' if full_decision_source else 'trades-only'}"
@@ -485,10 +779,33 @@ def main() -> int:
     ]
     if full_decision_source:
         outcomes, silent_failures, invalid_links = audit_actionable_closure(
-            actionable_decisions, trades, session_id
+            actionable_decisions,
+            trades,
+            session_id,
+            trade_source_known=not offline or tp.is_file(),
+        )
+        queue = audit_queue_cancellations(
+            actionable_decisions,
+            today_trades,
+            args.date,
+            session_id,
+            as_finite_number(
+                (manifest.get("limit_up_hold_cancel") or {}).get("max_age_seconds")
+            ),
+            orders_complete=orders_known,
+            slot=manifest.get("entry_slot") or {},
+            cycle_at=manifest.get("last_intraday_tick_completed_at"),
+            capital=freeze.get("daily_capital"),
         )
         record(
-            "FAIL" if silent_failures or invalid_links else "PASS",
+            queue["status"], "O5 涨停排队撤单", json.dumps(queue, ensure_ascii=False)
+        )
+        record(
+            "FAIL"
+            if silent_failures or invalid_links or queue["status"] == "FAIL"
+            else "WARN"
+            if queue["status"] == "WARN" or not orders_known
+            else "PASS",
             "A2 OPEN/ADD 全量收口",
             f"actionable={len(actionable_decisions)} outcomes={dict(outcomes)}；"
             f"静默失败={silent_failures or '无'}；错误链接={invalid_links or '无'}",
@@ -534,7 +851,11 @@ def main() -> int:
                 if tid not in dispatch_trade_ids and tid not in exit_row_linked:
                     unlinked_sells.append(f"trade={tid} symbol={trade.get('symbol')}")
         record(
-            "FAIL" if exit_missing or unlinked_sells else "PASS",
+            "FAIL"
+            if exit_missing or unlinked_sells
+            else "PASS"
+            if orders_known
+            else "WARN",
             "A2x EXIT/REDUCE 派单收口",
             f"exit/reduce={len(exit_rows)} outcomes={dict(exit_outcomes)}；"
             f"未收口={len(exit_missing)}；当日卖单={len(today_sells)}，"
@@ -587,8 +908,18 @@ def main() -> int:
         record("SKIP", "A2 manifest entry_dispatch", "input_manifest 无该键")
 
     # ---- A3: 槽位 ----
-    positions = _as_items(
-        get_json(args.base_url, f"/api/paper-trading/sessions/{session_id}/positions")
+    positions = (
+        _as_items(
+            read_object(directory / "positions.json")
+            if (directory / "positions.json").is_file()
+            else {}
+        )
+        if offline
+        else _as_items(
+            get_json(
+                args.base_url, f"/api/paper-trading/sessions/{session_id}/positions"
+            )
+        )
     )
     pos_syms = {p.get("symbol") for p in positions if p.get("symbol")}
     slot = manifest.get("entry_slot") or {}
@@ -936,7 +1267,11 @@ def main() -> int:
         and isinstance(manifest_generation.get("config"), dict)
     )
     record(
-        "PASS" if manifest_generation_ok else "FAIL",
+        "PASS"
+        if manifest_generation_ok
+        else "WARN"
+        if not manifest_generation and offline
+        else "FAIL",
         "A10 session 行为配置代际",
         f"generation_id={(manifest_generation or {}).get('generation_id') if isinstance(manifest_generation, dict) else None} "
         f"fingerprint={(manifest_generation or {}).get('fingerprint') if isinstance(manifest_generation, dict) else None}",
@@ -996,11 +1331,32 @@ def main() -> int:
             consistency = index.get("index_consistency") or {}
             round_trips = index.get("round_trips") or {}
             lots = index.get("closed_lot_evidence")
-            schema_ok = int(index.get("schema_version") or 0) >= 5
+            schema_ok = int(index.get("schema_version") or 0) >= 6
+            key = f"{args.date}/session-{session_id}"
+            day_info = (index.get("evidence", {}).get("days") or {}).get(key) or {}
+            target_complete = day_info.get("complete") is True and all(
+                (day_info.get("sha256") or {}).get(n)
+                == (
+                    ((index.get("evidence") or {}).get("raw_sha256") or {}).get(key)
+                    or {}
+                ).get(n)
+                and (day_info.get("sha256") or {}).get(n)
+                for n in (
+                    "daily-freeze.json",
+                    "session.json",
+                    "trades.json",
+                    "decisions.json",
+                )
+            )
             counts_ok = (
                 isinstance(lots, list)
                 and len(lots) == round_trips.get("closed_lots")
-                and consistency.get("lot_accounting_matches_persisted_sells") is True
+                and consistency.get(
+                    "ledger_and_fee_audit_ok"
+                    if schema_ok
+                    else "lot_accounting_matches_persisted_sells"
+                )
+                is True
                 and (index.get("lot_accounting_audit") or {}).get("ok") is True
                 and consistency.get("score_bucket_matches_eligible_closed") is True
                 and consistency.get("score_bucket_eligible_sum")
@@ -1012,7 +1368,14 @@ def main() -> int:
             hash_audit = verify_raw_hashes(index, args.raw_root)
             hashes_ok = hash_audit["ok"]
             record(
-                ("PASS" if schema_ok else "WARN")
+                (
+                    "PASS"
+                    if schema_ok
+                    and target_complete
+                    and orders_known
+                    and full_decision_source
+                    else "WARN"
+                )
                 if counts_ok and hashes_ok
                 else "FAIL",
                 "A11 累计索引一致性",
@@ -1021,7 +1384,7 @@ def main() -> int:
                 f"bucket_match={consistency.get('score_bucket_matches_eligible_closed')} "
                 f"quartile_sum={consistency.get('score_quartile_eligible_sum')} "
                 f"quartile_match={consistency.get('score_quartile_matches_eligible_closed')} "
-                f"lot_accounting={consistency.get('lot_accounting_matches_persisted_sells')} hash_audit={hash_audit}",
+                f"target_freeze_verified={target_complete} fifo_equals_book={consistency.get('lot_accounting_matches_persisted_sells')} basis_difference_sells={(index.get('lot_accounting_audit') or {}).get('basis_difference_sell_ids')} frozen_book_unavailable={(index.get('lot_accounting_audit') or {}).get('book_snapshot_unavailable')} hash_audit={hash_audit}",
             )
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             record("FAIL", "A11 累计索引一致性", f"读取失败: {exc}")
@@ -1031,7 +1394,11 @@ def main() -> int:
     baseline_equity = as_finite_number(detail.get("baseline_equity"))
     total_return = as_finite_number(detail.get("total_return"))
     max_drawdown = as_finite_number(detail.get("max_drawdown"))
-    equity_metrics = detail.get("equity_metrics") or {}
+    equity_metrics = (
+        detail.get("equity_metrics")
+        if isinstance(detail.get("equity_metrics"), dict)
+        else {}
+    )
     unadjusted_return = as_finite_number(
         equity_metrics.get("unadjusted_total_return")
         if isinstance(equity_metrics, dict)
@@ -1047,18 +1414,86 @@ def main() -> int:
         if isinstance(equity_metrics, dict)
         else None
     )
+    component, ledger, error = {}, {}, None
     try:
-        sweep_status = get_json(args.base_url, "/api/paper-trading/sweep/status")
-        ledger = sweep_status.get("ledger") if isinstance(sweep_status, dict) else {}
-        withdrawn_total = as_finite_number(
-            (ledger or {}).get("withdrawn_total") if isinstance(ledger, dict) else None
+        sweep_status = (
+            read_object(directory / "sweep-status.json")
+            if offline
+            else get_json(args.base_url, "/api/paper-trading/sweep/status")
         )
-        sweep_note = f"withdrawn_total={withdrawn_total}"
-    except Exception as exc:  # noqa: BLE001 - 经济状态须报告缺口，不能掩盖
-        sweep_note = f"sweep_status_unavailable={exc}"
-    economic_ok = current_equity is not None and baseline_equity is not None
+        component = (sweep_status.get("components") or {}).get("ledger") or {}
+        ledger = component.get("data") or {}
+    except (OSError, ValueError) as exc:
+        error = str(exc)
+    withdrawn = as_finite_number(ledger.get("withdrawn_total"))
+    gross_withdrawn, reinvested, net_withdrawn, pnl, principal = (
+        as_finite_number(equity_metrics.get(k))
+        for k in (
+            "gross_withdrawn_total",
+            "reinvested_withdrawn_total",
+            "net_withdrawn_total",
+            "cash_flow_adjusted_pnl",
+            "principal",
+        )
+    )
+    ledger_principal, ledger_reinvested, ledger_net = (
+        as_finite_number(ledger.get(k))
+        for k in ("principal", "reinvested_withdrawn_total", "net_withdrawn_total")
+    )
+    same_date = (
+        local_day(component.get("observed_at")) == args.date
+        and local_day(detail.get("updated_at")) == args.date
+    )
+    # 逐项比较：缺另一个字段不能掩盖已经查明的同日金额矛盾。
+    ledger_ok = (
+        same_date
+        and error is None
+        and component.get("status") == "ok"
+        and ledger.get("exists") is True
+    )
+    cash_checks = {
+        "累计提现": (withdrawn, gross_withdrawn),
+        "本金": (ledger_principal, principal),
+        "返投": (ledger_reinvested, reinvested),
+        "净提现": (ledger_net, net_withdrawn),
+        "净提现算式": (
+            gross_withdrawn - reinvested
+            if None not in (gross_withdrawn, reinvested)
+            else None,
+            net_withdrawn,
+        ),
+        "调整损益": (
+            current_equity + net_withdrawn - principal
+            if None not in (current_equity, net_withdrawn, principal)
+            else None,
+            pnl,
+        ),
+    }
+    from decimal import Decimal
+
+    mismatches = (
+        [
+            label
+            for label, (a, b) in cash_checks.items()
+            if a is not None
+            and b is not None
+            and round(Decimal(str(a)), 2) != round(Decimal(str(b)), 2)
+        ]
+        if ledger_ok
+        else []
+    )
+    economic_status = (
+        "FAIL"
+        if mismatches
+        else "PASS"
+        if ledger_ok
+        and baseline_equity is not None
+        and all(None not in pair for pair in cash_checks.values())
+        else "WARN"
+    )
+    sweep_note = f"withdrawn_total={withdrawn} reinvested={reinvested} net_withdrawn={net_withdrawn} principal={principal} cash_flow_adjusted_pnl={pnl} ledger_status={component.get('status')} same_day={same_date} mismatches={mismatches} error={error}"
     record(
-        "PASS" if economic_ok else "WARN",
+        economic_status,
         "E1 经济结果可观测性",
         f"baseline_equity={baseline_equity} current_equity={current_equity} "
         f"total_return={total_return} max_drawdown={max_drawdown} "
@@ -1069,10 +1504,20 @@ def main() -> int:
 
     # ---- 归因守恒 ----
     try:
-        attr = get_json(
-            args.base_url,
-            f"/api/paper-trading/sessions/{session_id}/strategy-attribution",
+        attr = (
+            read_object(directory / "attribution-strategy_contribution.json")
+            if offline
+            else get_json(
+                args.base_url,
+                f"/api/paper-trading/sessions/{session_id}/strategy-attribution",
+            )
         )
+        if (
+            offline
+            and local_day((freeze.get("manifest_asof_run") or {}).get("read_at"))
+            != args.date
+        ):
+            raise ValueError("缺目标日采集时点，不能以累计归因替代当日观察")
         cov = attr.get("coverage") or {}
         gd = as_finite_number(cov.get("gross_pnl_delta"))
         nd = as_finite_number(cov.get("net_pnl_delta"))

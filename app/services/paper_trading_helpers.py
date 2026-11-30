@@ -20,9 +20,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import struct
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, ROUND_DOWN, Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -538,6 +539,84 @@ def _get_price_limit_ratio(symbol: str, name: str = "") -> float:
     return _PRICE_LIMIT_RATIOS["main"]
 
 
+def _price_limit_bounds_decimal(
+    prev_close: float, ratio: float
+) -> tuple[Decimal, Decimal]:
+    """股票以分报价；先还原行情浮点数代表的前收，再按交易所四舍五入。"""
+    prev = Decimal(str(prev_close)).quantize(_CENT, rounding=ROUND_HALF_UP)
+    move = prev * Decimal(str(ratio))
+    lower = min(prev - _CENT, (prev - move).quantize(_CENT, rounding=ROUND_HALF_UP))
+    upper = max(prev + _CENT, (prev + move).quantize(_CENT, rounding=ROUND_HALF_UP))
+    return max(_CENT, lower), upper
+
+
+def _price_limit_bounds(prev_close: float, ratio: float) -> tuple[float, float]:
+    lower, upper = _price_limit_bounds_decimal(prev_close, ratio)
+    return float(lower), float(upper)
+
+
+def _normalize_order_price_decimal(price: float) -> Decimal:
+    """仅对确有报价表示证据的整分价格还原为精确分档；真实亚分值原样保留。
+
+    仅接受三种数学等价表示：
+    1. 本身即精确分档（binary64 精确相等）；
+    2. 同一分档经 IEEE 754 binary32 往返产生的精确浮点值（券商/行情单精度序列化）；
+    3. 同一分档在 binary64 下的明确算术表示误差（<= 4 个 binary64 ULP）。
+    其余真实亚分值（如 4.13005、4.134）原样保留，不向分档圆整。
+    """
+    dec = Decimal(str(price))
+    cent = dec.quantize(_CENT, rounding=ROUND_HALF_UP)
+    if dec == cent:
+        return cent
+    cent_f64 = float(cent)
+    if price == cent_f64:
+        return cent
+    try:
+        if price == struct.unpack("f", struct.pack("f", cent_f64))[0]:
+            return cent
+    except (OverflowError, struct.error):
+        pass
+    if cent_f64 > 0 and abs(price - cent_f64) <= 4 * math.ulp(cent_f64):
+        return cent
+    return dec
+
+
+def _normalize_order_price(price: Any) -> float | None:
+    """得出唯一可申报价，供涨跌停校验、涨停排队、bridge HTTP 与落库共用。
+
+    对非有限值、非正值或不可转换值返回 None；真实亚分值保持原值不圆整。
+    """
+    val = _to_optional_float(price)
+    if val is None or val <= 0:
+        return None
+    return float(_normalize_order_price_decimal(val))
+
+
+def _quantize_internal_order_price(price: Any) -> float | None:
+    """将内部记账推导价（持仓均价、市值/数量）按交易所分档四舍五入为合法整分申报价。
+
+    仅用于内部推导申报价（不改持仓原 avg_cost、cost_basis_at_fill 或费用归因），
+    不用于外部显式委托价，避免绕过涨跌停亚分越界拒绝。
+    """
+    val = _to_optional_float(price)
+    if val is None or val <= 0:
+        return None
+    cent = Decimal(str(val)).quantize(_CENT, rounding=ROUND_HALF_UP)
+    if cent < _CENT:
+        return None
+    return float(cent)
+
+
+def _format_order_price_text(price: Any) -> str:
+    val = _to_optional_float(price)
+    if val is None:
+        return str(price)
+    dec = _normalize_order_price_decimal(val)
+    if dec == dec.quantize(_CENT, rounding=ROUND_HALF_UP):
+        return f"{dec:.2f}"
+    return f"{dec.normalize():f}"
+
+
 def _is_limit_up_buy_price(
     symbol: str,
     price: float,
@@ -545,10 +624,14 @@ def _is_limit_up_buy_price(
     name: str = "",
 ) -> bool:
     """判断买入限价是否恰为当日涨停价；前收缺失时不作推断。"""
-    if prev_close is None or prev_close <= 0 or price <= 0:
+    price = _to_optional_float(price)
+    prev_close = _to_optional_float(prev_close)
+    if prev_close is None or prev_close <= 0 or price is None or price <= 0:
         return False
-    upper = round(prev_close * (1 + _get_price_limit_ratio(symbol, name)), 2)
-    return round(price, 2) == upper
+    _, upper = _price_limit_bounds_decimal(
+        prev_close, _get_price_limit_ratio(symbol, name)
+    )
+    return _normalize_order_price_decimal(price) == upper
 
 
 def is_limit_up_hold_expired_trade(trade: Any) -> bool:
@@ -598,19 +681,28 @@ def _validate_price_limit(
 
     prev_close 为空时跳过校验。
     """
+    price = _to_optional_float(price)
+    if price is None or price <= 0:
+        return False, "委托价无效"
+    prev_close = _to_optional_float(prev_close)
     if prev_close is None or prev_close <= 0:
         return True, ""
     ratio = _get_price_limit_ratio(symbol, name)
-    lower = round(prev_close * (1 - ratio), 2)
-    upper = round(prev_close * (1 + ratio), 2)
-    if price < lower:
+    lower, upper = _price_limit_bounds_decimal(prev_close, ratio)
+    price_dec = _normalize_order_price_decimal(price)
+    price_text = (
+        f"{price_dec:.2f}"
+        if price_dec == price_dec.quantize(_CENT, rounding=ROUND_HALF_UP)
+        else f"{price_dec.normalize():f}"
+    )
+    if price_dec < lower:
         return False, (
-            f"委托价 {price:.2f} 低于跌停价 {lower:.2f}"
+            f"委托价 {price_text} 低于跌停价 {lower:.2f}"
             f"（前收 {prev_close:.2f}, 限幅 {ratio:.0%}）"
         )
-    if price > upper:
+    if price_dec > upper:
         return False, (
-            f"委托价 {price:.2f} 高于涨停价 {upper:.2f}"
+            f"委托价 {price_text} 高于涨停价 {upper:.2f}"
             f"（前收 {prev_close:.2f}, 限幅 {ratio:.0%}）"
         )
     return True, ""

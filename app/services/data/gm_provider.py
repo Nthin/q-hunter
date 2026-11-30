@@ -22,10 +22,11 @@ logger = logging.getLogger("data.gm_provider")
 
 # 复权参数映射：akshare 惯例 → 掘金 adjust 整数
 _ADJUST_MAP = {
-    "hfq": 1,  # 后复权
-    "qfq": 2,  # 前复权
+    "hfq": 2,  # ADJUST_POST；价格基准不同于新浪后复权
+    "qfq": 1,  # ADJUST_PREV
     "": 0,  # 不复权
     "none": 0,
+    "raw": 0,
 }
 
 # 频率映射：项目内部惯例 → 掘金 frequency 字符串
@@ -201,6 +202,12 @@ class GmProvider:
         if not _is_enabled():
             return self._unavailable("get_daily_bars")
 
+        def _norm_date(value: str) -> str:
+            text_val = value.strip()
+            if len(text_val) == 8 and text_val.isdigit():
+                return f"{text_val[:4]}-{text_val[4:6]}-{text_val[6:]}"
+            return text_val[:10]
+
         query = {
             "provider": self.provider_name,
             "symbol": symbol,
@@ -209,11 +216,17 @@ class GmProvider:
             "adjust": adjust,
         }
         try:
+            sd = _norm_date(start_date)
+            ed = _norm_date(end_date)
+            query["start_date"] = sd
+            query["end_date"] = ed
             bridge = self._get_bridge()
-            gm_adjust = _ADJUST_MAP.get(adjust, 1)
+            adjust_key = str(adjust or "").strip().lower()
+            gm_adjust = _ADJUST_MAP[adjust_key]
+            query["gm_adjust"] = gm_adjust
             # 掘金 start_time/end_time 格式 YYYY-MM-DD HH:MM:SS
-            st = f"{start_date[:10]} 00:00:00"
-            et = f"{end_date[:10]} 23:59:59"
+            st = f"{sd} 00:00:00"
+            et = f"{ed} 23:59:59"
             data = bridge.get_market_history(
                 symbol=symbol,
                 frequency="1d",

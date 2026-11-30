@@ -7,13 +7,9 @@
 - `session.json` 的 `input_manifest` 是「最近一次运行」口径，次日盘中被滚动
   覆盖，无法冻结目标日当时的 manifest。
 
-本导出器补齐两块按日冻结证据（只读，不改任何状态）：
-1. `trades-daily.json`：仅 `created_at` 落在目标交易日（CST）的交易切片；
-2. `session-freeze.json`：目标日当日窗口（该日 00:00 至次日 00:00 CST）内
-   关键 manifest 键的**当日最后取值**——从 decision_snapshots 当日末条快照的
-   detail 反查不可行（manifest 不入快照），因此冻结口径为：当前 manifest 的
-   时间戳类字段 + 当日 trades/decisions 聚合统计，并显式标注
-   `manifest_frozen_as_of`（读取时刻），不冒充「当日 15:00 时点的 manifest」。
+导出单个 `daily-freeze.json`：目标日创建的订单（含原始撤单和成本字段）、
+完整决策的动作计数、当日持久现金/权益/持仓快照、截至目标日的累计卖单成本小表，以及标有读取时间的 manifest。
+补做往日时，滚动 manifest 不冒充当日，未记录的盘口或委托时现金不得事后补造。
 
 与既有导出的关系：不替代 decisions.json（本就按日导出）；session.json /
 trades.json 等会话级文件仍照旧保存，本导出只是追加按日口径，便于重建索引时
@@ -47,6 +43,17 @@ _MANIFEST_KEYS = [
     "risk_state",
     "time_stop_calendar_source",
     "time_stop_calendar_status",
+    "time_stop_calendar_coverage_complete",
+    "time_stop_skipped_calendar_unavailable",
+    "entry_dispatch",
+    "entry_slot",
+    "limit_up_hold_cancel",
+    "last_intraday_tick_completed_at",
+    "partial_evaluation",
+    "partial_evaluation_reason",
+    "dragon_tiger_runtime",
+    "config_generation_last_diff",
+    "open_window_buy_budget_state",
     "time_stop_calendar_coverage",
 ]
 
@@ -68,12 +75,13 @@ def main() -> int:
     day_start, day_end = _day_bounds(args.date)
     db = SessionLocal()
     try:
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         # ---- 1) 当日 trades 切片（按 created_at CST 窗口过滤）----
         trades = (
             db.execute(
                 text(
                     """
-                select id, symbol, direction, order_status, quantity,
+                select id, session_id, symbol, direction, order_status, quantity,
                        submitted_price, filled_price, filled_quantity,
                        commission, gross_pnl, net_pnl, trigger_strategy_code,
                        submitted_at, filled_at, created_at, extra
@@ -128,9 +136,50 @@ def main() -> int:
             for key in _MANIFEST_KEYS
             if manifest.get(key) is not None
         }
+        manifest_slice.update(
+            {
+                k: v
+                for k, v in manifest.items()
+                if k.startswith(("score_audit.", "signal_ensemble."))
+            }
+        )
 
+        # 累计 API 不含成本快照；即使中间几天未采集，后续盘后也能核历史卖单，不伪造缺失日的 manifest。
+        sell_costs = (
+            db.execute(
+                text("""
+            SELECT id, session_id, symbol, filled_price, filled_quantity, gross_pnl, net_pnl,
+                   extra->'cost_basis_at_fill' AS cost_basis_at_fill,
+                   extra->'realized_pnl_fee_total' AS realized_pnl_fee_total
+            FROM paper_trades_v2 WHERE session_id=:sid AND direction='sell'
+              AND extra->>'realized_fee_coverage'='full_lifecycle'
+              AND created_at < :end AND COALESCE(filled_at,submitted_at,created_at) < :end
+            ORDER BY id
+        """),
+                {"sid": args.session_id, "end": day_end},
+            )
+            .mappings()
+            .all()
+        )
+        capital = (
+            db.execute(
+                text(
+                    "SELECT session_id, trade_date, time, portfolio_value, cash, position_snapshot FROM paper_daily_snapshots WHERE session_id=:sid AND trade_date=:day ORDER BY time DESC LIMIT 1"
+                ),
+                {"sid": args.session_id, "day": args.date},
+            )
+            .mappings()
+            .first()
+        )
+        if not session:
+            raise ValueError(f"会话不存在: {args.session_id}")
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "daily_capital": dict(capital) if capital is not None else None,
+            "cumulative_sell_costs": {
+                "total": len(sell_costs),
+                "items": [dict(r) for r in sell_costs],
+            },
             "source": "daily_freeze_export",
             "date": args.date,
             "session_id": args.session_id,

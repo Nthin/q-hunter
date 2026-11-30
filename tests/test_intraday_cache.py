@@ -1368,3 +1368,2150 @@ def test_complete_pages_do_not_certify_interrupted_event_conversion(
     result = provider.fetch_market_events("2026-11-27", target_symbols={target})
     assert [e.symbol for e in result.data] == [target]
     assert result.query_info["coverage_complete_symbols"] == []
+
+
+@pytest.mark.parametrize(
+    "gm_dates,expected_source,expected_close",
+    [
+        (["2026-11-09", "2026-11-10", "2026-11-11"], "gm_provider", [8.1, 8.2, 8.3]),
+        (["2026-11-10"], "disk_cache+akshare_incremental", [11.36, 11.14]),
+    ],
+)
+def test_adjusted_history_never_stitches_fallback_into_sina(
+    monkeypatch, gm_dates, expected_source, expected_close
+):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    cache = _ProviderCache()
+    disk = cache._disk = Mock()
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    disk.get_daily_bars_partial.return_value = pd.DataFrame(
+        {"date": [days[0], days[2]], "close": [11.36, 11.14]}
+    )
+    bars = module.BarsProvider(cache)
+    monkeypatch.setattr(bars, "_get_expected_trade_dates", lambda *_: days)
+    monkeypatch.setattr(
+        bars,
+        "_fetch_daily_bars_sina",
+        lambda *_: ProviderResult(ProviderStatus.MISSING_DATA),
+    )
+    monkeypatch.setattr(module.settings, "stockdb_enabled", False)
+    fallback = Mock()
+    fallback.get_daily_bars.return_value = ProviderResult(
+        ProviderStatus.OK,
+        pd.DataFrame(
+            {
+                "date": gm_dates,
+                "close": [dict(zip(days, [8.1, 8.2, 8.3]))[d] for d in gm_dates],
+            }
+        ),
+        {"source": "gm_provider"},
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: fallback)
+    persist = Mock()
+    monkeypatch.setattr(bars, "_persist_daily_bars_to_db", persist)
+
+    for _ in range(2):  # 请求及后续内存命中须遵守同一写入资格。
+        r = bars.get_daily_bars("600248", days[0], days[-1])
+        assert (
+            r.status == ProviderStatus.DEGRADED
+            and r.query_info["source"] == expected_source
+        )
+        assert list(r.data.close) == expected_close
+    fallback.get_daily_bars.assert_called_once_with("600248", days[0], days[-1], "hfq")
+    if expected_source == "gm_provider":
+        disk.put_daily_bars.assert_not_called()
+        persist.assert_not_called()
+    else:
+        # 增量上游未返回任何新行时不得把已缓存旧历史重新发布到 Redis，但仍触发 PG 幂等同步核对。
+        disk.put_daily_bars.assert_not_called()
+        assert list(persist.call_args.args[-1].close) == expected_close
+
+
+def test_cold_and_warm_partial_sina_fallback_consistency_and_suspension(monkeypatch):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    sina_partial = pd.DataFrame(
+        {"date": [days[0], days[2]], "close": [11.36, 11.14]}
+    )
+
+    # 1) 冷取：新浪缺日 + GM 整段覆盖 -> 返回 GM DEGRADED，内存复用，不写 Redis/PG
+    # 2) 冷取：新浪缺日 + GM 仅 1 日 + StockDB 整段覆盖 -> 跨过残缺 GM 走 StockDB DEGRADED，不写 Redis/PG
+    # 3) 冷取：三源皆缺（停牌）-> 保留新浪真实不完整序列并标 DEGRADED，仅写规范新浪
+    # 4) 热缓存缺口：GM 仅 1 日 + StockDB 整段覆盖 -> 与冷取一致走 StockDB DEGRADED
+    cases = [
+        (
+            "600901",
+            None,
+            pd.DataFrame(
+                {"date": days, "close": [8.1, 8.2, 8.3], "turnover_rate": [0.02] * 3}
+            ),
+            None,
+            "gm_provider",
+            [8.1, 8.2, 8.3],
+            False,
+        ),
+        (
+            "600902",
+            None,
+            pd.DataFrame(
+                {"date": [days[1]], "close": [8.2], "turnover_rate": [0.02]}
+            ),
+            pd.DataFrame({"date": days, "close": [6.8, 6.7, 6.6]}),
+            "stockdb",
+            [6.8, 6.7, 6.6],
+            False,
+        ),
+        (
+            "600903",
+            None,
+            pd.DataFrame(
+                {
+                    "date": [days[0], days[2]],
+                    "close": [8.1, 8.3],
+                    "turnover_rate": [0.02] * 2,
+                }
+            ),
+            pd.DataFrame({"date": [days[0], days[2]], "close": [6.8, 6.6]}),
+            "sina",
+            [11.36, 11.14],
+            True,
+        ),
+        (
+            "600902",
+            sina_partial,
+            pd.DataFrame(
+                {"date": [days[1]], "close": [8.2], "turnover_rate": [0.02]}
+            ),
+            pd.DataFrame({"date": days, "close": [6.8, 6.7, 6.6]}),
+            "stockdb",
+            [6.8, 6.7, 6.6],
+            False,
+        ),
+    ]
+    monkeypatch.setattr(module.settings, "stockdb_enabled", True)
+    monkeypatch.setattr(
+        module.settings, "stockdb_daily_price_fallback_enabled", True
+    )
+
+    for sym, redis_seed, gm_df, sdb_df, exp_src, exp_close, exp_shared in cases:
+        cache = _ProviderCache()
+        disk = cache._disk = Mock()
+        disk.get_daily_bars_partial.return_value = redis_seed
+        bars = module.BarsProvider(cache)
+        monkeypatch.setattr(bars, "_get_expected_trade_dates", lambda *_: days)
+        monkeypatch.setattr(
+            bars,
+            "_fetch_daily_bars_sina",
+            (
+                lambda *_, _seed=redis_seed: ProviderResult(ProviderStatus.MISSING_DATA)
+                if _seed is not None
+                else ProviderResult(
+                    ProviderStatus.OK, sina_partial.copy(), {"source": "sina"}
+                )
+            ),
+        )
+        gm_mock = Mock()
+        gm_mock.get_daily_bars.return_value = ProviderResult(
+            ProviderStatus.OK, gm_df, {"source": "gm_provider", "gm_adjust": 2}
+        )
+        sdb_mock = Mock()
+        sdb_mock.get_daily_bars_hfq.return_value = (
+            ProviderResult(ProviderStatus.OK, sdb_df, {"actual_adjust": "hfq"})
+            if sdb_df is not None
+            else ProviderResult(ProviderStatus.MISSING_DATA)
+        )
+        sdb_mock.get_daily_bars.return_value = ProviderResult(
+            ProviderStatus.MISSING_DATA
+        )
+        monkeypatch.setattr(module, "_get_gm_provider", lambda _gm=gm_mock: _gm)
+        monkeypatch.setattr(
+            module, "_get_stockdb_provider", lambda _sdb=sdb_mock: _sdb
+        )
+        persist = Mock(return_value=True)
+        monkeypatch.setattr(bars, "_persist_daily_bars_to_db", persist)
+
+        for _ in range(2):
+            res = bars.get_daily_bars(sym, days[0], days[-1], "hfq")
+            assert res.status == ProviderStatus.DEGRADED
+            assert res.query_info["source"] == exp_src
+            assert list(res.data.close) == exp_close
+        gm_mock.get_daily_bars.assert_called_once_with(
+            sym, days[0], days[-1], "hfq"
+        )
+        if exp_shared:
+            assert res.query_info.get("missing_trade_dates") == ["2026-11-10"]
+            assert disk.put_daily_bars.call_count == 1
+            assert persist.call_count == 1  # 第二次内存命中不得重复上写 PG
+        else:
+            disk.put_daily_bars.assert_not_called()
+            persist.assert_not_called()
+
+
+def test_daily_bars_holiday_calendar_and_batch_pg_sync_idempotency(monkeypatch):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.gm_provider import GmProvider
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+    from app.services.data.redis_cache import MarketDataRedisCache
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+
+    # 1) 不完整交易日历不伪装成空交易日；休市空区间单票与批量均零价格上游
+    cache = _ProviderCache()
+    bars = module.BarsProvider(cache)
+    monkeypatch.setattr(
+        bars,
+        "get_trade_calendar",
+        lambda *a, **k: ProviderResult(
+            ProviderStatus.DEGRADED, [], {"coverage_complete": False}
+        ),
+    )
+    assert bars._get_expected_trade_dates(days[0], days[-1]) is None
+
+    monkeypatch.setattr(
+        bars,
+        "get_trade_calendar",
+        lambda *a, **k: ProviderResult(
+            ProviderStatus.OK, [], {"coverage_complete": True}
+        ),
+    )
+    sina_mock = Mock()
+    monkeypatch.setattr(bars, "_fetch_daily_bars_sina", sina_mock)
+    sdb_holiday_mock = Mock()
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_holiday_mock)
+    holiday = bars.get_daily_bars("600248", "2026-11-28", "2026-11-29", "hfq")
+    assert holiday.status == ProviderStatus.MISSING_DATA
+    assert holiday.query_info["source"] == "trade_calendar_empty"
+    out_hol, st_hol = bars.preload_runtime_daily_bars(
+        ["600248", "601906"], "2026-11-28", "2026-11-29", max_workers=1
+    )
+    assert out_hol == {}
+    assert st_hol["calendar_status"] == "verified_holiday"
+    assert st_hol["missing"] == 2 and st_hol["ok"] == 0
+    sina_mock.assert_not_called()
+    sdb_holiday_mock.get_daily_ohlcv_cross_section.assert_not_called()
+
+    # 2) 批量 Redis 全命中：首次补齐 PG 缺日与受影响次日派生列，二次命中/重启零改写
+    full_ohlc_df = pd.DataFrame(
+        {
+            "date": days,
+            "open": [11.36, 11.19, 11.14],
+            "high": [11.41, 11.24, 11.19],
+            "low": [11.31, 11.14, 11.09],
+            "close": [11.36, 11.19, 11.14],
+            "turnover_rate": [0.02] * 3,
+        }
+    )
+    cache2 = _ProviderCache()
+    disk = cache2._disk = Mock()
+    disk.get_daily_bars_partial.return_value = full_ohlc_df.copy()
+    bars2 = module.BarsProvider(cache2)
+    monkeypatch.setattr(bars2, "_get_expected_trade_dates", lambda *_: days)
+    sdb_mock = Mock()
+    sdb_mock.get_daily_ohlcv_cross_section.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+    # 模拟 PG 已有 11-09 与跨缺日误算的 11-11，缺失 11-10
+    db_rows: dict[str, dict[str, tuple[float | None, float | None, float | None]]] = {
+        "600904": {
+            days[0]: (None, None, None),
+            days[2]: (-1.9366197183, 0.8802816901, -0.22),
+        }
+    }
+    monkeypatch.setattr(
+        module.BarsProvider,
+        "_query_existing_db_rows",
+        staticmethod(
+            lambda syms, lo, hi: {s: dict(db_rows.get(s, {})) for s in syms}
+        ),
+    )
+    persisted_batches: list[list[str]] = []
+    persisted_frames: list[pd.DataFrame] = []
+
+    def fake_persist(sym, df):
+        dates = list(df["__bt_date_key"])
+        persisted_batches.append(dates)
+        persisted_frames.append(df.copy())
+        for _, row in df.iterrows():
+            td = str(row["__bt_date_key"])[:10]
+            db_rows.setdefault(sym, {})[td] = (
+                None if pd.isna(row.get("pct_change")) else float(row["pct_change"]),
+                None if pd.isna(row.get("amplitude")) else float(row["amplitude"]),
+                None if pd.isna(row.get("change")) else float(row["change"]),
+            )
+        return True
+
+    monkeypatch.setattr(bars2, "_persist_daily_bars_to_db", fake_persist)
+    _, st1 = bars2.preload_runtime_daily_bars(
+        ["600904"], days[0], days[-1], max_workers=1
+    )
+    _, st2 = bars2.preload_runtime_daily_bars(
+        ["600904"], days[0], days[-1], max_workers=1
+    )
+    res_direct = bars2.get_daily_bars("600904", days[0], days[-1], "HFQ")
+    assert st1["disk_hit"] == 1 and st2["disk_hit"] == 1
+    assert st1["coverage_verified_complete"] == 1 and st1["degraded"] == 0
+    # 补齐 11-10 同时更新次日 11-11 的派生列，但不触碰无关首日 11-09
+    assert persisted_batches == [[days[1], days[2]]]
+    upserted = persisted_frames[0].set_index("__bt_date_key")
+    assert abs(float(upserted.loc[days[2], "pct_change"]) - ((11.14 / 11.19 - 1) * 100)) < 1e-6
+    assert abs(float(upserted.loc[days[2], "change"]) - (11.14 - 11.19)) < 1e-6
+    assert abs(float(upserted.loc[days[2], "amplitude"]) - (0.10 / 11.19 * 100)) < 1e-6
+    assert list(res_direct.data.close) == [11.36, 11.19, 11.14]
+
+    # 新 provider（模拟进程重启）在 PG 已有准确派生值时也不重上写
+    cache3 = _ProviderCache()
+    disk3 = cache3._disk = Mock()
+    disk3.get_daily_bars_partial.return_value = full_ohlc_df.copy()
+    bars3 = module.BarsProvider(cache3)
+    monkeypatch.setattr(bars3, "_get_expected_trade_dates", lambda *_: days)
+    monkeypatch.setattr(bars3, "_persist_daily_bars_to_db", fake_persist)
+    bars3.preload_runtime_daily_bars(["600904"], days[0], days[-1], max_workers=1)
+    bars3.get_daily_bars("600904", days[0], days[-1], "hfq")
+    assert persisted_batches == [[days[1], days[2]]]
+
+    # 缺日或日历未知时不得伪造跨缺日单日涨跌
+    gap_df = full_ohlc_df.iloc[[0, 2]].reset_index(drop=True)
+    for col in ("pct_change", "amplitude", "change"):
+        gap_df[col] = None
+    derived_known_gap = module.BarsProvider._derive_derived_daily_fields(
+        gap_df, expected_trade_dates=days
+    )
+    assert pd.isna(derived_known_gap.iloc[1]["pct_change"])
+    assert pd.isna(derived_known_gap.iloc[1]["amplitude"])
+    assert pd.isna(derived_known_gap.iloc[1]["change"])
+    derived_unknown_cov = module.BarsProvider._derive_derived_daily_fields(
+        gap_df, expected_trade_dates=None
+    )
+    assert pd.isna(derived_unknown_cov.iloc[1]["pct_change"])
+    assert pd.isna(derived_unknown_cov.iloc[1]["amplitude"])
+    assert pd.isna(derived_unknown_cov.iloc[1]["change"])
+
+    # 3) adjust 别名大小写 + 日期 compact/ISO 双格式归一化一致（含严格 ISO 模拟桥）
+    rc = object.__new__(MarketDataRedisCache)
+    assert rc._daily_key("600248", "HFQ") == "daily:600248:hfq:sina-v2"
+    assert rc._daily_key("600248", "QFQ") == "daily:600248:qfq:sina-v2"
+    assert rc._daily_key("600248", "RAW") == "daily:600248:"
+    assert rc._daily_key("600248", "None") == "daily:600248:"
+    gm = GmProvider()
+    bridge = Mock()
+    bridge.get_market_history.return_value = {"items": []}
+    monkeypatch.setattr(gm, "_get_bridge", lambda: bridge)
+    monkeypatch.setattr(
+        "app.services.data.gm_provider._is_enabled", lambda: True
+    )
+    for adj, exp_gm in [("HFQ", 2), ("QFQ", 1), ("RAW", 0), ("none", 0), ("", 0)]:
+        r_gm = gm.get_daily_bars("600248", days[0], days[-1], adjust=adj)
+        assert r_gm.query_info["gm_adjust"] == exp_gm
+    bridge.get_market_history.reset_mock()
+    gm.get_daily_bars("600248", "2026-11-09", "2026-11-11", adjust="hfq")
+    gm.get_daily_bars("600248", "20261109", "20261111", adjust="hfq")
+    assert bridge.get_market_history.call_count == 2
+    assert (
+        bridge.get_market_history.call_args_list[0].kwargs
+        == bridge.get_market_history.call_args_list[1].kwargs
+    )
+    assert (
+        bridge.get_market_history.call_args_list[1].kwargs["start_time"]
+        == "2026-11-09 00:00:00"
+    )
+    assert (
+        bridge.get_market_history.call_args_list[1].kwargs["end_time"]
+        == "2026-11-11 23:59:59"
+    )
+
+
+def test_daily_bars_warm_raw_fallback_and_unverified_calendar_recovery(monkeypatch):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    raw_df = pd.DataFrame(
+        {"date": days, "close": [2.60, 2.56, 2.55], "turnover_rate": [0.02] * 3}
+    )
+    hfq_df = pd.DataFrame(
+        {"date": days, "close": [11.36, 11.19, 11.14], "turnover_rate": [0.02] * 3}
+    )
+
+    # 1) 未复权部分缓存命中（已有首日）：Sina+GM 报错时退整段 StockDB，全失败不返回陈旧首日
+    cache = _ProviderCache()
+    disk = cache._disk = Mock()
+    disk.get_daily_bars_partial.return_value = raw_df.iloc[[0]].copy()
+    disk.get_daily_bars_cached_range.return_value = (days[0], days[0])
+    bars = module.BarsProvider(cache)
+    monkeypatch.setattr(bars, "_get_expected_trade_dates", lambda *_: days)
+    monkeypatch.setattr(
+        bars,
+        "_fetch_daily_bars_sina",
+        lambda *a, **k: ProviderResult(
+            ProviderStatus.ERROR, error_message="sina timeout"
+        ),
+    )
+    gm_mock = Mock()
+    gm_mock.get_daily_bars.return_value = ProviderResult(
+        ProviderStatus.ERROR, error_message="gm timeout"
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+    sdb_mock = Mock()
+    sdb_mock.get_daily_bars.return_value = ProviderResult(
+        ProviderStatus.OK, raw_df.copy(), {"actual_adjust": "none"}
+    )
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+
+    res_sdb = bars.get_daily_bars("601902", days[0], days[-1], "", persist_to_db=False)
+    assert res_sdb.status == ProviderStatus.DEGRADED
+    assert res_sdb.query_info["source"] == "stockdb"
+    assert res_sdb.query_info["coverage_status"] == "verified_complete"
+    assert list(res_sdb.data.close) == [2.60, 2.56, 2.55]
+    disk.put_daily_bars.assert_not_called()
+
+    # 若 StockDB 也失败，绝不返回陈旧的 11-09 缓存价
+    cache_err = _ProviderCache()
+    disk_err = cache_err._disk = Mock()
+    disk_err.get_daily_bars_partial.return_value = raw_df.iloc[[0]].copy()
+    disk_err.get_daily_bars_cached_range.return_value = (days[0], days[0])
+    bars_err = module.BarsProvider(cache_err)
+    monkeypatch.setattr(bars_err, "_get_expected_trade_dates", lambda *_: days)
+    monkeypatch.setattr(
+        bars_err,
+        "_fetch_daily_bars_sina",
+        lambda *a, **k: ProviderResult(
+            ProviderStatus.ERROR, error_message="sina timeout"
+        ),
+    )
+    sdb_empty = Mock()
+    sdb_empty.get_daily_bars.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_empty)
+    res_err = bars_err.get_daily_bars(
+        "601902", days[0], days[-1], "", persist_to_db=False
+    )
+    assert res_err.status == ProviderStatus.ERROR and not res_err.available
+
+    # 2) 日历不可验证不出 OK、不用 4h 锁死；同进程日历恢复后立即重验并补齐缺日
+    cache_cal = _ProviderCache()
+    store: dict[tuple[str, str], pd.DataFrame] = {}
+
+    class _MemDisk:
+        def get_daily_bars_partial(self, sym, sd, ed, adj="hfq"):
+            df = store.get((sym, adj))
+            if df is None:
+                return None
+            return df[(df["date"] >= sd) & (df["date"] <= ed)].reset_index(drop=True)
+
+        def get_daily_bars_cached_range(self, sym, adj="hfq"):
+            df = store.get((sym, adj))
+            if df is None or df.empty:
+                return None
+            return str(df["date"].min())[:10], str(df["date"].max())[:10]
+
+        def put_daily_bars(self, sym, adj, df):
+            prev = store.get((sym, adj))
+            merged = pd.concat([prev, df], ignore_index=True) if prev is not None else df.copy()
+            store[(sym, adj)] = (
+                merged.drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+
+    cache_cal._disk = _MemDisk()
+    bars_cal = module.BarsProvider(cache_cal)
+    cal_mode = {"full": False}
+    sina_calls: list[tuple[str, str, str]] = []
+
+    def _cal(sd, ed, *a, **k):
+        if not cal_mode["full"]:
+            return ProviderResult(
+                ProviderStatus.DEGRADED, days[:2], {"coverage_complete": False}
+            )
+        return ProviderResult(ProviderStatus.OK, days, {"coverage_complete": True})
+
+    def _sina(sym6, sd, ed, adj, query):
+        sina_calls.append((sym6, sd, ed))
+        src = hfq_df.iloc[[0, 2]] if not cal_mode["full"] else hfq_df
+        sub = src[
+            (src["date"].str.replace("-", "") >= sd)
+            & (src["date"].str.replace("-", "") <= ed)
+        ].reset_index(drop=True)
+        return ProviderResult(ProviderStatus.OK, sub, {**query, "source": "sina"})
+
+    monkeypatch.setattr(bars_cal, "get_trade_calendar", _cal)
+    monkeypatch.setattr(bars_cal, "_fetch_daily_bars_sina", _sina)
+    monkeypatch.setattr(bars_cal, "_persist_daily_bars_to_db", lambda *a, **k: True)
+    monkeypatch.setattr(
+        module.BarsProvider,
+        "_query_existing_db_rows",
+        staticmethod(lambda syms, lo, hi: {s: {} for s in syms}),
+    )
+
+    r_unverified = bars_cal.get_daily_bars("601904", days[0], days[-1], "hfq")
+    assert r_unverified.status == ProviderStatus.DEGRADED
+    assert r_unverified.query_info["coverage_status"] == "calendar_unverified"
+    assert r_unverified.query_info["coverage_complete"] is False
+    # 日历仍未恢复时再查命中短缓存，不重复冲击新浪
+    calls_before = len(sina_calls)
+    r_still = bars_cal.get_daily_bars("601904", days[0], days[-1], "hfq")
+    assert r_still.status == ProviderStatus.DEGRADED
+    assert len(sina_calls) == calls_before
+
+    # 日历与主源恢复后立即重验并补齐 11-10
+    cal_mode["full"] = True
+    r_recovered = bars_cal.get_daily_bars("601904", days[0], days[-1], "hfq")
+    assert r_recovered.status == ProviderStatus.OK
+    assert r_recovered.query_info["coverage_status"] == "verified_complete"
+    assert list(r_recovered.data.close) == [11.36, 11.19, 11.14]
+    assert sina_calls[-1] == ("601904", "20261110", "20261110")
+
+    # 3) 批量入口保留可用帧与 ok 语义，同时准确区分有效/已知缺日/完整备源降级/日历不可验证
+    cache_mix = _ProviderCache()
+    cache_mix._disk = _MemDisk()
+    bars_mix = module.BarsProvider(cache_mix)
+    monkeypatch.setattr(bars_mix, "_persist_daily_bars_to_db", lambda *a, **k: True)
+    monkeypatch.setattr(
+        module.BarsProvider,
+        "_query_existing_db_rows",
+        staticmethod(lambda syms, lo, hi: {s: {} for s in syms}),
+    )
+    mix_cal = {"full": True}
+    monkeypatch.setattr(
+        bars_mix,
+        "get_trade_calendar",
+        lambda sd, ed, *a, **k: (
+            ProviderResult(ProviderStatus.OK, days, {"coverage_complete": True})
+            if mix_cal["full"]
+            else ProviderResult(
+                ProviderStatus.DEGRADED, days[:2], {"coverage_complete": False}
+            )
+        ),
+    )
+
+    def _mix_sina(sym6, sd, ed, adj, query):
+        if sym6 == "601911":  # 完整新浪
+            return ProviderResult(ProviderStatus.OK, hfq_df.copy(), {**query, "source": "sina"})
+        if sym6 == "601912":  # 已知缺 11-10
+            return ProviderResult(
+                ProviderStatus.OK,
+                hfq_df.iloc[[0, 2]].reset_index(drop=True),
+                {**query, "source": "sina"},
+            )
+        if sym6 == "601913":  # 新浪缺失，GM 完整复权兜底
+            return ProviderResult(ProviderStatus.MISSING_DATA, query_info=query)
+        return ProviderResult(
+            ProviderStatus.OK,
+            hfq_df.iloc[[0, 2]].reset_index(drop=True),
+            {**query, "source": "sina"},
+        )
+
+    gm_mix = Mock()
+    gm_mix.get_daily_bars.side_effect = lambda sym, sd, ed, adj: (
+        ProviderResult(
+            ProviderStatus.OK,
+            pd.DataFrame({"date": days, "close": [8.1, 8.2, 8.3], "turnover_rate": [0.02] * 3}),
+            {"source": "gm_provider", "gm_adjust": 2},
+        )
+        if sym == "601913"
+        else ProviderResult(ProviderStatus.MISSING_DATA)
+    )
+    sdb_mix = Mock()
+    sdb_mix.get_daily_ohlcv_cross_section.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    sdb_mix.get_daily_bars_hfq.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    sdb_mix.get_daily_bars.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    monkeypatch.setattr(bars_mix, "_fetch_daily_bars_sina", _mix_sina)
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mix)
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mix)
+
+    out_mix, st_mix = bars_mix.preload_runtime_daily_bars(
+        ["601911", "601912", "601913"], days[0], days[-1], max_workers=1
+    )
+    assert set(out_mix.keys()) == {"601911", "601912", "601913"}
+    assert st_mix["ok"] == 3
+    assert st_mix["calendar_status"] == "verified_complete"
+    assert st_mix["coverage_verified_complete"] == 2  # 601911 + 完整 GM 备源 601913
+    assert st_mix["coverage_known_missing_dates"] == 1  # 仅 601912
+    assert st_mix["degraded"] == 2  # 601912 缺日 + 601913 GM 复权基准降级
+    assert [x["symbol"] for x in st_mix["known_missing_dates_symbols"]] == ["601912"]
+    assert st_mix["known_missing_dates_symbols"][0]["missing_trade_dates"] == ["2026-11-10"]
+    assert [x["symbol"] for x in st_mix["degraded_fallback_symbols"]] == ["601913"]
+
+    mix_cal["full"] = False
+    out_unk, st_unk = bars_mix.preload_runtime_daily_bars(
+        ["601914"], days[0], days[-1], max_workers=1
+    )
+    assert set(out_unk.keys()) == {"601914"}
+    assert st_unk["ok"] == 1
+    assert st_unk["calendar_status"] == "unverified"
+    assert st_unk["calendar_unverified_reason"] == "trade_calendar_coverage_incomplete"
+    assert st_unk["coverage_calendar_unverified"] == 1
+    assert st_unk["calendar_unverified_symbols"] == ["601914"]
+
+
+def test_raw_incremental_gm_error_retries_whole_range_and_preserves_calendar_metadata(
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    prices = [2.60, 2.56, 2.55]
+
+    def _raw_frame(target_days, *, with_turnover=True):
+        rows = []
+        for d, p in zip(days, prices):
+            if d in target_days:
+                row = {
+                    "date": d,
+                    "__bt_date_key": d,
+                    "open": p,
+                    "high": p,
+                    "low": p,
+                    "close": p,
+                    "volume": 10000.0,
+                    "amount": 25000.0,
+                }
+                if with_turnover:
+                    row["turnover_rate"] = 0.02
+                rows.append(row)
+        return pd.DataFrame(rows)
+
+    def _make_bars(gm_side_effect):
+        cache = _ProviderCache()
+        disk = cache._disk = Mock()
+        disk.get_daily_bars_partial.return_value = _raw_frame([days[0]])
+        disk.get_daily_bars_cached_range.return_value = (days[0], days[0])
+        bars = module.BarsProvider(cache)
+        monkeypatch.setattr(
+            bars,
+            "get_trade_calendar",
+            lambda a, b, *args: ProviderResult(
+                ProviderStatus.OK,
+                [d for d in days if a <= d <= b],
+                {"coverage_complete": True},
+            ),
+        )
+        monkeypatch.setattr(
+            bars,
+            "_fetch_daily_bars_sina",
+            lambda *a, **k: ProviderResult(
+                ProviderStatus.ERROR, error_message="sina timeout"
+            ),
+        )
+        gm_mock = Mock()
+        gm_mock.get_daily_bars.side_effect = gm_side_effect
+        monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+        sdb_mock = Mock()
+        sdb_mock.get_daily_bars.return_value = ProviderResult(
+            ProviderStatus.MISSING_DATA
+        )
+        monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+        return bars, gm_mock, disk
+
+    # 1) 600951: 增量 GM 10-11 报 503，但整段 GM 09-11 返回完整 3 天 -> 必须尝试整段 GM 并成功恢复
+    gm_calls_951 = []
+
+    def _gm_951(sym, sd, ed, adj):
+        gm_calls_951.append((sd, ed))
+        if (sd, ed) == ("2026-11-10", "2026-11-11"):
+            return ProviderResult(ProviderStatus.ERROR, error_message="HTTP 503")
+        return ProviderResult(
+            ProviderStatus.OK, _raw_frame(days), {"source": "gm_provider"}
+        )
+
+    bars_951, _, disk_951 = _make_bars(_gm_951)
+    res_951 = bars_951.get_daily_bars(
+        "600951", days[0], days[-1], adjust="", persist_to_db=False
+    )
+    assert res_951.status == ProviderStatus.OK
+    assert res_951.data["close"].tolist() == prices
+    assert gm_calls_951 == [
+        ("2026-11-10", "2026-11-11"),
+        ("2026-11-09", "2026-11-11"),
+    ]
+    assert res_951.query_info["coverage_complete"] is True
+    assert disk_951.put_daily_bars.called
+
+    # 2) 600952: 增量 GM 10-11 成功且日历完整 -> 不得误报“交易日历覆盖不可验证”
+    def _gm_952(sym, sd, ed, adj):
+        return ProviderResult(
+            ProviderStatus.OK,
+            _raw_frame([d for d in days if sd <= d <= ed], with_turnover=False),
+            {"source": "gm_provider"},
+        )
+
+    bars_952, _, _ = _make_bars(_gm_952)
+    res_952 = bars_952.get_daily_bars(
+        "600952", days[0], days[-1], adjust="", persist_to_db=False
+    )
+    assert res_952.available
+    assert res_952.data["close"].tolist() == prices
+    assert res_952.query_info["coverage_complete"] is True
+    assert res_952.query_info["coverage_status"] == "verified_complete"
+    assert "交易日历覆盖不可验证" not in (res_952.degrade_reason or "")
+    assert "turnover_rate" in (res_952.degrade_reason or "")
+
+
+def test_segmented_daily_bars_tracker_requires_verified_derived_dates(monkeypatch):
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    full_df = pd.DataFrame(
+        {
+            "date": days,
+            "__bt_date_key": days,
+            "open": [11.36, 11.19, 11.14],
+            "high": [11.41, 11.24, 11.19],
+            "low": [11.31, 11.14, 11.09],
+            "close": [11.36, 11.19, 11.14],
+            "volume": [100000.0, 100000.0, 100000.0],
+            "amount": [200000.0, 200000.0, 200000.0],
+            "turnover_rate": [0.012, 0.012, 0.012],
+        }
+    )
+
+    cache = _ProviderCache()
+    bars = module.BarsProvider(cache)
+    # 模拟分段先落 09-10（仅 10 有派生列），再单日落 11（无前收故 11 尚无派生列）
+    bars._mark_dates_persisted("600921", {"2026-11-09", "2026-11-10"}, {"2026-11-10"})
+    bars._mark_dates_persisted("600921", {"2026-11-11"}, set())
+
+    # 单纯日期集合已覆盖 3 天，但 11 日派生列未验证，tracker 绝不可跳过同步
+    assert bars._frame_already_persisted("600921", full_df, days) is False
+
+    # 补齐 11 日派生状态后，重复命中无需再扫写
+    bars._mark_dates_persisted("600921", {"2026-11-11"}, {"2026-11-11"})
+    assert bars._frame_already_persisted("600921", full_df, days) is True
+
+    # 跨周末（周五 11-06 → 周一 11-09）在完整交易日历下同样校验周一派生状态
+    wk_days = ["2026-11-06", "2026-11-09"]
+    wk_df = full_df.iloc[:2].copy()
+    wk_df["date"] = wk_days
+    wk_df["__bt_date_key"] = wk_days
+    bars._mark_dates_persisted("600929", {"2026-11-06", "2026-11-09"}, set())
+    assert bars._frame_already_persisted("600929", wk_df, wk_days) is False
+    # 若 11-07 为停牌缺失（非相邻交易日），在未核验撤销 11-09 跨缺日旧派生前不得跳过同步；
+    # 确认撤销为 NULL 后，重复命中方可跳过同步且不要求强行跨缺日派生。
+    assert (
+        bars._frame_already_persisted(
+            "600929", wk_df, ["2026-11-06", "2026-11-07", "2026-11-09"]
+        )
+        is False
+    )
+    bars._mark_dates_persisted("600929", set(), retracted_dates={"2026-11-09"})
+    assert (
+        bars._frame_already_persisted(
+            "600929", wk_df, ["2026-11-06", "2026-11-07", "2026-11-09"]
+        )
+        is True
+    )
+    # _get_daily_bars_impl 内存命中也会按派生状态触发一次同步而非跳过
+    sync_calls = []
+    monkeypatch.setattr(
+        bars,
+        "get_trade_calendar",
+        lambda a, b, *args: ProviderResult(
+            ProviderStatus.OK,
+            [d for d in days if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+
+    def _fake_sync(frames, *, expected_trade_dates=None):
+        sync_calls.append((len(frames), expected_trade_dates))
+        bars._mark_dates_persisted("600930", set(days), {"2026-11-10", "2026-11-11"})
+
+    monkeypatch.setattr(bars, "_sync_cached_daily_bars_to_db", _fake_sync)
+    bars._mark_dates_persisted("600930", set(days), {"2026-11-10"})
+    bars._set_cache(
+        ("daily_bars", "600930", days[0], days[-1], "hfq"),
+        ttl_seconds=3600,
+        result=ProviderResult(
+            ProviderStatus.OK,
+            full_df.copy(),
+            {
+                "source": "disk_cache",
+                "coverage_status": "verified_complete",
+                "coverage_complete": True,
+            },
+        ),
+    )
+    bars.get_daily_bars("600930", days[0], days[-1], adjust="hfq", persist_to_db=True)
+    bars.get_daily_bars("600930", days[0], days[-1], adjust="hfq", persist_to_db=True)
+    assert len(sync_calls) == 1
+
+
+def test_trade_calendar_batch_sharing_short_ttl_and_stale_disk_refresh(monkeypatch):
+    import time as _time
+    from unittest.mock import Mock, patch
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    syms = [f"6009{i}" for i in range(41, 49)]
+    static_store: dict[str, list[str]] = {}
+    daily_store: dict[tuple[str, str], pd.DataFrame] = {}
+
+    class _FakeDisk:
+        def get_static(self, key, ttl_seconds=0):
+            val = static_store.get(key)
+            return list(val) if val is not None else None
+
+        def put_static(self, key, value):
+            static_store[key] = list(value)
+
+        def get_daily_bars_partial(self, sym, sd, ed, adj):
+            df = daily_store.get((sym, adj))
+            if df is None:
+                return pd.DataFrame()
+            return df[(df["date"] >= sd) & (df["date"] <= ed)].copy()
+
+        def get_daily_bars_cached_range(self, sym, adj):
+            df = daily_store.get((sym, adj))
+            if df is None or df.empty:
+                return None
+            return str(df["date"].min()), str(df["date"].max())
+
+        def put_daily_bars(self, sym, adj, df):
+            daily_store[(sym, adj)] = df.copy()
+
+    gm_calls = []
+    gm_mock = Mock()
+
+    def _gm_cal(sd, ed, ex="SSE"):
+        gm_calls.append((sd, ed))
+        return ProviderResult(ProviderStatus.MISSING_DATA, degrade_reason="empty")
+
+    gm_mock.get_trade_calendar.side_effect = _gm_cal
+    gm_mock.get_daily_bars.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+    sdb_mock = Mock()
+    sdb_mock.get_daily_ohlcv_cross_section.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    sdb_mock.get_daily_bars_hfq.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+
+    cal_mode = {"state": "partial"}
+    sina_cal_calls = []
+    sina_px_calls = []
+
+    def _fake_retry(fn, **kw):
+        if fn is module.ak.tool_trade_date_hist_sina:
+            sina_cal_calls.append(cal_mode["state"])
+            if cal_mode["state"] == "error":
+                raise TimeoutError("sina calendar timeout")
+            if cal_mode["state"] == "empty":
+                return pd.DataFrame()
+            if cal_mode["state"] == "partial":
+                return pd.DataFrame({"trade_date": ["2026-10-30", days[0], days[1]]})
+            return pd.DataFrame({"trade_date": ["2026-10-30", *days, "2026-11-12"]})
+        sina_px_calls.append(kw["symbol"])
+        return pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "open": v,
+                    "high": v,
+                    "low": v,
+                    "close": v,
+                    "volume": 1000.0,
+                    "amount": 10000.0,
+                    "turnover_rate": 0.01,
+                }
+                for d, v in zip(days, [11.36, 11.19, 11.14])
+            ]
+        )
+
+    cache = _ProviderCache()
+    cache._disk = _FakeDisk()
+    bars = module.BarsProvider(cache)
+    monkeypatch.setattr(bars, "_call_with_retry", _fake_retry)
+    monkeypatch.setattr(bars, "_persist_daily_bars_to_db", lambda *a, **k: True)
+    monkeypatch.setattr(bars, "_sync_cached_daily_bars_to_db", lambda *a, **k: None)
+
+    # 1) 冷批量（无预热）：8 只票只查 1 次日历（3 次 GM 缓冲尝试，非 27 次），Sina 日历 1 次
+    _, st_cold = bars.preload_runtime_daily_bars(syms, days[0], days[-1], max_workers=4)
+    assert len(gm_calls) == 3
+    assert len(sina_cal_calls) == 1
+    assert len(sina_px_calls) == 8
+    assert st_cold["calendar_status"] == "unverified"
+    assert st_cold["coverage_calendar_unverified"] == 8
+    assert static_store["trade_calendar_SSE"][-1] == "2026-11-10"
+
+    # 2) 紧随热批量：60s 短缓存 + 批级共享，GM / Sina 日历 / 价格均 0 次请求
+    gm_calls.clear()
+    sina_cal_calls.clear()
+    sina_px_calls.clear()
+    _, st_warm = bars.preload_runtime_daily_bars(syms, days[0], days[-1], max_workers=4)
+    assert len(gm_calls) == 0
+    assert len(sina_cal_calls) == 0
+    assert len(sina_px_calls) == 0
+    assert st_warm["calendar_status"] == "unverified"
+
+    # 3) +70s 后新浪日历恢复：旧不完整 Redis 静态日历触发有限刷新并更新至 11-12，8 票升级为 verified_complete
+    cal_mode["state"] = "full"
+    now = _time.time()
+    with patch("time.time", return_value=now + 70):
+        _, st_rec = bars.preload_runtime_daily_bars(
+            syms, days[0], days[-1], max_workers=4
+        )
+    assert len(gm_calls) == 3
+    assert len(sina_cal_calls) == 1
+    assert len(sina_px_calls) == 0
+    assert st_rec["calendar_status"] == "verified_complete"
+    assert st_rec["coverage_calendar_unverified"] == 0
+    assert static_store["trade_calendar_SSE"][-1] == "2026-11-12"
+
+    # 4) 独立新进程遇到旧不完整静态缓存且新浪失败：保留可信部分日历，不覆盖 Redis，不误判休市
+    static_store["trade_calendar_SSE"] = ["2026-10-30", days[0], days[1]]
+    cal_mode["state"] = "error"
+    fresh_cache = _ProviderCache()
+    fresh_cache._disk = _FakeDisk()
+    fresh_bars = module.BarsProvider(fresh_cache)
+    monkeypatch.setattr(fresh_bars, "_call_with_retry", _fake_retry)
+    r_err = fresh_bars.get_trade_calendar(days[0], days[-1])
+    assert r_err.status == ProviderStatus.DEGRADED
+    assert r_err.query_info["coverage_complete"] is False
+    assert r_err.data == [days[0], days[1]]
+    assert static_store["trade_calendar_SSE"][-1] == "2026-11-10"
+    exp_err, reason_err = fresh_bars._inspect_expected_trade_dates(days[0], days[-1])
+    assert exp_err is None and reason_err == "trade_calendar_coverage_incomplete"
+
+    # 5) 三源皆空时不可误判为已验证休市
+    static_store.clear()
+    cal_mode["state"] = "empty"
+    empty_cache = _ProviderCache()
+    empty_cache._disk = _FakeDisk()
+    empty_bars = module.BarsProvider(empty_cache)
+    monkeypatch.setattr(empty_bars, "_call_with_retry", _fake_retry)
+    exp_empty, reason_empty = empty_bars._inspect_expected_trade_dates(
+        days[0], days[-1]
+    )
+    assert exp_empty is None and reason_empty is not None
+
+
+def test_trade_calendar_merge_preserves_history_and_rejects_disjoint_merge(
+    monkeypatch,
+):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    old_dates = [
+        "2026-11-02",
+        "2026-11-03",
+        "2026-11-04",
+        "2026-11-05",
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-10",
+    ]
+    new_overlap = ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12"]
+    static_store: dict[str, list[str]] = {}
+
+    class _FakeDisk:
+        def get_static(self, key, ttl_seconds=0):
+            val = static_store.get(key)
+            return list(val) if val is not None else None
+
+        def put_static(self, key, value):
+            static_store[key] = list(value)
+
+    gm_mock = Mock()
+    gm_mock.get_trade_calendar.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA, degrade_reason="empty"
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+
+    feed = {"dates": old_dates, "fail": False}
+
+    def _sina(fn, **kw):
+        assert fn is module.ak.tool_trade_date_hist_sina
+        if feed["fail"]:
+            raise TimeoutError("calendar outage")
+        return pd.DataFrame({"trade_date": list(feed["dates"])})
+
+    def _make_bars():
+        cache = _ProviderCache()
+        cache._disk = _FakeDisk()
+        b = module.BarsProvider(cache)
+        monkeypatch.setattr(b, "_call_with_retry", _sina)
+        return b
+
+    # 1) 重叠右扩：新源仅返 11-09..12 时，与既有 11-02..10 合并保留 11-02..06
+    b1 = _make_bars()
+    r_old = b1.get_trade_calendar("2026-11-05", "2026-11-06")
+    assert r_old.ok and r_old.query_info["coverage_complete"] is True
+    assert static_store["trade_calendar_SSE"] == old_dates
+
+    feed["dates"] = new_overlap
+    r_ref = b1.get_trade_calendar("2026-11-10", "2026-11-11")
+    assert r_ref.ok and r_ref.query_info["coverage_complete"] is True
+    expected_merged = sorted(set(old_dates) | set(new_overlap))
+    assert static_store["trade_calendar_SSE"] == expected_merged
+
+    # 新进程遇上游断网，近期段与既有旧段均应完整命中
+    feed["fail"] = True
+    b2 = _make_bars()
+    r_cur = b2.get_trade_calendar("2026-11-10", "2026-11-11")
+    r_ear = b2.get_trade_calendar("2026-11-05", "2026-11-06")
+    assert r_cur.ok and r_cur.data == ["2026-11-10", "2026-11-11"]
+    assert r_ear.ok and r_ear.data == ["2026-11-05", "2026-11-06"]
+    assert b2._inspect_expected_trade_dates("2026-11-05", "2026-11-06") == (
+        ["2026-11-05", "2026-11-06"],
+        None,
+    )
+
+    # 2) 重叠左扩、1 天无缝续接、重叠区纠偏
+    merged_left, ok_left = module.BarsProvider._merge_contiguous_calendar_dates(
+        new_overlap, old_dates
+    )
+    assert ok_left and merged_left == expected_merged
+
+    merged_touch, ok_touch = module.BarsProvider._merge_contiguous_calendar_dates(
+        old_dates, ["2026-11-11", "2026-11-12"]
+    )
+    assert ok_touch and merged_touch == expected_merged
+
+    merged_fix, ok_fix = module.BarsProvider._merge_contiguous_calendar_dates(
+        expected_merged, ["2026-11-05", "2026-11-09"]
+    )
+    assert ok_fix and "2026-11-06" not in merged_fix
+    assert merged_fix[0] == "2026-11-02" and merged_fix[-1] == "2026-11-12"
+
+    # 3) 不相连片段：绝不强拼而把未知中间 11-09 判成休市，也不擦除既有旧段
+    static_store["trade_calendar_SSE"] = ["2026-11-02", "2026-11-03", "2026-11-04", "2026-11-05", "2026-11-06"]
+    feed["fail"] = False
+    feed["dates"] = ["2026-11-10", "2026-11-11", "2026-11-12"]
+    b3 = _make_bars()
+    r_disj = b3.get_trade_calendar("2026-11-10", "2026-11-11")
+    assert r_disj.ok and r_disj.data == ["2026-11-10", "2026-11-11"]
+    assert static_store["trade_calendar_SSE"][-1] == "2026-11-06"
+    r_gap = b3.get_trade_calendar("2026-11-09", "2026-11-09")
+    assert r_gap.status == ProviderStatus.DEGRADED
+    assert r_gap.query_info["coverage_complete"] is False
+    exp_gap, _ = b3._inspect_expected_trade_dates("2026-11-09", "2026-11-09")
+    assert exp_gap is None
+
+
+def test_persist_daily_bars_rejects_unverified_legacy_neighbor_and_updates_derived_only(
+    monkeypatch,
+):
+    import math
+
+    import pandas as pd
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    eng = create_engine("sqlite:///:memory:")
+
+    @event.listens_for(eng, "connect")
+    def _register_now(dbapi_conn, _conn_record):
+        dbapi_conn.create_function("NOW", 0, lambda: "2026-11-29 00:00:00")
+
+    Session = sessionmaker(bind=eng)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE daily_bars ("
+                "symbol TEXT NOT NULL, trade_date TEXT NOT NULL, "
+                "open REAL, high REAL, low REAL, close REAL, "
+                "volume INTEGER, amount REAL, turnover_rate REAL, "
+                "amplitude REAL, pct_change REAL, change REAL, "
+                "cached_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (symbol, trade_date))"
+            )
+        )
+        # 复刻 600248 存量旧行（无来源证明，10 日为 2.56 / -1.54%）与 600980 孤立旧行
+        conn.execute(
+            text(
+                "INSERT INTO daily_bars(symbol,trade_date,open,high,low,close,volume,amount,turnover_rate,amplitude,pct_change,change) VALUES "
+                "('600248','2026-11-09',11.41,11.49,11.32,11.36,13418762,34978991.0,0.0036,1.49647887,0.0,0.0),"
+                "('600248','2026-11-10',2.62,2.62,2.56,2.56,15057670,38982060.9,0.0041,2.31,-1.54,-8.8),"
+                "('600248','2026-11-11',11.19,11.19,11.01,11.14,17866245,45459410.0,0.0048,7.03125,335.15625,8.58),"
+                "('600980','2026-11-10',2.62,2.62,2.56,2.56,15057670,38982060.9,0.0041,2.31,-1.54,-8.8)"
+            )
+        )
+
+    sina_v2_store: dict[str, pd.DataFrame] = {}
+
+    class _FakeDisk:
+        def get_daily_bars_partial(self, sym, sd, ed, adj="hfq"):
+            if adj != "hfq" or sym not in sina_v2_store:
+                return pd.DataFrame()
+            df = sina_v2_store[sym]
+            return df[(df["date"] >= sd) & (df["date"] <= ed)].copy()
+
+        def put_daily_bars(self, sym, adj, df):
+            if adj != "hfq":
+                return
+            if sym in sina_v2_store:
+                merged = (
+                    pd.concat([sina_v2_store[sym], df], ignore_index=True)
+                    .drop_duplicates(subset=["date"], keep="last")
+                    .sort_values("date")
+                    .reset_index(drop=True)
+                )
+                sina_v2_store[sym] = merged
+            else:
+                sina_v2_store[sym] = df.copy()
+
+    monkeypatch.setattr(module, "SessionLocal", Session)
+    cache = _ProviderCache()
+    cache._disk = _FakeDisk()
+    bars = module.BarsProvider(cache)
+    days = ["2026-11-09", "2026-11-10", "2026-11-11"]
+    monkeypatch.setattr(
+        bars,
+        "get_trade_calendar",
+        lambda a, b, *args: ProviderResult(
+            ProviderStatus.OK,
+            [d for d in days if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+
+    def _row_df(d, o, h, lo, c, vol=100000):
+        return pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "__bt_date_key": d,
+                    "open": o,
+                    "high": h,
+                    "low": lo,
+                    "close": c,
+                    "volume": vol,
+                    "amount": 1000000.0,
+                    "turnover_rate": 0.025,
+                }
+            ]
+        )
+
+    # 1) 600248 仅请求 09 日（11.36）：10 日未在 sina-v2 证明同源，绝不可将其 -1.54% 改写成 -77.46%
+    df_248_09 = _row_df("2026-11-09", 11.41, 11.49, 11.32, 11.36, 13418762)
+    cache._disk.put_daily_bars("600248", "hfq", df_248_09)
+    assert bars._persist_daily_bars_to_db_impl("600248", df_248_09) is True
+    with eng.connect() as conn:
+        row10 = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude FROM daily_bars WHERE symbol='600248' AND trade_date='2026-11-10'"
+            )
+        ).first()
+    assert row10 == (2.56, -1.54, 2.31)
+
+    # 2) 600980 旧 10 日 (2.56) 无来源证明，新写 11 日 (11.14) 不得派生 +335.15625%
+    df_980_11 = _row_df("2026-11-11", 11.19, 11.19, 11.01, 11.14, 17866245)
+    cache._disk.put_daily_bars("600980", "hfq", df_980_11)
+    assert bars._persist_daily_bars_to_db_impl("600980", df_980_11) is True
+    with eng.connect() as conn:
+        row_980_11 = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600980' AND trade_date='2026-11-11'"
+            )
+        ).first()
+    assert row_980_11 == (11.14, None, None, None)
+
+    # 3) 干净对照 600981（顺向）与 600982（逆向）：经 sina-v2 证实同源，精确派生且不回写价量
+    df_10 = _row_df("2026-11-10", 11.19, 11.23, 11.17, 11.19, 100000)
+    df_11 = _row_df("2026-11-11", 11.19, 11.19, 11.01, 11.14, 17866245)
+    cache._disk.put_daily_bars("600981", "hfq", df_10)
+    assert bars._persist_daily_bars_to_db_impl("600981", df_10) is True
+    cache._disk.put_daily_bars("600981", "hfq", df_11)
+    assert bars._persist_daily_bars_to_db_impl("600981", df_11) is True
+
+    cache._disk.put_daily_bars("600982", "hfq", df_11)
+    assert bars._persist_daily_bars_to_db_impl("600982", df_11) is True
+    cache._disk.put_daily_bars("600982", "hfq", df_10)
+    assert bars._persist_daily_bars_to_db_impl("600982", df_10) is True
+
+    with eng.connect() as conn:
+        for sym in ("600981", "600982"):
+            r = conn.execute(
+                text(
+                    "SELECT close, volume, pct_change, amplitude, change FROM daily_bars WHERE symbol=:s AND trade_date='2026-11-11'"
+                ),
+                {"s": sym},
+            ).first()
+            assert r[0] == 11.14 and r[1] == 17866245
+            assert math.isclose(r[2], -0.44682752457549935, rel_tol=1e-6)
+            assert math.isclose(r[3], (11.19 - 11.01) / 11.19 * 100.0, rel_tol=1e-6)
+            assert math.isclose(r[4], -0.05, abs_tol=1e-6)
+
+
+def test_r5_reprice_clears_stale_derived_reconciles_sina_v2_and_gm_weekend_derive(
+    monkeypatch,
+):
+    """R5 B1/B2/B3：单日换价清空异价基旧派生；锁内对账 sina-v2 防晚写回滚；健康 GM 无静态键也能并发派生周末邻日。"""
+    import math
+    from unittest.mock import Mock
+
+    import pandas as pd
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    eng = create_engine("sqlite:///:memory:")
+
+    @event.listens_for(eng, "connect")
+    def _reg_now(dbapi_conn, _conn_rec):
+        dbapi_conn.create_function("NOW", 0, lambda: "2026-11-29 00:00:00")
+
+    Session = sessionmaker(bind=eng)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE daily_bars ("
+                "symbol TEXT NOT NULL, trade_date TEXT NOT NULL, "
+                "open REAL, high REAL, low REAL, close REAL, "
+                "volume INTEGER, amount REAL, turnover_rate REAL, "
+                "amplitude REAL, pct_change REAL, change REAL, "
+                "cached_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (symbol, trade_date))"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO daily_bars(symbol,trade_date,open,high,low,close,volume,amount,turnover_rate,amplitude,pct_change,change) VALUES "
+                "('600248','2026-11-09',2.60,2.63,2.58,2.60,13418762,34978991.0,0.0036,1.92,0.39,0.01),"
+                "('600248','2026-11-10',2.55,2.60,2.54,2.56,15057670,38982060.9,0.0041,2.31,-1.54,-8.8)"
+            )
+        )
+
+    sina_v2: dict[str, pd.DataFrame] = {}
+
+    class _FakeDisk:
+        def get_daily_bars_partial(self, sym, sd, ed, adj="hfq"):
+            if adj != "hfq" or sym not in sina_v2:
+                return pd.DataFrame()
+            df = sina_v2[sym]
+            return df[(df["date"] >= sd) & (df["date"] <= ed)].copy()
+
+        def get_daily_bars_cached_range(self, sym, adj="hfq"):
+            if adj != "hfq" or sym not in sina_v2 or sina_v2[sym].empty:
+                return None
+            return str(sina_v2[sym]["date"].min()), str(sina_v2[sym]["date"].max())
+
+        def put_daily_bars(self, sym, adj, df):
+            if adj != "hfq":
+                return
+            if sym in sina_v2:
+                sina_v2[sym] = (
+                    pd.concat([sina_v2[sym], df], ignore_index=True)
+                    .drop_duplicates(subset=["date"], keep="last")
+                    .sort_values("date")
+                    .reset_index(drop=True)
+                )
+            else:
+                sina_v2[sym] = df.copy()
+
+        def get_static(self, key, ttl_seconds):
+            return None
+
+    monkeypatch.setattr(module, "SessionLocal", Session)
+    cache = _ProviderCache()
+    cache._disk = _FakeDisk()
+    bars = module.BarsProvider(cache)
+
+    gm_dates = [
+        "2026-11-02",
+        "2026-11-03",
+        "2026-11-04",
+        "2026-11-05",
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-10",
+        "2026-11-11",
+        "2026-11-12",
+        "2026-11-13",
+    ]
+    gm_mock = Mock()
+    gm_mock.get_trade_calendar.side_effect = lambda sd, ed, ex="SSE": ProviderResult(
+        ProviderStatus.OK,
+        [d for d in gm_dates if sd <= d <= ed],
+        {"source": "gm_provider"},
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+
+    def _row_df(d, o, h, lo, c, vol=15000):
+        return pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "__bt_date_key": d,
+                    "open": o,
+                    "high": h,
+                    "low": lo,
+                    "close": c,
+                    "volume": vol,
+                    "amount": float(vol) * c,
+                    "turnover_rate": 0.012,
+                }
+            ]
+        )
+
+    # B1: 600248 单日换价 11-10（2.56 -> 11.19），无已验证 11-09 邻行，必须清空旧 -1.54%/2.31%/-8.8，且不碰 11-09
+    df_248_10 = _row_df("2026-11-10", 11.19, 11.27, 11.09, 11.19, 15057670)
+    cache._disk.put_daily_bars("600248", "hfq", df_248_10)
+    assert bars._persist_daily_bars_to_db_impl("600248", df_248_10) is True
+    with eng.connect() as conn:
+        r09 = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600248' AND trade_date='2026-11-09'"
+            )
+        ).first()
+        r10 = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600248' AND trade_date='2026-11-10'"
+            )
+        ).first()
+    assert r09 == (2.60, 0.39, 1.92, 0.01)
+    assert r10 == (11.19, None, None, None)
+
+    # B1 正例：显式 09..10 两日刷新后，10 日精确派生，09 日无前收则清空旧派生
+    df_248_09_10 = pd.concat(
+        [
+            _row_df("2026-11-09", 11.36, 11.44, 11.26, 11.36, 13418762),
+            df_248_10,
+        ],
+        ignore_index=True,
+    )
+    cache._disk.put_daily_bars("600248", "hfq", df_248_09_10)
+    assert bars._persist_daily_bars_to_db_impl("600248", df_248_09_10) is True
+    with eng.connect() as conn:
+        r09_ctrl = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600248' AND trade_date='2026-11-09'"
+            )
+        ).first()
+        r10_ctrl = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600248' AND trade_date='2026-11-10'"
+            )
+        ).first()
+    assert r09_ctrl == (11.36, None, None, None)
+    assert math.isclose(r10_ctrl[1], (11.19 / 11.36 - 1.0) * 100.0, rel_tol=1e-6)
+    assert math.isclose(r10_ctrl[2], (11.27 - 11.09) / 11.36 * 100.0, rel_tol=1e-6)
+    assert math.isclose(r10_ctrl[3], 11.19 - 11.36, abs_tol=1e-6)
+
+    # B2: 同日后提交价量 (11.14/17866245) 已发布到 sina-v2 与 PG，延迟落库的旧快照 (11.00/32) 不得回滚 PG
+    df_934_old = _row_df("2026-11-11", 11.00, 11.08, 10.90, 11.00, 32)
+    df_934_new = _row_df("2026-11-11", 11.14, 11.22, 11.04, 11.14, 17866245)
+    cache._disk.put_daily_bars("600934", "hfq", df_934_new)
+    assert bars._persist_daily_bars_to_db_impl("600934", df_934_new) is True
+    assert bars._persist_daily_bars_to_db_impl("600934", df_934_old) is True
+    with eng.connect() as conn:
+        r934 = conn.execute(
+            text(
+                "SELECT close, volume FROM daily_bars WHERE symbol='600934' AND trade_date='2026-11-11'"
+            )
+        ).first()
+    assert r934 == (11.14, 17866245)
+
+    # B2 辅助：_select_sync_persist_df 能检出 PG 与 sina-v2 的价量漂移，且一致时返回空帧
+    drift_df = bars._select_sync_persist_df(
+        df_934_new,
+        {
+            "2026-11-11": (
+                None,
+                None,
+                None,
+                11.00,
+                11.08,
+                10.90,
+                11.00,
+                32,
+                352.0,
+                0.012,
+            )
+        },
+        expected_trade_dates=["2026-11-11"],
+    )
+    assert list(drift_df["__bt_date_key"]) == ["2026-11-11"]
+    clean_df = bars._select_sync_persist_df(
+        df_934_new,
+        {
+            "2026-11-11": (
+                None,
+                None,
+                None,
+                11.14,
+                11.22,
+                11.04,
+                11.14,
+                17866245,
+                17866245 * 11.14,
+                0.012,
+            )
+        },
+        expected_trade_dates=["2026-11-11"],
+    )
+    assert clean_df.empty
+
+    # B3: 健康 GM 日历（无 static:trade_calendar_SSE）下，周一 11-09 先落库、周五 11-06 后落库，
+    # 利用进程内已证实 GM 邻日对，无需写入静态日历键即刻补全周一派生列
+    assert bars.get_trade_calendar("2026-11-06", "2026-11-06").ok
+    assert bars._is_locally_cached_adjacent_trade_dates("2026-11-06", "2026-11-09")
+    df_fri = _row_df("2026-11-06", 11.19, 11.27, 11.09, 11.19, 15000)
+    df_mon = _row_df("2026-11-09", 11.14, 11.22, 11.04, 11.14, 15000)
+    cache._disk.put_daily_bars("600935", "hfq", df_mon)
+    assert bars._persist_daily_bars_to_db_impl("600935", df_mon) is True
+    cache._disk.put_daily_bars("600935", "hfq", df_fri)
+    assert bars._persist_daily_bars_to_db_impl("600935", df_fri) is True
+    with eng.connect() as conn:
+        rmon = conn.execute(
+            text(
+                "SELECT close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600935' AND trade_date='2026-11-09'"
+            )
+        ).first()
+    assert rmon[0] == 11.14
+    assert math.isclose(rmon[1], (11.14 / 11.19 - 1.0) * 100.0, rel_tol=1e-6)
+    assert math.isclose(rmon[2], (11.22 - 11.04) / 11.19 * 100.0, rel_tol=1e-6)
+    assert math.isclose(rmon[3], 11.14 - 11.19, abs_tol=1e-6)
+
+
+def test_r5_calendar_atomic_merge_and_hot_cache_invalidation(monkeypatch):
+    """R5 A1/C：静态日历提交点按最新值原子合并保留双向扩展；版本修订立即失效热进程日历与日线完整性缓存。"""
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    shared_static: dict[str, list[str]] = {}
+    rev_counter = {"n": 0}
+
+    class _VersionedDisk:
+        def get_static(self, key, ttl_seconds):
+            val = shared_static.get(key)
+            return list(val) if val is not None else None
+
+        def get_static_token(self, key):
+            val = shared_static.get(key)
+            return f"{rev_counter['n']}:{int(val is not None)}:{len(val or [])}"
+
+        def put_static(self, key, data, ttl_seconds=None):
+            shared_static[key] = list(data)
+            rev_counter["n"] += 1
+
+        def merge_static(self, key, ttl_seconds, merge_fn, write_ttl_seconds=None):
+            current = shared_static.get(key)
+            merged, should_write = merge_fn(list(current) if current is not None else None)
+            if should_write:
+                shared_static[key] = list(merged)
+                rev_counter["n"] += 1
+            return merged, should_write
+
+        def get_daily_bars_partial(self, sym, sd, ed, adj="hfq"):
+            return pd.DataFrame()
+
+        def get_daily_bars_cached_range(self, sym, adj="hfq"):
+            return None
+
+        def put_daily_bars(self, sym, adj, df):
+            pass
+
+    gm_mock = Mock()
+    gm_mock.get_trade_calendar.return_value = ProviderResult(
+        ProviderStatus.ERROR, error_message="gm_down"
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+
+    # C: cal-left 读取旧静态 [05,06,09,10] 后在拉源期间同伴已提交右扩 [05..12]，最终提交须保留两端 [02..12]
+    shared_static["trade_calendar_SSE"] = [
+        "2026-11-05",
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-10",
+    ]
+    rev_counter["n"] = 1
+
+    cache_left = _ProviderCache()
+    cache_left._disk = _VersionedDisk()
+    bars_left = module.BarsProvider(cache_left)
+
+    def _left_sina(fn, **kw):
+        assert fn is module.ak.tool_trade_date_hist_sina
+        # 模拟拉取期间同伴已写入 11-11、11-12
+        cache_left._disk.put_static(
+            "trade_calendar_SSE",
+            [
+                "2026-11-05",
+                "2026-11-06",
+                "2026-11-09",
+                "2026-11-10",
+                "2026-11-11",
+                "2026-11-12",
+            ],
+        )
+        return pd.DataFrame(
+            {
+                "trade_date": [
+                    "2026-11-02",
+                    "2026-11-03",
+                    "2026-11-04",
+                    "2026-11-05",
+                    "2026-11-06",
+                    "2026-11-09",
+                    "2026-11-10",
+                ]
+            }
+        )
+
+    monkeypatch.setattr(bars_left, "_call_with_retry", _left_sina)
+    res_left = bars_left.get_trade_calendar("2026-11-02", "2026-11-04")
+    assert res_left.ok and res_left.data == ["2026-11-02", "2026-11-03", "2026-11-04"]
+    assert shared_static["trade_calendar_SSE"] == [
+        "2026-11-02",
+        "2026-11-03",
+        "2026-11-04",
+        "2026-11-05",
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-10",
+        "2026-11-11",
+        "2026-11-12",
+    ]
+
+    # A1: 热进程在旧日历 [05, 09] 缓存了区间日历与日线完整性；同伴修订补入 06 后，
+    # 热进程再次读取必须立即放弃旧内存缓存并感知 06 日
+    shared_static["trade_calendar_SSE"] = ["2026-11-05", "2026-11-09"]
+    rev_counter["n"] = 10
+    cache_hot = _ProviderCache()
+    cache_hot._disk = _VersionedDisk()
+    bars_hot = module.BarsProvider(cache_hot)
+    monkeypatch.setattr(bars_hot, "_persist_daily_bars_to_db", lambda *a, **k: True)
+    sina_bars_calls: list[tuple[str, str]] = []
+
+    def _sina_bars(sym6, sd, ed, adj, query):
+        sina_bars_calls.append((sd, ed))
+        rows = [
+            {
+                "date": "2026-11-05",
+                "__bt_date_key": "2026-11-05",
+                "open": 10.0,
+                "high": 10.1,
+                "low": 9.9,
+                "close": 10.0,
+                "volume": 1000,
+                "amount": 10000.0,
+                "turnover_rate": 0.01,
+            },
+            {
+                "date": "2026-11-09",
+                "__bt_date_key": "2026-11-09",
+                "open": 10.2,
+                "high": 10.3,
+                "low": 10.1,
+                "close": 10.2,
+                "volume": 1000,
+                "amount": 10200.0,
+                "turnover_rate": 0.01,
+            },
+        ]
+        return ProviderResult(
+            ProviderStatus.OK, pd.DataFrame(rows), {**query, "source": "sina"}
+        )
+
+    monkeypatch.setattr(bars_hot, "_fetch_daily_bars_sina", _sina_bars)
+    monkeypatch.setattr(
+        bars_hot,
+        "_fetch_daily_bars_gm",
+        lambda *a, **k: ProviderResult(ProviderStatus.MISSING_DATA),
+    )
+    sdb_mock = Mock()
+    sdb_mock.get_daily_bars_hfq.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+
+    cal_before = bars_hot.get_trade_calendar("2026-11-05", "2026-11-09")
+    assert cal_before.ok and cal_before.data == ["2026-11-05", "2026-11-09"]
+    bars_before = bars_hot.get_daily_bars(
+        "600937", "2026-11-05", "2026-11-09", adjust="hfq"
+    )
+    assert bars_before.ok and bars_before.query_info["coverage_status"] == "verified_complete"
+
+    # 同伴修订静态日历补回 2026-11-06
+    cache_hot._disk.put_static(
+        "trade_calendar_SSE", ["2026-11-05", "2026-11-06", "2026-11-09"]
+    )
+    cal_after = bars_hot.get_trade_calendar("2026-11-05", "2026-11-09")
+    assert cal_after.ok and cal_after.data == ["2026-11-05", "2026-11-06", "2026-11-09"]
+    bars_after = bars_hot.get_daily_bars(
+        "600937", "2026-11-05", "2026-11-09", adjust="hfq"
+    )
+    assert bars_after.status == ProviderStatus.DEGRADED
+    assert bars_after.query_info["coverage_status"] == "known_missing_dates"
+    assert bars_after.query_info["missing_trade_dates"] == ["2026-11-06"]
+    assert len(sina_bars_calls) == 2
+
+
+def test_r6_incremental_only_writes_fetched_and_gap_retracts_invalid_derived(
+    monkeypatch,
+):
+    """R6 B1/B2/A1：增量拉取只发布本轮新抓行不倒写已更正历史；已证缺日撤销失效单日涨跌，补齐后重算。"""
+    import math
+    from unittest.mock import Mock
+
+    import pandas as pd
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    eng = create_engine("sqlite:///:memory:")
+
+    @event.listens_for(eng, "connect")
+    def _reg_now(dbapi_conn, _conn_rec):
+        dbapi_conn.create_function("NOW", 0, lambda: "2026-11-29 00:00:00")
+
+    Session = sessionmaker(bind=eng)
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE daily_bars ("
+                "symbol TEXT NOT NULL, trade_date TEXT NOT NULL, "
+                "open REAL, high REAL, low REAL, close REAL, "
+                "volume INTEGER, amount REAL, turnover_rate REAL, "
+                "amplitude REAL, pct_change REAL, change REAL, "
+                "cached_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+                "PRIMARY KEY (symbol, trade_date))"
+            )
+        )
+
+    store: dict[tuple[str, str], pd.DataFrame] = {}
+    revs: dict[tuple[str, str], int] = {}
+    last_put: dict[tuple[str, str], tuple[pd.DataFrame, str]] = {}
+
+    class _VersionedBarsDisk:
+        def get_daily_bars_token(self, sym, adj="hfq"):
+            k = (sym, adj)
+            df = store.get(k)
+            return f"{revs.get(k, 0)}:{int(df is not None)}:{len(df) if df is not None else 0}"
+
+        def get_daily_bars_tokens_batch(self, syms, adj="hfq"):
+            return {s: self.get_daily_bars_token(s, adj) for s in syms}
+
+        def get_daily_bars_partial_with_token(self, sym, sd, ed, adj="hfq"):
+            tok = self.get_daily_bars_token(sym, adj)
+            df = store.get((sym, adj))
+            if df is None or df.empty:
+                return None, tok
+            sub = df[(df["date"] >= sd) & (df["date"] <= ed)].reset_index(drop=True)
+            return (sub if not sub.empty else None), tok
+
+        def get_daily_bars_partial(self, sym, sd, ed, adj="hfq"):
+            df, _ = self.get_daily_bars_partial_with_token(sym, sd, ed, adj)
+            return df
+
+        def get_daily_bars_cached_range(self, sym, adj="hfq"):
+            df = store.get((sym, adj))
+            if df is None or df.empty:
+                return None
+            return str(df["date"].min()), str(df["date"].max())
+
+        def put_daily_bars(self, sym, adj, df):
+            k = (sym, adj)
+            cur = store.get(k)
+            if cur is not None and not cur.empty:
+                merged = (
+                    pd.concat([cur, df], ignore_index=True)
+                    .drop_duplicates(subset=["date"], keep="last")
+                    .sort_values("date")
+                    .reset_index(drop=True)
+                )
+            else:
+                merged = df.copy().sort_values("date").reset_index(drop=True)
+            store[k] = merged
+            revs[k] = revs.get(k, 0) + 1
+            last_put[k] = (merged.copy(), self.get_daily_bars_token(sym, adj))
+
+        def consume_last_daily_put(self, sym, adj="hfq"):
+            return last_put.pop((sym, adj), None)
+
+        def get_static(self, key, ttl_seconds):
+            return None
+
+        def get_static_token(self, key):
+            return "1:1:10"
+
+    def _bar_df(d, price, vol=15000):
+        return pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "__bt_date_key": d,
+                    "open": price,
+                    "high": round(price + 0.08, 2),
+                    "low": round(price - 0.10, 2),
+                    "close": price,
+                    "volume": vol,
+                    "amount": float(vol) * price,
+                    "turnover_rate": 0.012,
+                }
+            ]
+        )
+
+    monkeypatch.setattr(module, "SessionLocal", Session)
+    gm_mock = Mock()
+    gm_mock.get_daily_bars.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    sdb_mock = Mock()
+    sdb_mock.get_daily_bars_hfq.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    sdb_mock.get_daily_bars.return_value = ProviderResult(ProviderStatus.MISSING_DATA)
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_mock)
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: sdb_mock)
+
+    # B1: 600952 缓存旧周二 11.00/32，增量拉取周三期间同伴 B 修订周二为 11.14/17866245；
+    # A 只写周三，最终双库与返回值周二均保留 11.14/17866245，周三按 11.14 精确派生。
+    disk = _VersionedBarsDisk()
+    cache_a = _ProviderCache()
+    cache_a._disk = disk
+    bars_a = module.BarsProvider(cache_a)
+    disk.put_daily_bars("600952", "hfq", _bar_df("2026-11-10", 11.00, 32))
+    assert bars_a._persist_daily_bars_to_db("600952", _bar_df("2026-11-10", 11.00, 32))
+    monkeypatch.setattr(
+        bars_a,
+        "get_trade_calendar",
+        lambda a, b, ex="SSE": ProviderResult(
+            ProviderStatus.OK,
+            [d for d in ("2026-11-10", "2026-11-11") if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+
+    def _sina_inc(sym6, sd, ed, adj, query):
+        assert sd == ed == "20261111"
+        # 模拟拉取周三期间同伴提交周二更正 11.14/17866245
+        tue_new = _bar_df("2026-11-10", 11.14, 17866245)
+        disk.put_daily_bars("600952", "hfq", tue_new)
+        bars_a._persist_daily_bars_to_db("600952", tue_new)
+        return ProviderResult(
+            ProviderStatus.OK,
+            _bar_df("2026-11-11", 11.09, 15111),
+            {**query, "source": "sina"},
+        )
+
+    monkeypatch.setattr(bars_a, "_fetch_daily_bars_sina", _sina_inc)
+    res_inc = bars_a.get_daily_bars("600952", "2026-11-10", "2026-11-11", "hfq")
+    assert res_inc.ok
+    assert list(res_inc.data["close"]) == [11.14, 11.09]
+    assert list(res_inc.data["volume"]) == [17866245, 15111]
+    with eng.connect() as conn:
+        rows_952 = conn.execute(
+            text(
+                "SELECT trade_date, close, volume, pct_change, change FROM daily_bars WHERE symbol='600952' ORDER BY trade_date"
+            )
+        ).all()
+    assert rows_952[0][:3] == ("2026-11-10", 11.14, 17866245)
+    assert rows_952[1][:3] == ("2026-11-11", 11.09, 15111)
+    assert math.isclose(rows_952[1][3], (11.09 / 11.14 - 1.0) * 100.0, rel_tol=1e-6)
+    assert math.isclose(rows_952[1][4], 11.09 - 11.14, abs_tol=1e-6)
+
+    # A1: 同伴修订 600952 周三价格后，日历版本未变，热进程下次单票读立即感知新价格
+    disk.put_daily_bars("600952", "hfq", _bar_df("2026-11-11", 11.20, 22222))
+    res_after_price = bars_a.get_daily_bars("600952", "2026-11-10", "2026-11-11", "hfq")
+    assert list(res_after_price.data["close"]) == [11.14, 11.20]
+
+    # B2: 600954 旧日历 [05,09] 落库算出 +2.70270%；新日历 [05,06,09] 证实缺 06 后撤销 PG 09 派生为 NULL，
+    # 等补回 06=11.25 后重算为 +1.33333% / 1.60% / +0.15。
+    cal_dates = ["2026-11-05", "2026-11-09"]
+    cache_b = _ProviderCache()
+    cache_b._disk = disk
+    bars_b = module.BarsProvider(cache_b)
+    monkeypatch.setattr(
+        bars_b,
+        "get_trade_calendar",
+        lambda a, b, ex="SSE": ProviderResult(
+            ProviderStatus.OK,
+            [d for d in cal_dates if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+    has_fri = {"v": False}
+
+    def _sina_954(sym6, sd, ed, adj, query):
+        rows = [_bar_df("2026-11-05", 11.10), _bar_df("2026-11-09", 11.40)]
+        if has_fri["v"]:
+            rows.append(_bar_df("2026-11-06", 11.25))
+        df_all = pd.concat(rows, ignore_index=True)
+        sub = df_all[
+            (df_all["date"].str.replace("-", "") >= sd)
+            & (df_all["date"].str.replace("-", "") <= ed)
+        ].reset_index(drop=True)
+        if sub.empty:
+            return ProviderResult(ProviderStatus.MISSING_DATA, query_info=query)
+        return ProviderResult(ProviderStatus.OK, sub, {**query, "source": "sina"})
+
+    monkeypatch.setattr(bars_b, "_fetch_daily_bars_sina", _sina_954)
+    r_seed = bars_b.get_daily_bars("600954", "2026-11-05", "2026-11-09", "hfq")
+    assert r_seed.ok
+    with eng.connect() as conn:
+        p0 = conn.execute(
+            text(
+                "SELECT pct_change, amplitude, change FROM daily_bars WHERE symbol='600954' AND trade_date='2026-11-09'"
+            )
+        ).first()
+    assert math.isclose(p0[0], (11.40 / 11.10 - 1.0) * 100.0, rel_tol=1e-6)
+
+    # 修订日历补入 11-06，但 600954 仍缺 11-06：撤销 PG 11-09 旧派生为 NULL
+    cal_dates[:] = ["2026-11-05", "2026-11-06", "2026-11-09"]
+    bars_b._bump_local_calendar_rev("SSE")
+    r_gap = bars_b.get_daily_bars("600954", "2026-11-05", "2026-11-09", "hfq")
+    assert r_gap.status == ProviderStatus.DEGRADED
+    assert r_gap.query_info["missing_trade_dates"] == ["2026-11-06"]
+    with eng.connect() as conn:
+        p_gap = conn.execute(
+            text(
+                "SELECT pct_change, amplitude, change FROM daily_bars WHERE symbol='600954' AND trade_date='2026-11-09'"
+            )
+        ).first()
+    assert p_gap == (None, None, None)
+
+    # 补入周五 11.25 后精确重算
+    has_fri["v"] = True
+    bars_b._cache.clear()
+    r_heal = bars_b.get_daily_bars("600954", "2026-11-05", "2026-11-09", "hfq")
+    assert r_heal.ok
+    with eng.connect() as conn:
+        p_heal = conn.execute(
+            text(
+                "SELECT pct_change, amplitude, change FROM daily_bars WHERE symbol='600954' AND trade_date='2026-11-09'"
+            )
+        ).first()
+    assert math.isclose(p_heal[0], (11.40 / 11.25 - 1.0) * 100.0, rel_tol=1e-6)
+    assert math.isclose(p_heal[1], (11.48 - 11.30) / 11.25 * 100.0, rel_tol=1e-6)
+    assert math.isclose(p_heal[2], 0.15, abs_tol=1e-6)
+
+
+def test_r7_alt_fallback_retraction_warm_pg_recovery_and_post_merge_metadata(
+    monkeypatch,
+):
+    """R7 B/D/C：整段备源不绕过规范库失效派生撤销；新版本不继承旧落库凭据；合并后按交付帧重算元数据。"""
+    import math
+    from types import SimpleNamespace
+
+    import pandas as pd
+    from sqlalchemy import create_engine, event, text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    eng = create_engine("sqlite:///:memory:")
+    event.listen(
+        eng,
+        "connect",
+        lambda conn, _: conn.create_function("NOW", 0, lambda: "2026-11-29 00:00:00"),
+    )
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                """
+                CREATE TABLE daily_bars (
+                    symbol TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    open REAL, high REAL, low REAL, close REAL,
+                    volume INTEGER, amount REAL, turnover_rate REAL,
+                    amplitude REAL, pct_change REAL, change REAL,
+                    cached_at TEXT,
+                    PRIMARY KEY (symbol, trade_date)
+                )
+                """
+            )
+        )
+    TestSession = sessionmaker(bind=eng)
+    monkeypatch.setattr(module, "SessionLocal", TestSession)
+    monkeypatch.setattr(
+        module.settings, "daily_bars_derive_derived_fields_enabled", True
+    )
+
+    store: dict[tuple[str, str], pd.DataFrame] = {}
+    revs: dict[tuple[str, str], int] = {}
+
+    class _MemRedisDisk:
+        def get_daily_bars_partial(self, s, sd, ed, adj):
+            df = store.get((s, adj))
+            if df is None or df.empty:
+                return pd.DataFrame()
+            return df[(df["date"] >= sd) & (df["date"] <= ed)].copy()
+
+        def get_daily_bars_partial_with_token(self, s, sd, ed, adj):
+            return self.get_daily_bars_partial(s, sd, ed, adj), str(
+                revs.get((s, adj), 0)
+            )
+
+        def get_daily_bars_token(self, s, adj):
+            return str(revs.get((s, adj), 0))
+
+        def get_daily_bars_tokens_batch(self, syms, adj):
+            return {s: str(revs.get((s, adj), 0)) for s in syms}
+
+        def get_daily_bars_cached_range(self, s, adj):
+            df = store.get((s, adj))
+            if df is None or df.empty:
+                return None
+            return str(df["date"].min()), str(df["date"].max())
+
+        def put_daily_bars(self, s, adj, df):
+            prev = store.get((s, adj), pd.DataFrame())
+            merged = (
+                pd.concat([prev, df], ignore_index=True)
+                .drop_duplicates(subset=["date"], keep="last")
+                .sort_values("date")
+                .reset_index(drop=True)
+            )
+            store[(s, adj)] = merged
+            revs[(s, adj)] = revs.get((s, adj), 0) + 1
+            self._last_put = (s, adj, merged.copy(), str(revs[(s, adj)]))
+
+        def consume_last_daily_put(self, s, adj):
+            last = getattr(self, "_last_put", None)
+            self._last_put = None
+            if last and last[0] == s and last[1] == adj:
+                return last[2], last[3]
+            return None
+
+        def get_static(self, *a, **k):
+            return None
+
+    def _bar(d: str, close: float, vol: int = 15000) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "open": close,
+                    "high": round(close + 0.08, 2),
+                    "low": round(close - 0.10, 2),
+                    "close": close,
+                    "volume": vol,
+                    "amount": float(vol) * close,
+                    "turnover_rate": 0.012,
+                }
+            ]
+        )
+
+    disk = _MemRedisDisk()
+
+    # B: 600964 在有 GM 整段备源时仍须撤销规范 PG 周一失效派生，且不写 GM 价格到 PG/Redis
+    cal_dates = ["2026-11-05", "2026-11-09"]
+    cache_b = _ProviderCache()
+    cache_b._disk = disk
+    bars_b = module.BarsProvider(cache_b)
+    monkeypatch.setattr(
+        bars_b,
+        "get_trade_calendar",
+        lambda a, b, ex="SSE": ProviderResult(
+            ProviderStatus.OK,
+            [d for d in cal_dates if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+    gm_alt = SimpleNamespace(
+        get_daily_bars=lambda s, sd, ed, adjust="hfq": (
+            ProviderResult(
+                ProviderStatus.OK,
+                pd.concat(
+                    [
+                        _bar("2026-11-05", 8.0),
+                        _bar("2026-11-06", 8.1),
+                        _bar("2026-11-09", 8.2),
+                    ],
+                    ignore_index=True,
+                ),
+                {"source": "gm_provider"},
+            )
+            if s.endswith("600964")
+            else ProviderResult(ProviderStatus.MISSING_DATA)
+        )
+    )
+    monkeypatch.setattr(module, "_get_gm_provider", lambda: gm_alt)
+    monkeypatch.setattr(
+        module,
+        "_get_stockdb_provider",
+        lambda: SimpleNamespace(
+            get_daily_bars=lambda *a, **k: ProviderResult(ProviderStatus.MISSING_DATA),
+            get_daily_bars_hfq=lambda *a, **k: ProviderResult(
+                ProviderStatus.MISSING_DATA
+            ),
+            get_daily_ohlcv_cross_section=lambda *a, **k: ProviderResult(
+                ProviderStatus.MISSING_DATA
+            ),
+        ),
+    )
+
+    def _sina_600964(sym6, sd, ed, adj, query):
+        df_all = pd.concat(
+            [_bar("2026-11-05", 11.10), _bar("2026-11-09", 11.40)], ignore_index=True
+        )
+        sub = df_all[
+            (df_all["date"].str.replace("-", "") >= sd)
+            & (df_all["date"].str.replace("-", "") <= ed)
+        ].reset_index(drop=True)
+        if sub.empty:
+            return ProviderResult(ProviderStatus.MISSING_DATA, query_info=query)
+        return ProviderResult(ProviderStatus.OK, sub, {**query, "source": "sina"})
+
+    monkeypatch.setattr(bars_b, "_fetch_daily_bars_sina", _sina_600964)
+    assert bars_b.get_daily_bars("600964", "2026-11-05", "2026-11-09", "hfq").ok
+
+    # 日历补回 11-06：返回 GM 整段 [8.0, 8.1, 8.2]，但 PG 周一旧 +2.70270% 必须置空且价量保持 11.10/11.40
+    cal_dates[:] = ["2026-11-05", "2026-11-06", "2026-11-09"]
+    bars_b._bump_local_calendar_rev("SSE")
+    r_alt = bars_b.get_daily_bars("600964", "2026-11-05", "2026-11-09", "hfq")
+    assert r_alt.status == ProviderStatus.DEGRADED
+    assert r_alt.query_info["source"] == "gm_provider"
+    assert list(r_alt.data["close"]) == [8.0, 8.1, 8.2]
+    with eng.connect() as conn:
+        rows_64 = conn.execute(
+            text(
+                "SELECT trade_date, close, pct_change, amplitude, change FROM daily_bars WHERE symbol='600964' ORDER BY trade_date"
+            )
+        ).all()
+    assert rows_64 == [
+        ("2026-11-05", 11.10, None, None, None),
+        ("2026-11-09", 11.40, None, None, None),
+    ]
+
+    # D: 热进程已落库 600968 旧价 11.00/32 后，同伴更新 Redis 为 11.14/17866245（PG 写失败未入库）；
+    # 热进程下一次单票读取或预加载必须检测到新版本并补齐 PG，同版本重复读不再触发写库。
+    cache_d = _ProviderCache()
+    cache_d._disk = disk
+    bars_d = module.BarsProvider(cache_d)
+    monkeypatch.setattr(
+        bars_d,
+        "get_trade_calendar",
+        lambda a, b, ex="SSE": ProviderResult(
+            ProviderStatus.OK,
+            ["2026-11-11"] if a <= "2026-11-11" <= b else [],
+            {"coverage_complete": True},
+        ),
+    )
+    monkeypatch.setattr(
+        bars_d,
+        "_fetch_daily_bars_sina",
+        lambda sym6, sd, ed, adj, q: ProviderResult(
+            ProviderStatus.OK, _bar("2026-11-11", 11.00, 32), {**q, "source": "sina"}
+        ),
+    )
+    assert bars_d.get_daily_bars("600968", "2026-11-11", "2026-11-11", "hfq").ok
+    # 模拟同伴发布新价到 Redis 但 PG 只读失败
+    disk.put_daily_bars("600968", "hfq", _bar("2026-11-11", 11.14, 17866245))
+    r_recover = bars_d.get_daily_bars("600968", "2026-11-11", "2026-11-11", "hfq")
+    assert r_recover.ok and list(r_recover.data["close"]) == [11.14]
+    with eng.connect() as conn:
+        row_68 = conn.execute(
+            text(
+                "SELECT close, volume FROM daily_bars WHERE symbol='600968' AND trade_date='2026-11-11'"
+            )
+        ).first()
+    assert row_68 == (11.14, 17866245)
+
+    # 批量 preload 路径同样在版本变化后可独立补齐 PG
+    disk.put_daily_bars("600968", "hfq", _bar("2026-11-11", 11.28, 99999))
+    frames_d, stats_d = bars_d.preload_runtime_daily_bars(
+        ["600968"], "2026-11-11", "2026-11-11", max_workers=1
+    )
+    assert list(frames_d["600968"]["close"]) == [11.28]
+    assert stats_d["coverage_verified_complete"] == 1
+    with eng.connect() as conn:
+        row_68_batch = conn.execute(
+            text(
+                "SELECT close, volume FROM daily_bars WHERE symbol='600968' AND trade_date='2026-11-11'"
+            )
+        ).first()
+    assert row_68_batch == (11.28, 99999)
+
+    # C: 增量抓取期间同伴补齐缺失的周五，合并后交付帧已含 [05,06,09]；
+    # 本次返回与紧接内存热读必须报 OK / verified_complete 且无 missing_trade_dates。
+    disk.put_daily_bars("600963", "hfq", _bar("2026-11-05", 11.10))
+    cache_c = _ProviderCache()
+    cache_c._disk = disk
+    bars_c = module.BarsProvider(cache_c)
+    monkeypatch.setattr(
+        bars_c,
+        "get_trade_calendar",
+        lambda a, b, ex="SSE": ProviderResult(
+            ProviderStatus.OK,
+            [d for d in ("2026-11-05", "2026-11-06", "2026-11-09") if a <= d <= b],
+            {"coverage_complete": True},
+        ),
+    )
+
+    def _sina_merge_race(sym6, sd, ed, adj, query):
+        # 抓取 06..09 只得周一，但期间同伴已提交周五 11.25 到 Redis
+        disk.put_daily_bars("600963", "hfq", _bar("2026-11-06", 11.25))
+        return ProviderResult(
+            ProviderStatus.OK, _bar("2026-11-09", 11.40), {**query, "source": "sina"}
+        )
+
+    monkeypatch.setattr(bars_c, "_fetch_daily_bars_sina", _sina_merge_race)
+    r_m1 = bars_c.get_daily_bars("600963", "2026-11-05", "2026-11-09", "hfq")
+    assert r_m1.ok
+    assert r_m1.query_info["coverage_status"] == "verified_complete"
+    assert r_m1.query_info.get("missing_trade_dates") is None
+    assert r_m1.degrade_reason is None
+    assert list(r_m1.data["date"]) == ["2026-11-05", "2026-11-06", "2026-11-09"]
+    # 同热进程紧接二次单票读也完全一致
+    r_m2 = bars_c.get_daily_bars("600963", "2026-11-05", "2026-11-09", "hfq")
+    assert r_m2.ok
+    assert r_m2.query_info["coverage_status"] == "verified_complete"
+    assert r_m2.query_info.get("missing_trade_dates") is None
+    assert r_m2.degrade_reason is None
+    assert math.isclose(float(r_m2.data["close"].iloc[1]), 11.25)

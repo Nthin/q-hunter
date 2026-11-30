@@ -65,10 +65,11 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 连续竞价期间必须有 active session，调度阶段必须为 `intraday_active`。
 - 心跳滞后阈值为 `max(180 秒, 3 × interval_seconds)`。
 - 先声明 session 是否 active，再报告策略组、权益、现金、持仓数和最近 tick。
-- 最近订单重点看：异常状态、拒单原因、`pending_cancel`、`submission_unknown`；占比超过 5% 进入观察。
+- 订单分两个分母读：`orders.recent_counts` 是最近十笔，分别报本地价格拒绝、券商拒绝、成交、排队及撤单中；`orders.open_orders` 扫**全会话**，更早的在途、送达不明和未识别状态也要列出。`query_ok=false` 是未知，不是零笔；已成功查询的空列表才是零。最近十笔送达未知超过 5% 另报比例，不用该比例覆盖尚未确认的个单。
+- `price_checks` 只对近期有价格争议的本地拒单取证：按同股、真实上一交易日的**未复权**收盘、订单的限幅及最小报价单位核算。合法整分被拒才报误拒；确实越界或非合法分档是正常拦截；日历、价格或限幅缺证标未知。不得试单，也不把“合法申报”解释为“一定成交”。
 - 当日买入持仓 `sellable_quantity=0` 通常是 T+1 正常状态，不得误判为仓位异常。
 - 读 `trading_business.entry_gate`：`entry_slot`（占用/上限/`query_ok`）、`config_generation_id`、`open_window_buy_budget_state`（早段 1/5 现金基数）和 `limit_up_hold_cancel.max_age_seconds`。上限、冷却和早段预算一律以当前冻结代际回显为准，不沿用文档里的旧数（10 只/10%/冷却1 是 `gen-0006` 之前的旧代际）。
-- 涨停排队买单（T8a）：带 `limit_up_buy_hold` 的未终结买单排队满 30 分钟会被真实撤单，盘中周期完成后 `limit_up_hold_cancel.max_age_seconds` 应为 1800；部署后首个盘中周期前或非盘中为空不判故障，盘中周期已完成仍缺失才是回显链路问题。名额满且订单列表中有超过 30 分钟未终结的涨停买单，说明撤单未生效，列入观察并读订单 `extra.open_buy_cancel_reason`。
+- 涨停排队买单（T8a）：带 `limit_up_buy_hold` 的未终结买单排队满 30 分钟会被真实撤单，盘中周期完成后 `limit_up_hold_cancel.max_age_seconds` 应为 1800；部署后首个盘中周期前或非盘中为空不判故障，盘中周期已完成仍缺失才是回显链路问题。排队本身不是故障。以最近完成周期为时点；超过时限仍在途时核对同单撤单受理及券商终态。`pending_cancel` 不是已撤，取不到排队标志不能称普通单。撤单后该股仍有持仓或其他在途买单，继续占一个名额是正常的。
 
 ### 候选池与市场范围
 
@@ -90,10 +91,18 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 - `/stockdb/health.available=true`。
 - `freshness_status=stale` 或 `trade_day_lag>2`：必须处理。
-- 日线探针必须有数据，`actual_adjust` 只能是 `none/raw`。
+- 固定历史日线只作连通、格式和复权标记检查；有数据且 `actual_adjust=none/raw` 不等于当前委托昨收正确，也不能证明策略使用了该源。
 - share-info 必须包含 total_share/float_share；batch 失败进入观察。
 - 报告 `data_asof_date`、lag、freshness、日线/股本/批量探针结果。
 - 不检查公共在线 MCP；若生产配置重新出现 `stockdb_mcp_*`，按配置回退风险处理。
+
+### 同一已完成周期的策略输入
+
+读 `data_source_quality.completed_cycle_inputs`。只有会话、周期 ID、开始/完成时点匹配，并且决策行数与落库/去重计数吻合，才按该轮报告。未匹配或读取失败标未知，不能拿固定历史探针或别的周期填零。
+
+- 公告分「已查并确认无事件」「已确认有事件」「未覆盖」「字段未知」；决策行数与去重标的数分开。
+- 换手分列报价中实际字段来源、成帧缺失计数及旧版本 T−1 回落计数。无计数不反填零，不拿昨日值冒充当日值。
+- 龙虎榜报策略实际榜单日（T−1）、报表、原始行数、多日披露/重复/未知期间及单日有效标的数。原始披露行数、有效单日股票数和运行池召回率不是同一个分母。
 
 ### 东方财富直连
 
@@ -138,13 +147,14 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 | 调用 | `prefetch_calls>0`只证明调用过；为0先核对是否有目标标的、是否禁用；字段缺失不能当0 |
 | 有效数据 | 必须有正缓存或fresh有效结果；全部error/negative_cache/source_cooldown不能PASS；部分可用单列partial |
 | 预算 | 按实际budget、elapsed、outcome判断；耗尽/跳过不直接证明预取挤压评估 |
-| 负载 | 无论调用是否发生、通道是否禁用，都独立检查partial、load_shed、breaker和deadline；禁用不是免责的“不适用” |
+| 负载 | 独立检查 partial、降载、熔断与周期超时。部分评估原因读 `partial_evaluation_reason`，不要用一般运行状态解释中止。 |
 
 - 四维有证据且正常才可报告本周期PASS；不是全天通过，更不是收益验收。没有目标策略可标调用不适用，但不能屏蔽整体降载。
 - `cycle_duration>=0.85×interval`仅为耗时观察线，不能宣称必然连续3次触发熔断。负载守卫以实际partial/overrun等分支为准；overrun阈值读运行配置。
 - `prefetch_hits=0`不等于调用故障，但全失败也不能说预取生效。缓存命中含复用已有正结果，与真实HTTP成功率分开。
 - `prefetch_symbols/candidate_count_after_budget`的分母未必是本次实际取数集合，不能机械用50%判覆盖故障。
-- 候选池收敛不等于负载降级；未评估策略也不等于调度partial。必须读相应回显，不能互相代替。
+- `deadline_reserved_for_orders` 表示为下单留时间，本轮仍是部分评估，不是预取故障。持仓得到评估、无超时且下一充足轮恢复，不报故障；有证据的持仓漏评、同范围下一充足轮仍缺票、实际超出周期或真实降载要单报。本机仅缓存待复核周期；两次采集不相邻、期间有成交或持仓/评估证据不全，不宣称已恢复或漏评。
+- 候选池收敛不等于负载降级；未评估策略也不等于调度 partial。必须读相应回显，不能互相代替。
 - 计数仅属于上一完成周期（或明确的stats_since累计窗口），非盘中快照不能当成当前/全天数据。日报比例按实体去重，决策行与周期数不得混写。
 - 新决策 `detail.tick_data_quality` 保存实际outcome、请求时间、query_info、负缓存原始outcome/原因/年龄及轮转信息；按标的×周期归因，再与分策略MISSING_DATA对照。`query_info`保留原始provider查询信息；缓存命中复用其中的HTTP数，不代表本次缓存读取又发了HTTP，禁止按决策逐行累计，实际HTTP总量仍读协调器transport计数。`provided`/`external_loader`的可用性未知不可判成功。常规tick与预取专项同一结论只汇总一次，不能把预取及重复缓存访问总数当缺数股票数。
 
@@ -266,4 +276,4 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 非盘中（或部署 2026-10-20 前的历史快照）缺 `minute_bars_cache`/`intraday_perf` 不判故障；只有「盘中周期已完成却缺失」才是回显链路故障。
 - `minute_bars_cache.hits>0` 但 `provider_instances<=1` 不能判缓存生效：单实例复用下的命中不证明缓存生命周期长于实例（2026-10-20 的部署验收就是在这个盲区里假通过的）。
 - `minute_bars_cache` 单周期 `hits=0` 不一定是故障：若 `provider_instances<=1`，可能只是 bucket 首个 tick；要连续两个 tick 看 `calls` 是否累加。
-- `partial_evaluation=true` 且 `deadline_ratio` 未超阈不是矛盾：partial 的产物是 `intraday_load_reason=deadline_reserved_for_orders`（候选循环被剩余时间截断），与 overrun 阈值是两条独立触发路径（2026-10-20 实测 ratio≈0.88 仍持续 partial）。
+- `partial_evaluation=true` 且 `deadline_ratio` 未超阈不是矛盾：实际中止原因可为 `partial_evaluation_reason=deadline_reserved_for_orders`（候选循环被剩余时间截断），与 overrun 阈值是两条独立触发路径（2026-10-20 实测 ratio≈0.88 仍持续 partial）。

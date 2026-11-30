@@ -14,10 +14,12 @@ Base URL：`http://192.168.100.2:44000`（下文 `{S}` = 活跃 session id，`{G
 
 | 用途 | 请求 | 说明 |
 |---|---|---|
-| 全量交易 | `GET /api/paper-trading/sessions/{S}/trades` | `{items,total}`，按 created_at 倒序；**无日期过滤参数**，客户端按 `submitted_at`/`created_at` 过滤当日；只含 trade，不能证明无 trade 的 blocked/静默失败决策 |
+| 全量交易 | `GET /api/paper-trading/sessions/{S}/trades` | `{items,total}`，按 created_at 倒序；**无日期过滤参数**，按创建时间的 CST 日期与当日 SQL 切片逐单核对。累计 DTO 不是当日冻结件，也不含撤单受理与成交时冻结均价的完整原始字段 |
 | 完整决策 | 当前无列表 API | 用 `scripts/export_decision_snapshots.py` 在 `q_hunter_app` 容器内只读导出 `decision_snapshots`，必须包含 `linked_trade_id=NULL` |
 | 持仓 | `GET /api/paper-trading/sessions/{S}/positions` | `{items}` 或数组；数 distinct symbol |
 | 日快照 | `GET /api/paper-trading/sessions/{S}/snapshots` | `{items,total}`；DTO 不含 extra/metrics |
+
+按日只读导出 `daily-freeze.json` 补充：同日订单的原始 `extra`（排队、撤单受理时间/状态、冻结成本）、全决策动作计数、日期匹配的日末资金/持仓，以及截至日末全生命周期卖单的精简成本凭据。后者只用于与累计 DTO 核账，不补齐旧日缺失的冻结件或决策。滚动 manifest 只有采集/完成时点与目标日相符才用于当日判定；自带交易日的 funnel 单独核对。
 
 Trade DTO 关键字段：`id, symbol, direction(buy/sell), order_status, submitted_at, filled_at, idempotency_key, gross_pnl, net_pnl, trigger_strategy_code, decision_snapshot`。
 
@@ -95,6 +97,8 @@ input_manifest.migrations            # abr_mutex_v1 / attribution_v2 回执（�
 ## 6. Profit Sweep（只读确认）
 
 `GET /api/paper-trading/sweep/status`、`GET /api/paper-trading/sweep/ledger` —— 盘后验证时只读确认未受影响。2026-11-20 起 principal ¥200,000、high-water 以接口回显为准（11-20 为 213,026.03），累计已锁与已提现各 6,000、返投 6,000；不再用旧值 ¥100,000/¥113,026 作基线。
+
+经济核对读取状态响应 `components.ledger.data`（不是顶层）：核 `status`、`observed_at`、台账是否存在，再对会话 `equity_metrics` 的本金、累计提现、返投、净提现、现金流调整后损益。缺项、源时点不符与数值为零分开；往日不从今天的 Sweep 接口补证。
 
 ## 7. 已知数据质量备注
 

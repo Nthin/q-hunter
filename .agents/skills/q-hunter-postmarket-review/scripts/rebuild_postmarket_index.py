@@ -22,8 +22,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-SCHEMA_VERSION = 5
-ANALYSIS_VERSION = "postmarket_lot_fifo_v5_verified_implementation_generations"
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from frozen_evidence import (
+    check_freeze,
+    cumulative_rows,
+    decision_rows,
+    frozen_sell_costs,
+    read_object,
+    same_scope,
+    session_row,
+)
+
+SCHEMA_VERSION = 6
+ANALYSIS_VERSION = "postmarket_lot_fifo_v6_verified_daily_freeze_and_cost_basis"
 _DIR_PATTERN = re.compile(r"^(?P<date>\d{8})-session-(?P<session>\d+)$")
 
 
@@ -231,23 +244,9 @@ def _iter_evidence_days(root: Path):
         yield date, int(match.group("session")), child
 
 
-def _decision_rows(root: Path):
-    """逐天产出决策行：每次只装载一天的 decisions.json，不驻留全量。
-
-    原版把 750,962 条决策（7.1GB JSON）一次性装进 list，是 OOM 根因；
-    本生成器每次只持有单天数据（约 25k 行），峰值约 1.5–2GB。
-    """
-    for _date, _session_id, child in _iter_evidence_days(root):
-        path = child / "decisions.json"
-        if not path.exists():
-            continue
-        for row in _items(_read_json(path)):
-            yield row
-
-
-def _counted_decision_rows(root: Path, stats: dict[str, Any]):
-    """产出行时同步累计决策计数与 open/add 世代漏斗（与原版循环逐项等价）。"""
-    for row in _decision_rows(root):
+def _counted_decision_rows(rows, stats: dict[str, Any]):
+    """逐日聚合，不在内存同时保留多个大型决策文件。"""
+    for row in rows:
         stats["decisions"] += 1
         action = str(row.get("final_action") or "")
         if action not in {"open", "add"}:
@@ -284,6 +283,7 @@ _TRADE_FIELDS = (
     "gross_pnl",
     "realized_pnl_fee_total",
     "execution_fees",
+    "cost_basis_at_fill",
 )
 
 
@@ -310,50 +310,94 @@ def _load_evidence_streaming(
     """
     sessions: dict[int, dict[str, Any]] = {}
     evidence: dict[str, Any] = {"days": {}, "raw_sha256": {}}
-    for date, session_id, child in _iter_evidence_days(root):
-        key = f"{date}/session-{session_id}"
-        files = {
-            name: child / name
-            for name in ("session.json", "trades.json", "decisions.json")
-        }
-        availability = {name: path.exists() for name, path in files.items()}
-        hashes = {name: _sha256(path) for name, path in files.items() if path.exists()}
-        evidence["days"][key] = {
-            "date": date,
-            "session_id": session_id,
-            "complete": all(availability.values()),
-            "files": availability,
-            "sha256": hashes,
-        }
-        evidence["raw_sha256"][key] = hashes
-        if files["session.json"].exists():
-            session = _read_json(files["session.json"])
-            if session:
-                sessions[session_id] = session
-    stats: dict[str, Any] = {
+    stats = {
         "decisions": 0,
         "all_generations": Counter(),
         "actionable": Counter(),
         "funnel": Counter(),
         "implementation_unknown": 0,
     }
-    entries = _entry_metadata(_counted_decision_rows(root, stats))
-    trades_by_id: dict[int, dict[str, Any]] = {}
-    for _date, _session_id, child in _iter_evidence_days(root):
-        path = child / "trades.json"
-        if not path.exists():
-            continue
-        for row in _items(_read_json(path)):
-            trade_id = row.get("id")
-            if trade_id is None:
-                continue
-            try:
-                trade_id = int(trade_id)
-            except (TypeError, ValueError):
-                continue
+    entries, trades_by_id, costs = {}, {}, {}
+    for date, session_id, child in _iter_evidence_days(root):
+        key = f"{date}/session-{session_id}"
+        files = {
+            n: child / n
+            for n in (
+                "session.json",
+                "trades.json",
+                "decisions.json",
+                "daily-freeze.json",
+            )
+        }
+        availability = {n: p.is_file() for n, p in files.items()}
+        hashes = {n: _sha256(p) for n, p in files.items() if availability[n]}
+        # 取证时也登记账户、持仓和归因的原始字节；旧日未采集不强造哈希。
+        hashes.update(
+            {
+                p.name: _sha256(p)
+                for p in sorted(child.glob("*.json"))
+                if p.name.startswith(("positions.", "sweep-", "attribution-"))
+            }
+        )
+        session = (
+            read_object(files["session.json"]) if availability["session.json"] else None
+        )
+        if session is not None:
+            sessions[session_id] = session_row(session, session_id)
+        decisions = (
+            decision_rows(read_object(files["decisions.json"]), date, session_id)
+            if availability["decisions.json"]
+            else None
+        )
+        trades = (
+            cumulative_rows(read_object(files["trades.json"]), session_id)
+            if availability["trades.json"]
+            else None
+        )
+        freeze = (
+            read_object(files["daily-freeze.json"])
+            if availability["daily-freeze.json"]
+            else None
+        )
+        complete = all(availability.values())
+        if freeze is not None:
+            same_scope(freeze, date, session_id, "daily-freeze")
+        daily = None
+        if freeze is not None and trades is not None:
+            daily = check_freeze(freeze, date, session_id, trades, decisions)
+            verified_costs = frozen_sell_costs(freeze, trades)
+            daily_costs = {
+                r["id"]: r["cost_basis_at_fill"]
+                for r in daily
+                if r["cost_basis_at_fill"] is not None
+            }
+            for evidence_costs in (daily_costs, verified_costs):
+                for tid, cost in evidence_costs.items():
+                    if tid in costs and costs[tid] != cost:
+                        raise ValueError(
+                            f"trade {tid}: 成交时冻结成本在不同凭据间不一致"
+                        )
+                    costs[tid] = cost
+        evidence["days"][key] = {
+            "date": date,
+            "session_id": session_id,
+            "complete": complete,
+            "status": "verified" if complete else "unknown_missing_source",
+            "daily_trade_ids": [r["id"] for r in daily] if daily is not None else None,
+            "decisions": len(decisions) if decisions is not None else None,
+            "files": availability,
+            "sha256": hashes,
+        }
+        evidence["raw_sha256"][key] = hashes
+        entries.update(_entry_metadata(_counted_decision_rows(decisions or [], stats)))
+        del decisions
+        for row in trades or []:
+            trade_id = row["id"]
             old = trades_by_id.get(trade_id)
             if old is None or _time_key(row) >= _time_key(old):
                 trades_by_id[trade_id] = _compact_trade(row)
+    for tid, cost in costs.items():
+        trades_by_id[tid]["cost_basis_at_fill"] = cost
     return sessions, stats, entries, list(trades_by_id.values()), evidence
 
 
@@ -614,7 +658,7 @@ def _cost_basis_precision_tolerance(quantity: int) -> float:
 
     本索引按买入单 `filled_price` 全精度重算，因此两项差异上界为
     `0.00005 * quantity`（成本基准舍入）加上 `0.005`（毛利 round 2）。
-    这不是放宽容差：超出该上界的偏差仍按账务不一致硬失败。
+    仅在两种实际成本相同时，该值才是舍入上界。超界必须独立核冻结均价和双边实费；不可通过放宽容差消掉不同成本口径。
     """
     return round(0.00005 * max(int(quantity), 0) + 0.005, 6)
 
@@ -654,25 +698,85 @@ def _accounting_audit(
                 and all(row[lot_key] is not None for row in rows)
                 else None
             )
-        ok = (
+        fees_ok = (
             bool(rows)
-            and all(row["fee_complete"] for row in rows)
-            and sum(row["quantity"] for row in rows) == quantity
-            and all(
-                value is not None and abs(value) <= tolerances[lot_key]
-                for lot_key, value in residuals.items()
-            )
+            and quantity > 0
+            and all(r["fee_complete"] for r in rows)
+            and sum(r["quantity"] for r in rows) == quantity
+            and residuals["realized_pnl_fee_total"] is not None
+            and abs(residuals["realized_pnl_fee_total"])
+            <= tolerances["realized_pnl_fee_total"]
+        )
+        gross, net, fee = (
+            _number(trade.get(k))
+            for k in ("gross_pnl", "net_pnl", "realized_pnl_fee_total")
+        )
+        price, cost = (
+            _number(trade.get("filled_price")),
+            _number(trade.get("cost_basis_at_fill")),
+        )
+        derived_gross = (
+            round((price - cost) * quantity, 2)
+            if cost is not None and cost > 0 and price is not None
+            else None
+        )
+        derived_net = (
+            round(derived_gross - sum(r["realized_pnl_fee_total"] for r in rows), 2)
+            if derived_gross is not None and fees_ok
+            else None
+        )
+        cash_ok = None not in (gross, net, fee) and round(gross - fee, 2) == round(
+            net, 2
+        )
+        book_ok = (
+            (gross == derived_gross and net == derived_net)
+            if derived_net is not None
+            else (False if trade.get("cost_basis_at_fill") is not None else None)
+        )
+        fifo_matches = all(
+            residuals[k] is not None and abs(residuals[k]) <= tolerances[k]
+            for k in ("gross_pnl", "net_pnl")
+        )
+        explained = not fifo_matches and fees_ok and cash_ok and book_ok is True
+        ok = (
+            fees_ok and cash_ok and book_ok is not False and (fifo_matches or explained)
         )
         checks.append(
             {
                 "sell_trade_id": trade["id"],
+                "symbol": trade["symbol"],
                 "ok": ok,
                 "quantity": quantity,
+                "quantity_and_fees_ok": fees_ok,
+                "ledger_net_fee_identity": cash_ok,
+                "frozen_cost": cost,
+                "book_gross": gross,
+                "book_net": net,
+                "recomputed_book_gross": derived_gross,
+                "recomputed_book_net": derived_net,
+                "frozen_book_matches": book_ok,
+                "fifo_matches_book": fifo_matches,
+                "classification": "verified_cost_basis_difference"
+                if explained
+                else "matched"
+                if ok
+                else "unexplained",
+                "buy_trade_ids": [r["buy_trade_id"] for r in rows],
                 "residuals": residuals,
                 "tolerances": tolerances,
             }
         )
+    differences = [
+        r for r in checks if r["classification"] == "verified_cost_basis_difference"
+    ]
     return {
+        "basis_difference_sell_ids": [r["sell_trade_id"] for r in differences],
+        "affected_buy_ids": sorted(
+            {b for r in differences for b in r["buy_trade_ids"]}
+        ),
+        "book_snapshot_unavailable": sum(
+            r["frozen_book_matches"] is None for r in checks
+        ),
         "ok": all(row["ok"] for row in checks),
         "tolerance": (
             "gross/net 按成本基准精度上界 0.00005*qty+0.005（+0.01 费用分摊）；"
@@ -866,7 +970,7 @@ def _build_index(
     accounting = _accounting_audit(closed_lots, trades)
     if not accounting["ok"]:
         raise ValueError(
-            f"FIFO 与持久卖单不守恒: {[r for r in accounting['sell_orders'] if not r['ok']]}"
+            f"卖单数量、双边实费或账面损益未能独立核对: {[r for r in accounting['sell_orders'] if not r['ok']]}"
         )
     usable = [
         lot
@@ -876,6 +980,12 @@ def _build_index(
     same_generation_usable = [
         lot for lot in usable if lot["generation_relation"] == "same"
     ]
+    affected = set(accounting["affected_buy_ids"])
+    unaffected = [lot for lot in usable if lot["buy_trade_id"] not in affected]
+    accounting["eligible_fifo_excluding_affected_entries"] = {
+        "lots": len(unaffected),
+        "net_pnl": round(sum(lot["net_pnl"] for lot in unaffected), 2),
+    }
     buckets: dict[str, dict[str, Any]] = {}
     for lot in usable:
         key = str(lot["entry_time"] or "unknown")[:10]
@@ -983,7 +1093,11 @@ def _build_index(
         "closed_lot_evidence": closed_lots,
         "lot_accounting_audit": accounting,
         "index_consistency": {
-            "lot_accounting_matches_persisted_sells": accounting["ok"],
+            "lot_accounting_matches_persisted_sells": all(
+                r["fifo_matches_book"] for r in accounting["sell_orders"]
+            )
+            and accounting["ok"],
+            "ledger_and_fee_audit_ok": accounting["ok"],
             "closed_lots_total": len(closed_lots),
             "eligible_closed_lots_total": len(usable),
             "score_bucket_eligible_sum": closed_by_bucket,

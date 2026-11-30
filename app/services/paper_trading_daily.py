@@ -863,7 +863,10 @@ class DailyRunService(BasePaperSubService):
                 lookback_start,
                 trade_date,
             )
-        for key, value in (daily_bars_preload_stats or {}).items():
+        preload_stats = dict(daily_bars_preload_stats or {})
+        for key, value in preload_stats.items():
+            if not isinstance(value, int) or isinstance(value, bool):
+                continue
             if key == "requested":
                 perf.incr("daily_bars_preload_requested", value)
             elif key == "stockdb_today_rows":
@@ -872,13 +875,84 @@ class DailyRunService(BasePaperSubService):
                 perf.incr("daily_bars_stockdb_append_hit", value)
             elif key == "disk_hit":
                 perf.incr("daily_bars_disk_hit", value)
-            elif key == "sina_fallback":
-                perf.incr("daily_bars_sina_fallback", value)
+            elif key in (
+                "sina_fallback",
+                "gm_fallback",
+                "stockdb_price_fallback",
+                "coverage_verified_complete",
+                "coverage_known_missing_dates",
+                "coverage_calendar_unverified",
+                "degraded",
+            ):
+                perf.incr(f"daily_bars_{key}", value)
             elif key == "missing":
                 perf.incr("daily_bars_preload_missing", value)
             elif key == "error":
                 perf.incr("daily_bars_preload_error", value)
         perf.incr("daily_bars_cached", len(daily_bars_cache))
+
+        daily_bars_runtime: dict[str, Any] = {
+            "trade_date": trade_date,
+            "start_date": lookback_start,
+            "end_date": trade_date,
+            "calendar_status": preload_stats.get("calendar_status", "unknown"),
+            "calendar_unverified_reason": preload_stats.get(
+                "calendar_unverified_reason"
+            ),
+            "requested": int(preload_stats.get("requested") or 0),
+            "ok": int(preload_stats.get("ok") or 0),
+            "missing": int(preload_stats.get("missing") or 0),
+            "error": int(preload_stats.get("error") or 0),
+            "disk_hit": int(preload_stats.get("disk_hit") or 0),
+            "stockdb_append_hit": int(preload_stats.get("stockdb_append_hit") or 0),
+            "sina_fallback": int(preload_stats.get("sina_fallback") or 0),
+            "gm_fallback": int(preload_stats.get("gm_fallback") or 0),
+            "stockdb_price_fallback": int(
+                preload_stats.get("stockdb_price_fallback") or 0
+            ),
+            "coverage_verified_complete": int(
+                preload_stats.get("coverage_verified_complete") or 0
+            ),
+            "coverage_known_missing_dates": int(
+                preload_stats.get("coverage_known_missing_dates") or 0
+            ),
+            "coverage_calendar_unverified": int(
+                preload_stats.get("coverage_calendar_unverified") or 0
+            ),
+            "degraded": int(preload_stats.get("degraded") or 0),
+            "degraded_reason_counts": dict(
+                preload_stats.get("degraded_reason_counts") or {}
+            ),
+            "known_missing_dates_symbols": list(
+                preload_stats.get("known_missing_dates_symbols") or []
+            ),
+            "calendar_unverified_symbols": list(
+                preload_stats.get("calendar_unverified_symbols") or []
+            ),
+            "degraded_fallback_symbols": list(
+                preload_stats.get("degraded_fallback_symbols") or []
+            ),
+        }
+        if (
+            daily_bars_runtime["coverage_known_missing_dates"] > 0
+            or daily_bars_runtime["coverage_calendar_unverified"] > 0
+            or daily_bars_runtime["degraded"] > 0
+        ):
+            logger.warning(
+                "日级日线预加载存在降级/覆盖缺口 | trade_date=%s calendar=%s "
+                "ok=%d verified=%d known_missing=%d unverified=%d degraded=%d "
+                "gm_fallback=%d stockdb_price_fallback=%d reasons=%s",
+                trade_date,
+                daily_bars_runtime["calendar_status"],
+                daily_bars_runtime["ok"],
+                daily_bars_runtime["coverage_verified_complete"],
+                daily_bars_runtime["coverage_known_missing_dates"],
+                daily_bars_runtime["coverage_calendar_unverified"],
+                daily_bars_runtime["degraded"],
+                daily_bars_runtime["gm_fallback"],
+                daily_bars_runtime["stockdb_price_fallback"],
+                daily_bars_runtime["degraded_reason_counts"],
+            )
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
         # money_flow 镜像退役后由东财/AkShare 主链写入 money_flow_daily，
@@ -901,10 +975,12 @@ class DailyRunService(BasePaperSubService):
         session.input_manifest = {
             **(session.input_manifest or {}),
             "daily_dragon_tiger_runtime": dict(dragon_tiger_runtime),
+            "daily_bars_runtime": dict(daily_bars_runtime),
         }
         return {
             "ep": ep,
             "dragon_tiger_runtime": dragon_tiger_runtime,
+            "daily_bars_runtime": daily_bars_runtime,
             "events_by_symbol": events_by_symbol,
             "scores_by_symbol": scores_by_symbol,
             "day_northbound": day_northbound,
