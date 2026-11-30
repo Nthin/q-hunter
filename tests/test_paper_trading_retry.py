@@ -7490,3 +7490,58 @@ def test_r18_reopened_row_reverification_and_pool_order_reserve_guard(monkeypatc
     _, st_c2, starts_c2 = _run_warmup(b_bars_2, b_cross_syms, remaining_sec=59.5, lag_sec=0.0)
     assert starts_c2 == b_cross_syms[1:]
     assert set(st_c2.intraday_daily_bars_cache) == set(b_cross_syms)
+
+
+def test_daily_strategy_frame_does_not_relabel_history_or_bridge_a_missing_day():
+    import pandas as pd
+
+    from app.domain.factors.base import FactorContext, FactorStatus
+    from app.domain.factors.momentum import compute_turnover_rate
+    from app.domain.factors.price_volume import compute_gap
+    from app.services.paper_trading_daily import _daily_strategy_frame
+
+    thu, fri, mon = "2026-11-26", "2026-11-27", "2026-11-30"
+    bars = pd.DataFrame(
+        {
+            "date": [thu, fri, mon],
+            "open": [19.59, 23.0, 20.61],
+            "high": [22.0, 23.1, 21.5],
+            "low": [19.5, 20.5, 20.2],
+            "close": [21.96, 20.63, 21.3],
+            "turnover_rate": [0.12, 0.37, 0.031],
+        }
+    )
+    previous = {mon: fri, fri: thu}
+
+    def read_factors(frame):
+        used, audit = _daily_strategy_frame(frame, mon, previous)
+        ctx = FactorContext(symbol="000678", trade_date=mon, daily_bars=used)
+        return audit, compute_gap(ctx), compute_turnover_rate(ctx)
+
+    a, gap, turn = read_factors(bars.iloc[:-1])
+    assert a["source_last_date"] == fri and a["used_date"] is None
+    assert gap.status == turn.status == FactorStatus.MISSING_DATA
+    a, gap, turn = read_factors(bars.iloc[[0, 2]])
+    assert a["used_date"] == mon and a["used_prev_date"] is None
+    assert gap.status == FactorStatus.MISSING_DATA and turn.value == 0.031
+    a, gap, turn = read_factors(bars.assign(turnover_rate=[0.12, 0.37, None]))
+    assert a["used_prev_date"] == fri and gap.value == pytest.approx(
+        (20.61 - 20.63) / 20.63
+    )
+    assert turn.status == FactorStatus.MISSING_DATA
+
+
+def test_daily_stockdb_append_requires_the_row_date_not_the_request_date():
+    import pandas as pd
+
+    from app.services.data.akshare_bars_provider import BarsProvider
+
+    fri, mon = "2026-11-27", "2026-11-30"
+    hist = pd.DataFrame({"date": [fri], "close": [20.63]})
+    quote = dict(open=20.61, high=21.5, low=20.2, close=21.3, pre_close=20.63)
+    append = BarsProvider._extend_hfq_with_stockdb_today
+    for dates in ({}, {"date": fri}, {"date": mon, "__bt_date_key": fri}):
+        assert append(hist, mon, {**quote, **dates}) is None
+    same_day = append(hist, mon, {**quote, "date": mon, "__bt_date_key": mon})
+    assert same_day is not None and list(same_day["date"]) == [fri, mon]
+    assert same_day.iloc[-1]["open"] == pytest.approx(20.61)

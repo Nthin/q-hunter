@@ -229,6 +229,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 核对 `operational_health.daily_worker`：
 
 - 报告最近任务 trade_date、开始/结束时间、`execute_daily_seconds`、`predownload_seconds`、worker running/stuck/error。
+- `daily_bar_inputs` 对齐该会话最近完成的**日级**任务与 15:00 逐票决策，不是最近盘中周期。源末日与策略实际使用日分开；旧日冒充当天，或开盘/昨收重算跳空、换手与策略快照矛盾，列必须处理。正确隔离未到的当日价、相邻昨收或换手只报覆盖不足；没有同次任务或旧档缺见证报未知。显示交易日和实际评估分母，不以行情事后补齐证明当时已消费。
 - `worker_stuck=true`：必须处理；它不阻塞结算，但仍会挡提现申请闸门。
 - `execute_daily_seconds>1800`：决策实时性受损，必须处理；列出 `steps_desc` 前三名和对应 provider outcomes。
 - `predownload_seconds>900`：必须处理；只影响次日盘中缓存，不解释为当日决策或结算延迟。

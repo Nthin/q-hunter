@@ -7,6 +7,7 @@ import inspect
 import json
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 
@@ -751,6 +752,7 @@ from sqlalchemy import text
 from app.db.engine import SessionLocal
 
 from datetime import datetime, timezone, timedelta
+__DAILY_BAR_AUDIT__
 session_id = int(sys.argv[1])
 result = {"strategy_status": [], "index_events": {}}
 db = SessionLocal()
@@ -809,6 +811,18 @@ try:
     )
     row = db.execute(text(index_sql)).mappings().first()
     result["index_events"] = dict(row) if row else {}
+    if session_id > 0:
+        profile = m.get('daily_perf') or {}
+        day = profile.get('trade_date')
+        if day and profile.get('finished_at'):
+            # 仅取最近日级任务的 15:00；聚合后再出容器，不传整日策略明细。
+            try:
+                stamp = datetime.fromisoformat(day + 'T15:00:00+08:00')
+                params = {'sid': session_id, 'stamp': stamp}
+                rows = db.execute(text("SELECT symbol, extra->'daily_bar_input' AS bar, extra->'factor_snapshot' AS factors, hunt_signals AS hunts FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp AND extra->'market_data_quality' IS NULL ORDER BY symbol"), params).mappings()
+                result['daily_inputs'] = assess_daily_bars(day, session_id, profile, m.get('daily_bars_runtime') or {}, rows)
+            except Exception as exc:
+                result['daily_inputs'] = {'status': 'UNKNOWN', 'trade_date': day, 'error': str(exc)[:300]}
     result["ok"] = True
 except Exception as exc:
     result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -962,6 +976,13 @@ daily_worker_perf = {
     "predownload": _perf_digest(daily_perf_predownload),
 }
 strategy_data_db_probe = query_strategy_data_quality((selected_session or {}).get("id"))
+daily_inputs = strategy_data_db_probe.get('daily_inputs') or {'status': 'UNKNOWN'}
+if (daily_inputs.get('finished_at') != daily_perf.get('finished_at') or
+        daily_inputs.get('trade_date') != daily_perf.get('trade_date') or
+        daily_inputs.get('session_id') != (selected_session or {}).get('id')):
+    daily_inputs = {'status': 'UNKNOWN', 'trade_date': daily_perf.get('trade_date'),
+                    'reason': daily_inputs.get('error') or '未读到同一会话同一次完成任务的日级决策'}
+daily_worker_perf['daily_bar_inputs'] = daily_inputs
 strategy_status_rows = (
     strategy_data_db_probe.get("strategy_status")
     if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("strategy_status"), list)
@@ -1904,6 +1925,10 @@ _dw_today = now_cst.date().isoformat()
 _dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
 _after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
 
+if daily_inputs['status'] == 'FAIL':
+    risks.append(f"{daily_inputs['trade_date']} 盘后策略行情日期或因子矛盾，{daily_inputs['violations']} 只证券；见 daily_bar_inputs")
+elif daily_perf.get('finished_at') and daily_inputs['status'] in ('PARTIAL', 'UNKNOWN'):
+    suggestions.append(f"{daily_perf.get('trade_date')} 盘后行情：" + ('当日价柱、相邻昨收或换手未齐，依赖它的判断不能算已评估' if daily_inputs['status']=='PARTIAL' else '缺少同次任务完整逐票证据，不能验证日期'))
 if daily_worker_perf.get("worker_stuck") is True:
     risks.append(
         "日级 worker 已被判定 stuck（last_started_at="
@@ -2111,6 +2136,13 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
     return (
         template.replace("__TIMEOUT__", str(timeout))
         .replace("__SESSION_ID__", session_expr)
+        .replace(
+            "__DAILY_BAR_AUDIT__",
+            (
+                Path(__file__).resolve().parents[2]
+                / "q-hunter-postmarket-review/scripts/daily_bar_audit.py"
+            ).read_text(encoding="utf-8"),
+        )
         .replace(
             "__ASSESSMENTS__",
             inspect.getsource(assess_minute_bars_cache)

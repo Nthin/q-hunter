@@ -33,6 +33,8 @@ CST = ZoneInfo("Asia/Shanghai")
 # 键不在此列——那些键只能以「最近一次运行」口径保存，导出中会显式区分）。
 _MANIFEST_KEYS = [
     "entry_funnel",
+    "daily_perf",
+    "daily_bars_runtime",
     "signal_ensemble",
     "score_audit",
     "config_generation",

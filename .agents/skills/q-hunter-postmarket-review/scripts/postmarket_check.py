@@ -28,6 +28,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from daily_bar_audit import assess_daily_bars
 from frozen_evidence import (
     check_freeze,
     cumulative_rows,
@@ -731,6 +732,38 @@ def main() -> int:
         f"\n当日交易：buy={len(today_buys)} sell={len(today_sells)}；"
         f"决策快照={len(decision_snapshots)} source={'full' if full_decision_source else 'trades-only'}"
     )
+
+    # 日级信号时点固定为 CST 15:00，不拿盘中帧、当前数据库或委托结果替代。
+    if full_decision_source:
+        close_stamp = datetime.fromisoformat(args.date + "T15:00:00+08:00")
+        rows = (
+            {
+                "symbol": r["symbol"],
+                "bar": detail.get("daily_bar_input"),
+                "factors": detail.get("factor_snapshot"),
+                "hunts": r.get("hunt_signals"),
+            }
+            for r in decision_snapshots
+            if instant(r.get("decision_time")) == close_stamp
+            for detail in [r.get("detail") or {}]
+            if "market_data_quality" not in detail
+        )
+        checked = assess_daily_bars(
+            args.date,
+            session_id,
+            manifest.get("daily_perf") or {},
+            manifest.get("daily_bars_runtime") or {},
+            rows,
+        )
+        record(
+            {"PARTIAL": "WARN", "UNKNOWN": "WARN"}.get(
+                checked["status"], checked["status"]
+            ),
+            "A1d 盘后策略实际行情日期",
+            json.dumps(checked, ensure_ascii=False),
+        )
+    else:
+        record("WARN", "A1d 盘后策略实际行情日期", "无完整目标日决策，不能验收")
 
     # ---- A1: score 审计活体（当日新快照）----
     if decision_snapshots:

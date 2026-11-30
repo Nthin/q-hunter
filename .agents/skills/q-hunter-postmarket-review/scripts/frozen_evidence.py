@@ -211,6 +211,28 @@ def target_manifest(freeze, session, day):
     latest = (keys.get("entry_funnel") or {}).get("latest") or {}
     if latest.get("trade_date") == day:
         m["entry_funnel"] = keys["entry_funnel"]
+    # 日级执行独立于最后一次盘中心跳。两个键必须来自同一份目标会话快照。
+    for k in ("daily_perf", "daily_bars_runtime"):
+        m.pop(k, None)
+    for source in (keys, session_manifest):
+        profile, bars = (
+            source.get("daily_perf") or {},
+            source.get("daily_bars_runtime") or {},
+        )
+        if (
+            profile.get("session_id") == freeze.get("session_id")
+            and profile.get("finished_at")
+            and profile.get("trade_date") == bars.get("trade_date") == day
+            and (
+                "run_started_at" not in bars
+                or (
+                    bars.get("run_started_at")
+                    and bars["run_started_at"] == profile.get("started_at")
+                )
+            )
+        ):
+            m.update(daily_perf=profile, daily_bars_runtime=bars)
+            break
     return m
 
 

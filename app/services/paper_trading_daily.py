@@ -18,9 +18,12 @@
 from __future__ import annotations
 
 import logging
+import math
 from datetime import date as date_type, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
+
+import pandas as pd
 
 from app.db.models import (
     DecisionSnapshot,
@@ -85,6 +88,83 @@ from app.services.strategy_runtime import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _daily_strategy_frame(
+    bars: pd.DataFrame | None, target: str, previous_dates: dict[str, str]
+) -> tuple[pd.DataFrame | None, dict[str, Any]]:
+    """只交付截至目标日且日期可证连续的价柱；缺价不影响事件等独立输入。"""
+    audit = {
+        "target_date": target,
+        "source_last_date": None,
+        "used_date": None,
+        "expected_prev_date": previous_dates.get(target),
+        "used_prev_date": None,
+        "open": None,
+        "close": None,
+        "prev_close": None,
+        "turnover_rate": None,
+        "status": "no_bars",
+    }
+    if bars is None or bars.empty:
+        return None, audit
+    # 预载的日期已统一为 ISO；无日期的 RangeIndex、内部日期键与原日期矛盾，均不能证明行情属于当天。
+    date_columns = [bars[k].tolist() for k in ("date", "__bt_date_key") if k in bars]
+
+    def day_at(i: int) -> str | None:
+        if not date_columns:
+            return None
+        day = str(date_columns[0][i])[:10]
+        if len(day) != 10 or any(str(col[i])[:10] != day for col in date_columns[1:]):
+            return None
+        try:
+            return date_type.fromisoformat(day).isoformat()
+        except ValueError:
+            return None
+
+    last_day = day_at(-1)
+    audit["source_last_date"] = last_day
+    if last_day != target:
+        audit["status"] = (
+            "target_absent" if last_day and last_day < target else "date_unverified"
+        )
+        return None, audit
+
+    def number(value: Any) -> float | None:
+        try:
+            n = float(value)
+        except (TypeError, ValueError):
+            return None
+        return n if math.isfinite(n) else None
+
+    last = bars.iloc[-1]
+    prices = {k: number(last.get(k)) for k in ("open", "high", "low", "close")}
+    if any(x is None or x <= 0 for x in prices.values()):
+        audit["status"] = "incomplete_ohlc"
+        return None, audit
+    start = len(bars) - 1
+    day = target
+    while start > 0:
+        prev = day_at(start - 1)
+        if prev is None or prev >= day or previous_dates.get(day) != prev:
+            break
+        start -= 1
+        day = prev
+    used = bars.iloc[start:] if start else bars
+    prev_close = number(used.iloc[-2].get("close")) if len(used) >= 2 else None
+    if len(used) >= 2 and (prev_close is None or prev_close <= 0):
+        used, prev_close = used.iloc[-1:], None
+    turn = number(last.get("turnover_rate"))
+    audit.update(
+        status="current",
+        used_date=last_day,
+        used_prev_date=day_at(-2) if len(used) >= 2 else None,
+        open=prices["open"],
+        close=prices["close"],
+        prev_close=prev_close,
+        turnover_rate=turn if turn is not None and turn >= 0 else None,
+    )
+    return used, audit
 
 
 class DailyRunService(BasePaperSubService):
@@ -842,7 +922,6 @@ class DailyRunService(BasePaperSubService):
                 )
 
         need_minute = requirements.need_minute_bars
-        daily_bars_cache: dict[str, Any] = {}
         day_xueqiu_hot_stock: dict[str, Any] | None = None
         with perf.step("preload.xueqiu_hot_stock"):
             xueqiu_hot_result = self._service.candidates.load_xueqiu_hot_stock()
@@ -856,7 +935,7 @@ class DailyRunService(BasePaperSubService):
         # plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
         with perf.step("preload.daily_bars_loop"):
             (
-                daily_bars_cache,
+                preloaded_bars,
                 daily_bars_preload_stats,
             ) = self._service.provider.bars.preload_runtime_daily_bars(
                 runtime_candidates,
@@ -889,7 +968,7 @@ class DailyRunService(BasePaperSubService):
                 perf.incr("daily_bars_preload_missing", value)
             elif key == "error":
                 perf.incr("daily_bars_preload_error", value)
-        perf.incr("daily_bars_cached", len(daily_bars_cache))
+        perf.incr("daily_bars_cached", len(preloaded_bars))
 
         daily_bars_runtime: dict[str, Any] = {
             "trade_date": trade_date,
@@ -954,6 +1033,26 @@ class DailyRunService(BasePaperSubService):
                 daily_bars_runtime["degraded_reason_counts"],
             )
 
+        # 横截面与单票共享同一批实际可消费帧；预载返回历史不代表目标日有价。
+        previous_dates = preload_stats.get("proven_prev_dates") or {}
+        daily_bars_cache: dict[str, pd.DataFrame | None] = {}
+        daily_bar_inputs = {}
+        target_closed = preload_stats.get("target_closed") is True or (
+            daily_bars_runtime["calendar_status"] == "verified_holiday"
+        )
+        probe = perf.current()
+        run_started_at = probe.started_at.isoformat() if probe is not None else None
+        daily_bars_runtime.update(
+            target_closed=target_closed,
+            expected_prev_date=previous_dates.get(trade_date),
+            run_started_at=run_started_at,
+        )
+        for symbol in runtime_candidates:
+            daily_bars_cache[symbol], daily_bar_inputs[symbol] = _daily_strategy_frame(
+                preloaded_bars.get(symbol), trade_date, previous_dates
+            )
+            daily_bar_inputs[symbol]["run_started_at"] = run_started_at
+
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
         # money_flow 镜像退役后由东财/AkShare 主链写入 money_flow_daily，
         # 截面因子直接读主链表，无需批量加载。
@@ -990,6 +1089,7 @@ class DailyRunService(BasePaperSubService):
             "day_sector_stats": day_sector_stats,
             "day_ths_sector_stats": day_ths_sector_stats,
             "daily_bars_cache": daily_bars_cache,
+            "daily_bar_inputs": daily_bar_inputs,
             "day_xueqiu_hot_stock": day_xueqiu_hot_stock,
             "cross_section_factors": cross_section_factors,
             # 评审修订 P2：stats.usable 不达标（coverage<90% 或沪深差>5pct）时整张
@@ -1043,9 +1143,10 @@ class DailyRunService(BasePaperSubService):
         # 3. 逐候选股评估
         eval_count = 0
         for symbol in runtime_candidates:
-            daily_bars = daily_bars_cache.get(symbol)
-            if daily_bars is None:
-                continue
+            if market_ctx["daily_bars_runtime"]["target_closed"]:
+                break
+            # None 表示不提供日线，而非整只证券不评；价格依赖按原缺数政策参与聚合。
+            daily_bars = daily_bars_cache[symbol]
 
             # 按标的过滤事件和评分
             symbol_events = events_by_symbol.get(symbol, [])
@@ -1191,11 +1292,15 @@ class DailyRunService(BasePaperSubService):
             extra = {
                 **dict(aggregated.detail or {}),
                 **generation_patch(session),
+                "daily_bar_input": market_ctx["daily_bar_inputs"][symbol],
             }
 
             # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot
             _factor_snapshot: dict[str, Any] = {}
+            checked_factors = {}
             for _fn, _fr in factor_cache.items():
+                if _fr.name in ("gap", "turnover_rate"):
+                    checked_factors[_fr.name] = _fr.status.value
                 if _fr.status.value == "ok" and _fr.value is not None:
                     try:
                         # 确保值可 JSON 序列化
@@ -1205,6 +1310,7 @@ class DailyRunService(BasePaperSubService):
                             _factor_snapshot[_fn] = str(_fr.value)
                     except Exception:
                         pass
+            extra["daily_bar_input"]["factor_status"] = checked_factors
             if _factor_snapshot:
                 extra["factor_snapshot"] = _factor_snapshot
 

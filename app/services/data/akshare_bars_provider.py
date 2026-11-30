@@ -4384,17 +4384,22 @@ class BarsProvider(BaseAkshareProvider):
         不写磁盘/DB（避免 raw/hfq 混拼污染）；仅供本轮内存 cache。
         plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
         """
+        # 请求的是目标日，不代表截面每一行都是该日；切勿把旧价重标日期后写进本轮缓存。
+        source_day = str(today_bar.get("date"))[:10]
+        if source_day != str(trade_date)[:10] or (
+            str(today_bar.get("__bt_date_key", source_day))[:10] != source_day
+        ):
+            return None
         hist = BarsProvider._prepare_daily_bars_df(history_df)
         if hist.empty or "close" not in hist.columns:
             return None
         if "__bt_date_key" in hist.columns:
             hist = hist.sort_values("__bt_date_key").reset_index(drop=True)
-        td = str(trade_date)[:10]
         if "__bt_date_key" in hist.columns:
             last_date = str(hist.iloc[-1]["__bt_date_key"])[:10]
         else:
             last_date = str(hist.iloc[-1].get("date") or "")[:10]
-        if not last_date or last_date >= td:
+        if not last_date or last_date >= source_day:
             return None
 
         prev_close_hfq = pd.to_numeric(hist.iloc[-1]["close"], errors="coerce")
@@ -4460,8 +4465,8 @@ class BarsProvider(BaseAkshareProvider):
                 return None
 
         row = {
-            "date": td,
-            "__bt_date_key": td,
+            "date": source_day,
+            "__bt_date_key": source_day,
             "open": _scale(today_bar.get("open")),
             "high": _scale(today_bar.get("high")),
             "low": _scale(today_bar.get("low")),
@@ -5487,6 +5492,11 @@ class BarsProvider(BaseAkshareProvider):
                 if _converge_batch_until_stable():
                     return {}, stats
 
+        # 仅供日级策略解释本批交付帧；复用最终收敛的日历，不为逐票因子另查日历。
+        stats["proven_prev_dates"] = dict(proven_prev_map)
+        stats["target_closed"] = (
+            expected_trade_dates is not None and req_ed not in expected_trade_dates
+        ) or any(prev < req_ed < cur for cur, prev in proven_prev_map.items())
         return out, stats
 
     def get_daily_bars(
