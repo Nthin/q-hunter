@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 import math
@@ -36,6 +37,25 @@ _stockdb_provider_instance = None
 _PERSIST_TRACKER_INIT_LOCK = threading.Lock()
 _CALENDAR_STATE_LOCAL = threading.local()
 _PERSIST_STATE_LOCAL = threading.local()
+_DAILY_DELIVERY = ContextVar("daily_delivery", default=None)
+
+
+def _record_price_attempt(
+    source: str, result: ProviderResult | None, end_date: str
+) -> None:
+    """只在实际盘后 worker 内留证；不将单次调用痕迹放入共享缓存。"""
+    witness = _DAILY_DELIVERY.get()
+    if witness is None:
+        return
+    df = result.data if result is not None else None
+    dates = (
+        BarsProvider._extract_df_dates(df) if isinstance(df, pd.DataFrame) else set()
+    )
+    witness[source] = {
+        "status": result.status.value if result is not None else "unavailable",
+        "requested_end": end_date,
+        "last_date": max(dates, default=None),
+    }
 
 
 @dataclass(frozen=True)
@@ -3956,6 +3976,7 @@ class BarsProvider(BaseAkshareProvider):
             result = self._fetch_daily_bars_sina_impl(symbol_6, _sd, _ed, adjust, query)
             return result
         finally:
+            _record_price_attempt("sina", result, self._normalize_date_str(_ed))
             perf.observe_call(
                 "daily_bars_sina_http",
                 time.perf_counter() - started,
@@ -4050,6 +4071,7 @@ class BarsProvider(BaseAkshareProvider):
         else:
             # qfq 基准随最新因子滑动，未做跨源验证，不兜底。
             return None
+        _record_price_attempt("stockdb_range", result, req_ed)
         if not result.available or not isinstance(result.data, pd.DataFrame):
             return None
         prepared = self._prepare_daily_bars_df(result.data)
@@ -4288,13 +4310,18 @@ class BarsProvider(BaseAkshareProvider):
             gm_result = self._fetch_daily_bars_gm(
                 symbol_6, req_sd, req_ed, adjust, query
             )
+            _record_price_attempt("gm", gm_result, req_ed)
             if _sync_facts():
                 return _holiday_fallback_result()
             if gm_result.available and isinstance(gm_result.data, pd.DataFrame):
                 gm_raw = self._finalize_daily_bars_df(gm_result.data, req_sd, req_ed)
-                gm_prepared, _, gm_dates = _build_filtered_candidate(
-                    gm_result, gm_raw
-                )
+                gm_prepared, _, gm_dates = _build_filtered_candidate(gm_result, gm_raw)
+                if (audit := _DAILY_DELIVERY.get()) is not None:
+                    audit["gm"].update(
+                        target_returned=req_ed in gm_dates,
+                        missing_canonical=len(canon - gm_dates),
+                        newly_covered=len(gm_dates - canon),
+                    )
                 if self._fallback_improves_coverage(
                     gm_dates, canon, expected_trade_dates, gaps
                 ):
@@ -4311,6 +4338,11 @@ class BarsProvider(BaseAkshareProvider):
             stockdb_result = self._fetch_daily_bars_stockdb_price(
                 symbol_6, req_sd, req_ed, adjust, query
             )
+            audit = _DAILY_DELIVERY.get()
+            if audit is not None and "stockdb_range" not in audit:
+                _record_price_attempt("stockdb_range", stockdb_result, req_ed)
+                if stockdb_result is None:
+                    audit["stockdb_range"]["status"] = "not_requested"
             if _sync_facts():
                 return _holiday_fallback_result()
             if (
@@ -4324,6 +4356,12 @@ class BarsProvider(BaseAkshareProvider):
                 sdb_prepared, _, sdb_dates = _build_filtered_candidate(
                     stockdb_result, sdb_raw
                 )
+                if (audit := _DAILY_DELIVERY.get()) is not None:
+                    audit["stockdb_range"].update(
+                        target_returned=req_ed in sdb_dates,
+                        missing_canonical=len(canon - sdb_dates),
+                        newly_covered=len(sdb_dates - canon),
+                    )
                 if gm_candidate is not None:
                     gm_raw_res, gm_raw_df = gm_candidate
                     _, _, gm_dates = _build_filtered_candidate(gm_raw_res, gm_raw_df)
@@ -4372,6 +4410,13 @@ class BarsProvider(BaseAkshareProvider):
 
     # 日级 preload 并发度：与 cache_warmup 同级；底层仍受 @rate_limited 约束。
     _DAILY_BARS_PRELOAD_MAX_WORKERS = 8
+
+    @staticmethod
+    def _positive_daily_close(value: Any) -> bool:
+        try:
+            return math.isfinite(float(value)) and float(value) > 0
+        except (ValueError, TypeError):
+            return False
 
     @staticmethod
     def _extend_hfq_with_stockdb_today(
@@ -4491,6 +4536,7 @@ class BarsProvider(BaseAkshareProvider):
         *,
         adjust: str = "hfq",
         max_workers: int | None = None,
+        use_closing_quotes: bool = False,
     ) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
         """日级 runtime 日线批量预加载。
 
@@ -4545,6 +4591,8 @@ class BarsProvider(BaseAkshareProvider):
 
         trade_date = req_ed
         today_map: dict[str, dict[str, Any]] = {}
+        close_bars, close_evidence = {}, {}
+        delivery = {s: {} for s in symbols} if use_closing_quotes else {}
         if adjust == "hfq" and expected_set is not None and trade_date in expected_set:
             with perf.step("preload.daily_bars_stockdb_today"):
                 try:
@@ -4554,6 +4602,7 @@ class BarsProvider(BaseAkshareProvider):
                             allow_trading_hours=True,
                         )
                     )
+                    stats["stockdb_section_status"] = stockdb_result.status.value
                     if (
                         stockdb_result.available
                         and isinstance(stockdb_result.data, dict)
@@ -4562,11 +4611,37 @@ class BarsProvider(BaseAkshareProvider):
                         today_map = stockdb_result.data
                         stats["stockdb_today_rows"] = len(today_map)
                 except Exception:
+                    stats["stockdb_section_status"] = "error"
                     logger.debug(
                         "StockDB OHLCV 截面预加载失败，回退新浪并发 | trade_date=%s",
                         trade_date,
                         exc_info=True,
                     )
+
+            if use_closing_quotes:
+                from app.services.data.tencent_realtime_provider import (
+                    TencentRealtimeProvider,
+                )
+
+                with perf.step("preload.closing_quotes"):
+                    try:
+                        close_bars, close_evidence = (
+                            TencentRealtimeProvider().closing_bars(
+                                list(
+                                    dict.fromkeys(self._to_symbol_6(s) for s in symbols)
+                                ),
+                                trade_date,
+                            )
+                        )
+                    except Exception:
+                        logger.warning(
+                            "腾讯收盘截面异常，继续正常日线取数 | date=%s",
+                            trade_date,
+                            exc_info=True,
+                        )
+                        close_evidence = {
+                            self._to_symbol_6(s): {"status": "error"} for s in symbols
+                        }
 
         # 慢 I/O（如 StockDB 截面）期间若有同伴进程修订日历，按批 O(1) 复核一次，
         # 绝不用事后读到的新版本去背书旧日期列表。
@@ -4778,6 +4853,30 @@ class BarsProvider(BaseAkshareProvider):
                                 },
                             )
 
+                    # 完整前缀 + 已验证收盘截面：把原历史交给批末处理，不等待逐票慢源。
+                    # 此处不生成/缓存当日行；最终日历与昨收仍须在交付时重新核对。
+                    if (
+                        missing == {trade_date}
+                        and symbol_6 in close_bars
+                        and proven_prev_map.get(trade_date)
+                        == str(partial.iloc[-1]["__bt_date_key"])[:10]
+                        and self._positive_daily_close(partial.iloc[-1].get("close"))
+                    ):
+                        return (
+                            symbol,
+                            partial,
+                            "closing_prefix",
+                            {
+                                "source": "disk_cache",
+                                "coverage_status": "known_missing_dates",
+                                "missing_trade_dates": [trade_date],
+                                "raw_df": raw_partial,
+                                "worker_cal_rev": batch_cal_rev,
+                                "bar_rev": partial_bar_rev,
+                                "had_unfiltered_raw": True,
+                            },
+                        )
+
             worker_raw_sink: dict[str, Any] = {}
             if use_internal_get_daily_bars:
                 result = self._get_daily_bars_timed(
@@ -4890,12 +4989,22 @@ class BarsProvider(BaseAkshareProvider):
             }
             return symbol, None, "missing", empty_meta
 
+        def load_with_evidence(symbol):
+            if not use_closing_quotes:
+                return _load_one(symbol)
+            token = _DAILY_DELIVERY.set(delivery[symbol])
+            try:
+                return _load_one(symbol)
+            finally:
+                _DAILY_DELIVERY.reset(token)
+
         sym_meta_map: dict[str, dict[str, Any]] = {}
         worker_path_map: dict[str, str] = {}
         with perf.step("preload.daily_bars_fetch"):
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
-                    executor.submit(_load_one, symbol): symbol for symbol in symbols
+                    executor.submit(load_with_evidence, symbol): symbol
+                    for symbol in symbols
                 }
                 for future in as_completed(futures):
                     symbol = futures[future]
@@ -4940,6 +5049,8 @@ class BarsProvider(BaseAkshareProvider):
                         "stockdb_price_fallback",
                     ):
                         stats[path] += 1
+                    elif path == "closing_prefix":
+                        pass  # 非缺票；待按最终日历投影到本任务内存
                     elif path == "error":
                         stats["error"] += 1
                     else:
@@ -5497,6 +5608,87 @@ class BarsProvider(BaseAkshareProvider):
         stats["target_closed"] = (
             expected_trade_dates is not None and req_ed not in expected_trade_dates
         ) or any(prev < req_ed < cur for cur, prev in proven_prev_map.items())
+        if use_closing_quotes:
+            # 与共享价格缓存完全隔离：只在最终日历收敛、批量 PG 同步结束后生成任务帧。
+            appended = set()
+            for sym in symbols:
+                code, audit = self._to_symbol_6(sym), delivery[sym]
+                quote, frame = close_bars.get(code), out.get(sym)
+                meta = sym_meta_map.get(sym, {})
+                audit["primary_source"] = meta.get("source")
+                audit["path"] = worker_path_map.get(sym)
+                section = today_map.get(code) or {}
+                audit["stockdb_section"] = {
+                    "status": stats.get("stockdb_section_status", "not_requested"),
+                    "row_date": str(section.get("date"))[:10]
+                    if section.get("date")
+                    else None,
+                }
+                audit["tencent"] = close_evidence.get(code, {"status": "not_requested"})
+                end = (
+                    None
+                    if frame is None or frame.empty
+                    else str(frame.iloc[-1].get("date"))[:10]
+                )
+                audit["primary_last_date"] = end
+                audit["price_source"] = meta.get("source") if end == req_ed else None
+                if quote is None or stats["target_closed"]:
+                    continue
+                if frame is None or frame.empty:
+                    audit["append_skipped"] = "no_history"
+                    continue
+                if end == req_ed:
+                    raw_turn = pd.to_numeric(
+                        frame.iloc[-1].get("turnover_rate"), errors="coerce"
+                    )
+                    if quote["turnover_rate"] is not None and (
+                        pd.isna(raw_turn) or not math.isfinite(raw_turn) or raw_turn < 0
+                    ):
+                        copy = frame.copy()
+                        copy.loc[copy.index[-1], "turnover_rate"] = quote[
+                            "turnover_rate"
+                        ]
+                        out[sym] = copy
+                        audit["turnover_source"] = "tencent_close"
+                elif (
+                    end == proven_prev_map.get(req_ed)
+                    and end == str(frame.iloc[-1].get("__bt_date_key"))[:10]
+                    and self._positive_daily_close(frame.iloc[-1].get("close"))
+                ):
+                    extended = self._extend_hfq_with_stockdb_today(frame, req_ed, quote)
+                    if extended is not None:
+                        out[sym] = extended
+                        audit["price_source"] = "tencent_close"
+                        audit["turnover_source"] = (
+                            "tencent_close"
+                            if quote["turnover_rate"] is not None
+                            else None
+                        )
+                        appended.add(sym)
+                    else:
+                        audit["append_skipped"] = "invalid_history_or_price"
+                else:
+                    audit["append_skipped"] = "no_adjacent_history"
+            if appended:
+                # 若历史中另有缺日，保留该缺口，不把已经交付的目标日也报作缺失。
+                for rec in known_missing_records:
+                    if rec["symbol"] in appended:
+                        rec["missing_trade_dates"] = [
+                            d for d in rec["missing_trade_dates"] if d != req_ed
+                        ]
+                complete = sum(
+                    not r["missing_trade_dates"] and r["symbol"] in appended
+                    for r in known_missing_records
+                )
+                stats["coverage_verified_complete"] += complete
+                stats["coverage_known_missing_dates"] -= complete
+                known_missing_records = [
+                    r
+                    for r in known_missing_records
+                    if r["symbol"] not in appended or r["missing_trade_dates"]
+                ]
+                _apply_batch_summary_lists()
+            stats["delivery_by_symbol"] = delivery
         return out, stats
 
     def get_daily_bars(

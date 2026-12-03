@@ -35,7 +35,13 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
         "rsi_14",
         "crowding_score",
     }
-    counts, reasons, examples, seen = Counter(), Counter(), [], set()
+    counts, reasons, sources, examples, seen = (
+        Counter(),
+        Counter(),
+        Counter(),
+        [],
+        set(),
+    )
     total = incomplete_history = missing_turnover = 0
 
     def number(v):
@@ -142,6 +148,49 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
         if bar and not prev and bar.get("prev_close") is not None:
             issues.append("无相邻交易日却有昨收")
 
+        delivery = bar.get("delivery") or {}
+        if current and same_run:
+            sources[delivery.get("price_source") or "unknown"] += 1
+        if (
+            delivery.get("price_source") == "tencent_close"
+            or delivery.get("turnover_source") == "tencent_close"
+        ):
+            from datetime import datetime
+
+            quote = delivery.get("tencent") or {}
+            try:
+                stamp = datetime.fromisoformat(quote.get("exchange_time"))
+                valid = stamp.date().isoformat() == day and stamp.hour >= 15
+            except (ValueError, TypeError):
+                valid = False
+            if not valid or quote.get("status") != "valid_close" or not current:
+                issues.append("收盘备源缺当日交易所收盘见证")
+            if delivery.get("price_source") == "tencent_close":
+                raw_prev = number(quote.get("raw_prev_close"))
+                hist_prev = number(bar.get("prev_close"))
+                if (
+                    not prev
+                    or delivery.get("primary_last_date") != prev
+                    or not raw_prev
+                    or not hist_prev
+                    or not all(
+                        equal(
+                            number(quote.get("raw_" + k)) / raw_prev
+                            if number(quote.get("raw_" + k)) is not None
+                            else None,
+                            number(bar.get(k)) / hist_prev
+                            if number(bar.get(k)) is not None
+                            else None,
+                        )
+                        for k in ("open", "close")
+                    )
+                ):
+                    issues.append("收盘备源原价与策略实际使用的跳空或收盘涨跌不一致")
+            if delivery.get("turnover_source") == "tencent_close" and not equal(
+                bar.get("turnover_rate"), quote.get("raw_turnover_rate")
+            ):
+                issues.append("收盘备源换手与策略输入不一致")
+
         checked = bar.get("factor_status")
         if isinstance(checked, dict):
             op, close = number(bar.get("open")), number(bar.get("prev_close"))
@@ -244,6 +293,10 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
         "evaluated": evaluated,
         "daily_rows": total,
         **{k: counts[k] for k in ("current", "withheld", "unknown", "violations")},
+        "zero_current_coverage": bool(
+            total and denominator_ok and counts["withheld"] == total
+        ),
+        "current_price_sources": dict(sources),
         "current_without_prev": incomplete_history,
         "current_without_turnover": missing_turnover,
         "reason_counts": dict(reasons),

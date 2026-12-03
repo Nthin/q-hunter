@@ -729,14 +729,10 @@ class DailyRunService(BasePaperSubService):
         # 事件数据 + LLM 评分 + 指数调仓镜像事件注入
         ep = self._service._get_event_provider()
         target_symbols = set(execution_candidates) | set(local_positions.keys())
-        # 市场级公告是否可用：必须在合并指数调仓镜像事件**之前**判定，且
-        # 必须等公告评分成功后才置 True——index_rebalance 注入会让 day_events
-        # 非空伪造“公告可用”；公告抓取成功但评分异常时若提前置 True，会让
-        # evaluate 关闭 cold fetch，导致公告/监管事件因 day_event_scores 缺失而
-        # 静默 MISSING_DATA（评审 P0-2 / P0-1；盘中实现同口径见
-        # paper_trading_intraday.py:942 market_ok 仅基于 available，但日级评分
-        # 异常需回落降级，故此处以“评分成功且有结果”为准）。
+        # 批量评分成功决定是否还需逐票冷查；只有该票所属市场查全且每条原公告已评分，
+        # 才能把空公告解释成零。两者都在注入财务/指数事件之前确定。
         market_events_ok = False
+        confirmed_announcements: set[str] = set()
         try:
             with perf.step("preload.fetch_market_events"):
                 market_events_result = ep.fetch_market_events(
@@ -744,6 +740,11 @@ class DailyRunService(BasePaperSubService):
                     page_size=30,
                     target_symbols=target_symbols,
                 )
+            confirmed_announcements = target_symbols.intersection(
+                (market_events_result.query_info or {}).get(
+                    "coverage_complete_symbols", ()
+                )
+            )
             if market_events_result.available and market_events_result.data:
                 day_events = market_events_result.data
                 perf.incr("market_events", len(day_events))
@@ -758,7 +759,7 @@ class DailyRunService(BasePaperSubService):
                 # False，让 evaluate 降级到逐标的 cold fetch（评审 P0-1）
                 market_events_ok = bool(day_event_scores)
             else:
-                # 抓取可用但无数据：市场公告缺数，保持 False（不关闭降级）
+                # 批量无事件；有终页见证的标的不必重复冷查。
                 perf.incr("market_events_empty", 1)
         except Exception:
             logger.debug(
@@ -767,7 +768,12 @@ class DailyRunService(BasePaperSubService):
                 exc_info=True,
             )
             perf.incr("market_events_score_failed", 1)
-        # Eastmoney PF/RA：仅日级全市场预加载；不改变 market_events_ok 健康口径。
+        confirmed_announcements.difference_update(
+            e.symbol
+            for e in day_events
+            if getattr(day_event_scores.get(e.event_fingerprint), "score", None) is None
+        )
+        # Eastmoney PF/RA：仅日级全市场预加载；不改变原公告覆盖结论。
         try:
             with perf.step("preload.merge_eastmoney_financial_events"):
                 day_events, day_event_scores = ep.merge_eastmoney_financial_events(
@@ -941,6 +947,7 @@ class DailyRunService(BasePaperSubService):
                 runtime_candidates,
                 lookback_start,
                 trade_date,
+                use_closing_quotes=True,
             )
         preload_stats = dict(daily_bars_preload_stats or {})
         for key, value in preload_stats.items():
@@ -1047,11 +1054,30 @@ class DailyRunService(BasePaperSubService):
             expected_prev_date=previous_dates.get(trade_date),
             run_started_at=run_started_at,
         )
+        deliveries = preload_stats.get("delivery_by_symbol") or {}
+        used_sources: dict[str, int] = {}
+        current_count = 0
         for symbol in runtime_candidates:
             daily_bars_cache[symbol], daily_bar_inputs[symbol] = _daily_strategy_frame(
                 preloaded_bars.get(symbol), trade_date, previous_dates
             )
-            daily_bar_inputs[symbol]["run_started_at"] = run_started_at
+            bar = daily_bar_inputs[symbol]
+            bar["run_started_at"] = run_started_at
+            if symbol in deliveries:
+                bar["delivery"] = deliveries[symbol]
+            if bar["status"] == "current":
+                current_count += 1
+                source = deliveries.get(symbol, {}).get("price_source") or "unknown"
+                used_sources[source] = used_sources.get(source, 0) + 1
+        daily_bars_runtime.update(
+            current_prices=current_count, current_price_sources=used_sources
+        )
+        if runtime_candidates and not target_closed and not current_count:
+            logger.warning(
+                "盘后全池无当日有效价格 | date=%s candidates=%s",
+                trade_date,
+                len(runtime_candidates),
+            )
 
         # 横向分位预聚合：同日候选池 4 个截面因子的 {symbol: value} 映射
         # money_flow 镜像退役后由东财/AkShare 主链写入 money_flow_daily，
@@ -1103,6 +1129,7 @@ class DailyRunService(BasePaperSubService):
             "runtime_candidates": runtime_candidates,
             "need_minute": need_minute,
             "market_events_ok": market_events_ok,
+            "confirmed_announcements": confirmed_announcements,
         }
 
     def _step_evaluate_symbols(
@@ -1134,6 +1161,7 @@ class DailyRunService(BasePaperSubService):
         runtime_candidates = market_ctx["runtime_candidates"]
         need_minute = market_ctx["need_minute"]
         market_events_ok = market_ctx.get("market_events_ok", False)
+        confirmed_announcements = market_ctx.get("confirmed_announcements", set())
 
         open_signals: list[EntryDecision] = []
         add_signals: list[EntryDecision] = []
@@ -1151,8 +1179,9 @@ class DailyRunService(BasePaperSubService):
             # 按标的过滤事件和评分
             symbol_events = events_by_symbol.get(symbol, [])
             symbol_event_scores = scores_by_symbol.get(symbol, {})
-            # 市场级公告失败（market_events_ok=False）时降级到逐标的 cold fetch
-            # （P0-1），避免把残缺公告数据当完整数据评估。
+            symbol_confirmed = symbol in confirmed_announcements
+            cold_fetch = not (market_events_ok or symbol_confirmed)
+            # 整批抓取/评分失败保留原有冷查；阳性仍可消费，不能反证全市场无公告。
             # plan: docs/harness/event-view-cold-fetch-elimination-plan-20260811.md
             with perf.timed_call("evaluate.event_view"):
                 symbol_events, symbol_event_scores = ep.build_symbol_event_view(
@@ -1162,8 +1191,8 @@ class DailyRunService(BasePaperSubService):
                     base_scores=symbol_event_scores,
                     context_type="paper_trading",
                     context_id=session.id,
-                    allow_cold_fetch=not market_events_ok,
-                    allow_llm_score=not market_events_ok,
+                    allow_cold_fetch=cold_fetch,
+                    allow_llm_score=cold_fetch,
                 )
             northbound_data = day_northbound.get(symbol)
 
@@ -1225,9 +1254,7 @@ class DailyRunService(BasePaperSubService):
                         # execute_in_daily_flow=False 属设计性排除），传入后聚合器
                         # 可识别评估抛异常而缺位的 hunt 策略。
                         expected_strategy_codes=strategies.keys(),
-                        # 公告源抓取+评分成功时，"该标的当日无事件"是已确认的零值，
-                        # 不再报 MISSING_DATA（避免被 strict 策略升级成 avoid 触发）。
-                        event_source_loaded=market_events_ok,
+                        event_source_loaded=symbol_confirmed,
                     )
             except Exception:
                 logger.error(
@@ -1293,6 +1320,10 @@ class DailyRunService(BasePaperSubService):
                 **dict(aggregated.detail or {}),
                 **generation_patch(session),
                 "daily_bar_input": market_ctx["daily_bar_inputs"][symbol],
+                "announcement_coverage": {
+                    "confirmed": symbol_confirmed,
+                    "cold_fetch_allowed": cold_fetch,
+                },
             }
 
             # 持久化因子快照：将本次评估中缓存的因子值写入 extra.factor_snapshot

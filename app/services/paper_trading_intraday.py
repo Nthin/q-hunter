@@ -173,6 +173,7 @@ class _EventCoverage:
     queried: set[str] = field(default_factory=set)
     # service 每 tick 会重建；当日继续使用同一公告源的原始分页缓存和熔断器。
     provider: Any = None
+    page_witnesses: dict[str, dict] = field(default_factory=dict)
 
 
 _event_lane_cache: IntradayLaneCache[_EventCoverage] = _intraday_lane_registry.cache(
@@ -543,6 +544,7 @@ class _IntradayTickState:
     events_lane_target_symbols: set[str] = field(default_factory=set)
     events_queried_symbols: set[str] = field(default_factory=set)
     events_lane_source: str = "not_requested"
+    event_page_witnesses: dict[str, dict] = field(default_factory=dict)
     events_by_symbol: dict[str, list[Any]] = field(default_factory=dict)
     scores_by_symbol: dict[str, dict[str, Any]] = field(default_factory=dict)
     day_northbound: dict[str, float] = field(default_factory=dict)
@@ -570,6 +572,10 @@ class _IntradayTickState:
     reduce_signals: list[tuple[str, Any]] = field(default_factory=list)
     exit_signals: list[tuple[str, Any]] = field(default_factory=list)
     evaluated_count: int = 0
+    held_at_eval_start: int | None = None
+    loop_entered_seconds: float | None = None
+    first_evaluated_seconds: float | None = None
+    first_candidate_seconds: float | None = None
     partial_evaluation: bool = False
     partial_evaluation_reason: str = ""
     # 盘中日线构建统计（当日换手缺失 / 尾行校验 provider 重拉）
@@ -1233,9 +1239,11 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         candidates = state.candidates
 
     # 批量接口会替换上一批缓存，必须在重排后按完整名单预取一次。
+    prep_started = _time_mod.perf_counter()
     state.gateway.prefetch_snapshots(
         candidates, bridge_symbols=list(local_positions), turnover_trade_date=trade_date
     )
+    _perf_probe.observe_call("warmup.quotes", _time_mod.perf_counter() - prep_started)
     held_symbols = frozenset(
         str(s).strip().zfill(6) for s in local_positions if str(s).strip()
     )
@@ -1250,6 +1258,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             has_position=is_held,
         )
 
+    prep_started = _time_mod.perf_counter()
     state.intraday_daily_bars_cache = _get_intraday_daily_bars_for_tick(
         service,
         candidates,
@@ -1260,6 +1269,7 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         held_symbols=held_symbols,
         can_start_provider_fetch=_allow_intraday_bar_backfill,
     )
+    _perf_probe.observe_call("warmup.history", _time_mod.perf_counter() - prep_started)
     if (
         isinstance(state.intraday_daily_bars_cache, _FrozenIntradayPool)
         and state.intraday_daily_bars_cache.deferred_symbols
@@ -1396,6 +1406,7 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
     cache_key = f"{day}:{state.session.id}"
     previous = _event_lane_cache.get(cache_key) or _EventCoverage()
     attempted: set[str] = set()
+    page_witnesses = dict(previous.page_witnesses)
     missing_targets = targets - previous.complete
 
     def fetch() -> _EventCoverage | None:
@@ -1410,6 +1421,19 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
         complete = missing_targets.intersection(
             result.query_info.get("coverage_complete_symbols", ())
         )
+        info = result.query_info
+        for market, prefixes in (("sse", ("6",)), ("szse", ("0", "3"))):
+            page = {
+                "market": market,
+                "cninfo_pages": (info.get("pages_per_column") or {}).get(market),
+                "cninfo_complete": market in (info.get("complete_columns") or ()),
+                "market_complete": market in (info.get("covered_markets") or ()),
+            }
+            if market == "sse" and info.get("sse_supplement") is not None:
+                page["exchange"] = info["sse_supplement"]
+            for symbol in missing_targets:
+                if symbol.startswith(prefixes):
+                    page_witnesses[symbol] = page
         # 若上轮拿到原文但未得到评分，本轮响应缺页也应能用已知原文重试。
         to_score = {
             fp: e
@@ -1457,6 +1481,7 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
             (previous.complete | complete) - incomplete_scores,
             previous.queried | missing_targets,
             provider,
+            page_witnesses,
         )
 
     result = intraday_lane_call(
@@ -1484,6 +1509,9 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
             _symbol_event_view_cache.pop((cache_key, symbol), None)
     state.events_lane_target_symbols = coverage.complete
     state.events_queried_symbols = coverage.queried | attempted
+    state.event_page_witnesses = (
+        page_witnesses if attempted else coverage.page_witnesses
+    )
     state.events_source_loaded = bool(coverage.complete)
     state.day_events = list(coverage.events.values())
     state.day_event_scores = coverage.scores
@@ -1618,8 +1646,8 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                     day_xueqiu_hot_stock=state.day_xueqiu_hot_stock,
                 )
             )
-            if crowding_symbols:
-                # 新构建的 crowding 截面写入日级缓存
+            if crowding_symbols and load_decision.state is IntradayLoadState.closed:
+                # 小批探测/仅评持仓的局部截面不得被后续正常轮整日复用。
                 _crowding_xs_cache["trade_date"] = trade_date
                 _crowding_xs_cache["value"] = dict(
                     state.cross_section_factors.get("crowding_score", {})
@@ -1636,6 +1664,10 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             state.cross_section_factors = None
             logger.debug("盘中截面因子构建失败", exc_info=True)
 
+    state.held_at_eval_start = len(local_positions)
+    state.loop_entered_seconds = round(
+        _time_mod.monotonic() - state.cycle_monotonic_start, 3
+    )
     for symbol in candidates:
         remaining_seconds = _remaining_cycle_seconds(
             state.cycle_monotonic_start,
@@ -1852,6 +1884,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             "announcement_coverage": {
                 "lane_source": state.events_lane_source,
                 "queried": symbol in state.events_queried_symbols,
+                "pages": state.event_page_witnesses.get(symbol),
                 "covered_and_scored": symbol in state.events_lane_target_symbols,
                 "view_built": symbol_event_view_ok,
                 "confirmed": symbol_event_confirmed,
@@ -1998,6 +2031,14 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             extra_patch=extra_patch,
         )
         state.evaluated_count += 1
+        if state.first_evaluated_seconds is None or (
+            state.first_candidate_seconds is None and symbol not in local_positions
+        ):
+            elapsed = round(_time_mod.monotonic() - state.cycle_monotonic_start, 3)
+            if state.first_evaluated_seconds is None:
+                state.first_evaluated_seconds = elapsed
+            if symbol not in local_positions:
+                state.first_candidate_seconds = elapsed
         if (
             state.in_exit_window
             and symbol in local_positions
@@ -2740,6 +2781,25 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["limit_up_hold_cancel"] = {
         "max_age_seconds": int(_LIMIT_UP_BUY_HOLD_MAX_AGE.total_seconds()),
     }
+    manifest["candidate_progress"] = {
+        "mode_at_start": load_decision.mode.value,
+        "budget_at_start": load_decision.candidate_budget,
+        "held_at_start": state.held_at_eval_start,
+        "evaluated": state.evaluated_count,
+        "loop_entered_seconds": state.loop_entered_seconds,
+        "first_evaluated_seconds": state.first_evaluated_seconds,
+        "first_nonheld_seconds": state.first_candidate_seconds,
+    }
+    if (
+        load_decision.state is not IntradayLoadState.closed
+        or state.evaluated_count == 0
+    ):
+        logger.info(
+            "盘中恢复进度 | session=%s slot=%s progress=%s",
+            session_id,
+            state.slot_label,
+            manifest["candidate_progress"],
+        )
     manifest["decision_rows_written"] = state.decision_rows_written
     manifest["decision_rows_deduped"] = state.decision_rows_deduped
     manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)

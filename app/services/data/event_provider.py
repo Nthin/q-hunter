@@ -531,6 +531,7 @@ class EventDataProvider:
         self._akshare = None
         self._llm_scorer = None
         self._szse = None
+        self._sse = None
 
     def _get_cninfo(self):
         if self._cninfo is None:
@@ -549,6 +550,15 @@ class EventDataProvider:
 
             self._szse = SzseAnnouncementProvider()
         return self._szse
+
+    def _get_sse(self):
+        if self._sse is None:
+            from app.services.data.sse_announcement_provider import (
+                SseAnnouncementProvider,
+            )
+
+            self._sse = SseAnnouncementProvider()
+        return self._sse
 
     def _get_akshare(self):
         if self._akshare is None:
@@ -919,6 +929,33 @@ class EventDataProvider:
         szse_supplement_triggered = False
         szse_supplement_count = 0
 
+        seen_announcements: set[str] = set()
+
+        def append_items(items, source):
+            for ann in items:
+                code6 = ann.sec_code.zfill(6)
+                if normalized_targets is not None and code6 not in normalized_targets:
+                    continue
+                fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
+                if fp in seen_announcements:
+                    continue
+                event_type, _, _ = _classify_event(ann.title)
+                cninfo_events.append(
+                    RawEventItem(
+                        event_fingerprint=fp,
+                        symbol=code6,
+                        event_type=event_type,
+                        raw_text=ann.title,
+                        source_url=ann.pdf_url,
+                        publish_time=ann.announcement_time,
+                        extra={
+                            "source": source,
+                            "announcement_id": ann.announcement_id,
+                        },
+                    )
+                )
+                seen_announcements.add(fp)
+
         try:
             cninfo = self._get_cninfo()
             result = cninfo.query_announcements(
@@ -932,29 +969,7 @@ class EventDataProvider:
             cninfo_query_info = result.query_info or {}
 
             if result.available and result.data:
-                for ann in result.data:
-                    code6 = ann.sec_code.zfill(6)
-                    if (
-                        normalized_targets is not None
-                        and code6 not in normalized_targets
-                    ):
-                        continue
-                    event_type, _, _ = _classify_event(ann.title)
-                    fp = _make_fingerprint(ann.sec_code, ann.title, trade_date)
-                    cninfo_events.append(
-                        RawEventItem(
-                            event_fingerprint=fp,
-                            symbol=code6,
-                            event_type=event_type,
-                            raw_text=ann.title,
-                            source_url=ann.pdf_url,
-                            publish_time=ann.announcement_time,
-                            extra={
-                                "source": "cninfo",
-                                "announcement_id": ann.announcement_id,
-                            },
-                        )
-                    )
+                append_items(result.data, "cninfo")
         except Exception:
             logger.debug("巨潮全市场公告获取失败", exc_info=True)
             cninfo_status = None
@@ -1016,6 +1031,29 @@ class EventDataProvider:
             except Exception:
                 logger.debug("SZSE 公告补充失败", exc_info=True)
 
+        sse_added = 0
+        if "sse" not in complete_columns and (
+            normalized_targets is None
+            or any(s.startswith("6") for s in normalized_targets)
+        ):
+            before = len(cninfo_events)
+            try:
+                items, witness = self._get_sse().fetch(trade_date)
+                append_items(items, "sse")
+                query_info["sse_supplement"] = dict(witness)
+                if witness.get("complete") is True:
+                    complete_columns.add("sse")
+            except Exception as exc:
+                query_info["sse_supplement"] = {
+                    "complete": False,
+                    "reason": type(exc).__name__,
+                }
+                logger.warning(
+                    "上交所公告补充未完成 | date=%s", trade_date, exc_info=True
+                )
+            sse_added = len(cninfo_events) - before
+        query_info["sse_supplement_count"] = sse_added
+        query_info["covered_markets"] = sorted(complete_columns)
         confirmed_targets = {
             s
             for s in normalized_targets or ()
@@ -1032,7 +1070,9 @@ class EventDataProvider:
             return ProviderResult(
                 status=(
                     ProviderStatus.OK
-                    if cninfo_status == ProviderStatus.OK and szse_supplement_count == 0
+                    if cninfo_status == ProviderStatus.OK
+                    and szse_supplement_count == 0
+                    and sse_added == 0
                     else ProviderStatus.DEGRADED
                 ),
                 data=cninfo_events,

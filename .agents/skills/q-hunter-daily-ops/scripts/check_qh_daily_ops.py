@@ -370,11 +370,20 @@ def assess_cycle_inputs(manifest, probe):
     ):
         return {"status": "unknown", "reason": "无匹配的已完成周期", "cycle_id": cycle}
     evaluated, ann, turnover = set(), Counter(), Counter()
+    tick_inputs = Counter(available=0, unavailable=0, unknown=0)
     rows = probe["rows"]
     for r in rows:
         q = r.get("quality") or {}
         if q:
             evaluated.add(r["symbol"])
+            value = (r.get("tick") or {}).get("available")
+            tick_inputs[
+                "available"
+                if value is True
+                else "unavailable"
+                if value is False
+                else "unknown"
+            ] += 1
         a = q.get("announcement_coverage") or {}
         if a.get("confirmed") is True and isinstance(a.get("event_count"), int):
             ann["confirmed_empty" if a["event_count"] == 0 else "confirmed_events"] += 1
@@ -410,6 +419,10 @@ def assess_cycle_inputs(manifest, probe):
         if isinstance(held, list) and all(r.get("quality") for r in rows)
         else None,
         "target_count": manifest.get("candidate_count_after_budget"),
+        "tick_inputs": dict(tick_inputs)
+        if counted and len(rows) == len(evaluated)
+        else None,
+        "candidate_progress": manifest.get("candidate_progress"),
         "announcement_counts": dict(ann),
         "turnover_field_sources": dict(turnover),
         "turnover_missing_in_frames": bars.get("turnover_missing"),
@@ -792,7 +805,7 @@ try:
             stamp = datetime.strptime(cycle_id.split(':',1)[1], '%Y-%m-%d:%H%M').replace(tzinfo=cst)
             if stamp <= datetime.fromisoformat(start) and (datetime.fromisoformat(start)-stamp).total_seconds() < 120:
                 params = {'sid': session_id, 'stamp': stamp, 'end': datetime.fromisoformat(end)}
-                rows = db.execute(text("SELECT symbol, extra->'market_data_quality' AS quality FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp ORDER BY id"), params).mappings()
+                rows = db.execute(text("SELECT symbol, extra->'market_data_quality' AS quality, extra->'tick_data_quality' AS tick FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp ORDER BY id"), params).mappings()
                 result['cycle'] = {'id': cycle_id, 'started_at': start, 'completed_at': end, 'rows': [dict(r) for r in rows]}
                 # 末态仓位不能冒充开评仓位；本时段有成交则不作漏评判定。
                 result['cycle']['holdings_stable'] = not db.execute(text("SELECT EXISTS(SELECT 1 FROM paper_trades_v2 WHERE session_id=:sid AND filled_at BETWEEN :stamp AND :end)"), params).scalar()
@@ -1208,6 +1221,7 @@ data_source_strategy_summary = {
     "tick": {
         "coordinator": tick_coordinator_stats,
         "prefetch_effect": tick_prefetch_effect,
+        "actual_inputs": cycle_inputs.get("tick_inputs"),
         "minute_bars_cache_effect": minute_bars_cache_effect,
         "disabled_by_load_guard": "tick_data" in disabled_data_lanes,
         "latest_hunt_status": {
@@ -1925,6 +1939,11 @@ _dw_today = now_cst.date().isoformat()
 _dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
 _after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
 
+_actual_tick = cycle_inputs.get('tick_inputs')
+if tick_enabled_members and _actual_tick and cycle_inputs.get('decision_rows') and not _actual_tick['available']:
+    suggestions.append(f"{cycle_inputs['cycle_id']} 实评 {cycle_inputs['decision_rows']} 只，未查见可用逐笔；确认不可用 {_actual_tick['unavailable']}、未知 {_actual_tick['unknown']}；单看预取命中不能代表已交付")
+if daily_inputs.get('zero_current_coverage'):
+    risks.append(f"{daily_inputs['trade_date']} 盘后实评 {daily_inputs['daily_rows']} 只，目标日价格交付为零（旧价已隔离）；核查同时点主备源")
 if daily_inputs['status'] == 'FAIL':
     risks.append(f"{daily_inputs['trade_date']} 盘后策略行情日期或因子矛盾，{daily_inputs['violations']} 只证券；见 daily_bar_inputs")
 elif daily_perf.get('finished_at') and daily_inputs['status'] in ('PARTIAL', 'UNKNOWN'):

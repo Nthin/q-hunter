@@ -324,8 +324,11 @@ def test_completed_tick_persists_itick_capability_for_existing_session(
     session.group_snapshot = {"frozen": "unchanged"}
     in_memory_db.commit()
     session_id = session.id
-    decision = SimpleNamespace(
+    from app.services.intraday_load_guard import IntradayLoadDecision, IntradayLoadMode
+
+    decision = IntradayLoadDecision(
         state=intraday.IntradayLoadState.closed,
+        mode=IntradayLoadMode.normal,
         reason="tick completed successfully",
         candidate_budget=200,
         load_shed_applied=False,

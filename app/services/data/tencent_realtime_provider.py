@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Any
 
 import requests
@@ -112,6 +114,7 @@ class TencentRealtimeProvider:
             high_price = _coerce_float(parts[33] if len(parts) > 33 else None)
             low_price = _coerce_float(parts[34] if len(parts) > 34 else None)
             quote_ts = now_ts
+            exchange_quote_ts = None
             turnover_pct = None
             raw_quote_time = parts[30].strip() if len(parts) > 30 else ""
             if len(raw_quote_time) == 14 and raw_quote_time.isdigit():
@@ -119,6 +122,7 @@ class TencentRealtimeProvider:
                     quote_ts = datetime.strptime(
                         raw_quote_time, "%Y%m%d%H%M%S"
                     ).isoformat()
+                    exchange_quote_ts = quote_ts
                     turnover_pct = _coerce_float(parts[38]) if len(parts) > 38 else None
                 except ValueError:
                     quote_ts = now_ts
@@ -137,9 +141,82 @@ class TencentRealtimeProvider:
                 if turnover_pct is not None
                 else None,
                 "quote_ts": quote_ts,
+                "exchange_quote_ts": exchange_quote_ts,
                 "quote_source": self.provider_name,
             }
         return result
+
+    def closing_bars(
+        self, symbols: list[str], target: str, *, now: datetime | None = None
+    ):
+        """同日盘后实时报价，仅供本次任务；请求时间不能替代上游报价时间。"""
+        tz = ZoneInfo("Asia/Shanghai")
+        now = (now or datetime.now(tz)).astimezone(tz)
+        if now.date().isoformat() != target or now.hour < 15:
+            return {}, {}
+        bars, evidence = {}, {}
+        for i in range(0, len(symbols), 80):
+            batch = symbols[i : i + 80]
+            quotes = self.batch_get_quote_snapshots(batch)
+            for code in batch:
+                quote = quotes.get(code) or {}
+                stamp = quote.get("exchange_quote_ts")
+                item = evidence[code] = {"exchange_time": stamp, "status": "no_quote"}
+                if not quote:
+                    continue
+                try:
+                    ts = datetime.fromisoformat(stamp).replace(tzinfo=tz)
+                except (TypeError, ValueError):
+                    item["status"] = "no_exchange_time"
+                    continue
+                if ts.date() != now.date() or ts.hour < 15 or ts > now:
+                    item["status"] = "not_target_close"
+                    continue
+                row = {
+                    k: _coerce_float(quote.get(src))
+                    for k, src in (
+                        ("open", "open_price"),
+                        ("high", "high_price"),
+                        ("low", "low_price"),
+                        ("close", "last_price"),
+                        ("pre_close", "prev_close"),
+                        ("volume", "volume"),
+                        ("amount", "amount"),
+                        ("turnover_rate", "turnover_rate"),
+                    )
+                }
+                if any(
+                    row[k] is None or not math.isfinite(row[k]) or row[k] <= 0
+                    for k in (
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "pre_close",
+                        "volume",
+                        "amount",
+                    )
+                ) or not (
+                    row["low"]
+                    <= min(row["open"], row["close"])
+                    <= max(row["open"], row["close"])
+                    <= row["high"]
+                ):
+                    item["status"] = "no_valid_traded_bar"
+                    continue
+                if row["turnover_rate"] is not None and not (
+                    math.isfinite(row["turnover_rate"]) and row["turnover_rate"] >= 0
+                ):
+                    row["turnover_rate"] = None
+                bars[code] = {"date": ts.date().isoformat(), **row}
+                item.update(
+                    status="valid_close",
+                    raw_open=row["open"],
+                    raw_prev_close=row["pre_close"],
+                    raw_close=row["close"],
+                    raw_turnover_rate=row["turnover_rate"],
+                )
+        return bars, evidence
 
     def batch_get_quote_snapshots(
         self, symbols: list[str]

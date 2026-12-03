@@ -233,7 +233,8 @@ class Settings(BaseSettings):
     paper_trading_intraday_load_overrun_ratio: float = 1.20
     paper_trading_intraday_load_ewma_alpha: float = 0.30
     paper_trading_intraday_load_min_candidate_budget: int = 100
-    paper_trading_intraday_load_half_open_candidate_budget: int = 200
+    # 恢复先用小批真实候选探测，成功后回到正常预算；持仓不受此上限限制。
+    paper_trading_intraday_load_half_open_candidate_budget: int = 12
     paper_trading_intraday_load_reserved_seconds: int = 10
     paper_trading_intraday_load_fail_max: int = 3
     paper_trading_intraday_load_reset_timeout_seconds: int = 120

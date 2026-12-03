@@ -1293,10 +1293,16 @@ def test_partial_cninfo_and_szse_pages_only_confirm_complete_market(
             is_sz = kwargs["data"]["column"] == "szse"
             payload = {
                 "announcements": [
-                    {"secCode": "000001", "announcementTitle": "无关公告"}
+                    {
+                        "secCode": "000001",
+                        "announcementId": "1",
+                        "announcementTime": 1795708800000,
+                        "announcementTitle": "无关公告",
+                    }
                 ]
                 if is_sz
                 else [],
+                "totalRecordNum": 2 if is_sz else 0,
                 "hasMore": is_sz,
             }
         else:
@@ -1334,6 +1340,9 @@ def test_complete_pages_do_not_certify_interrupted_event_conversion(
 
     provider = EventDataProvider()
     target = "000678" if source == "szse" else "600000"
+    monkeypatch.setattr(
+        provider._get_sse(), "fetch", lambda d: ([], {"complete": False})
+    )
     # 终页已经收到，但后一条源记录不能转换；已转换的阳性记录仍然可用。
     good = NS(
         sec_code=target,

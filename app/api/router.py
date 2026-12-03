@@ -71,6 +71,7 @@ def get_system_config() -> dict:
         "akshare_cache_to_local": settings.akshare_cache_to_local,
         "llm_provider_type": settings.llm_provider_type,
         "llm_enabled": settings.llm_enabled,
+        "order_notify_enabled": settings.order_notify_enabled,
         "gmtrade_bridge_base_url": settings.gmtrade_bridge_base_url,
         "gmtrade_bridge_account_id": settings.gmtrade_bridge_account_id,
         "gmtrade_bridge_has_token": bool(settings.gmtrade_bridge_bearer_token),

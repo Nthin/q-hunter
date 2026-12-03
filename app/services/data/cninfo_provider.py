@@ -10,6 +10,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import requests
@@ -117,7 +118,7 @@ class CninfoProvider:
         column_candidates = _resolve_market_columns(code6)
         max_pages = max(1, int(max_pages))
         cache_key = (
-            "cninfo_ann_v2",
+            "cninfo_ann_v3",
             stock or "*",
             se_date,
             page_size,
@@ -135,7 +136,7 @@ class CninfoProvider:
             "end_date": end_date,
             "column": column_candidates[0] if stock else "szse+sse",
             "column_candidates": column_candidates,
-            "cache_key_version": "v2",
+            "cache_key_version": "v3",
         }
 
         base_payload = {
@@ -161,9 +162,9 @@ class CninfoProvider:
             for ann in raw_items:
                 ts = ann.get("announcementTime")
                 if isinstance(ts, (int, float)):
-                    from datetime import datetime, timezone
-
-                    dt = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
+                    dt = datetime.fromtimestamp(
+                        ts / 1000, tz=timezone(timedelta(hours=8))
+                    )
                     ann_date = dt.strftime("%Y-%m-%d")
                 else:
                     ann_date = str(ts) if ts else ""
@@ -175,9 +176,9 @@ class CninfoProvider:
                     CninfoAnnouncement(
                         sec_code=str(ann.get("secCode", "")).strip(),
                         sec_name=str(ann.get("secName", "")).strip(),
-                        title=str(ann.get("announcementTitle", "")).strip(),
+                        title=str(ann.get("announcementTitle") or "").strip(),
                         announcement_time=ann_date,
-                        announcement_id=str(ann.get("announcementId", "")),
+                        announcement_id=str(ann.get("announcementId") or ""),
                         pdf_url=pdf_url,
                         column=str(ann.get("columnCode", column)),
                         extra={
@@ -194,8 +195,13 @@ class CninfoProvider:
             complete = False
             last_status = "empty"
             last_error: Exception | None = None
+            declared = None
+            seen = set()
             for page_num in range(1, max_pages + 1):
                 payload = {**base_payload, "column": column, "pageNum": page_num}
+                if not stock:
+                    # 单独设置 column 不会过滤市场；sh 同时包括主板和科创板。
+                    payload["plate"] = "sh" if column == "sse" else "sz"
                 try:
                     self._throttle()
                     resp = requests.post(
@@ -203,21 +209,51 @@ class CninfoProvider:
                     )
                     resp.raise_for_status()
                     data = resp.json()
-                    ann_items = _build_announcements(
-                        data.get("announcements") or [], column
+                    rows = data["announcements"]
+                    count = data.get("totalRecordNum")
+                    valid = (
+                        type(count) is int and count >= 0 and declared in (None, count)
                     )
+                    if declared is None:
+                        declared = count
+                    # 巨潮的零记录响应可返回 null；没有总数、漏字段或缺页不是查全。
+                    if rows is None and valid and count == 0:
+                        rows = []
+                    if not isinstance(rows, list):
+                        raise ValueError("invalid announcement page")
                     pages_fetched += 1
-                    has_more = bool(data.get("hasMore"))
-                    if not ann_items:
-                        complete = data.get("hasMore") is False
-                        last_status = "ok" if ann_total else "empty"
-                        break
-                    ann_total.extend(ann_items)
-                    last_status = "ok"
-                    # 巨潮 API 不响应客户端 pageSize（实际固定 ~30 条），故不能用 len < page_size
-                    # 作为终止条件；以接口返回的 hasMore=False 或空页为准
-                    if not has_more:
-                        complete = data.get("hasMore") is False
+                    for raw in rows:
+                        if not isinstance(raw, dict):
+                            valid = False
+                            continue
+                        ann = _build_announcements([raw], column)[0]
+                        identity = (ann.sec_code, ann.announcement_id)
+                        if not stock and (
+                            len(ann.sec_code) != 6
+                            or not ann.sec_code.isdigit()
+                            or not ann.sec_code.startswith(
+                                ("6", "9") if column == "sse" else ("0", "2", "3")
+                            )
+                            or not ann.title
+                            or not ann.announcement_id
+                            or not ann.announcement_time
+                            or (start_date and ann.announcement_time[:10] < start_date)
+                            or (end_date and ann.announcement_time[:10] > end_date)
+                        ):
+                            valid = False
+                            continue
+                        if identity in seen and ann.announcement_id:
+                            valid = False
+                            continue
+                        seen.add(identity)
+                        ann_total.append(ann)
+                    last_status = "ok" if ann_total else "empty"
+                    if not valid or not rows or data.get("hasMore") is not True:
+                        complete = (
+                            valid
+                            and data.get("hasMore") is False
+                            and len(ann_total) == count
+                        )
                         break
                 except Exception as exc:
                     last_error = exc
