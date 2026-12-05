@@ -1001,3 +1001,102 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ops_tick_stale_and_sticky_upstream_failure_do_not_block():
+    import ast
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    em_healthy = {"breakers": {"tick": {"open": False}}}
+
+    # 1) 正缓存未过期（cache=122, fresh=0, stale=4）：不因旧公式 stale/(fresh+stale)=100% 误报
+    sawtooth = mod.assess_tick_freshness_and_upstream(
+        {
+            "cycle_id": "5:2026-12-04:1349",
+            "outcome_counts": {"cache": 122, "fresh": 0, "stale_rejected": 4},
+            "provider_error_counts": {},
+            "source_cooldown_remaining_seconds": 0.0,
+        },
+        em_healthy,
+    )
+    assert sawtooth["must_handle"] == []
+    assert sawtooth["observations"] == []
+    assert sawtooth["usable_outcomes"] == 122
+    assert sawtooth["effective_stale_ratio_with_cache"] == round(4 / 126, 4)
+    assert sawtooth["cycle_status"] == "available"
+    assert sawtooth["usable_data_recovered_in_cycle"] is True
+
+    # 2) 全滞后 100%（14:28 形态）：仅记 observe，不升级 must_handle / blocked
+    all_stale = mod.assess_tick_freshness_and_upstream(
+        {
+            "cycle_id": "5:2026-12-04:1428",
+            "outcome_counts": {
+                "fresh": 0,
+                "cache": 0,
+                "stale_rejected": 208,
+                "negative_cache": 208,
+                "budget_exhausted": 42,
+            },
+            "provider_error_counts": {},
+            "source_cooldown_remaining_seconds": 0.0,
+        },
+        em_healthy,
+    )
+    assert all_stale["must_handle"] == []
+    assert len(all_stale["observations"]) == 1
+    assert "不升级 must_handle" in all_stale["observations"][0]
+    assert all_stale["cycle_status"] == "no_usable_data"
+    assert all_stale["usable_data_recovered_in_cycle"] is False
+
+    # 3) 进程级保留的 last_upstream_failure_at（单票历史超时）不否决当前周期恢复
+    recovered = mod.assess_tick_freshness_and_upstream(
+        {
+            "cycle_id": "5:2026-12-04:1349",
+            "outcome_counts": {"fresh": 42, "cache": 213, "stale_rejected": 21},
+            "provider_error_counts": {},
+            "source_cooldown_remaining_seconds": 0.0,
+            "last_upstream_failure_at": "2026-12-04T13:40:40+08:00",
+        },
+        em_healthy,
+    )
+    assert recovered["must_handle"] == []
+    assert recovered["observations"] == []
+    assert recovered["usable_outcomes"] == 255
+    assert recovered["usable_data_recovered_in_cycle"] is True
+    assert recovered["last_upstream_failure_blocks_recovery"] is False
+
+    # 4) 远端模板嵌入一致性及主路径不把 stale_rejected 写入 risks
+    tree = ast.parse(mod.build_remote_script(12, 5))
+    assert "tick stale_rejected 占比" not in ast.unparse(tree)
+    helpers = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("assess_")
+    ]
+    scope = {}
+    exec(  # noqa: S102 — 仅执行仓库内生成的实际远程判读函数
+        compile(
+            ast.Module(body=helpers, type_ignores=[]), "actual_remote_helpers", "exec"
+        ),
+        scope,
+    )
+    assert (
+        scope["assess_tick_freshness_and_upstream"](
+            {"outcome_counts": {"stale_rejected": 208}}, em_healthy
+        )
+        == mod.assess_tick_freshness_and_upstream(
+            {"outcome_counts": {"stale_rejected": 208}}, em_healthy
+        )
+    )
+    assert any(
+        isinstance(node, ast.Dict)
+        and any(
+            isinstance(key, ast.Constant)
+            and key.value == "quality_assessment"
+            and isinstance(value, ast.Name)
+            and value.id == "tick_quality_assessment"
+            for key, value in zip(node.keys, node.values, strict=True)
+        )
+        for node in ast.walk(tree)
+    )
+

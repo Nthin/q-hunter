@@ -312,6 +312,130 @@ def assess_source_error_history(snapshot: dict, manifest: dict) -> dict:
     }
 
 
+def assess_tick_freshness_and_upstream(
+    stats: dict, eastmoney_snapshot: dict
+) -> dict:
+    """区分当轮远程过期比与含正缓存有效数；进程级 last_upstream_failure_at 不否决当前周期恢复。"""
+    stats = stats if isinstance(stats, dict) else {}
+    eastmoney_snapshot = (
+        eastmoney_snapshot if isinstance(eastmoney_snapshot, dict) else {}
+    )
+    outcomes = stats.get("outcome_counts")
+    has_outcomes = isinstance(outcomes, dict)
+    fresh = int(outcomes.get("fresh") or 0) if has_outcomes else None
+    cached = int(outcomes.get("cache") or 0) if has_outcomes else None
+    stale = int(outcomes.get("stale_rejected") or 0) if has_outcomes else None
+    negative_cached = (
+        int(outcomes.get("negative_cache") or 0) if has_outcomes else None
+    )
+    usable = (fresh + cached) if (fresh is not None and cached is not None) else None
+    remote_checked = (
+        (fresh + stale) if (fresh is not None and stale is not None) else None
+    )
+    effective_base = (
+        (usable + stale) if (usable is not None and stale is not None) else None
+    )
+    remote_stale_ratio = (
+        round(stale / remote_checked, 4)
+        if remote_checked and remote_checked > 0
+        else None
+    )
+    effective_stale_ratio = (
+        round(stale / effective_base, 4)
+        if effective_base and effective_base > 0
+        else None
+    )
+
+    try:
+        cooldown_remaining = float(
+            stats.get("source_cooldown_remaining_seconds") or 0.0
+        )
+    except (TypeError, ValueError):
+        cooldown_remaining = 0.0
+    tick_breaker = ((eastmoney_snapshot.get("breakers") or {}).get("tick")) or {}
+    breaker_open = tick_breaker.get("open") is True
+    provider_errors = (
+        stats.get("provider_error_counts")
+        if isinstance(stats.get("provider_error_counts"), dict)
+        else None
+    )
+    cycle_upstream_errors = (
+        sum(
+            int(v or 0)
+            for v in provider_errors.values()
+            if isinstance(v, (int, float))
+        )
+        if provider_errors is not None
+        else None
+    )
+    last_failure_at = stats.get("last_upstream_failure_at")
+
+    high_stale = bool(
+        stale is not None
+        and effective_stale_ratio is not None
+        and (
+            effective_stale_ratio > 0.5
+            or (
+                remote_stale_ratio is not None
+                and remote_stale_ratio > 0.5
+                and (remote_checked or 0) >= 5
+            )
+        )
+    )
+
+    if not stats or not has_outcomes:
+        cycle_status = "unknown"
+        recovered = None
+    elif cooldown_remaining > 0 or breaker_open:
+        cycle_status = "cooling_down"
+        recovered = False
+    elif usable is not None and usable > 0:
+        cycle_status = (
+            "available"
+            if (cycle_upstream_errors == 0 and not high_stale)
+            else "partial_available"
+        )
+        recovered = True
+    else:
+        cycle_status = "no_usable_data"
+        recovered = False
+
+    observations = []
+    if high_stale:
+        observations.append(
+            f"tick 本轮新拉取过期拒绝 {stale}/{remote_checked}（{remote_stale_ratio:.1%}），"
+            f"计入正缓存后过期比 {effective_stale_ratio:.1%}（本周期有效结果 {usable}：fresh={fresh}, cache={cached}）；"
+            "东财快照分片滞后已由 15 分钟门禁隔离为 MISSING_DATA，不升级 must_handle、不自动开关数据源"
+        )
+
+    return {
+        "scope": "last_completed_intraday_cycle",
+        "cycle_id": stats.get("cycle_id"),
+        "cycle_status": cycle_status,
+        "usable_data_recovered_in_cycle": recovered,
+        "fresh": fresh,
+        "cache": cached,
+        "usable_outcomes": usable,
+        "stale_rejected": stale,
+        "negative_cache": negative_cached,
+        "remote_freshness_checked": remote_checked,
+        "remote_stale_ratio": remote_stale_ratio,
+        "effective_stale_ratio_with_cache": effective_stale_ratio,
+        "source_cooldown_active": cooldown_remaining > 0,
+        "source_cooldown_remaining_seconds": round(cooldown_remaining, 1),
+        "tick_breaker_open": breaker_open,
+        "cycle_upstream_error_count": cycle_upstream_errors,
+        "last_upstream_failure_at": last_failure_at,
+        "last_upstream_failure_blocks_recovery": False,
+        "last_upstream_failure_semantics": (
+            "进程单例跨周期保留的最近一次单票或域异常时间戳，begin_cycle 不清零；"
+            "不能据此判定当前周期仍在失败或否决恢复，须以本周期冷却/熔断、provider_error_counts 和 usable_outcomes 为准"
+        ),
+        "must_handle": [],
+        "observations": observations,
+    }
+
+
 def assess_quote_price_fields(stats: dict, manifest: dict) -> dict:
     """停牌需逐标的源端状态证明；旧计数/未知原因不能被正常排除。"""
     missing = stats.get("quote_price_fields_missing")
@@ -1206,6 +1330,9 @@ tick_prefetch_effect = assess_tick_prefetch(
     overrun=float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2),
     expected=bool(tick_enabled_members), cycle_evidence=cycle_inputs,
 )
+tick_quality_assessment = assess_tick_freshness_and_upstream(
+    tick_coordinator_stats, eastmoney_client_snapshot
+)
 index_event_db = (
     strategy_data_db_probe.get("index_events")
     if strategy_data_db_probe.get("ok") and isinstance(strategy_data_db_probe.get("index_events"), dict)
@@ -1220,6 +1347,7 @@ data_source_strategy_summary = {
     },
     "tick": {
         "coordinator": tick_coordinator_stats,
+        "quality_assessment": tick_quality_assessment,
         "prefetch_effect": tick_prefetch_effect,
         "actual_inputs": cycle_inputs.get("tick_inputs"),
         "minute_bars_cache_effect": minute_bars_cache_effect,
@@ -1282,18 +1410,15 @@ if selected_session_is_active:
         day_limit = int(tick_coordinator_stats.get("max_fetches_per_day") or 0)
         if day_limit > 0 and day_fetches >= day_limit:
             suggestions.append(f"tick 日预算已耗尽：{day_fetches}/{day_limit}，后续策略将 MISSING_DATA")
-        # 东财 tick 当日兜底安全网（plan §6/§11）：stale_rejected 占比 > 50% 即杀闸。
+        # 东财逐笔为无实时 SLA 的在线快照源：stale_rejected 由 15 分钟门禁 fail-closed
+        # 隔离为策略 MISSING_DATA，纳入正缓存核计并仅归入 observe，不升级 must_handle。
         _outcome_counts = tick_coordinator_stats.get("outcome_counts") or {}
         _tk_fresh = int(_outcome_counts.get("fresh") or 0)
-        _tk_stale = int(_outcome_counts.get("stale_rejected") or 0)
         _tk_remote = int(tick_coordinator_stats.get("remote_fetches") or 0)
         if _tk_remote > 0 and _tk_fresh == 0:
             suggestions.append("tick fresh=0 但存在 provider 调用尝试；不代表发生了 HTTP 请求，核对 http_requests/provider_error_counts")
-        if (_tk_fresh + _tk_stale) > 0 and _tk_stale / (_tk_fresh + _tk_stale) > 0.5:
-            risks.append(
-                f"tick stale_rejected 占比 {_tk_stale / (_tk_fresh + _tk_stale):.1%} > 50%；"
-                "返回数据被拒绝为过期；核对原始时间与来源，不自动开关数据源"
-            )
+        risks.extend(tick_quality_assessment["must_handle"])
+        suggestions.extend(tick_quality_assessment["observations"])
         if tick_coordinator_stats and tick_coordinator_stats.get("cycle_holders") is None:
             suggestions.append(
                 "tick manifest 缺 cycle_holders，无法确认进程级共享周期状态"
@@ -2169,6 +2294,8 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
             + inspect.getsource(assess_tick_prefetch)
             + "\n"
             + inspect.getsource(assess_source_error_history)
+            + "\n\n"
+            + inspect.getsource(assess_tick_freshness_and_upstream)
             + "\n\n"
             + inspect.getsource(assess_quote_price_fields)
             + "\n\n"

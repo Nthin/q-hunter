@@ -111,7 +111,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `last_errors` 命中 `RemoteDisconnected`、`ConnectionReset` 或 `RST`，以及累计http_error：仅作为带原周期完成时点的历史观察，不直接加入blocked/must_handle。它们不证明当前仍失败，也不证明已被备用host/熔断吸收。当前HTTP不可用、调度异常和周期有效数据按各自证据独立判读；需要开关/部署变更另行授权。
 - 普通 SSL/超时类 `http_error` 由 host failover 与按域熔断吸收，进入观察；同时报告备用 host 命中和 breaker 状态。
 - `empty_rows`、`data_missing` 不属于 RST 杀闸条件。
-- tick 的过期拒绝比例较高：核对原始成交时间、查询窗口和实际影响；不能据此自动关闭tick数据源或把缓存跳过算成外部延迟。
+- tick 的过期拒绝（`stale_rejected`）比例较高：属东财在线快照源分片滞后触发 15 分钟门禁正常 fail-closed 降级，仅列入 `observe`，不得写入 `must_handle` 或判 `blocked`；须结合本周期正缓存 `cache` 与 `fresh` 合计有效数核对，不能拿不含正缓存的 `stale_rejected / (fresh + stale_rejected)` 冒充全池不可用比例，也不能据此自动关闭 tick 数据源或把缓存跳过算成外部延迟。
 
 ### Tick 数据
 
@@ -122,6 +122,8 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 必报 `cache_ttl_seconds`、`negative_cache_ttl_seconds`、`prefetch_workers`、`budget_seconds`、`cycle_holders`、`day_remote_fetches`、timeouts、轮转字段、cache_size 与 outcome_counts。
 - 必报 `prefetch_calls` / `prefetch_symbols` / `prefetch_hits`，区分未调用、没有目标、通道禁用、成功数据和全失败；不能把调用过等同有效。
 - `fetch_attempts`（旧`remote_fetches`）是provider尝试，不是真实HTTP请求。必报 `http_requests`、`http_request_unknown_attempts`、`provider_error_counts`及源冷却剩余时间；未知不是0。熔断`breaker_open`可同时出现尝试1、HTTP0，属于源保护跳过。
+- 读 `data_source_quality.tick.quality_assessment`：分开报告「本轮新远程请求过期比 `remote_stale_ratio`」与「计入正缓存后的过期比 `effective_stale_ratio_with_cache` / 本周期有效结果 `usable_outcomes = fresh + cache`」。正缓存（90s，读取时仍复检 15 分钟滞后门禁）与负缓存（120s）TTL 错位时，好票走 `cache` 不计入 `fresh`，禁止脱离 `cache` 定性全池无有效 tick。
+- `last_upstream_failure_at` / `last_upstream_error_type` / `last_upstream_error_message` 为进程单例跨周期保留的最近一次单票或域异常记录（`begin_cycle` 不清零，单票偶发 4s 超时也会更新），**不能据此判定当前周期仍在失败或否决恢复**。复核是否恢复只看当前完成周期：`source_cooldown_remaining_seconds == 0`、东财 `breakers.tick.open == false`、本周期 `provider_error_counts` 及 `usable_outcomes > 0`；满足时即便 `last_upstream_failure_at` 更新到当日较近历史时点，也必须关闭或不再保留由 tick 上游引发的待复核项。
 - 三类 hunt 样本至少 5 且 MISSING_DATA ≥80% 时进入观察；不扩大为模拟盘主链故障。
 - `liquidity_toxicity_alert` 的非触发 MISSING_DATA 不写快照，不能伪造完整缺数率。
 
@@ -147,7 +149,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 | --- | --- |
 | 调用 | `prefetch_calls>0`只证明调用过；为0先核对是否有目标标的、是否禁用；字段缺失不能当0 |
 | 有效数据 | 必须有正缓存或fresh有效结果；全部error/negative_cache/source_cooldown不能PASS；部分可用单列partial |
-| 预算 | 按实际budget、elapsed、outcome判断；耗尽/跳过不直接证明预取挤压评估 |
+| 预算 | 按实际budget、elapsed、outcome判断；耗尽/跳过不直接证明预取挤压评估；25s 软上限收手且无调度 partial/降载/越界时仅记 observe |
 | 负载 | 独立检查 partial、降载、熔断与周期超时。部分评估原因读 `partial_evaluation_reason`，不要用一般运行状态解释中止。 |
 
 - 四维有证据且正常才可报告本周期PASS；不是全天通过，更不是收益验收。没有目标策略可标调用不适用，但不能屏蔽整体降载。
@@ -266,7 +268,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 行情成功不代表交易账户可用。
 - closed session 的权益/持仓不是当前账户状态。
 - 当日买入 sellable=0 通常是 T+1 正常状态。
-- `itick=active` 不能替代 tick 数据质量验证；旧快照 `itick=degraded` 不单独告警。tick MISSING_DATA 或 selection contract degraded 不能单独升级为交易主链阻断。
+- `itick=active` 不能替代 tick 数据质量验证；旧快照 `itick=degraded` 不单独告警。tick `stale_rejected`、`MISSING_DATA`、25s 预取预算收手或 selection contract degraded 均已 fail-closed 隔离，不能单独升级为 `must_handle` / `blocked` 交易主链阻断；进程级保留的 `last_upstream_failure_at` 也不能否决当前无冷却周期的恢复。
 - tick 当前周期 remote_fetches=0 不代表 tick 未工作。
 - `empty_rows`/`data_missing` 不触发东财 RST 杀闸。
 - index_rebalance 无事件时 NOT_TRIGGERED 正常；main_money_flow fail-closed 不作为当前故障。
