@@ -1100,3 +1100,70 @@ def test_ops_tick_stale_and_sticky_upstream_failure_do_not_block():
         for node in ast.walk(tree)
     )
 
+
+def test_ops_daily_perf_uses_matched_persisted_completion():
+    import ast
+
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    tree = ast.parse(mod.build_remote_script(12, 5), feature_version=(3, 8))
+    node = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "assess_daily_worker_execution"
+    )
+    scope = {}
+    exec(  # noqa: S102 — 仅执行仓库中生成的巡检判断函数
+        compile(ast.Module(body=[node], type_ignores=[]), "remote_assessment", "exec"),
+        scope,
+    )
+    assess = scope[node.name]
+    profile = {
+        "session_id": 5,
+        "trade_date": "2026-12-08",
+        "started_at": "2026-12-08T07:36:00+00:00",
+        "finished_at": "2026-12-08T08:09:29+00:00",
+        "total_seconds": 2009.3,
+        "steps_desc": [{"name": "preload.daily_bars_fetch", "seconds": 807.6}],
+        "counters": {"daily_bars_preload_requested": 1394},
+        "calls": {"daily_bars_sina_http": {"count": 2}},
+    }
+    worker = {"execute_daily": profile, "scheduler_profile": None}
+    actual = assess(worker, 5, {})
+    assert actual == mod.assess_daily_worker_execution(worker, 5, {})
+    assert actual["slow"] is True
+    assert actual["daily_bars_fetch"]["worker_observation"] == "unknown"
+    assert actual["daily_bars_fetch"]["sina_sdk_attempts"] is None
+    assert assess(worker, 6, {})["slow"] is None
+
+    worker["scheduler_profile"] = {
+        "session_id": 6,
+        "trade_date": "2026-12-08",
+        "execute_daily_seconds": 2200,
+    }
+    profile["total_seconds"] = 1800
+    assert assess(worker, 5, {})["slow"] is False
+    profile["counters"].update(
+        daily_bars_fetch_workers=8, daily_bars_stockdb_today_rows=0
+    )
+    profile["calls"].update(
+        {
+            "daily_bars_batch.symbol": {"count": 1394},
+            "daily_bars_batch.queue_wait": {"count": 1393},
+        }
+    )
+    assert assess(worker, 5, {})["daily_bars_fetch"]["worker_observation"] == "partial"
+    profile["calls"]["daily_bars_batch.queue_wait"]["count"] = 1394
+    same_runtime = {
+        "trade_date": profile["trade_date"],
+        "run_started_at": profile["started_at"],
+        "stockdb_section_status": "missing_data",
+    }
+    current = assess(worker, 5, same_runtime)["daily_bars_fetch"]
+    assert current["worker_observation"] == "complete"
+    assert current["sina_sdk_attempts"] == 0
+    assert current["stockdb_section_status"] == "missing_data"
+    same_runtime["run_started_at"] = "2026-12-08T07:37:00+00:00"
+    assert (
+        assess(worker, 5, same_runtime)["daily_bars_fetch"]["stockdb_section_status"]
+        is None
+    )

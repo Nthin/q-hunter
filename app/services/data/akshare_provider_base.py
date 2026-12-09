@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 
+from app.services import daily_perf_probe as perf
 from app.services.data.provider_base import ProviderResult
 from app.services.data.rate_limiter import rate_limited
 
@@ -142,7 +143,6 @@ class BaseAkshareProvider:
     """
 
     provider_name = "akshare"
-    _baostock_lock = threading.Lock()
 
     def __init__(self, cache: _ProviderCache) -> None:
         self._provider_cache = cache
@@ -186,7 +186,7 @@ class BaseAkshareProvider:
     # 调用 / 重试 / 超时
     # ------------------------------------------------------------------
 
-    @rate_limited()
+    @rate_limited(perf_bucket="akshare_rate_limit")
     def _call_with_retry(
         self, func: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
@@ -212,9 +212,16 @@ class BaseAkshareProvider:
         last_error: Exception | None = None
         for attempt in range(total_attempts):
             try:
-                return self._invoke_with_timeout(
-                    func, per_call_timeout, *args, **kwargs
-                )
+                with perf.timed_call("akshare_attempt." + func_name) as timing:
+                    try:
+                        result = self._invoke_with_timeout(
+                            func, per_call_timeout, *args, **kwargs
+                        )
+                    except Exception as exc:
+                        timing["outcome"] = type(exc).__name__
+                        raise
+                    timing["outcome"] = "returned"
+                    return result
             except _DETERMINISTIC_EXCEPTION_TYPES as exc:
                 # 确定性异常：记录短路并立即抛出，不重试（保留原异常类型）
                 with _DETERMINISTIC_FAILURES_LOCK:
@@ -223,7 +230,8 @@ class BaseAkshareProvider:
             except Exception as exc:  # noqa: PERF203
                 last_error = exc
                 if attempt < total_attempts - 1:
-                    time.sleep(1)
+                    with perf.timed_call("akshare_retry_wait." + func_name, "retry"):
+                        time.sleep(1)
         if last_error is None:
             raise RuntimeError(
                 f"AkShare 接口调用失败 | func={func_name} | attempts={total_attempts}"

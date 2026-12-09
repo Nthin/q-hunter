@@ -959,9 +959,10 @@ class DailyRunService(BasePaperSubService):
                 perf.incr("daily_bars_stockdb_today_rows", value)
             elif key == "stockdb_append_hit":
                 perf.incr("daily_bars_stockdb_append_hit", value)
-            elif key == "disk_hit":
-                perf.incr("daily_bars_disk_hit", value)
             elif key in (
+                "disk_hit",
+                "fetch_workers",
+                "closing_prefix",
                 "sina_fallback",
                 "gm_fallback",
                 "stockdb_price_fallback",
@@ -990,6 +991,10 @@ class DailyRunService(BasePaperSubService):
             "missing": int(preload_stats.get("missing") or 0),
             "error": int(preload_stats.get("error") or 0),
             "disk_hit": int(preload_stats.get("disk_hit") or 0),
+            "fetch_workers": preload_stats.get("fetch_workers"),
+            "closing_prefix": preload_stats.get("closing_prefix"),
+            "stockdb_section_status": preload_stats.get("stockdb_section_status"),
+            "stockdb_today_rows": preload_stats.get("stockdb_today_rows"),
             "stockdb_append_hit": int(preload_stats.get("stockdb_append_hit") or 0),
             "sina_fallback": int(preload_stats.get("sina_fallback") or 0),
             "gm_fallback": int(preload_stats.get("gm_fallback") or 0),

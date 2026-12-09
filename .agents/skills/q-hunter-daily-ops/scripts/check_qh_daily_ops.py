@@ -20,6 +20,92 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -> dict:
+    """只使用选定会话的持久完成任务；调度器最后一次可能属于另一会话。"""
+    import math
+    from datetime import date, datetime
+
+    profile = worker.get("execute_daily") or {}
+    trade_date = profile.get("trade_date")
+    started_at = profile.get("started_at")
+    finished_at = profile.get("finished_at")
+    seconds = profile.get("total_seconds")
+    result = {"status": "unknown", "slow": None, "threshold_seconds": 1800}
+    if session_id is None or profile.get("session_id") != session_id:
+        return result
+
+    def parse_timestamp(value):
+        # qh 宿主的 Python 3.8 不直接接受 ISO 时间的 Z 后缀。
+        return datetime.fromisoformat(
+            value[:-1] + "+00:00" if value.endswith("Z") else value
+        )
+
+    try:
+        date.fromisoformat(trade_date)
+        start = parse_timestamp(started_at)
+        finish = parse_timestamp(finished_at)
+        if start.utcoffset() is None or finish.utcoffset() is None or finish < start:
+            return result
+    except (AttributeError, TypeError, ValueError):
+        return result
+    if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+        return result
+    result.update(
+        status="completed",
+        source="session.input_manifest.daily_perf",
+        session_id=session_id,
+        trade_date=trade_date,
+        started_at=started_at,
+        finished_at=finished_at,
+        seconds=seconds,
+        slow=seconds > result["threshold_seconds"],
+    )
+
+    calls = profile.get("calls") or {}
+    counters = profile.get("counters") or {}
+    wall = next(
+        (
+            step.get("seconds")
+            for step in (profile.get("steps_desc") or [])
+            if step.get("name") == "preload.daily_bars_fetch"
+        ),
+        None,
+    )
+    requested = counters.get("daily_bars_preload_requested")
+    workers = counters.get("daily_bars_fetch_workers")
+    prefix = "daily_bars_batch."
+    observed = (calls.get(prefix + "symbol") or {}).get("count")
+    queued = (calls.get(prefix + "queue_wait") or {}).get("count")
+    status = "unknown"
+    if wall is None and requested == 0:
+        status = "not_applicable"
+    elif wall is not None and type(requested) is int and requested > 0:
+        if type(workers) is int and workers > 0 and observed == queued == requested:
+            status = "complete"
+        elif observed is not None or queued is not None:
+            status = "partial"
+    matched_runtime = (
+        bar_runtime.get("trade_date") == trade_date
+        and bar_runtime.get("run_started_at") == started_at
+    )
+    attempt = calls.get(prefix + "akshare_attempt.stock_zh_a_daily") or {}
+    result["daily_bars_fetch"] = {
+        "wall_seconds": wall,
+        "worker_observation": status,
+        "requested": requested,
+        "workers": workers,
+        "observed_symbols": observed,
+        "sina_sdk_attempts": attempt.get("count", 0 if status == "complete" else None),
+        "stockdb_section_status": bar_runtime.get("stockdb_section_status")
+        if matched_runtime
+        else None,
+        "stockdb_today_rows": counters.get("daily_bars_stockdb_today_rows"),
+        "closing_prefix": counters.get("daily_bars_closing_prefix"),
+        "calls_prefix": prefix,
+    }
+    return result
+
+
 def assess_minute_bars_cache(stats: dict, perf: dict, *, active: bool) -> dict:
     verdicts = []
     if active and (not stats or not perf):
@@ -1112,6 +1198,10 @@ daily_worker_perf = {
     "execute_daily": _perf_digest(daily_perf),
     "predownload": _perf_digest(daily_perf_predownload),
 }
+daily_worker_perf["completed_execution"] = assess_daily_worker_execution(
+    daily_worker_perf, (selected_session or {}).get("id"),
+    session_input_manifest.get("daily_bars_runtime") or {},
+)
 strategy_data_db_probe = query_strategy_data_quality((selected_session or {}).get("id"))
 daily_inputs = strategy_data_db_probe.get('daily_inputs') or {'status': 'UNKNOWN'}
 if (daily_inputs.get('finished_at') != daily_perf.get('finished_at') or
@@ -2052,13 +2142,16 @@ else:
 
 # —— 日级 worker 耗时与结算阻塞判定 ——
 _dw_scheduler_profile = daily_worker_perf.get("scheduler_profile") or {}
-_dw_execute_seconds = _dw_scheduler_profile.get("execute_daily_seconds")
+_dw_completed = daily_worker_perf["completed_execution"]
 _dw_predownload_thread = daily_worker_perf.get("predownload_thread") or {}
 _dw_predownload_seconds = (_dw_predownload_thread.get("last_profile") or {}).get("predownload_seconds")
 _dw_order_gate = daily_worker_perf.get("order_gate") or {}
 _dw_blocked_seconds = daily_worker_perf.get("sweep_settle_blocked_seconds")
-_dw_profile_trade_date = _dw_scheduler_profile.get("trade_date") or (
-    (daily_worker_perf.get("execute_daily") or {}).get("trade_date")
+_dw_profile_trade_date = _dw_completed.get("trade_date")
+_dw_scheduler_trade_date = (
+    _dw_scheduler_profile.get("trade_date")
+    if selected_session and _dw_scheduler_profile.get("session_id") == selected_session.get("id")
+    else None
 )
 _dw_today = now_cst.date().isoformat()
 _dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
@@ -2085,11 +2178,11 @@ if (_dw_predownload_thread.get("last_error")):
     suggestions.append(
         "分钟线预热最近错误：" + str(_dw_predownload_thread.get("last_error"))
     )
-if isinstance(_dw_execute_seconds, (int, float)) and _dw_execute_seconds > 1800:
+if _dw_completed["slow"] is True:
     risks.append(
-        "决策链路 execute_daily 耗时 "
-        + str(round(_dw_execute_seconds / 60, 1))
-        + " 分钟（>30 分），直接损害决策实时性；看 daily_worker_perf.execute_daily.steps_desc 定位大头"
+        f"会话 {_dw_completed['session_id']} {_dw_completed['trade_date']} 日级决策耗时 "
+        f"{_dw_completed['seconds'] / 60:.1f} 分钟（>30 分）；"
+        "核对同次任务分步耗时与取数观测覆盖，不据此推断交易或结算阻断"
     )
 if isinstance(_dw_predownload_seconds, (int, float)) and _dw_predownload_seconds > 900:
     risks.append(
@@ -2122,20 +2215,13 @@ if (
     and not daily_worker_perf.get("worker_running")
     and _dw_profile_trade_date != _dw_today
 ):
-    risks.append(
-        f"当日日级任务未完成：当前交易日={_dw_today}，最近完成 trade_date={_dw_profile_trade_date}"
-    )
-elif (
-    _after_daily_window
-    and _dw_is_trade_day
-    and selected_session_is_active
-    and _dw_profile_trade_date == _dw_today
-    and not daily_worker_perf.get("execute_daily")
-):
-    suggestions.append(
-        "当日日级任务已完成但 session.input_manifest.daily_perf 缺失，"
-        "无法确认本次决策耗时与 provider 来源分布"
-    )
+    if _dw_scheduler_trade_date == _dw_today:
+        suggestions.append("当日日级任务已返回，但缺同会话的持久完成明细；耗时与来源未知")
+    else:
+        risks.append(
+            f"当日日级任务未见完成证据：当前交易日={_dw_today}，"
+            f"最近持久完成 trade_date={_dw_profile_trade_date}；核对当日任务日志和日级快照"
+        )
 
 bridge_health_account = (
     bridge_health_data.get("account")
@@ -2289,7 +2375,9 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
         )
         .replace(
             "__ASSESSMENTS__",
-            inspect.getsource(assess_minute_bars_cache)
+            inspect.getsource(assess_daily_worker_execution)
+            + "\n"
+            + inspect.getsource(assess_minute_bars_cache)
             + "\n"
             + inspect.getsource(assess_tick_prefetch)
             + "\n"

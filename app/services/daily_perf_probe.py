@@ -6,8 +6,8 @@
 
 设计约束：
 - **零行为变更**：只读计时，任何异常都不得影响主链路；未激活时全部退化为 no-op。
-- **线程本地**：probe 挂在 ``threading.local`` 上，仅在日级 worker 线程内激活；
-  盘中 / API / 调度线程取不到 probe，provider 侧埋点自动静默。
+- **线程本地**：日级 worker 激活 probe；日线线程池显式绑定该次 probe 与独立调用前缀。
+  其他线程不继承，provider 侧埋点自动静默。
 - **不透传**：provider 层通过模块级 ``observe_call`` / ``incr`` 上报，不需要在
   调用链上层层传递 probe 对象。
 - 结果写入 ``session.input_manifest["daily_perf"]`` /
@@ -183,6 +183,21 @@ def activate(label: str, **context: Any) -> Iterator[DailyPerfProbe | None]:
 
 
 @contextmanager
+def bind_calls(probe: DailyPerfProbe | None, prefix: str) -> Iterator[None]:
+    """把本次任务的调用统计借给线程池；退出后不污染复用线程。"""
+    if probe is None:
+        yield
+        return
+    previous_probe = current()
+    previous_prefix = getattr(_local, "call_prefix", "")
+    _local.probe, _local.call_prefix = probe, prefix
+    try:
+        yield
+    finally:
+        _local.probe, _local.call_prefix = previous_probe, previous_prefix
+
+
+@contextmanager
 def step(name: str) -> Iterator[None]:
     probe = current()
     if probe is None:
@@ -197,7 +212,7 @@ def observe_call(bucket: str, seconds: float, outcome: str | None = None) -> Non
     if probe is None:
         return
     try:
-        probe.observe(bucket, seconds, outcome)
+        probe.observe(getattr(_local, "call_prefix", "") + bucket, seconds, outcome)
     except Exception:
         logger.debug("daily_perf observe 失败 | bucket=%s", bucket, exc_info=True)
 
@@ -222,5 +237,9 @@ def timed_call(bucket: str, outcome: str | None = None) -> Iterator[dict[str, An
     started = time.perf_counter()
     try:
         yield slot
+    except Exception as exc:
+        if slot["outcome"] is None:
+            slot["outcome"] = type(exc).__name__
+        raise
     finally:
         observe_call(bucket, time.perf_counter() - started, slot.get("outcome"))

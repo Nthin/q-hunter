@@ -309,7 +309,9 @@ class SecurityMasterProvider(BaseAkshareProvider):
         try:
             import baostock as bs
 
-            with self._baostock_lock:
+            from app.services.data.baostock_provider import BAOSTOCK_SDK_LOCK
+
+            with BAOSTOCK_SDK_LOCK:
                 login_result = bs.login()
                 if login_result.error_code != "0":
                     return ProviderResult(

@@ -2277,7 +2277,18 @@ def test_trade_calendar_batch_sharing_short_ttl_and_stale_disk_refresh(monkeypat
     monkeypatch.setattr(bars, "_sync_cached_daily_bars_to_db", lambda *a, **k: None)
 
     # 1) 冷批量（无预热）：8 只票只查 1 次日历（3 次 GM 缓冲尝试，非 27 次），Sina 日历 1 次
-    _, st_cold = bars.preload_runtime_daily_bars(syms, days[0], days[-1], max_workers=4)
+    from app.services import daily_perf_probe as perf
+
+    with perf.activate("daily_batch_test") as probe:
+        _, st_cold = bars.preload_runtime_daily_bars(
+            syms, days[0], days[-1], max_workers=4
+        )
+        calls = probe.to_dict()["calls"]
+    assert st_cold["fetch_workers"] == 4
+    assert calls["daily_bars_batch.symbol"]["count"] == len(syms)
+    assert calls["daily_bars_batch.queue_wait"]["count"] == len(syms)
+    assert calls["daily_bars_batch.daily_bars_sina_http"]["count"] == len(sina_px_calls)
+    assert "daily_bars_sina_http" not in calls
     assert len(gm_calls) == 3
     assert len(sina_cal_calls) == 1
     assert len(sina_px_calls) == 8

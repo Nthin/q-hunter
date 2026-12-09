@@ -231,14 +231,16 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 核对 `operational_health.daily_worker`：
 
-- 报告最近任务 trade_date、开始/结束时间、`execute_daily_seconds`、`predownload_seconds`、worker running/stuck/error。
+- 报告 `completed_execution` 的会话、交易日、开始/结束与 `seconds`；运行中/卡住/错误及独立 `predownload_seconds` 另报。完成耗时以同会话持久 `daily_perf` 为准；调度器内存 profile 重启会丢失，也可能属于另一会话，不能拿它的耗时去解释所选会话的分步。
 - `daily_bar_inputs` 对齐该会话最近完成的**日级**任务与 15:00 逐票决策，不是最近盘中周期。源末日与策略实际使用日分开；旧日冒充当天，或开盘/昨收重算跳空、换手与策略快照矛盾，列必须处理。正确隔离未到的当日价、相邻昨收或换手只报覆盖不足；没有同次任务或旧档缺见证报未知。显示交易日和实际评估分母，不以行情事后补齐证明当时已消费。
 - `worker_stuck=true`：必须处理；它不阻塞结算，但仍会挡提现申请闸门。
-- `execute_daily_seconds>1800`：决策实时性受损，必须处理；列出 `steps_desc` 前三名和对应 provider outcomes。
+- `completed_execution.slow=true`（同次完成耗时 >1800s）：必须处理，说明日期与决策延后；不等同于挂死、无法下单或结算阻断。列主步骤及其最慢子阶段，父子耗时不相加。
+- 日线慢先读 `completed_execution.daily_bars_fetch`：`wall_seconds` 是批次墙钟；`worker_observation` 非 complete 则上游分段不完整。`daily_bars_batch.*` 分开看队列、单票、缓存读写、限流、SDK 尝试/重试、落库；其他同名旧桶可能只有主线程补拉。`sina_sdk_attempts` 不是 HTTP 请求数，墙钟除以最终 `sina_fallback` 不能叫单笔延迟。StockDB 截面状态/行数、追加命中、腾讯快路径和最终策略用价是不同证据；不能用补源后的完整数推断取数前可跳过慢源。BaoStock 分开看登录、分页查询、连接失败和冷却计数，不能拿评估残差推算确定节省。
+- 仅当需要深挖重复慢任务时用已有归档按会话/交易日/完成时点去重，同口径比较候选量、批次墙钟和每请求标的吞吐；持续抬升可观察，不靠单个偏快日或固定比值认定根因。不同探针版本不得混算上游调用，归档不足就不报趋势。
 - `predownload_seconds>900`：必须处理；只影响次日盘中缓存，不解释为当日决策或结算延迟。
 - `sweep_settle_blocked_seconds>300`、`orders_forced>0`、`stale_reclaimed>0`：必须处理。
 - 当前交易日已过执行窗口、worker 未运行且最近完成 trade_date 不是今日：必须处理。
-- 当日任务已完成但缺少分步明细时进入观察；worker/predownload 的最近错误必须明确报告。
+- 同会话调度器显示当日已返回、但缺持久完成明细时进入观察，耗时判未知；任务无完成证据时核对任务日志和日级快照。worker/predownload 的最近错误必须明确报告。
 - 不再对照任何历史部署基线或旧验收日期。
 
 ## 七、动作清单

@@ -1,12 +1,13 @@
 """BaoStock 分钟线数据 provider。
 
 提供 5 分钟线历史数据，用于 dev_vwap / tail_volume_ratio 等因子计算。
-查询链路：TimescaleDB minute_bars → BaoStock API → 写回 minute_bars。
+查询链路：TimescaleDB minute_bars → 掘金 → BaoStock API → 写回 minute_bars。
 """
 
 from __future__ import annotations
 
 import logging
+import socket
 import threading
 import time
 from datetime import datetime
@@ -20,6 +21,181 @@ from app.services.data.provider_base import ProviderResult, ProviderStatus
 
 logger = logging.getLogger("data.baostock")
 _gm_provider_instance = None
+
+# SDK 把登录与查询使用的 socket/user_id 存在模块全局；个股资料也使用同一 SDK。
+BAOSTOCK_SDK_LOCK = threading.Lock()
+_CONNECT_SECONDS = 3.0
+_IO_SECONDS = 5.0
+_REQUEST_SECONDS = 8.0
+_COOLDOWN_SECONDS = 30.0
+
+
+class _DeadlineSocket(socket.socket):
+    """只限制分钟线的 BaoStock 连接，包含登录、查询和后续页。"""
+
+    def __init__(self, deadline):
+        super().__init__(socket.AF_INET, socket.SOCK_STREAM)
+        self.deadline = deadline
+        self.failure = None
+
+    def _call(self, limit, operation, *args):
+        try:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("BaoStock 请求已到期限")
+            self.settimeout(min(limit, remaining))
+            return operation(*args)
+        except OSError as exc:
+            self.failure = exc  # SDK 会吞掉 socket 异常，调用者在分页后仍能识别。
+            raise
+
+    def connect(self, address):
+        return self._call(_CONNECT_SECONDS, super().connect, address)
+
+    def send(self, data, flags=0):
+        self._call(_IO_SECONDS, super().sendall, data, flags)
+        return len(data)
+
+    def recv(self, size, flags=0):
+        data = self._call(_IO_SECONDS, super().recv, size, flags)
+        if not data:
+            self.failure = ConnectionError("BaoStock 对端关闭连接")
+            raise self.failure  # 否则 SDK 等结束标记，会在 EOF 上反复 recv。
+        return data
+
+
+class _BaoStockFailure(RuntimeError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+class _MinuteSession:
+    def __init__(self):
+        self.connection = None
+        self.cooldown_until = 0.0
+
+    @staticmethod
+    def _check_transport(connection, timing):
+        if connection.failure is not None:
+            reason = (
+                "transport_timeout"
+                if isinstance(connection.failure, TimeoutError)
+                else "transport_error"
+            )
+            timing["outcome"] = reason
+            raise _BaoStockFailure(
+                reason, str(connection.failure)
+            ) from connection.failure
+
+    def _login(self, bs, sdk, constants, deadline):
+        connection = self.connection = _DeadlineSocket(deadline)
+        original_connect = sdk.SocketUtil.connect
+
+        def connect(_):
+            connection.connect(
+                (constants.BAOSTOCK_SERVER_IP, constants.BAOSTOCK_SERVER_PORT)
+            )
+            sdk.context.default_socket = connection
+
+        # 仅在 SDK login 的连接创建点替换，退出时恢复原方法；不修改全局 socket 默认值。
+        sdk.SocketUtil.connect = connect
+        try:
+            with perf.timed_call("minute_bars_baostock_login") as timing:
+                try:
+                    result = bs.login()
+                except OSError:
+                    self._check_transport(connection, timing)
+                    raise
+                self._check_transport(connection, timing)
+                if result.error_code != "0":
+                    timing["outcome"] = "login_failed"
+                    raise _BaoStockFailure(
+                        "login_failed", f"{result.error_code} {result.error_msg}"
+                    )
+                timing["outcome"] = "ok"
+        finally:
+            sdk.SocketUtil.connect = original_connect
+
+    def fetch(self, code, trade_date, freq):
+        started = time.monotonic()
+        with perf.timed_call("minute_bars_baostock_lock_wait") as timing:
+            acquired = BAOSTOCK_SDK_LOCK.acquire(timeout=_CONNECT_SECONDS)
+            timing["outcome"] = "acquired" if acquired else "sdk_busy"
+        if not acquired:
+            raise _BaoStockFailure("sdk_busy", "BaoStock SDK 正忙，跳过本次兜底")
+        try:
+            if time.monotonic() < self.cooldown_until:
+                raise _BaoStockFailure("cooldown", "BaoStock 连接处于短冷却")
+            import baostock as bs
+            from baostock.common import contants as constants
+            from baostock.util import socketutil as sdk
+
+            sdk_state = vars(sdk.context)
+            saved = {
+                key: sdk_state[key]
+                for key in ("default_socket", "user_id")
+                if key in sdk_state
+            }
+            deadline = started + _REQUEST_SECONDS
+            try:
+                if self.connection is None:
+                    self._login(bs, sdk, constants, deadline)
+                else:
+                    self.connection.deadline = deadline
+                    sdk_state.update(
+                        default_socket=self.connection, user_id="anonymous"
+                    )
+                with perf.timed_call("minute_bars_baostock") as timing:
+                    result = bs.query_history_k_data_plus(
+                        code,
+                        "date,time,code,open,high,low,close,volume,amount",
+                        start_date=trade_date,
+                        end_date=trade_date,
+                        frequency=freq,
+                        adjustflag="2",
+                    )
+                    rows = []
+                    while result.error_code == "0" and result.next():
+                        rows.append(result.get_row_data())
+                    self._check_transport(self.connection, timing)
+                    if result.error_code != "0":
+                        reason = (
+                            "transport_error"
+                            if result.error_code.startswith("10002")
+                            or result.error_code == constants.BSERR_NO_LOGIN
+                            else "query_failed"
+                        )
+                        timing["outcome"] = reason
+                        raise _BaoStockFailure(
+                            reason, f"{result.error_code} {result.error_msg}"
+                        )
+                    timing["outcome"] = "ok" if rows else "missing_data"
+                    return rows, result.fields
+            except Exception as exc:
+                if (
+                    not isinstance(exc, _BaoStockFailure)
+                    or exc.reason != "query_failed"
+                ):
+                    if self.connection is not None:
+                        self.connection.close()
+                        self.connection = None
+                    self.cooldown_until = time.monotonic() + _COOLDOWN_SECONDS
+                    logger.warning("BaoStock 分钟线兜底连接失败: %s", exc)
+                if not isinstance(exc, _BaoStockFailure):
+                    raise _BaoStockFailure("sdk_error", str(exc)) from exc
+                raise
+            finally:
+                for key in ("default_socket", "user_id"):
+                    if key in saved:
+                        sdk_state[key] = saved[key]
+                    else:
+                        sdk_state.pop(key, None)
+        finally:
+            BAOSTOCK_SDK_LOCK.release()
+
+
+_minute_session = _MinuteSession()
 
 
 def _get_gm_provider():
@@ -49,24 +225,6 @@ class BaostockProvider:
     """BaoStock 5 分钟线 provider，带 TimescaleDB 持久缓存。"""
 
     provider_name = "baostock"
-
-    def __init__(self) -> None:
-        self._logged_in = False
-        self._login_lock = threading.Lock()
-
-    def _ensure_login(self) -> None:
-        if self._logged_in:
-            return
-        with self._login_lock:
-            if self._logged_in:
-                return
-            import baostock as bs
-
-            lg = bs.login()
-            if lg.error_code != "0":
-                logger.warning("BaoStock 登录失败: %s %s", lg.error_code, lg.error_msg)
-            else:
-                self._logged_in = True
 
     @staticmethod
     def _to_bs_code(symbol: str) -> str:
@@ -358,31 +516,9 @@ class BaostockProvider:
             )
 
         try:
-            self._ensure_login()
-            import baostock as bs
-
-            bs_code = self._to_bs_code(code6)
-            with perf.timed_call("minute_bars_baostock"):
-                rs = bs.query_history_k_data_plus(
-                    bs_code,
-                    "date,time,code,open,high,low,close,volume,amount",
-                    start_date=trade_date,
-                    end_date=trade_date,
-                    frequency=freq,
-                    adjustflag="2",
-                )
-                if rs.error_code != "0":
-                    return ProviderResult(
-                        status=ProviderStatus.ERROR,
-                        query_info=query_info,
-                        error_message=(
-                            f"BaoStock 查询失败: {rs.error_code} {rs.error_msg}"
-                        ),
-                    )
-
-                rows = []
-                while rs.next():
-                    rows.append(rs.get_row_data())
+            rows, fields = _minute_session.fetch(
+                self._to_bs_code(code6), trade_date, freq
+            )
             if not rows:
                 return ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
@@ -390,7 +526,7 @@ class BaostockProvider:
                     degrade_reason=f"BaoStock 返回空数据: {code6} {trade_date}",
                 )
 
-            df = pd.DataFrame(rows, columns=rs.fields)
+            df = pd.DataFrame(rows, columns=fields)
             df = self._normalize_df(df, trade_date, code6)
             self._write_cache(code6, trade_date, freq, df)
 
@@ -398,6 +534,20 @@ class BaostockProvider:
                 status=ProviderStatus.OK,
                 data=df,
                 query_info={**query_info, "source": "baostock_api", "rows": len(df)},
+            )
+        except _BaoStockFailure as exc:
+            if exc.reason in ("cooldown", "sdk_busy"):
+                perf.incr(f"minute_bars_baostock_{exc.reason}")
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE,
+                    query_info={**query_info, "source": exc.reason},
+                    degrade_reason=str(exc),
+                )
+            perf.incr(f"minute_bars_baostock_{exc.reason}")
+            return ProviderResult(
+                status=ProviderStatus.ERROR,
+                query_info={**query_info, "source": exc.reason},
+                error_message=f"BaoStock 调用失败: {exc}",
             )
         except Exception as e:
             return ProviderResult(

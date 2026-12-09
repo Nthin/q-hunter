@@ -5,6 +5,8 @@ import time
 from functools import wraps
 from typing import Any, Callable
 
+from app.services import daily_perf_probe as perf
+
 
 class TokenBucket:
     """Token bucket rate limiter (thread-safe)."""
@@ -57,7 +59,9 @@ class TokenBucket:
                 time.sleep(sleep_for)
 
 
-def rate_limited(calls_per_second: float = 5.0, capacity: int = 10):
+def rate_limited(
+    calls_per_second: float = 5.0, capacity: int = 10, *, perf_bucket: str | None = None
+):
     """Decorator: rate-limit a function via token bucket."""
 
     bucket = TokenBucket(rate=calls_per_second, capacity=capacity)
@@ -65,7 +69,13 @@ def rate_limited(calls_per_second: float = 5.0, capacity: int = 10):
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
         @wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not bucket.acquire(timeout=10.0):
+            if perf_bucket is None:
+                acquired = bucket.acquire(timeout=10.0)
+            else:
+                with perf.timed_call(perf_bucket) as timing:
+                    acquired = bucket.acquire(timeout=10.0)
+                    timing["outcome"] = "acquired" if acquired else "timeout"
+            if not acquired:
                 raise TimeoutError(
                     f"Rate limit exceeded for {getattr(func, '__name__', 'function')}"
                 )

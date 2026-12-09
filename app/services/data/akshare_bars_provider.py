@@ -119,14 +119,23 @@ class BarsProvider(BaseAkshareProvider):
         expected_cal_rev: str | None = None,
         proven_prev_map: dict[str, str] | None = None,
     ) -> bool:
-        with perf.timed_call("daily_bars_persist"):
-            return self._persist_daily_bars_to_db_impl(
+        with perf.timed_call("daily_bars_persist") as timing:
+            persisted = self._persist_daily_bars_to_db_impl(
                 symbol,
                 df,
                 retract_derived_dates=retract_derived_dates,
                 expected_cal_rev=expected_cal_rev,
                 proven_prev_map=proven_prev_map,
             )
+            timing["outcome"] = "ok" if persisted else "not_persisted"
+            return persisted
+
+    @staticmethod
+    def _put_daily_bars_timed(disk_cache, *args, **kwargs):
+        with perf.timed_call("daily_bars_cache_write") as timing:
+            result = disk_cache.put_daily_bars(*args, **kwargs)
+            timing["outcome"] = "returned"
+            return result
 
     def _invoke_persist_daily_bars(
         self,
@@ -720,9 +729,15 @@ class BarsProvider(BaseAkshareProvider):
         disk_cache = self._get_disk_cache()
         if _disk_supports(disk_cache, "get_daily_bars_partial_with_token"):
             try:
-                raw_df, raw_tok = disk_cache.get_daily_bars_partial_with_token(
-                    symbol_6, req_sd, req_ed, adjust
-                )
+                with perf.timed_call("daily_bars_cache_read") as timing:
+                    raw_df, raw_tok = disk_cache.get_daily_bars_partial_with_token(
+                        symbol_6, req_sd, req_ed, adjust
+                    )
+                    timing["outcome"] = (
+                        "rows"
+                        if isinstance(raw_df, pd.DataFrame) and not raw_df.empty
+                        else "empty"
+                    )
                 if (raw_df is None or isinstance(raw_df, pd.DataFrame)) and isinstance(
                     raw_tok, str
                 ):
@@ -739,7 +754,13 @@ class BarsProvider(BaseAkshareProvider):
                 ValueError,
             ):
                 pass
-        raw_df = disk_cache.get_daily_bars_partial(symbol_6, req_sd, req_ed, adjust)
+        with perf.timed_call("daily_bars_cache_read") as timing:
+            raw_df = disk_cache.get_daily_bars_partial(symbol_6, req_sd, req_ed, adjust)
+            timing["outcome"] = (
+                "rows"
+                if isinstance(raw_df, pd.DataFrame) and not raw_df.empty
+                else "empty"
+            )
         return (
             self._finalize_daily_bars_df(raw_df, req_sd, req_ed),
             self._get_daily_bars_revision(symbol_6, adjust),
@@ -4307,9 +4328,11 @@ class BarsProvider(BaseAkshareProvider):
         gm_result: ProviderResult | None = None
         gm_candidate: tuple[ProviderResult, pd.DataFrame] | None = None
         if not skip_gm:
-            gm_result = self._fetch_daily_bars_gm(
-                symbol_6, req_sd, req_ed, adjust, query
-            )
+            with perf.timed_call("daily_bars_gm") as timing:
+                gm_result = self._fetch_daily_bars_gm(
+                    symbol_6, req_sd, req_ed, adjust, query
+                )
+                timing["outcome"] = _result_source(gm_result)
             _record_price_attempt("gm", gm_result, req_ed)
             if _sync_facts():
                 return _holiday_fallback_result()
@@ -4326,7 +4349,9 @@ class BarsProvider(BaseAkshareProvider):
                     gm_dates, canon, expected_trade_dates, gaps
                 ):
                     gm_missing = (
-                        (expected_set - gm_dates) if expected_set is not None else set()
+                        (expected_set - gm_dates)
+                        if expected_set is not None
+                        else set()
                     )
                     if not gm_missing or not allow_price_fallback:
                         return _finalize_accepted_fallback(
@@ -4335,9 +4360,15 @@ class BarsProvider(BaseAkshareProvider):
                     gm_candidate = (gm_result, gm_raw)
 
         if allow_price_fallback:  # StockDB 价格兜底不做增量补洞。
-            stockdb_result = self._fetch_daily_bars_stockdb_price(
-                symbol_6, req_sd, req_ed, adjust, query
-            )
+            with perf.timed_call("daily_bars_stockdb_range") as timing:
+                stockdb_result = self._fetch_daily_bars_stockdb_price(
+                    symbol_6, req_sd, req_ed, adjust, query
+                )
+                timing["outcome"] = (
+                    _result_source(stockdb_result)
+                    if stockdb_result is not None
+                    else "no_usable_result"
+                )
             audit = _DAILY_DELIVERY.get()
             if audit is not None and "stockdb_range" not in audit:
                 _record_price_attempt("stockdb_range", stockdb_result, req_ed)
@@ -4366,9 +4397,7 @@ class BarsProvider(BaseAkshareProvider):
                     gm_raw_res, gm_raw_df = gm_candidate
                     _, _, gm_dates = _build_filtered_candidate(gm_raw_res, gm_raw_df)
                     gm_missing = (
-                        (expected_set - gm_dates)
-                        if expected_set is not None
-                        else set()
+                        (expected_set - gm_dates) if expected_set is not None else set()
                     )
                     if gm_dates <= sdb_dates and bool(
                         (sdb_dates - gm_dates) & gm_missing
@@ -4550,7 +4579,9 @@ class BarsProvider(BaseAkshareProvider):
         stats: dict[str, Any] = {
             "requested": len(symbols),
             "stockdb_today_rows": 0,
+            "stockdb_section_status": "not_requested",
             "stockdb_append_hit": 0,
+            "closing_prefix": 0,
             "disk_hit": 0,
             "sina_fallback": 0,
             "gm_fallback": 0,
@@ -4713,13 +4744,14 @@ class BarsProvider(BaseAkshareProvider):
                             symbol_6, req_sd, req_ed, adjust
                         )
                     )
-                    partial = self._finalize_daily_bars_df(
-                        raw_partial,
-                        req_sd,
-                        req_ed,
-                        expected_trade_dates=expected_trade_dates,
-                        proven_prev_map=proven_prev_map,
-                    )
+                    with perf.timed_call("daily_bars_cache_prepare", "filter"):
+                        partial = self._finalize_daily_bars_df(
+                            raw_partial,
+                            req_sd,
+                            req_ed,
+                            expected_trade_dates=expected_trade_dates,
+                            proven_prev_map=proven_prev_map,
+                        )
                 except Exception:
                     raw_partial = pd.DataFrame()
                     partial = pd.DataFrame()
@@ -4989,21 +5021,42 @@ class BarsProvider(BaseAkshareProvider):
             }
             return symbol, None, "missing", empty_meta
 
-        def load_with_evidence(symbol):
-            if not use_closing_quotes:
-                return _load_one(symbol)
-            token = _DAILY_DELIVERY.set(delivery[symbol])
-            try:
-                return _load_one(symbol)
-            finally:
-                _DAILY_DELIVERY.reset(token)
+        batch_probe = perf.current()
+        stats["fetch_workers"] = workers
+
+        def load_with_evidence(symbol, queued_at):
+            with perf.bind_calls(batch_probe, "daily_bars_batch."):
+                if queued_at is not None:
+                    perf.observe_call(
+                        "queue_wait", time.perf_counter() - queued_at, "started"
+                    )
+                with perf.timed_call("symbol") as timing:
+                    token = (
+                        _DAILY_DELIVERY.set(delivery[symbol])
+                        if use_closing_quotes
+                        else None
+                    )
+                    try:
+                        result = _load_one(symbol)
+                        timing["outcome"] = result[2]
+                        return result
+                    except Exception:
+                        timing["outcome"] = "exception"
+                        raise
+                    finally:
+                        if token is not None:
+                            _DAILY_DELIVERY.reset(token)
 
         sym_meta_map: dict[str, dict[str, Any]] = {}
         worker_path_map: dict[str, str] = {}
         with perf.step("preload.daily_bars_fetch"):
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 futures = {
-                    executor.submit(load_with_evidence, symbol): symbol
+                    executor.submit(
+                        load_with_evidence,
+                        symbol,
+                        time.perf_counter() if batch_probe else None,
+                    ): symbol
                     for symbol in symbols
                 }
                 for future in as_completed(futures):
@@ -5050,7 +5103,7 @@ class BarsProvider(BaseAkshareProvider):
                     ):
                         stats[path] += 1
                     elif path == "closing_prefix":
-                        pass  # 非缺票；待按最终日历投影到本任务内存
+                        stats["closing_prefix"] += 1  # 尚待向本轮策略交付，不是最终来源
                     elif path == "error":
                         stats["error"] += 1
                     else:
@@ -5292,7 +5345,8 @@ class BarsProvider(BaseAkshareProvider):
                                 disk_cache,
                                 "consume_last_daily_put_calendar_conflict",
                             ):
-                                disk_cache.put_daily_bars(
+                                self._put_daily_bars_timed(
+                                    disk_cache,
                                     sym_6,
                                     adjust,
                                     add_df,
@@ -5306,7 +5360,9 @@ class BarsProvider(BaseAkshareProvider):
                                     )
                                 )
                             else:
-                                disk_cache.put_daily_bars(sym_6, adjust, add_df)
+                                self._put_daily_bars_timed(
+                                    disk_cache, sym_6, adjust, add_df
+                                )
                             if not cal_conflict:
                                 written_so_far.update(newly_allowed_dates)
                                 self._bump_local_daily_bars_rev(sym_6, adjust)
@@ -6340,7 +6396,8 @@ class BarsProvider(BaseAkshareProvider):
                                 disk_cache,
                                 "consume_last_daily_put_calendar_conflict",
                             ):
-                                disk_cache.put_daily_bars(
+                                self._put_daily_bars_timed(
+                                    disk_cache,
                                     symbol_6,
                                     adjust,
                                     write_df,
@@ -6353,7 +6410,9 @@ class BarsProvider(BaseAkshareProvider):
                                     )
                                 )
                             else:
-                                disk_cache.put_daily_bars(symbol_6, adjust, write_df)
+                                self._put_daily_bars_timed(
+                                    disk_cache, symbol_6, adjust, write_df
+                                )
                             if not cal_conflict:
                                 written_disk_dates.update(write_dates)
                                 self._bump_local_daily_bars_rev(symbol_6, adjust)
