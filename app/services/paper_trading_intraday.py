@@ -43,6 +43,7 @@ import logging
 import math
 import time as _time_mod
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_type, timedelta
 from typing import TYPE_CHECKING, Any
@@ -133,6 +134,7 @@ from app.services.strategy_runtime import (
 if TYPE_CHECKING:
     from app.db.models import PaperTradingSession, StrategyGroupMember
     from app.services.data.event_provider import EventScoreResult, RawEventItem
+    from app.services.data.tick_data_coordinator import TickDataCoordinator
     from app.services.paper_trading_service import PaperTradingService
 
 logger = logging.getLogger(__name__)
@@ -447,6 +449,7 @@ def _record_intraday_exception_tick(
         tick_at = _utc_now()
         manifest = dict(session.input_manifest or {})
         manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+        manifest.pop("completed_intraday_cycle", None)
         manifest["last_intraday_tick_error"] = str(exc)
         manifest["last_intraday_tick_error_type"] = type(exc).__name__
         max_positions = 0
@@ -523,7 +526,9 @@ class _IntradayTickState:
     load_guard: IntradayLoadGuard | None = None
 
     # --- _step_load_intraday_candidates 产出 ---
+    tick_coordinator: TickDataCoordinator | None = None
     load_decision: Any = None
+    disabled_lanes_at_start: tuple[str, ...] = ()
     candidates: list[str] = field(default_factory=list)
     execution_candidates: list[str] = field(default_factory=list)
     original_runtime_candidate_count: int = 0
@@ -572,7 +577,7 @@ class _IntradayTickState:
     reduce_signals: list[tuple[str, Any]] = field(default_factory=list)
     exit_signals: list[tuple[str, Any]] = field(default_factory=list)
     evaluated_count: int = 0
-    held_at_eval_start: int | None = None
+    held_symbols_at_eval_start: list[str] | None = None
     loop_entered_seconds: float | None = None
     first_evaluated_seconds: float | None = None
     first_candidate_seconds: float | None = None
@@ -583,7 +588,7 @@ class _IntradayTickState:
     # P2：待批量落库的决策快照行（已过差异去重）
     pending_decision_rows: list[dict[str, Any]] = field(default_factory=list)
     decision_rows_written: int = 0
-    decision_rows_deduped: int = 0
+    deduped_tick_available: dict[str, bool | None] = field(default_factory=dict)
     decision_snapshot_flush_failed: bool = False
     audit_counters: dict[str, int] = field(default_factory=dict)
     time_stop_add_blocked: int = 0
@@ -665,6 +670,27 @@ def _execute_intraday_impl(
     with _perf_probe.step("step2.initial_reconcile"):
         _step_initial_reconcile(state)
 
+    try:
+        return _run_intraday_cycle(state)
+    finally:
+        # 正常轮在 finalize 收回统计；异常轮也要释放本轮占用，避免下一轮沿用旧预算。
+        if state.tick_coordinator is not None:
+            _end_tick_data_cycle(state)
+
+
+def _end_tick_data_cycle(state: _IntradayTickState) -> dict[str, Any]:
+    coordinator, state.tick_coordinator = state.tick_coordinator, None
+    if coordinator is None:
+        return {}
+    try:
+        return coordinator.end_cycle()
+    except Exception:
+        logger.warning("tick_data_coordinator.end_cycle 失败", exc_info=True)
+        return {}
+
+
+def _run_intraday_cycle(state: _IntradayTickState) -> dict[str, Any]:
+    session_id = state.session_id
     # Step 3: 候选池加载 + load guard budget + 禁用 lane 剖除策略 + 初始 manifest
     with _perf_probe.step("step3.candidates"):
         _step_load_intraday_candidates(state)
@@ -938,12 +964,14 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
     try:
         from app.services.data.tick_data_coordinator import get_tick_data_coordinator
 
-        get_tick_data_coordinator().begin_cycle(
+        coordinator = get_tick_data_coordinator()
+        coordinator.begin_cycle(
             cycle_id=f"{session.id}:{trade_date}:{state.slot_label}",
             on_timeout=lambda: _mark_provider_timeout(state, True),
         )
+        state.tick_coordinator = coordinator
     except Exception:
-        logger.debug("tick_data_coordinator.begin_cycle 失败", exc_info=True)
+        logger.warning("tick_data_coordinator.begin_cycle 失败", exc_info=True)
     (
         base_candidates,
         execution_candidates,
@@ -998,33 +1026,6 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
             load_decision,
             _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
         )
-    if "tick_data" not in load_decision.disabled_data_lanes:
-        try:
-            from app.services.data.tick_data_coordinator import (
-                get_tick_data_coordinator,
-            )
-
-            remaining = _remaining_cycle_seconds(
-                state.cycle_monotonic_start, interval_seconds
-            )
-            budget = float(
-                getattr(settings, "tick_cycle_fetch_budget_seconds", 25.0) or 0.0
-            )
-            max_seconds = (
-                min(budget, remaining - _TICK_PREFETCH_RESERVE_SECONDS)
-                if budget > 0
-                else remaining - _TICK_PREFETCH_RESERVE_SECONDS
-            )
-            get_tick_data_coordinator().prefetch(
-                candidates,
-                # state.trade_date 自 2026-08 起已是 ISO 字符串（原先的 date 对象
-                # 调用 .isoformat() 会抛 AttributeError，被下方 except Exception
-                # 静默吞掉，预取从未真正执行）。
-                str(trade_date),
-                max_seconds=max(0.0, max_seconds),
-            )
-        except Exception:
-            logger.debug("tick_data_coordinator.prefetch 失败", exc_info=True)
     # 方案 §3.7：在降载剖除前捕获应参与评估的策略全集；剖除后这些策略不会进入
     # hunt_results，聚合器无法自行感知，必须由调用方传入全集做差集。
     state.expected_strategy_codes = frozenset(strategies.keys())
@@ -1098,6 +1099,7 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
     service.db.commit()
 
     state.load_decision = load_decision
+    state.disabled_lanes_at_start = load_decision.disabled_data_lanes
     state.candidates = candidates
     state.original_runtime_candidate_count = original_runtime_candidate_count
     state.used_snapshot_trade_date = used_snapshot_trade_date
@@ -1118,8 +1120,6 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
     load_decision = state.load_decision
     requirements = state.requirements
     strategies = state.strategies
-    candidates = state.candidates
-    local_positions = state.local_positions
     trade_date = state.trade_date
     interval_seconds = state.interval_seconds
 
@@ -1236,8 +1236,54 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
             state.dragon_tiger_runtime.update(dt_lane_result.value[2])
         state.dragon_tiger_runtime["lane_source"] = dt_lane_result.source
         _apply_dragon_tiger_priority(state)
-        candidates = state.candidates
 
+    # 只有逐笔预取可移出主线程。报价、日线、公告评分和交易会话仍归原线程。
+    coordinator = state.tick_coordinator
+    if coordinator is None or "tick_data" in load_decision.disabled_data_lanes:
+        _warm_final_candidate_lanes(state)
+        return
+    remaining = _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds)
+    budget = float(getattr(settings, "tick_cycle_fetch_budget_seconds", 25.0) or 0.0)
+    window = max(0.0, remaining - _TICK_PREFETCH_RESERVE_SECONDS)
+    with ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="intraday-prefetch"
+    ) as pool:
+        try:
+            future = pool.submit(
+                coordinator.prefetch,
+                tuple(state.candidates),
+                trade_date,
+                max_seconds=min(budget, window) if budget > 0 else window,
+            )
+        except Exception:
+            _perf_probe.incr("tick_prefetch_failed")
+            logger.warning("逐笔预取未启动 | date=%s", trade_date, exc_info=True)
+            future = None
+        try:
+            _warm_final_candidate_lanes(state)
+        finally:
+            if future is not None:
+                with _perf_probe.step("warmup.tick_wait"):
+                    try:
+                        future.result()
+                    except Exception:
+                        _perf_probe.incr("tick_prefetch_failed")
+                        logger.warning(
+                            "逐笔预取失败 | date=%s", trade_date, exc_info=True
+                        )
+
+
+def _warm_final_candidate_lanes(state: _IntradayTickState) -> None:
+    service = state.service
+    load_guard = state.load_guard
+    load_decision = state.load_decision
+    requirements = state.requirements
+    strategies = state.strategies
+    candidates = state.candidates
+    local_positions = state.local_positions
+    trade_date = state.trade_date
+    interval_seconds = state.interval_seconds
+    td = state.now_cst.date()
     # 批量接口会替换上一批缓存，必须在重排后按完整名单预取一次。
     prep_started = _time_mod.perf_counter()
     state.gateway.prefetch_snapshots(
@@ -1282,7 +1328,8 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         service.registry, strategies.keys(), "events"
     )
     if state.need_events:
-        _warm_final_candidate_events(state)
+        with _perf_probe.step("warmup.events"):
+            _warm_final_candidate_events(state)
 
     # ------------------------------------------------------------------
     # 加载板块统计数据（15 分钟 TTL 缓存，依赖 dragon_tiger；北向已按方案 B
@@ -1412,9 +1459,10 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
     def fetch() -> _EventCoverage | None:
         provider = previous.provider or state.service._get_event_provider()
         attempted.update(missing_targets)
-        result = provider.fetch_market_events(
-            day, page_size=30, target_symbols=missing_targets
-        )
+        with _perf_probe.step("events.fetch"):
+            result = provider.fetch_market_events(
+                day, page_size=30, target_symbols=missing_targets, intraday=True
+            )
         _mark_provider_timeout(state, _provider_result_timed_out(result))
         events = (result.data or []) if result.available else []
         # 可消费已取得的阳性事件，但只有对应市场完整翻页才可证明无公告。
@@ -1429,8 +1477,8 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
                 "cninfo_complete": market in (info.get("complete_columns") or ()),
                 "market_complete": market in (info.get("covered_markets") or ()),
             }
-            if market == "sse" and info.get("sse_supplement") is not None:
-                page["exchange"] = info["sse_supplement"]
+            if info.get(f"{market}_supplement") is not None:
+                page["exchange"] = info[f"{market}_supplement"]
             for symbol in missing_targets:
                 if symbol.startswith(prefixes):
                     page_witnesses[symbol] = page
@@ -1450,23 +1498,24 @@ def _warm_final_candidate_events(state: _IntradayTickState) -> None:
             }
         )
         unscored = list(to_score.values())
-        scores = (
-            provider.score_events(
-                unscored,
-                context_type="paper_trading",
-                context_id=state.session.id,
-                use_business_context=False,
-            )
-            if unscored
-            else {}
-        )
+        scores = {}
+        if unscored:
+            with _perf_probe.step("events.score"):
+                scores = provider.score_events(
+                    unscored,
+                    context_type="paper_trading",
+                    context_id=state.session.id,
+                    use_business_context=False,
+                )
         try:
             events, scores = provider.merge_index_rebalance_events(
                 events, scores, day, symbols=missing_targets
             )
         except Exception:
             logger.debug("盘中指数调仓事件注入失败 | trade_date=%s", day, exc_info=True)
-        if not events and not complete and not scores:
+        # 在途不算上游失败；保留本轮巨潮原页缓存，下一轮仍只查未覆盖标的。
+        pending = (info.get("szse_supplement") or {}).get("reason") == "fetching"
+        if not events and not complete and not scores and not pending:
             return None
         merged_events = {**previous.events, **{e.event_fingerprint: e for e in events}}
         merged_scores = {**previous.scores, **scores}
@@ -1664,7 +1713,7 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
             state.cross_section_factors = None
             logger.debug("盘中截面因子构建失败", exc_info=True)
 
-    state.held_at_eval_start = len(local_positions)
+    state.held_symbols_at_eval_start = sorted(local_positions)
     state.loop_entered_seconds = round(
         _time_mod.monotonic() - state.cycle_monotonic_start, 3
     )
@@ -2682,15 +2731,9 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     trade_date = state.trade_date
     interval_seconds = state.interval_seconds
 
-    tick_coord_stats: dict[str, Any] = {}
-    try:
-        from app.services.data.tick_data_coordinator import get_tick_data_coordinator
-
-        tick_coord_stats = get_tick_data_coordinator().end_cycle()
-        if int(tick_coord_stats.get("timeouts") or 0) > 0:
-            _mark_provider_timeout(state, True)
-    except Exception:
-        logger.debug("tick_data_coordinator.end_cycle 失败", exc_info=True)
+    tick_coord_stats = _end_tick_data_cycle(state)
+    if int(tick_coord_stats.get("timeouts") or 0) > 0:
+        _mark_provider_timeout(state, True)
 
     live_slot = snapshot_entry_slot_state(
         service,
@@ -2763,6 +2806,8 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     )
     manifest["last_intraday_tick_at"] = tick_at.isoformat()
     manifest["last_intraday_tick_completed_at"] = tick_at.isoformat()
+    manifest.pop("last_intraday_tick_error", None)
+    manifest.pop("last_intraday_tick_error_type", None)
     # P6：盘中日线构建降级计数（turnover T-1 回退 / 尾行校验重拉）与
     # P2 快照写入统计，暴露到 manifest 供健康面板 / 巡检消费。
     manifest["intraday_bars_stats"] = {
@@ -2784,8 +2829,13 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["candidate_progress"] = {
         "mode_at_start": load_decision.mode.value,
         "budget_at_start": load_decision.candidate_budget,
-        "held_at_start": state.held_at_eval_start,
+        "held_at_start": len(state.held_symbols_at_eval_start)
+        if state.held_symbols_at_eval_start is not None
+        else None,
+        "held_symbols_at_start": state.held_symbols_at_eval_start,
         "evaluated": state.evaluated_count,
+        "deduped_tick_available": state.deduped_tick_available,
+        "flush_failed": state.decision_snapshot_flush_failed,
         "loop_entered_seconds": state.loop_entered_seconds,
         "first_evaluated_seconds": state.first_evaluated_seconds,
         "first_nonheld_seconds": state.first_candidate_seconds,
@@ -2801,10 +2851,12 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
             manifest["candidate_progress"],
         )
     manifest["decision_rows_written"] = state.decision_rows_written
-    manifest["decision_rows_deduped"] = state.decision_rows_deduped
+    manifest["decision_rows_deduped"] = len(state.deduped_tick_available)
     manifest["dragon_tiger_runtime"] = dict(state.dragon_tiger_runtime)
+    # 周期诊断缺失时不能沿用上一轮的成功结果。
+    manifest["tick_data_coordinator"] = dict(tick_coord_stats)
+    manifest.pop("eastmoney_quote_client", None)
     if tick_coord_stats:
-        manifest["tick_data_coordinator"] = dict(tick_coord_stats)
         try:
             from app.services.data.eastmoney_quote_client import (
                 get_eastmoney_quote_client,
@@ -2818,8 +2870,11 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
         manifest["minute_bars_cache"] = state.gateway.minute_bars_cache_stats()
     # 盘中分阶段耗时回显（R1）：tick 耗时按阶段分解，供巡检按回显判读而非外推。
     _tick_probe = _perf_probe.current()
-    if _tick_probe is not None and _tick_probe.has_data():
-        manifest["intraday_perf"] = _tick_probe.to_dict()
+    manifest["intraday_perf"] = (
+        _tick_probe.to_dict()
+        if _tick_probe is not None and _tick_probe.has_data()
+        else {}
+    )
     manifest["runtime_candidate_count"] = len(state.candidates)
     manifest["runtime_candidate_count_before_overload"] = (
         state.original_runtime_candidate_count
@@ -2827,7 +2882,20 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     manifest["candidate_count_before_budget"] = state.original_runtime_candidate_count
     manifest["candidate_count_after_budget"] = len(state.candidates)
     manifest["runtime_overload_pruned"] = False
-    manifest.update(load_guard.to_manifest_patch())
+    load_patch = load_guard.to_manifest_patch()
+    manifest.update(load_patch)
+    # 下一轮开始会先提交新负载，评估、写入和逐笔统计则只在正常完成时更新。
+    # 同次提交保留这轮的时点及负载；评估中途或收尾才关停不能倒算为预取未启动。
+    manifest["completed_intraday_cycle"] = {
+        "cycle_id": f"{session_id}:{trade_date}:{state.slot_label}",
+        "started_at": manifest.get("last_intraday_tick_started_at"),
+        "completed_at": tick_at.isoformat(),
+        "config_generation_id": (manifest.get("config_generation") or {}).get(
+            "generation_id"
+        ),
+        "load": load_patch,
+        "disabled_lanes_at_start": list(state.disabled_lanes_at_start),
+    }
     for key in SIGNAL_AUDIT_COUNTER_KEYS:
         manifest[key] = 0
     for key, value in (state.audit_counters or {}).items():
@@ -3200,9 +3268,7 @@ def _get_intraday_pool_revisions(
     cur_cal_rev, bar_revs = raw_revs
     if not (isinstance(cur_cal_rev, str) and isinstance(bar_revs, dict)):
         return None
-    clean_bar_revs = {
-        str(k): v for k, v in bar_revs.items() if isinstance(v, str)
-    }
+    clean_bar_revs = {str(k): v for k, v in bar_revs.items() if isinstance(v, str)}
     return bars, cur_cal_rev, clean_bar_revs
 
 
@@ -3496,7 +3562,9 @@ def _get_intraday_daily_bars_for_tick(
         proven_prev_map = cal_facts[2] if cal_facts is not None else {}
         proven_open_dates = cal_facts[3] if cal_facts is not None else frozenset()
         req_open = (
-            set(expected_dates) if expected_dates is not None else set(proven_open_dates)
+            set(expected_dates)
+            if expected_dates is not None
+            else set(proven_open_dates)
         )
         expected_tail = _resolve_intraday_pool_expected_tail(
             end_date=end_date,
@@ -3510,9 +3578,7 @@ def _get_intraday_daily_bars_for_tick(
         raw_loader = getattr(
             bars_provider, "_get_daily_bars_partial_raw_with_bar_rev", None
         )
-        matcher = getattr(
-            bars_provider, "intraday_frame_matches_canonical_sina", None
-        )
+        matcher = getattr(bars_provider, "intraday_frame_matches_canonical_sina", None)
 
         fetched = _load_intraday_daily_bars_cache(
             service, missing, start_date=start_date, end_date=end_date
@@ -3980,7 +4046,9 @@ def _queue_intraday_decision_snapshot(
         fingerprint is not None
         and _decision_write_fingerprints.get(fp_key) == fingerprint
     ):
-        state.decision_rows_deduped += 1
+        # 本分钟没有新行，保留同轮实际输入，不能用预取命中或上轮行情代替。
+        tick = payload["extra"].get("tick_data_quality") or {}
+        state.deduped_tick_available[symbol] = tick.get("available")
         return
     if fingerprint is not None:
         _decision_write_fingerprints[fp_key] = fingerprint

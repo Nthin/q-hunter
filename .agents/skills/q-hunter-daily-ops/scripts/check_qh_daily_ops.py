@@ -124,12 +124,13 @@ def assess_minute_bars_cache(stats: dict, perf: dict, *, active: bool) -> dict:
         "scope": "上一完成盘中周期；计数从 stats_since 累积，不是全天独立请求数",
         "stats": stats,
         "intraday_perf_digest": {
-            "steps": [s for s in (perf.get("steps") or []) if isinstance(s, dict)][:12],
+            "steps": [s for s in (perf.get("steps") or []) if isinstance(s, dict)],
             "calls": {
                 k: v
                 for k, v in (perf.get("calls") or {}).items()
-                if k.startswith("loop.")
+                if k.startswith(("loop.", "warmup."))
             },
+            "counters": perf.get("counters"),
         }
         if perf
         else None,
@@ -174,9 +175,16 @@ def assess_tick_prefetch(
             if disabled
             else "not_applicable: 未启用 tick 策略"
         )
+    elif ((manifest.get("intraday_perf") or {}).get("counters") or {}).get(
+        "tick_prefetch_failed"
+    ):
+        invocation = "failed"
+        verdicts.append("must_handle: 逐笔预取启动或执行失败，不能以调用计数认定成功")
     elif calls is None:
         verdicts.append("unknown: 缺 prefetch_calls，不能判定调用已生效")
-    elif calls == 0 and manifest.get("candidate_count_after_budget") == 0:
+    elif manifest.get("candidate_count_after_budget") == 0 and (
+        calls == 0 or symbols == 0
+    ):
         invocation = "no_targets"
         verdicts.append(
             "not_applicable: 本周期没有候选目标，无需预取；负载状态仍独立判断"
@@ -291,6 +299,28 @@ def assess_tick_prefetch(
         verdicts.append(
             "observe: 周期耗时偏高；0.85×interval 仅观察线，不是负载守卫实际熔断条件"
         )
+    if cycle_evidence is not None:
+        if evidence.get("status") != "observed":
+            verdicts.append("unknown: 同轮实评与落库未核实，不判评估完整")
+        elif not partial and evidence.get("evaluation_status") not in {
+            "complete",
+            "no_targets",
+        }:
+            verdicts.append(
+                f"observe: 运行池实评 {evidence['evaluated_count']}/{evidence['target_count']}，"
+                f"确认停牌 {evidence['suspended_symbols']}；没有截止截断也不等于已评全"
+            )
+    actual = evidence.get("tick_inputs")
+    if (
+        expected
+        and actual
+        and evidence.get("evaluated_count")
+        and not actual["available"]
+    ):
+        verdicts.append(
+            f"observe: 实评 {evidence['evaluated_count']} 只，未查见可用逐笔；"
+            f"确认不可用 {actual['unavailable']}、未知 {actual['unknown']}；单看预取命中不能代表已交付"
+        )
     if (
         invocation == "executed"
         and data_status == "available"
@@ -303,7 +333,7 @@ def assess_tick_prefetch(
         )
     return {
         "scope": "上一完成盘中周期，不代表当前/全天；以 cycle_id 和 manifest 时点定位",
-        "cycle_id": stats.get("cycle_id"),
+        "cycle_id": manifest.get("cycle_id") or stats.get("cycle_id"),
         "invocation": invocation,
         "data_availability": data_status,
         "budget_status": budget_status,
@@ -320,7 +350,7 @@ def assess_tick_prefetch(
         "interval_seconds": interval,
         "deadline_ratio": ratio,
         "overrun_ratio_threshold": overrun,
-        "tick_lane_disabled": disabled,
+        "tick_lane_disabled": disabled if "disabled_data_lanes" in manifest else None,
         **{
             k: manifest.get(k)
             for k in (
@@ -398,9 +428,7 @@ def assess_source_error_history(snapshot: dict, manifest: dict) -> dict:
     }
 
 
-def assess_tick_freshness_and_upstream(
-    stats: dict, eastmoney_snapshot: dict
-) -> dict:
+def assess_tick_freshness_and_upstream(stats: dict, eastmoney_snapshot: dict) -> dict:
     """区分当轮远程过期比与含正缓存有效数；进程级 last_upstream_failure_at 不否决当前周期恢复。"""
     stats = stats if isinstance(stats, dict) else {}
     eastmoney_snapshot = (
@@ -411,9 +439,7 @@ def assess_tick_freshness_and_upstream(
     fresh = int(outcomes.get("fresh") or 0) if has_outcomes else None
     cached = int(outcomes.get("cache") or 0) if has_outcomes else None
     stale = int(outcomes.get("stale_rejected") or 0) if has_outcomes else None
-    negative_cached = (
-        int(outcomes.get("negative_cache") or 0) if has_outcomes else None
-    )
+    negative_cached = int(outcomes.get("negative_cache") or 0) if has_outcomes else None
     usable = (fresh + cached) if (fresh is not None and cached is not None) else None
     remote_checked = (
         (fresh + stale) if (fresh is not None and stale is not None) else None
@@ -447,9 +473,7 @@ def assess_tick_freshness_and_upstream(
     )
     cycle_upstream_errors = (
         sum(
-            int(v or 0)
-            for v in provider_errors.values()
-            if isinstance(v, (int, float))
+            int(v or 0) for v in provider_errors.values() if isinstance(v, (int, float))
         )
         if provider_errors is not None
         else None
@@ -564,11 +588,62 @@ def assess_quote_price_fields(stats: dict, manifest: dict) -> dict:
     }
 
 
+def assess_completed_manifest(raw, session_id):
+    """API 与数据库共用同一完成时点选择规则。旧版仅允许未被下一轮覆盖的快照。"""
+    from datetime import datetime, timedelta, timezone
+
+    saved = raw.get("completed_intraday_cycle")
+    end = raw.get("last_intraday_tick_completed_at")
+    latest = raw.get("last_intraday_tick_started_at")
+    coord = (raw.get("tick_data_coordinator") or {}).get("cycle_id")
+    if raw.get("last_intraday_tick_error_type") or raw.get("last_intraday_tick_error"):
+        return {}
+    if saved is not None:
+        if not isinstance(saved, dict) or saved.get("completed_at") != end:
+            return {}
+        cycle, start = saved.get("cycle_id"), saved.get("started_at")
+        load = saved.get("load")
+        if (coord and cycle != coord) or not isinstance(load, dict) or not load:
+            return {}
+        view = {
+            **raw,
+            **load,
+            "runtime_candidate_count": load.get("candidate_count_after_budget"),
+            "disabled_data_lanes": saved.get("disabled_lanes_at_start"),
+        }
+    else:
+        cycle, start, view = coord, latest, raw
+    if not isinstance(cycle, str) or not cycle.startswith(f"{session_id}:"):
+        return {}
+    try:
+        stamp = datetime.strptime(cycle.split(":", 1)[1], "%Y-%m-%d:%H%M").replace(
+            tzinfo=timezone(timedelta(hours=8))
+        )
+        began = datetime.fromisoformat(start)
+        finished = datetime.fromisoformat(end)
+        in_flight = datetime.fromisoformat(latest) > finished
+        if not (0 <= (began - stamp).total_seconds() < 120 and began <= finished):
+            return {}
+        if latest != start and not in_flight:
+            return {}
+    except (TypeError, ValueError):
+        return {}
+    if str(view.get("partial_evaluation_reason")).startswith("exception:"):
+        return {}
+    return {
+        **view,
+        "last_intraday_tick_started_at": start,
+        "cycle_id": cycle,
+        "decision_time": stamp.isoformat(),
+        "in_flight_started_at": latest if in_flight else None,
+    }
+
+
 def assess_cycle_inputs(manifest, probe):
     """只联结同一次提交的 manifest 和同一会话/分钟的实际策略决策。"""
     from collections import Counter
 
-    cycle = (manifest.get("tick_data_coordinator") or {}).get("cycle_id")
+    cycle = manifest.get("cycle_id")
     completed = manifest.get("last_intraday_tick_completed_at")
     if not (
         cycle
@@ -577,23 +652,28 @@ def assess_cycle_inputs(manifest, probe):
         and probe.get("id") == cycle
         and probe.get("completed_at") == completed
         and probe.get("started_at") == manifest.get("last_intraday_tick_started_at")
+        and isinstance(probe.get("rows"), list)
     ):
         return {"status": "unknown", "reason": "无匹配的已完成周期", "cycle_id": cycle}
-    evaluated, ann, turnover = set(), Counter(), Counter()
+    written, ann, turnover = set(), Counter(), Counter()
     tick_inputs = Counter(available=0, unavailable=0, unknown=0)
+
+    def count_tick(value):
+        key = (
+            "available"
+            if value is True
+            else "unavailable"
+            if value is False
+            else "unknown"
+        )
+        tick_inputs[key] += 1
+
     rows = probe["rows"]
     for r in rows:
         q = r.get("quality") or {}
         if q:
-            evaluated.add(r["symbol"])
-            value = (r.get("tick") or {}).get("available")
-            tick_inputs[
-                "available"
-                if value is True
-                else "unavailable"
-                if value is False
-                else "unknown"
-            ] += 1
+            written.add(r["symbol"])
+            count_tick((r.get("tick") or {}).get("available"))
         a = q.get("announcement_coverage") or {}
         if a.get("confirmed") is True and isinstance(a.get("event_count"), int):
             ann["confirmed_empty" if a["event_count"] == 0 else "confirmed_events"] += 1
@@ -608,33 +688,96 @@ def assess_cycle_inputs(manifest, probe):
     slot = manifest.get("entry_slot") or {}
     stored = manifest.get("decision_rows_written")
     dedup = manifest.get("decision_rows_deduped")
+    progress = manifest.get("candidate_progress") or {}
+    n = progress.get("evaluated")
+    target = manifest.get("candidate_count_after_budget")
+    # 内容相同的非交易决策被跳过，不会在这一分钟多出一行。
+    skipped = progress.get("deduped_tick_available", {} if dedup == 0 else None)
     counted = (
-        isinstance(stored, int)
-        and isinstance(dedup, int)
-        and len(rows) == stored + dedup
+        all(type(i) is int and i >= 0 for i in (stored, dedup, n, target))
+        and len(rows) == len(written) == stored
+        and n == stored + dedup <= target
+        and not progress.get("flush_failed")
+        and type(progress.get("budget_at_start")) is int
+        and progress["budget_at_start"] == manifest.get("candidate_budget")
+        and type(manifest.get("partial_evaluation")) is bool
+        and (
+            skipped is None
+            or (
+                isinstance(skipped, dict)
+                and len(skipped) == dedup
+                and len(written.union(skipped)) == n
+            )
+        )
     )
-    held = (
-        slot.get("positions")
-        if slot.get("query_ok") and probe.get("holdings_stable") and counted
-        else None
-    )
+    evaluated = None
+    if counted:
+        if skipped is None:
+            # 旧版只有去重数量，没有可核对的逐票输入和持仓覆盖。
+            tick_inputs["unknown"] += dedup
+        else:
+            evaluated = written.union(skipped)
+            for available in skipped.values():
+                count_tick(available)
+    held = progress.get("held_symbols_at_start")
+    if held is None and slot.get("query_ok") and probe.get("holdings_stable"):
+        held = slot.get("positions")
+    if not isinstance(held, list) or len(held) != progress.get("held_at_start"):
+        held = None
     bars = manifest.get("intraday_bars_stats") or {}
+    suspended = sorted(
+        {
+            row["symbol"]
+            for row in bars.get("quote_price_fields_missing_details") or []
+            if row.get("symbol")
+            and row.get("trading_status") == row.get("reason") == "suspended"
+        }
+    )
+    if not counted:
+        evaluation_status = "unknown"
+    elif not target:
+        evaluation_status = "no_targets"
+    elif manifest.get("partial_evaluation"):
+        evaluation_status = "partial"
+    elif n == target:
+        evaluation_status = "complete"
+    elif n + len(suspended) == target:
+        evaluation_status = "suspended_exclusions"
+    else:
+        evaluation_status = "not_fully_evaluated"
     return {
         "status": "observed" if counted else "incomplete",
         "cycle_id": cycle,
+        "started_at": manifest.get("last_intraday_tick_started_at"),
         "completed_at": completed,
+        "in_flight_started_at": manifest.get("in_flight_started_at"),
+        "config_generation_id": (manifest.get("completed_intraday_cycle") or {}).get(
+            "config_generation_id",
+            (manifest.get("config_generation") or {}).get("generation_id"),
+        ),
+        "budget_at_start": progress.get("budget_at_start"),
+        "candidate_count_before_budget": manifest.get("candidate_count_before_budget"),
+        "target_count": target,
+        "evaluated_count": n,
+        "evaluation_status": evaluation_status,
+        "suspended_symbols": suspended,
+        "partial_evaluation": manifest.get("partial_evaluation"),
+        "partial_evaluation_reason": manifest.get("partial_evaluation_reason"),
+        "next_candidate_budget": manifest.get("next_candidate_budget"),
+        "decision_rows_written": stored,
+        "decision_rows_deduped": dedup,
         "decision_rows": len(rows),
-        "evaluated_symbols": sorted(evaluated),
+        "evaluated_symbols": sorted(evaluated) if evaluated is not None else None,
         "missing_held_symbols": sorted(set(held) - evaluated)
-        if isinstance(held, list) and all(r.get("quality") for r in rows)
+        if held is not None and evaluated is not None
         else None,
-        "target_count": manifest.get("candidate_count_after_budget"),
-        "tick_inputs": dict(tick_inputs)
-        if counted and len(rows) == len(evaluated)
+        "nonheld_decision_rows": len(written.difference(held))
+        if counted and held is not None
         else None,
+        "tick_inputs": dict(tick_inputs) if counted else None,
         "candidate_progress": manifest.get("candidate_progress"),
-        "announcement_counts": dict(ann),
-        "turnover_field_sources": dict(turnover),
+        "announcement_counts": dict(ann) if counted else None,
+        "turnover_field_sources": dict(turnover) if counted else None,
         "turnover_missing_in_frames": bars.get("turnover_missing"),
         "t1_fallback_legacy": bars.get("turnover_t1_fallback"),
         "dragon_tiger": {
@@ -976,6 +1119,7 @@ from app.db.engine import SessionLocal
 
 from datetime import datetime, timezone, timedelta
 __DAILY_BAR_AUDIT__
+__COMPLETED_MANIFEST__
 session_id = int(sys.argv[1])
 result = {"strategy_status": [], "index_events": {}}
 db = SessionLocal()
@@ -1008,16 +1152,14 @@ try:
         flags = db.execute(text("SELECT id, extra->'limit_up_buy_hold' AS limit_up_buy_hold, extra->>'open_buy_cancel_requested_at' AS open_buy_cancel_requested_at FROM paper_trades_v2 WHERE session_id=:sid AND order_status IN ('submitted','pending','pending_new','pending_trigger','triggered','partially_filled','pending_cancel')"), {"sid": session_id}).mappings()
         result['order_flags'] = {str(r['id']): dict(r) for r in flags}
         m = db.execute(text('SELECT input_manifest FROM paper_trading_sessions WHERE id=:sid'), {'sid': session_id}).scalar() or {}
-        cycle_id = (m.get('tick_data_coordinator') or {}).get('cycle_id') or ''
-        start, end = (m.get(k) for k in ('last_intraday_tick_started_at', 'last_intraday_tick_completed_at'))
-        cst = timezone(timedelta(hours=8))
-        if start and end and datetime.fromisoformat(start) <= datetime.fromisoformat(end) and cycle_id.startswith(str(session_id)+':'):
-            stamp = datetime.strptime(cycle_id.split(':',1)[1], '%Y-%m-%d:%H%M').replace(tzinfo=cst)
-            if stamp <= datetime.fromisoformat(start) and (datetime.fromisoformat(start)-stamp).total_seconds() < 120:
-                params = {'sid': session_id, 'stamp': stamp, 'end': datetime.fromisoformat(end)}
-                rows = db.execute(text("SELECT symbol, extra->'market_data_quality' AS quality, extra->'tick_data_quality' AS tick FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp ORDER BY id"), params).mappings()
-                result['cycle'] = {'id': cycle_id, 'started_at': start, 'completed_at': end, 'rows': [dict(r) for r in rows]}
-                # 末态仓位不能冒充开评仓位；本时段有成交则不作漏评判定。
+        view = assess_completed_manifest(m, session_id)
+        if view:
+            start, end = (view[k] for k in ('last_intraday_tick_started_at', 'last_intraday_tick_completed_at'))
+            params = {'sid': session_id, 'stamp': datetime.fromisoformat(view['decision_time']), 'end': datetime.fromisoformat(end)}
+            rows = db.execute(text("SELECT symbol, extra->'market_data_quality' AS quality, extra->'tick_data_quality' AS tick FROM decision_snapshots WHERE context_type='paper_trading' AND context_id=:sid AND decision_time=:stamp ORDER BY id"), params).mappings()
+            result['cycle'] = {'id': view['cycle_id'], 'started_at': start, 'completed_at': end, 'rows': [dict(r) for r in rows]}
+            # 旧版没有开评名单，期间有成交时不能从末态推断持仓漏评。
+            if 'held_symbols_at_start' not in (view.get('candidate_progress') or {}):
                 result['cycle']['holdings_stable'] = not db.execute(text("SELECT EXISTS(SELECT 1 FROM paper_trades_v2 WHERE session_id=:sid AND filled_at BETWEEN :stamp AND :end)"), params).scalar()
 
     index_sql = (
@@ -1139,6 +1281,7 @@ runtime_data = (intraday_runtime.get("data") or {}) if intraday_runtime.get("ok"
 config_data = (system_config.get("data") or {}) if system_config.get("ok") else {}
 session_data = (session_detail.get("data") or {}) if session_detail and session_detail.get("ok") else {}
 session_input_manifest = session_data.get("input_manifest") or {}
+completed_manifest = assess_completed_manifest(session_input_manifest, (selected_session or {}).get("id"))
 group_snapshot = session_data.get("group_snapshot") or {}
 group_members = group_snapshot.get("members") or []
 enabled_member_codes = {
@@ -1151,11 +1294,11 @@ enabled_member_codes = {
 tick_enabled_members = sorted(set(TICK_STRATEGY_CODES) & enabled_member_codes)
 missing_tick_session_members = sorted(set(TICK_STRATEGY_CODES) - enabled_member_codes)
 index_rebalance_enabled_member = INDEX_REBALANCE_STRATEGY_CODE in enabled_member_codes
-tick_coordinator_stats = session_input_manifest.get("tick_data_coordinator") or {}
-disabled_data_lanes = list(session_input_manifest.get("disabled_data_lanes") or [])
+tick_coordinator_stats = completed_manifest.get("tick_data_coordinator") or {}
+disabled_data_lanes = list(completed_manifest.get("disabled_data_lanes") or [])
 # 东财直连客户端只读快照（paper_trading_intraday 写入 intraday manifest）；
 # 仅在 active session 完成一个盘中周期后存在，非盘中为空。
-eastmoney_client_snapshot = session_input_manifest.get("eastmoney_quote_client") or {}
+eastmoney_client_snapshot = completed_manifest.get("eastmoney_quote_client") or {}
 
 # 日级任务当前状态：分步耗时 + provider 来源分布
 daily_perf = session_input_manifest.get("daily_perf") or {}
@@ -1163,8 +1306,8 @@ daily_perf_predownload = session_input_manifest.get("daily_perf_predownload") or
 
 # 盘中 tick 分阶段耗时回显（2026-10-20 部署镜像 20261020-155559-4b8c4fb 起）。
 # 部署前/未完成首个周期时为空，不判故障；盘中首个周期完成后应非空。
-intraday_perf_stats = session_input_manifest.get("intraday_perf") or {}
-minute_bars_cache_stats = session_input_manifest.get("minute_bars_cache") or {}
+intraday_perf_stats = completed_manifest.get("intraday_perf") or {}
+minute_bars_cache_stats = completed_manifest.get("minute_bars_cache") or {}
 
 
 def _perf_digest(payload):
@@ -1400,7 +1543,7 @@ elif stockdb_share_batch.get("ok") and stockdb_probe_summary["share_info_batch"]
 
 # 错误文本和累计计数只能证明历史发生过，不直接加入阻塞汇总，也不声称已被吸收。
 eastmoney_error_history = assess_source_error_history(eastmoney_client_snapshot, session_input_manifest)
-quote_price_quality = assess_quote_price_fields(session_input_manifest.get("intraday_bars_stats") or {}, session_input_manifest)
+quote_price_quality = assess_quote_price_fields(completed_manifest.get("intraday_bars_stats") or {}, completed_manifest)
 suggestions.extend(eastmoney_error_history["observations"])
 
 runtime_phase = config_data.get("paper_trading_runtime_phase")
@@ -1413,9 +1556,9 @@ minute_bars_cache_effect = assess_minute_bars_cache(
     minute_bars_cache_stats, intraday_perf_stats,
     active=active_trading_window and runtime_phase == "intraday_active",
 )
-cycle_inputs = assess_cycle_inputs(session_input_manifest, strategy_data_db_probe.get('cycle'))
+cycle_inputs = assess_cycle_inputs(completed_manifest, strategy_data_db_probe.get('cycle'))
 tick_prefetch_effect = assess_tick_prefetch(
-    tick_coordinator_stats, session_input_manifest,
+    tick_coordinator_stats, completed_manifest,
     interval=int(runtime_data.get("interval_seconds") or config_data.get("paper_trading_intraday_interval_seconds") or 60),
     overrun=float(config_data.get("paper_trading_intraday_load_overrun_ratio") or 1.2),
     expected=bool(tick_enabled_members), cycle_evidence=cycle_inputs,
@@ -1441,7 +1584,7 @@ data_source_strategy_summary = {
         "prefetch_effect": tick_prefetch_effect,
         "actual_inputs": cycle_inputs.get("tick_inputs"),
         "minute_bars_cache_effect": minute_bars_cache_effect,
-        "disabled_by_load_guard": "tick_data" in disabled_data_lanes,
+        "disabled_by_load_guard": "tick_data" in disabled_data_lanes if completed_manifest else None,
         "latest_hunt_status": {
             code: strategy_status_summary.get(code) for code in TICK_HUNT_STRATEGY_CODES
         },
@@ -1479,7 +1622,13 @@ if invalid_index_actions > 0:
 if selected_session_is_active:
     # 盘后同样保留最后周期异常；明确历史范围，不因离开交易窗口消失。
     risks.extend(quote_price_quality["must_handle"])
-    alignment_missing = (session_input_manifest.get("intraday_bars_stats") or {}).get("price_alignment_missing")
+    alignment_missing = (completed_manifest.get("intraday_bars_stats") or {}).get("price_alignment_missing")
+    if (completed_manifest.get('candidate_progress') or {}).get('flush_failed'):
+        risks.append(f"{completed_manifest['cycle_id']} 盘中决策逐条回退后仍有写入失败")
+    elif cycle_inputs['status'] == 'incomplete':
+        suggestions.append(f"{cycle_inputs['cycle_id']} 实评、去重与同分钟落库未对齐，不能认定已评全")
+    elif cycle_inputs['status'] == 'unknown' and (completed_manifest or active_trading_window):
+        suggestions.append("无同一已完成周期的可核实证据；不以在途负载或上轮决策推断当前运行池")
     if isinstance(alignment_missing, int) and alignment_missing > 0:
         risks.append(f"上一完成周期（{quote_price_quality['cycle_completed_at'] or '时点未知'}）{alignment_missing} 个标的缺价格转换依据，已拒绝混拼 raw/hfq；核对逐标的行情来源")
     if active_trading_window and missing_tick_session_members:
@@ -1489,7 +1638,7 @@ if selected_session_is_active:
         else:
             suggestions.append(message + "；仅已启用成员参与当前运行")
     if active_trading_window and tick_enabled_members:
-        if not tick_coordinator_stats:
+        if not tick_coordinator_stats and completed_manifest:
             risks.append("active session 已包含 tick 策略，但 input_manifest 缺 tick_data_coordinator 诊断")
         if "tick_data" in disabled_data_lanes:
             suggestions.append("本周期 tick_data lane 被负载守卫禁用，4 个 tick 策略已 fail-closed 剔除")
@@ -2157,9 +2306,6 @@ _dw_today = now_cst.date().isoformat()
 _dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
 _after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
 
-_actual_tick = cycle_inputs.get('tick_inputs')
-if tick_enabled_members and _actual_tick and cycle_inputs.get('decision_rows') and not _actual_tick['available']:
-    suggestions.append(f"{cycle_inputs['cycle_id']} 实评 {cycle_inputs['decision_rows']} 只，未查见可用逐笔；确认不可用 {_actual_tick['unavailable']}、未知 {_actual_tick['unknown']}；单看预取命中不能代表已交付")
 if daily_inputs.get('zero_current_coverage'):
     risks.append(f"{daily_inputs['trade_date']} 盘后实评 {daily_inputs['daily_rows']} 只，目标日价格交付为零（旧价已隔离）；核查同时点主备源")
 if daily_inputs['status'] == 'FAIL':
@@ -2333,7 +2479,7 @@ result = {
     "strategy_health": {
         "runtime_versions": session_input_manifest.get("runtime_versions"),
         "config_generation": session_input_manifest.get("config_generation"),
-        "intraday_bars_stats": session_input_manifest.get("intraday_bars_stats"),
+        "intraday_bars_stats": completed_manifest.get("intraday_bars_stats"),
         "quote_price_quality": quote_price_quality,
         "dragon_tiger_premarket_refresh": config_data.get("paper_trading_dragon_tiger_premarket_refresh"),
         "session_members": data_source_strategy_summary.get("session_members"),
@@ -2373,6 +2519,7 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
                 / "q-hunter-postmarket-review/scripts/daily_bar_audit.py"
             ).read_text(encoding="utf-8"),
         )
+        .replace("__COMPLETED_MANIFEST__", inspect.getsource(assess_completed_manifest))
         .replace(
             "__ASSESSMENTS__",
             inspect.getsource(assess_daily_worker_execution)
@@ -2386,6 +2533,8 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
             + inspect.getsource(assess_tick_freshness_and_upstream)
             + "\n\n"
             + inspect.getsource(assess_quote_price_fields)
+            + "\n\n"
+            + inspect.getsource(assess_completed_manifest)
             + "\n\n"
             + inspect.getsource(assess_cycle_inputs),
         )
@@ -2419,7 +2568,7 @@ def observe_reserve_recovery(payload, cache_dir):
     if not session.get("is_active") or cycle.get("status") != "observed":
         return
     key = cycle["cycle_id"]
-    group = trade["entry_gate"].get("config_generation_id")
+    group = cycle.get("config_generation_id")
     target = cycle.get("target_count")
     if not group or not isinstance(target, int) or target <= 0:
         return
@@ -2443,7 +2592,7 @@ def observe_reserve_recovery(payload, cache_dir):
             and effect.get("partial_evaluation") is False
         )
         if ample and 0 < lag <= effect["interval_seconds"]:
-            n = len(cycle["evaluated_symbols"])
+            n = cycle["evaluated_count"]
             effect["reserve_followup"] = {
                 "from": prior["cycle_id"],
                 "to": key,
@@ -2451,7 +2600,7 @@ def observe_reserve_recovery(payload, cache_dir):
                 "target": target,
                 "held_previously_verified": prior["missing_held_symbols"] == [],
             }
-            if n < target and cycle["decision_rows"] == n:
+            if n + len(cycle["suspended_symbols"]) < target:
                 msg = f"委托预留后的充足周期仍只评估 {n}/{target} 只，需核对缺票"
                 payload["actions"]["must_handle"].append(msg)
                 payload["actions"]["status"] = "blocked"

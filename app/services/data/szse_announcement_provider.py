@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -29,10 +31,32 @@ _HEADERS = {
 }
 
 _SZ_STOCK_PREFIXES = ("0", "3")
-# qh 实测单日 szse ≈ 861 条（≈29 页）；CnInfo max_pages=20 会丢第 21~29 页约 270 条。
-# 为真正补回被截断的尾部，翻页上限需覆盖单日全量；按 announceCount 提前终止，
-# 仅在 CnInfo szse 截断/失败时盘后触发，带缓存(4h)/熔断/逐页 timeout。
-_MAX_PAGES = 32
+_PAGE_SIZE = 30
+
+
+@dataclass
+class _DayPages:
+    # 只把连续核实的整页纳入断点；异常页的阳性可用，但不得计入查全。
+    rows: dict[str, dict[str, Any]] = field(default_factory=dict)
+    partial: list[dict[str, Any]] = field(default_factory=list)
+    total: int | None = None
+    pages: int = 0
+    reason: str = "pending"
+    running: bool = False
+    expires: float = 0.0
+    elapsed: float = 0.0
+    start_page: int = 1
+
+    def snapshot(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        return [*self.rows.values(), *self.partial], {
+            "complete": self.reason == "complete",
+            "reason": self.reason,
+            "pages": self.pages,
+            "total": self.total,
+            "unique_rows": len(self.rows),
+            "start_page": self.start_page,
+            "elapsed_seconds": round(self.elapsed, 3),
+        }
 
 
 class SzseAnnouncementProvider:
@@ -43,24 +67,9 @@ class SzseAnnouncementProvider:
             failure_threshold=2,
             cooldown_seconds=15 * 60,
         )
-        self._cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
-
-    # ------------------------------------------------------------------
-    # 缓存
-    # ------------------------------------------------------------------
-
-    def _get_cache(self, key: tuple[Any, ...]) -> Any | None:
-        entry = self._cache.get(key)
-        if entry is None:
-            return None
-        expires_at, value = entry
-        if time.time() > expires_at:
-            del self._cache[key]
-            return None
-        return value
-
-    def _set_cache(self, key: tuple[Any, ...], ttl: float, value: Any) -> None:
-        self._cache[key] = (time.time() + ttl, value)
+        self._cache: dict[str, _DayPages] = {}
+        # 锁只保护领取及快照发布；请求、节流、事件转换均不持锁。
+        self._lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # 核心查询
@@ -88,106 +97,179 @@ class SzseAnnouncementProvider:
     def query_with_coverage(
         self, trade_date: str, target_symbols: set[str] | None
     ) -> tuple[list[dict[str, Any]], bool]:
-        raw_items, complete = self._get_raw_items(trade_date)
-        if not raw_items:
-            return [], complete
+        events, witness = self._query(trade_date, target_symbols, background=False)
+        return events, witness["complete"]
 
+    def query_intraday(
+        self, trade_date: str, target_symbols: set[str] | None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """盘中不等待网络；返回本次读取时已发布的原页及同一截面的见证。"""
+        return self._query(trade_date, target_symbols, background=True)
+
+    def _query(
+        self, trade_date: str, target_symbols: set[str] | None, *, background: bool
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         from app.services.data.event_provider import (
             _classify_event,
             _make_fingerprint,
             _normalize_symbol_text,
         )
 
+        raw_items, witness = self._get_raw_items(trade_date, background=background)
         events: list[dict[str, Any]] = []
         for item in raw_items:
             # 完整市场覆盖不能漏掉同一公告关联的第二只目标股票。
             raw_codes = item.get("secCode")
             codes = raw_codes if isinstance(raw_codes, (list, tuple)) else [raw_codes]
-            for raw_code in dict.fromkeys(codes):
-                event = self._row_to_event(
-                    item,
-                    raw_code,
-                    trade_date,
-                    target_symbols,
-                    _make_fingerprint,
-                    _classify_event,
-                    _normalize_symbol_text,
-                )
-                if event is not None:
-                    events.append(event)
-        return events, complete
-
-    def _get_raw_items(self, trade_date: str) -> tuple[list[dict[str, Any]], bool]:
-        """抓取深交所单日全部页原始行，按 trade_date 缓存 4h；带熔断保护。"""
-        cache_key = ("szse_ann_raw", trade_date)
-        cached = self._get_cache(cache_key)
-        if cached is not None:
-            return cached
-
-        if self._breaker.is_open:
-            logger.debug("SZSE 公告 provider 熔断中，跳过 | trade_date=%s", trade_date)
-            return [], False
-
-        try:
-            raw_items: list[dict[str, Any]] = []
-            page_error = False
-            announce_count: int | None = None
-            for page_num in range(1, _MAX_PAGES + 1):
+            for raw_code in dict.fromkeys(str(c) for c in codes if c is not None):
+                # 异常页也可能包含可用公告，但不能把残缺代码补零映射到另一只股票。
+                if not re.fullmatch(r"[0-9]{6}", raw_code):
+                    continue
                 try:
-                    page_items, page_total = self._fetch_page(trade_date, page_num)
-                except Exception:
-                    # 翻页失败保留已获取结果，不把整个链路判死
-                    page_error = True
-                    logger.debug(
-                        "SZSE 公告第 %d 页获取失败 | trade_date=%s",
-                        page_num,
+                    event = self._row_to_event(
+                        item,
+                        raw_code,
                         trade_date,
+                        target_symbols,
+                        _make_fingerprint,
+                        _classify_event,
+                        _normalize_symbol_text,
+                    )
+                except Exception:
+                    logger.warning(
+                        "深交所公告转换失败 | date=%s symbol=%s",
+                        trade_date,
+                        raw_code,
                         exc_info=True,
                     )
-                    break
-                if announce_count is None and page_total is not None:
-                    announce_count = page_total
-                if not page_items:
-                    break
-                raw_items.extend(page_items)
-                # 按 announceCount 提前终止，避免空跑到 _MAX_PAGES
-                if announce_count is not None and len(raw_items) >= announce_count:
-                    break
-                # 逐页节流，避免 30+ 页连发触发 szse 限流
+                    witness.update(complete=False, reason="conversion_error")
+                    continue
+                if event is not None:
+                    events.append(event)
+        return events, witness
+
+    def _get_raw_items(
+        self, trade_date: str, *, background: bool
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        with self._lock:
+            now = time.monotonic()
+            day = self._cache.get(trade_date)
+            if day and (day.running or now < day.expires):
+                return day.snapshot()
+            if self._breaker.is_open:
+                rows, witness = (day or _DayPages()).snapshot()
+                return rows, {**witness, "reason": "circuit_open", "complete": False}
+            # 完整快照过期或上游换了截面才能从头建。普通断页延续已核实的前缀。
+            if not day or day.reason in {"complete", "total_changed"}:
+                day = _DayPages()
+                self._cache[trade_date] = day
+            for key, old in list(self._cache.items()):
+                if key != trade_date and not old.running and now >= old.expires:
+                    del self._cache[key]
+            day.running = True
+            day.reason = "fetching"
+            day.start_page = day.pages + 1
+            day.elapsed = 0.0
+            if background:
+                try:
+                    threading.Thread(
+                        target=self._refresh,
+                        args=(trade_date, day),
+                        name="szse-announcements",
+                        daemon=True,
+                    ).start()
+                except RuntimeError:
+                    day.running = False
+                    day.reason = "start_failed"
+                    logger.exception("深交所公告补页线程未启动 | date=%s", trade_date)
+                return day.snapshot()
+        self._refresh(trade_date, day)
+        with self._lock:
+            return day.snapshot()
+
+    def _refresh(self, trade_date: str, day: _DayPages) -> None:
+        started = time.monotonic()
+        reason = "interrupted"
+        try:
+            while True:
+                n = day.pages + 1
+                rows, total = self._fetch_page(trade_date, n)
+                if total is None or total < 0:
+                    reason = "missing_total"
+                elif day.total not in (None, total):
+                    reason = "total_changed"
+                elif len(rows) != min(_PAGE_SIZE, total - len(day.rows)):
+                    reason = "page_size_mismatch"
+                else:
+                    reason = "valid"
+                page = {}
+                positives = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        if reason == "valid":
+                            reason = "invalid_row"
+                        continue
+                    key = row.get("id") or row.get("annId")
+                    identity = str(key).strip() if type(key) in (str, int) else ""
+                    published = str(row.get("publishTime") or "")[:10]
+                    codes = row.get("secCode")
+                    codes = codes if isinstance(codes, list) else [codes]
+                    title = row.get("title")
+                    title = (
+                        re.sub(r"<[^>]+>", "", title).strip()
+                        if isinstance(title, str)
+                        else ""
+                    )
+                    duplicate = identity in day.rows or identity in page
+                    if not duplicate and title and published in ("", trade_date):
+                        positives.append(row)
+                    if (
+                        not identity
+                        or duplicate
+                        or not title
+                        or published not in ("", trade_date)
+                        or not codes
+                        or not all(re.fullmatch(r"[0-9]{6}", str(c)) for c in codes)
+                    ):
+                        if reason == "valid":
+                            reason = "invalid_or_duplicate_row"
+                        continue
+                    page[identity] = row
+                with self._lock:
+                    if reason != "valid":
+                        day.partial = positives
+                        break
+                    day.total = total
+                    day.rows.update(page)
+                    day.partial.clear()
+                    day.pages = n
+                    day.elapsed = time.monotonic() - started
+                    if len(day.rows) == total:
+                        reason = "complete"
+                        break
                 time.sleep(0.3)
-
-            if announce_count is not None and len(raw_items) < announce_count:
-                logger.debug(
-                    "SZSE 公告未取满 | trade_date=%s got=%d announceCount=%d max_pages=%d",
-                    trade_date,
-                    len(raw_items),
-                    announce_count,
-                    _MAX_PAGES,
+        except Exception as exc:
+            reason = type(exc).__name__
+            logger.warning(
+                "深交所公告请求中断 | date=%s page=%s",
+                trade_date,
+                day.pages + 1,
+                exc_info=True,
+            )
+        finally:
+            with self._lock:
+                day.running = False
+                day.elapsed = time.monotonic() - started
+                day.reason = reason
+                day.expires = time.monotonic() + (
+                    4 * 3600 if reason == "complete" else 60
                 )
-
-            # 仅当首页即网络失败且无任何数据时记一次熔断失败；否则视为成功（含合法空），
-            # 否则页内 except + 无条件 record_success 会让熔断永不打开。
-            if page_error and not raw_items:
-                self._breaker.record_failure()
-                return [], False
-
-            self._breaker.record_success()
-            complete = (
-                not page_error
-                and announce_count is not None
-                and len(raw_items) >= announce_count
-            )
-            result = (raw_items, complete)
-            self._set_cache(
-                cache_key, ttl=4 * 60 * 60 if complete else 60, value=result
-            )
-            return result
-        except Exception:
-            self._breaker.record_failure()
-            logger.debug(
-                "SZSE 公告查询整体失败 | trade_date=%s", trade_date, exc_info=True
-            )
-            return [], False
+                if reason == "complete" or day.pages >= day.start_page:
+                    self._breaker.record_success()
+                else:
+                    self._breaker.record_failure()
+                witness = day.snapshot()[1]
+            logger.info("深交所公告补页结束 | date=%s progress=%s", trade_date, witness)
 
     # ------------------------------------------------------------------
     # 内部
@@ -201,7 +283,7 @@ class SzseAnnouncementProvider:
             "stock": [],
             "seDate": [trade_date, trade_date],
             "channelCode": ["listedNotice_disc"],
-            "pageSize": 30,
+            "pageSize": _PAGE_SIZE,
             "pageNum": page_num,
         }
         resp = requests.post(
@@ -212,17 +294,12 @@ class SzseAnnouncementProvider:
         )
         resp.raise_for_status()
         data = resp.json()
-        if not isinstance(data, dict):
-            return [], None
-        rows = data.get("data") or []
-        if not isinstance(rows, list):
-            rows = []
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise ValueError("invalid SZSE announcement page")
         total = data.get("announceCount")
-        try:
-            total = int(total) if total is not None else None
-        except (TypeError, ValueError):
-            total = None
-        return rows, total
+        if isinstance(total, str) and total.isdecimal():
+            total = int(total)
+        return data["data"], total if type(total) is int else None
 
     @staticmethod
     def _row_to_event(
@@ -286,3 +363,8 @@ class SzseAnnouncementProvider:
                 "announcement_id": str(row.get("id") or row.get("annId", "")),
             },
         }
+
+
+# 服务对象按轮新建，不能让补页任务的生命周期依赖某一轮是否拿到可评分公告。
+# 只共享按日期隔离的交易所原件；盘后仍通过独立实例同步取数。
+intraday_szse = SzseAnnouncementProvider()

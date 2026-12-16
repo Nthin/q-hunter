@@ -546,6 +546,74 @@ def test_a11_reads_actual_bytes_and_fails_when_frozen_evidence_changes(tmp_path)
     )
 
 
+def test_ops_inflight_uses_completed_load_and_counts_skipped_inputs_once():
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    cycle = "5:2026-12-16:1030"
+    start = "2026-12-16T10:30:02+08:00"
+    end = "2026-12-16T10:30:38+08:00"
+    raw = {
+        "last_intraday_tick_started_at": "2026-12-16T10:31:03+08:00",
+        "last_intraday_tick_completed_at": end,
+        "candidate_count_after_budget": 200,
+        "candidate_budget": 200,
+        "tick_data_coordinator": {"cycle_id": cycle},
+        "completed_intraday_cycle": {
+            "cycle_id": cycle,
+            "started_at": start,
+            "completed_at": end,
+            "disabled_lanes_at_start": [],
+            "load": {
+                "candidate_budget": 150,
+                "candidate_count_after_budget": 2,
+                "next_candidate_budget": 200,
+                "partial_evaluation": False,
+            },
+        },
+        "candidate_progress": {
+            "budget_at_start": 150,
+            "evaluated": 2,
+            "held_at_start": 1,
+            "held_symbols_at_start": ["000001"],
+            "deduped_tick_available": {"000001": False},
+        },
+        "decision_rows_written": 1,
+        "decision_rows_deduped": 1,
+    }
+    probe = {
+        "id": cycle,
+        "started_at": start,
+        "completed_at": end,
+        "rows": [
+            {
+                "symbol": "600000",
+                "quality": {"announcement_coverage": {}},
+                "tick": {"available": True},
+            }
+        ],
+    }
+    view = mod.assess_completed_manifest(raw, 5)
+    inputs = mod.assess_cycle_inputs(view, probe)
+    assert inputs["status"] == "observed"
+    assert inputs["budget_at_start"] == 150 and inputs["next_candidate_budget"] == 200
+    assert inputs["evaluated_count"] == inputs["target_count"] == 2
+    assert inputs["decision_rows"] == inputs["nonheld_decision_rows"] == 1
+    assert inputs["missing_held_symbols"] == []
+    assert inputs["tick_inputs"] == {"available": 1, "unavailable": 1, "unknown": 0}
+    assert (
+        mod.assess_cycle_inputs(view, {**probe, "rows": []})["status"] == "incomplete"
+    )
+    assert (
+        mod.assess_cycle_inputs(view, {**probe, "id": "5:2026-12-16:1031"})["status"]
+        == "unknown"
+    )
+    raw["candidate_progress"].pop("deduped_tick_available")
+    old = mod.assess_cycle_inputs(mod.assess_completed_manifest(raw, 5), probe)
+    assert old["missing_held_symbols"] is None
+    assert old["tick_inputs"] == {"available": 1, "unavailable": 0, "unknown": 1}
+    raw.pop("completed_intraday_cycle")
+    assert not mod.assess_completed_manifest(raw, 5)
+
+
 def test_ops_empty_candidate_cycle_not_reported_as_invocation_failure():
     mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
     result = mod.assess_tick_prefetch(
@@ -577,6 +645,8 @@ def test_postmarket_cli_string_path_reaches_hash_audit(monkeypatch, tmp_path, ca
             "2026-10-26",
             "--session-id",
             "5",
+            "--raw-root",
+            str(tmp_path),  # 不将临时样本与本机同日的真实冻结原件混比
             "--decisions-json",
             str(source),
         ],

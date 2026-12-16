@@ -983,6 +983,7 @@ def test_missing_price_alignment_diagnostics_remain_persistable(previous_close):
 def test_event_coverage_after_dragon_reorder_and_across_ticks(monkeypatch, tmp_path):
     """真实预加载顺序；隔离外部源、验证增量参数以及失败后的再次获取。"""
     from datetime import datetime
+    from threading import Barrier, get_ident
     from time import monotonic
     from types import SimpleNamespace as NS
     from zoneinfo import ZoneInfo
@@ -1011,6 +1012,7 @@ def test_event_coverage_after_dragon_reorder_and_across_ticks(monkeypatch, tmp_p
     calls = []
 
     def fetch(day, *, target_symbols, **kw):
+        assert kw["intraday"] is True
         calls.append(set(target_symbols))
         if len(calls) == 2:
             return ProviderResult(ProviderStatus.ERROR)
@@ -1044,7 +1046,22 @@ def test_event_coverage_after_dragon_reorder_and_across_ticks(monkeypatch, tmp_p
             )
         ),
     )
-    monkeypatch.setattr(m, "_get_intraday_daily_bars_for_tick", lambda *a, **k: {})
+    # 必须在龙虎榜重排后与日线并行，日线和交易会话留在主线程。
+    main = get_ident()
+    overlap = Barrier(2, timeout=3)
+    prefetched = []
+
+    def prefetch(symbols, day, *, max_seconds):
+        prefetched.append((list(symbols), day))
+        overlap.wait()
+
+    def history(service, symbols, **kwargs):
+        assert get_ident() == main
+        overlap.wait()
+        assert prefetched[-1] == (list(symbols), "2026-11-27")
+        return {}
+
+    monkeypatch.setattr(m, "_get_intraday_daily_bars_for_tick", history)
     monkeypatch.setattr(m, "_get_prev_trade_date_cached", lambda *a: "2026-11-26")
     for key in ("_dragon_tiger_lane_cache", "_event_lane_cache"):
         monkeypatch.setattr(m, key, m.IntradayLaneCache(key))
@@ -1081,9 +1098,11 @@ def test_event_coverage_after_dragon_reorder_and_across_ticks(monkeypatch, tmp_p
             ),
             candidates=initial,
             execution_candidates=pool,
+            tick_coordinator=NS(prefetch=prefetch),
             requirements=NS(need_minute_bars=False, need_sector_data=False),
         )
         m._step_warmup_intraday_lanes(s)
+        assert prefetched[-1][0] == s.candidates
         return s
 
     rounds = [
@@ -1328,6 +1347,88 @@ def test_partial_cninfo_and_szse_pages_only_confirm_complete_market(
     assert result.query_info["coverage_complete_symbols"] == (
         ["000678", "600000"] if complete else ["600000"]
     )
+
+
+def test_intraday_szse_resumes_without_blocking_or_certifying_missing_page(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace as NS
+
+    from app.services.data import szse_announcement_provider as sz
+    from app.services.data.event_provider import EventDataProvider
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    day, target, empty = "2026-12-15", "000678", "000001"
+    total = 1420
+    now = 0.0
+    monkeypatch.setattr(sz, "time", NS(monotonic=lambda: now, sleep=lambda _: None))
+    source = sz.SzseAnnouncementProvider()
+    monkeypatch.setattr(sz, "intraday_szse", source)
+    entered, release, finished = Event(), Event(), Event()
+    calls = []
+    refresh = source._refresh
+
+    def run(*args):
+        try:
+            refresh(*args)
+        finally:
+            finished.set()
+
+    def page(date, n):
+        assert date == day
+        calls.append(n)
+        if n == 33 and calls.count(n) == 1:
+            entered.set()
+            assert release.wait(3)
+            raise TimeoutError("page 33")
+        return [
+            {
+                "id": str(i),
+                "secCode": [target if i == total else "000002"],
+                "title": "公告",
+                "publishTime": day,
+            }
+            for i in range(30 * (n - 1) + 1, min(30 * n, total) + 1)
+        ], total
+
+    monkeypatch.setattr(source, "_refresh", run)
+    monkeypatch.setattr(sz.SzseAnnouncementProvider, "_fetch_page", staticmethod(page))
+
+    def read():
+        # 服务每轮重建，不能因此丢失交易所后台任务或从头再拉。
+        provider = EventDataProvider()
+        monkeypatch.setattr(
+            provider._get_cninfo(),
+            "query_announcements",
+            lambda **kw: ProviderResult(ProviderStatus.MISSING_DATA),
+        )
+        return provider.fetch_market_events(
+            day, target_symbols={target, empty}, intraday=True
+        )
+
+    try:
+        assert read().query_info["coverage_complete_symbols"] == []
+        assert entered.wait(3)
+        busy = read().query_info
+        assert busy["coverage_complete_symbols"] == []
+        assert busy["szse_supplement"]["reason"] == "fetching"
+        assert busy["szse_supplement"]["unique_rows"] == 960
+    finally:
+        release.set()
+    assert finished.wait(3)
+    failed = read().query_info
+    assert failed["coverage_complete_symbols"] == []
+    assert failed["szse_supplement"]["reason"] == "TimeoutError"
+    finished.clear()
+    now += 61
+    read()
+    assert finished.wait(3)
+    for _ in range(2):
+        result = read()
+        assert result.query_info["coverage_complete_symbols"] == [empty, target]
+        assert result.query_info["szse_supplement"]["start_page"] == 33
+        assert result.query_info["szse_supplement"]["unique_rows"] == total
+        assert [event.symbol for event in result.data] == [target]
+    assert calls == [*range(1, 34), *range(33, 49)]
 
 
 @pytest.mark.parametrize("source", ["cninfo", "szse"])

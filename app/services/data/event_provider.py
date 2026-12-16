@@ -885,6 +885,8 @@ class EventDataProvider:
         page_size: int = 30,
         max_pages: int | None = None,
         target_symbols: set[str] | None = None,
+        *,
+        intraday: bool = False,
     ) -> ProviderResult:
         """抓取全市场当日公告事件（不限定标的）。
 
@@ -900,7 +902,7 @@ class EventDataProvider:
         score_events 浪费 LLM 调用在不参与 evaluate 的标的上。
 
         CnInfo szse 列失败 / DEGRADED / 分页截断时触发深交所 SZSE annList 补充源，
-        补齐全量深市公告后按 event_fingerprint 去重。
+        按 event_fingerprint 去重。盘中只消费当前深交所快照，不等补页完成。
         """
         from app.core.config import settings
 
@@ -994,10 +996,20 @@ class EventDataProvider:
         if need_szse:
             szse_supplement_triggered = True
             try:
-                szse = self._get_szse()
-                szse_rows, szse_complete = szse.query_with_coverage(
-                    trade_date, normalized_targets
-                )
+                if intraday:
+                    from app.services.data.szse_announcement_provider import (
+                        intraday_szse,
+                    )
+
+                    szse_rows, witness = intraday_szse.query_intraday(
+                        trade_date, normalized_targets
+                    )
+                    query_info["szse_supplement"] = witness
+                    szse_complete = witness["complete"]
+                else:
+                    szse_rows, szse_complete = self._get_szse().query_with_coverage(
+                        trade_date, normalized_targets
+                    )
                 if szse_rows:
                     # 构建已有指纹集合，按指纹去重
                     existing_fps = {e.event_fingerprint for e in cninfo_events}
@@ -1021,15 +1033,20 @@ class EventDataProvider:
                         [e for e in cninfo_events if e.extra.get("source") == "szse"]
                     )
                     logger.info(
-                        "SZSE 公告补充成功 | trade_date=%s supplement=%d total=%d",
+                        "SZSE 公告合并 | trade_date=%s complete=%s supplement=%d total=%d",
                         trade_date,
+                        szse_complete,
                         szse_supplement_count,
                         len(cninfo_events),
                     )
                 if szse_complete:
                     complete_columns.add("szse")
-            except Exception:
-                logger.debug("SZSE 公告补充失败", exc_info=True)
+            except Exception as exc:
+                query_info["szse_supplement"] = {
+                    "complete": False,
+                    "reason": type(exc).__name__,
+                }
+                logger.warning("SZSE 公告补充失败 | date=%s", trade_date, exc_info=True)
 
         sse_added = 0
         if "sse" not in complete_columns and (
