@@ -127,6 +127,10 @@ def _parse_risk_flag(value: Any) -> bool:
     return False
 
 
+class AuthenticationRejectedBatch(dict[int, dict[str, Any]]):
+    """HTTP 401，仍满足评分失败返回空映射的契约；不在共享 scorer 上存上次错误。"""
+
+
 class LLMEventScorer:
     """基于 OpenAI 兼容协议的 LLM 事件评分器。"""
 
@@ -236,7 +240,13 @@ class LLMEventScorer:
                 item["model"] = settings.llm_model
                 item["raw_response"] = raw_text
             return parsed
-        except Exception:
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 401:
+                # SDK 的异常正文可能包含密钥片段，不记录响应、请求头或堆栈。
+                logger.warning(
+                    "LLM 批量评分认证失败 | http_status=401 count=%d", len(events)
+                )
+                return AuthenticationRejectedBatch()
             logger.warning(
                 "LLM 批量评分调用失败 | model=%s count=%d max_completion_tokens=%d",
                 settings.llm_model,

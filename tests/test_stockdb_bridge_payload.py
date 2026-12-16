@@ -270,3 +270,86 @@ def test_stockdb_opener_ignores_proxy_environment(
     with opener.open(local_stockdb_stub, timeout=3) as response:
         assert response.status == 200
         assert b"600633" in response.read()
+
+
+def test_health_distinguishes_port_from_current_daily_data(monkeypatch):
+    from datetime import date
+    from urllib.error import URLError
+
+    from app.services.bridge_adapter import STOCKDB_HEALTH_TIMEOUT
+
+    monkeypatch.setattr(
+        bridge_main, "_STOCKDB_PROBE_SYMBOLS", [f"60000{i}" for i in range(5)]
+    )
+    monkeypatch.setattr(bridge_main, "_STOCKDB_FRESHNESS_CACHE", {})
+    monkeypatch.setattr(bridge_main, "_STOCKDB_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(bridge_main, "_stockdb_cst_today", lambda: date(2026, 12, 16))
+    seen = []
+
+    def rows(code, start, end, **kw):
+        seen.append(kw["timeout_seconds"])
+        if code == "600001":
+            return []
+        if code == "600002":
+            raise URLError(TimeoutError("timed out"))
+        if code == "600003":
+            return [{"date": 20261245}]
+        if code == "600004":
+            return [{"trade_date": "2026-12-17"}]
+        return [{"date": 20261215}, {"trade_date": "2026-12-14"}]
+
+    monkeypatch.setattr(bridge_main, "_stockdb_daily_rows", rows)
+    result = bridge_main._stockdb_health_payload(available=True, detail=True)
+    assert seen == [5] * 5 and STOCKDB_HEALTH_TIMEOUT > sum(seen)
+    assert result["available"] and not result["data_probe_ok"]
+    assert (
+        result["data_asof_date"] == "20261215" and result["data_probe_error_count"] == 4
+    )
+    assert [r["status"] for r in result["probe_results"]] == [
+        "ok",
+        "missing",
+        "timeout",
+        "invalid_date",
+        "invalid_date",
+    ]
+    assert bridge_main._stockdb_health_payload(available=True, detail=True)[
+        "freshness_cache_hit"
+    ]
+    monkeypatch.setattr(bridge_main, "_STOCKDB_FRESHNESS_CACHE", {})
+    monkeypatch.setattr(
+        bridge_main, "_stockdb_daily_rows", lambda *a, **kw: [{"date": 20261216}]
+    )
+    full = bridge_main._stockdb_health_payload(available=True, detail=True)
+    assert full["data_probe_ok"] and full["data_probe_error_count"] == 0
+    assert full["data_asof_date"] == "20261216"
+
+
+def test_daily_probe_checks_real_rows_and_does_not_infer_timeouts(monkeypatch, samples):
+    from datetime import date
+
+    from app.services.data.stockdb_shadow_service import StockDBShadowService
+
+    actual = stockdb_codec.loads(_body(samples["daily_bars_one_day_msgpack"]))
+    monkeypatch.setattr(bridge_main, "_stockdb_cst_today", lambda: date(2026, 7, 10))
+    monkeypatch.setattr(bridge_main, "_STOCKDB_PROBE_SYMBOLS", ["600633", "000001"])
+    for payload, expected in (
+        ({"items": actual}, ["ok", "wrong_symbol"]),
+        ({"data": {"rows": []}}, ["missing", "missing"]),
+        ({"error": "failure", "items": []}, ["error", "error"]),
+        ([None, *actual], ["error", "error"]),
+    ):
+        monkeypatch.setattr(bridge_main, "_STOCKDB_FRESHNESS_CACHE", {})
+        monkeypatch.setattr(
+            bridge_main, "_stockdb_get_payload", lambda *a, **kw: payload
+        )
+        health = bridge_main._stockdb_health_payload(available=True, detail=True)
+        assert [item["status"] for item in health["probe_results"]] == expected
+        assert not health["data_probe_ok"]
+        assert health["data_asof_date"] == ("20260710" if "ok" in expected else None)
+        verdict = StockDBShadowService._build_verdict({"health": health})
+        assert any("未查全" in msg for msg in verdict["risks"])
+        assert not any("全部超时" in msg for msg in verdict["risks"])
+        assert not any("新鲜度可接受" in msg for msg in verdict["passes"])
+    health["probe_results"] = [{"status": "timeout"}] * 2
+    verdict = StockDBShadowService._build_verdict({"health": health})
+    assert any("全部超时" in msg for msg in verdict["risks"])

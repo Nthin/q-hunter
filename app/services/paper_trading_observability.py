@@ -277,9 +277,7 @@ def build_risk_state(
         cash_flow_adjustment = "net_withdrawn_adjusted"
 
     adjusted_equity = (
-        round(current_equity + net_withdrawn, 2)
-        if current_equity is not None
-        else None
+        round(current_equity + net_withdrawn, 2) if current_equity is not None else None
     )
     economic_pnl = (
         round(adjusted_equity - baseline, 2)
@@ -359,32 +357,65 @@ def refresh_session_observability(
 
     该函数不 commit；调用方把它放在现有 daily/intraday finalize 事务中。
     """
-    from app.db.models import DecisionSnapshot, PaperTrade
+    from sqlalchemy import and_, func, select
+
+    from app.db.models import DecisionSnapshot as D, PaperTrade
     from app.services.decision_snapshot_helper import trade_datetime_cst
 
     day_start = trade_datetime_cst(trade_date, 0, 0, 0)
     day_end = trade_datetime_cst(trade_date, 23, 59, 59) + timedelta(seconds=1)
-    decisions = (
-        db.query(DecisionSnapshot)
-        .filter(
-            DecisionSnapshot.context_type == "paper_trading",
-            DecisionSnapshot.context_id == session.id,
-            DecisionSnapshot.decision_time >= day_start,
-            DecisionSnapshot.decision_time < day_end,
+    window = (
+        D.context_type == "paper_trading",
+        D.context_id == session.id,
+        D.decision_time >= day_start,
+        D.decision_time < day_end,
+    )
+    # 一条语句共享同一数据库快照。没有入场信号也保留全量计数行；不传输
+    # 持有/退出决策或整份策略 JSON，也不依赖旧 ORM 对象里的成交状态。
+    total = select(func.count().label("n")).select_from(D).where(*window).subquery()
+    stmt = (
+        select(
+            total.c.n,
+            D.symbol,
+            D.final_action,
+            D.linked_trade_id,
+            D.extra["entry_thesis", "primary_trigger"].label("thesis_primary"),
+            D.extra["primary_trigger"].label("primary_trigger"),
+            D.extra["top_hunt_code"].label("top_hunt_code"),
+            D.extra["dispatch", "outcome"].label("outcome"),
+            D.extra["config_generation", "generation_id"].label("generation_id"),
+            PaperTrade.filled_quantity,
         )
-        .all()
+        .select_from(total)
+        .outerjoin(D, and_(*window, D.final_action.in_(("open", "add"))))
+        .outerjoin(PaperTrade, PaperTrade.id == D.linked_trade_id)
     )
-    linked_trade_ids = [
-        decision.linked_trade_id
-        for decision in decisions
-        if decision.linked_trade_id is not None
-    ]
-    trades = (
-        db.query(PaperTrade).filter(PaperTrade.id.in_(linked_trade_ids)).all()
-        if linked_trade_ids
-        else []
-    )
+    decisions, trades = [], []
+    decision_count = 0
+    for row in db.execute(stmt):
+        decision_count = row.n
+        if row.final_action is None:
+            continue
+        decisions.append(
+            {
+                "symbol": row.symbol,
+                "final_action": row.final_action,
+                "linked_trade_id": row.linked_trade_id,
+                "extra": {
+                    "entry_thesis": {"primary_trigger": row.thesis_primary},
+                    "primary_trigger": row.primary_trigger,
+                    "top_hunt_code": row.top_hunt_code,
+                    "dispatch": {"outcome": row.outcome},
+                    "config_generation": {"generation_id": row.generation_id},
+                },
+            }
+        )
+        if row.linked_trade_id is not None:
+            trades.append(
+                {"id": row.linked_trade_id, "filled_quantity": row.filled_quantity}
+            )
     summary = summarize_entry_funnel(decisions, trades)
+    summary["decision_count"] = decision_count
     manifest = merge_entry_funnel_manifest(
         session.input_manifest,
         trade_date=trade_date,

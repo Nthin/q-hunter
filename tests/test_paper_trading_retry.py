@@ -7473,10 +7473,13 @@ def test_r18_reopened_row_reverification_and_pool_order_reserve_guard(monkeypatc
     assert fetch_starts == []
 
     # 下一充足轮 5/5 全部补齐（非持仓未被缓存为空）
-    _, st_s2, starts_s2 = _run_warmup(b_bars_1, b_start_syms, remaining_sec=59.5, lag_sec=0.0)
-    assert starts_s2 == b_start_syms[1:]
+    _, st_s2, starts_s2 = _run_warmup(
+        b_bars_1, b_start_syms, remaining_sec=59.5, lag_sec=0.0
+    )
+    # 非持仓请求并行，逐只只启动一次；最终交付顺序仍按优先级列表。
+    assert sorted(starts_s2) == b_start_syms[1:]
     assert st_s2.partial_evaluation is False
-    assert set(st_s2.intraday_daily_bars_cache) == set(b_start_syms)
+    assert list(st_s2.intraday_daily_bars_cache) == b_start_syms
 
     # B-cross: 余 10.6s 进入备池，持仓耗时 0.95s 跨过 10s 预留 -> 其余 4 只非持仓不再新发请求
     _reset_intraday()
@@ -7486,10 +7489,14 @@ def test_r18_reopened_row_reverification_and_pool_order_reserve_guard(monkeypatc
     assert starts_c == ["601371"]
     assert st_c.partial_evaluation is True
     assert st_c.partial_evaluation_reason == "deadline_reserved_for_orders"
-    assert st_c.intraday_daily_bars_cache.deferred_symbols == frozenset(b_cross_syms[1:])
-    _, st_c2, starts_c2 = _run_warmup(b_bars_2, b_cross_syms, remaining_sec=59.5, lag_sec=0.0)
-    assert starts_c2 == b_cross_syms[1:]
-    assert set(st_c2.intraday_daily_bars_cache) == set(b_cross_syms)
+    assert st_c.intraday_daily_bars_cache.deferred_symbols == frozenset(
+        b_cross_syms[1:]
+    )
+    _, st_c2, starts_c2 = _run_warmup(
+        b_bars_2, b_cross_syms, remaining_sec=59.5, lag_sec=0.0
+    )
+    assert sorted(starts_c2) == b_cross_syms[1:]
+    assert list(st_c2.intraday_daily_bars_cache) == b_cross_syms
 
 
 def test_daily_strategy_frame_does_not_relabel_history_or_bridge_a_missing_day():

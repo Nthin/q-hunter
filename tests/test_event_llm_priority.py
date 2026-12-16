@@ -577,3 +577,65 @@ class TestScoreMethodDownstreamTransmission:
 
         result = get_registry().get_instance("announcement_event").evaluate(ctx, "600000")
         assert result.detail["score_method"] == "event_score_0_1"
+
+
+def test_http_401_stops_only_this_batch_and_keeps_fallback_auditable(
+    provider, monkeypatch, caplog
+):
+    import httpx
+    from openai import OpenAI
+
+    from app.core.config import settings
+    from app.services.data.llm_scorer import LLMEventScorer
+
+    monkeypatch.setattr(settings, "llm_batch_size", 1)
+    monkeypatch.setattr(settings, "llm_max_tokens", 512, raising=False)
+    monkeypatch.setattr(settings, "llm_temperature", 1, raising=False)
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        if len(calls) == 2:
+            return httpx.Response(401, json={"error": {"message": "must-not-surface"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": '[{"index":0,"score":0.3}]',
+                        }
+                    }
+                ]
+            },
+        )
+
+    scorer = LLMEventScorer()
+    provider._llm_scorer = scorer
+    with OpenAI(
+        api_key="test-only",
+        base_url="http://localhost/v1",
+        http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+    ) as client:
+        scorer._client = client
+        events = [_mk_event(str(i), "regulatory") for i in range(4)]
+        events.append(_mk_event("other", "neutral"))
+        results = provider.score_events(events, llm_call_budget=3)
+        assert len(calls) == 2
+        audit = {k: v.llm_response for k, v in results.items()}
+        assert audit["0"]["score_method"] == SCORE_METHOD_LLM
+        assert audit["1"]["llm_failure_reason"] == "http_401"
+        assert audit["2"]["llm_failure_reason"] == "skipped_after_401"
+        assert all(
+            audit[k]["score_method"] == SCORE_METHOD_LLM_CALL_FAILED_KEYWORD
+            for k in ("1", "2")
+        )
+        assert audit["3"]["score_method"] == SCORE_METHOD_LLM_BUDGET_EXCEEDED_KEYWORD
+        assert audit["other"]["score_method"] == SCORE_METHOD_KEYWORD_NEUTRAL
+        assert "must-not-surface" not in str(audit) + caplog.text
+        assert (
+            provider.score_events([_mk_event("new", "regulatory")])["new"].llm_model
+            == "fake-llm"
+        )
+        assert len(calls) == 3

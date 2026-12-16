@@ -144,6 +144,8 @@ class IntradayLoadGuard:
     _interval_seconds: int = field(default=0, init=False)
     _tick_started_at: datetime | None = field(default=None, init=False)
     _manifest: dict[str, Any] = field(default_factory=dict, init=False)
+    _worker_feedback: dict[str, Any] | None = field(default=None, init=False)
+    _budget_feedback: dict[str, Any] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.breaker = CircuitBreakerAdapter(
@@ -151,6 +153,25 @@ class IntradayLoadGuard:
             reset_timeout_seconds=settings.paper_trading_intraday_load_reset_timeout_seconds,
             name="intraday-load-guard",
         )
+
+    def record_worker_completion(
+        self, receipt: dict[str, Any], duration: float, busy_slots: list[str]
+    ) -> dict[str, Any]:
+        """提交后才知道的调度占用：只校正扩容，不对同一轮再推进一次熔断器。"""
+        planned = receipt["planned_next_candidate_budget"]
+        actual = planned
+        if (duration > receipt["interval_seconds"] or busy_slots) and receipt[
+            "mode"
+        ] == "normal":
+            actual = min(planned, receipt["candidate_budget"])
+        profile = {
+            **receipt,
+            "duration_seconds": round(duration, 4),
+            "busy_slots": busy_slots,
+            "next_candidate_budget": actual,
+        }
+        self._worker_feedback = profile if actual < planned else None
+        return profile
 
     def begin_tick(
         self,
@@ -168,6 +189,21 @@ class IntradayLoadGuard:
 
         state = self._resolve_state()
         budget = self._compute_candidate_budget(state)
+        feedback, self._worker_feedback = self._worker_feedback, None
+        self._budget_feedback = None
+        previous = self._manifest.get("completed_intraday_cycle") or {}
+        if (
+            feedback
+            and state is IntradayLoadState.closed
+            and feedback["cycle_id"] == previous.get("cycle_id")
+            and feedback["completed_at"] == previous.get("completed_at")
+            and feedback["completed_at"]
+            == self._manifest.get("last_intraday_tick_completed_at")
+            and not self._manifest.get("last_intraday_tick_error_type")
+        ):
+            budget = min(budget, self._clamp_budget(feedback["next_candidate_budget"]))
+            self._next_candidate_budget = budget
+            self._budget_feedback = feedback
         disabled_data_lanes = self._disabled_lanes_for_state(state)
         mode = self._mode_for_state(state)
         reason = self._reason_for_state(state, budget)
@@ -382,6 +418,7 @@ class IntradayLoadGuard:
             "ewma_per_symbol_eval_ms": decision.ewma_per_symbol_eval_ms,
             "candidate_budget": decision.candidate_budget,
             "next_candidate_budget": self._next_candidate_budget,
+            "previous_worker_feedback": self._budget_feedback,
             "candidate_count_before_budget": decision.candidate_count_before_budget,
             "candidate_count_after_budget": decision.candidate_count_after_budget,
             "priority_count_before_budget": decision.priority_count_before_budget,
@@ -534,14 +571,12 @@ class IntradayLoadGuard:
         else:
             self._ewma_per_symbol_eval_seconds = None
 
-        restored_budget = manifest.get("next_candidate_budget") or manifest.get(
-            "candidate_budget"
-        )
-        if (
-            restore_per_symbol_ewma
-            and isinstance(restored_budget, (int, float))
-            and restored_budget > 0
-        ):
+        # 部分评估会高估单票耗时，但 complete_tick 已按失败策略折半。
+        # 不再因丢弃均值一并丢弃明确的下一预算，也不把旧起始预算当成下一预算。
+        restored_budget = manifest.get("next_candidate_budget")
+        if restored_budget is None and restore_per_symbol_ewma:
+            restored_budget = manifest.get("candidate_budget")
+        if isinstance(restored_budget, (int, float)) and restored_budget > 0:
             self._next_candidate_budget = self._clamp_budget(int(restored_budget))
         else:
             self._next_candidate_budget = None

@@ -9,9 +9,11 @@ import logging
 import math
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, cast
 
+from app.services import daily_perf_probe as _perf_probe
 from app.services.bridge_adapter import BridgeAdapter
 from app.services.data.akshare_provider import AkshareProvider
 from app.services.data.provider_base import ProviderResult, ProviderStatus
@@ -25,6 +27,10 @@ _PREFETCH_TIME_BUDGET_SECONDS = 8.0
 # 分钟线按 5 分钟 bar bucket 复用：同一 bucket 内 bar 序列不会新增，只有进行中
 # bar 的 volume 在变（close/high/low 由 _patch_minute_bars 用实时快照重写）。
 _MINUTE_BARS_CACHE_BUCKET_SECONDS = 300
+_MINUTE_PREFETCH_WORKERS = 4
+_minute_executor = ThreadPoolExecutor(
+    max_workers=_MINUTE_PREFETCH_WORKERS, thread_name_prefix="intraday-minute"
+)
 
 
 def _minute_bars_bucket(now: float | None = None) -> int:
@@ -84,12 +90,19 @@ class _MinuteBarsBucketCache:
 
     def _expire_minute_bars_cache_unlocked(self, bucket: int) -> bool:
         """bucket 翻转即整体失效；返回 True 表示当前 bucket 的缓存可用。"""
+        if self._bucket is not None and bucket < self._bucket:
+            return False
         if self._bucket != bucket:
             self._frames.clear()
             self._frame_owners.clear()
             self._bucket = bucket
             return False
         return True
+
+    def contains(self, key: tuple[str, str, str], bucket: int) -> bool:
+        # 仅放行缺失项；排队检查不是策略消费，不能虚增命中次数。
+        with self._lock:
+            return self._bucket == bucket and key in self._frames
 
     def take(
         self, key: tuple[str, str, str], bucket: int, provider_id: int | None = None
@@ -129,6 +142,8 @@ class _MinuteBarsBucketCache:
         except Exception:
             return
         with self._lock:
+            if self._bucket is not None and self._bucket > bucket:
+                return
             self._expire_minute_bars_cache_unlocked(bucket)
             self._frames[key] = frame
             self._frame_owners[key] = provider_id
@@ -396,6 +411,10 @@ class RealtimeMarketDataProvider:
         # 计数器暴露到盘中 manifest，用于区分「缓存未生效」与「已生效且全命中」。
         self._minute_bars_store = get_shared_minute_bars_cache()
         self._minute_bars_provider_id = self._minute_bars_store.note_provider_instance()
+        self._minute_jobs: dict[tuple[str, str, str], Future] = {}
+        self._prefetch_bucket: int | None = None
+        self._minute_deadline = 0.0
+        self._minute_cycle: dict[str, int] = {}
 
     @staticmethod
     def _payload_has_daily_prices(payload: dict[str, Any] | None) -> bool:
@@ -500,6 +519,8 @@ class RealtimeMarketDataProvider:
 
     def clear_prefetch_cache(self) -> None:
         """清除批量预取缓存。"""
+        self.finish_minute_prefetch()
+        self._minute_cycle = {}
         self._turnover_trade_date = None
         self._pytdx_cache.clear()
         self._sina_cache.clear()
@@ -619,6 +640,56 @@ class RealtimeMarketDataProvider:
         }
         return snapshot if snapshot.available else None
 
+    def prefetch_minute_bars(
+        self, symbols: list[str], trade_date: str, *, deadline: float
+    ) -> None:
+        """只在后台请求 GM；PyTDX 连接、缓存发布和快照修正仍属于消费线程。"""
+        self.finish_minute_prefetch()
+        bucket = self._prefetch_bucket = _minute_bars_bucket()
+        self._minute_deadline = deadline
+        self._minute_cycle = {
+            "workers": _MINUTE_PREFETCH_WORKERS,
+            "scheduled": 0,
+            "cached": 0,
+            "consumed": 0,
+            "gm_unavailable": 0,
+            "expired": 0,
+            "deferred": 0,
+        }
+
+        probe = _perf_probe.current()
+
+        def request(code: str):
+            if time.monotonic() >= deadline or _minute_bars_bucket() != bucket:
+                return None
+            with _perf_probe.bind_calls(probe, ""):
+                _perf_probe.incr("minute_prefetch_started")
+                with _perf_probe.timed_call("warmup.minute_gm") as slot:
+                    result = _get_gm_provider().get_minute_bars(
+                        code, trade_date, freq="5"
+                    )
+                    slot["outcome"] = result.status.value
+                    return result
+
+        for code in dict.fromkeys(str(s).strip().zfill(6) for s in symbols):
+            key = (code, trade_date, "5")
+            if self._minute_bars_store.contains(key, bucket):
+                self._minute_cycle["cached"] += 1
+                continue
+            if time.monotonic() >= deadline:
+                self._minute_cycle["deferred"] += 1
+                continue
+            self._minute_jobs[key] = _minute_executor.submit(request, code)
+            self._minute_cycle["scheduled"] += 1
+
+    def finish_minute_prefetch(self) -> None:
+        if self._minute_jobs:
+            self._minute_cycle["unused"] = len(self._minute_jobs)
+            for job in self._minute_jobs.values():
+                job.cancel()
+            self._minute_jobs.clear()
+        self._prefetch_bucket = None
+
     def get_minute_bars(
         self, symbol: str, trade_date: str, freq: str = "5"
     ) -> ProviderResult:
@@ -644,8 +715,51 @@ class RealtimeMarketDataProvider:
                     "rows": len(cached),
                 },
             )
-        result = self._fetch_minute_bars(code, trade_date, freq)
-        if result.available and result.data is not None:
+        job = self._minute_jobs.pop(key, None)
+        if job is not None and self._prefetch_bucket == bucket:
+            try:
+                result = job.result(
+                    timeout=max(0.0, self._minute_deadline - time.monotonic())
+                )
+            except TimeoutError:
+                job.cancel()
+                self._minute_cycle["deferred"] += 1
+                return ProviderResult(
+                    status=ProviderStatus.ERROR, error_message="minute prefetch timeout"
+                )
+            except Exception:
+                result = None
+                logger.warning("分钟线 GM 预取失败 | symbol=%s", code, exc_info=True)
+            if time.monotonic() >= self._minute_deadline:
+                self._minute_cycle["deferred"] += 1
+                return ProviderResult(
+                    status=ProviderStatus.UNAVAILABLE,
+                    degrade_reason="minute prefetch deadline",
+                )
+            if _minute_bars_bucket() != bucket:
+                self._minute_cycle["expired"] += 1
+                return self.get_minute_bars(code, trade_date, freq)
+            if (
+                result is None
+                or not result.available
+                or result.data is None
+                or getattr(result.data, "empty", False)
+            ):
+                self._minute_cycle["gm_unavailable"] += 1
+                result = self._fetch_pytdx_minute_bars(code, trade_date, freq)
+            else:
+                self._minute_cycle["consumed"] += 1
+        else:
+            if job is not None:
+                job.cancel()
+                self._minute_cycle["expired"] += 1
+            result = self._fetch_minute_bars(code, trade_date, freq)
+        if (
+            result.available
+            and result.data is not None
+            and not getattr(result.data, "empty", False)
+            and _minute_bars_bucket() == bucket
+        ):
             self._put_minute_bars_cache(key, bucket, result.data)
         return result
 
@@ -660,6 +774,11 @@ class RealtimeMarketDataProvider:
                 return gm_result
         except Exception:
             pass
+        return self._fetch_pytdx_minute_bars(code, trade_date, freq)
+
+    def _fetch_pytdx_minute_bars(
+        self, code: str, trade_date: str, freq: str
+    ) -> ProviderResult:
         if self._can_attempt_pytdx():
             pytdx_result = self._pytdx.get_minute_bars(code, trade_date, freq=freq)
             if pytdx_result.available:
@@ -692,4 +811,4 @@ class RealtimeMarketDataProvider:
 
     def minute_bars_cache_stats(self) -> dict[str, Any]:
         """缓存运行态回显：供盘中 manifest / 巡检判断缓存是否真的生效。"""
-        return self._minute_bars_store.stats()
+        return {**self._minute_bars_store.stats(), "prefetch": dict(self._minute_cycle)}

@@ -308,16 +308,24 @@ def _aggregate_event_score_method(
     而非 DB JSON 算子，跨 backend 兼容。
     """
     rows = (
-        db.query(EventScoreSnapshot.llm_response, EventScoreSnapshot.event_type)
+        db.query(
+            EventScoreSnapshot.llm_response,
+            EventScoreSnapshot.event_type,
+            EventScoreSnapshot.scored_at,
+        )
         .filter(EventScoreSnapshot.scored_at >= since_utc)
-        .limit(5000)
+        .order_by(EventScoreSnapshot.scored_at.desc(), EventScoreSnapshot.id.desc())
+        .limit(5001)
         .all()
     )
 
     method_counts: dict[str, int] = {}
     event_type_counts: dict[str, int] = {}
     total = 0
-    for llm_response, event_type in rows:
+    # 限量时取最近样本。计数是受影响的事件数，不是收到 401 的 HTTP 请求数。
+    auth_rejected = auth_skipped = 0
+    last_rejection = last_success = None
+    for llm_response, event_type, scored_at in rows[:5000]:
         total += 1
         payload = llm_response
         if isinstance(payload, str):
@@ -328,6 +336,31 @@ def _aggregate_event_score_method(
         method = None
         if isinstance(payload, dict):
             method = payload.get("score_method")
+            # 认证证据按实际响应时间归并；旧版成功记录没有响应时间，不能证明恢复。
+            observed_at = None
+            stamp = payload.get("llm_auth_observed_at")
+            if isinstance(stamp, str):
+                try:
+                    parsed = datetime.fromisoformat(stamp)
+                    if parsed.tzinfo is not None:
+                        observed_at = parsed
+                except ValueError:
+                    pass
+            if method == "llm" and observed_at is not None:
+                if last_success is None or observed_at > last_success:
+                    last_success = observed_at
+            if method == "llm_call_failed_keyword":
+                reason = payload.get("llm_failure_reason")
+                if reason == "http_401":
+                    auth_rejected += 1
+                elif reason == "skipped_after_401":
+                    auth_skipped += 1
+                if reason in ("http_401", "skipped_after_401"):
+                    rejected_at = observed_at or scored_at
+                    if rejected_at.tzinfo is None:
+                        rejected_at = rejected_at.replace(tzinfo=timezone.utc)
+                    if last_rejection is None or rejected_at > last_rejection:
+                        last_rejection = rejected_at
         method_str = method if isinstance(method, str) else "unknown"
         method_counts[method_str] = method_counts.get(method_str, 0) + 1
         if event_type:
@@ -348,12 +381,26 @@ def _aggregate_event_score_method(
     return {
         "since_utc": since_utc.isoformat(timespec="seconds"),
         "total_events": total,
+        "sample_truncated": len(rows) > total,
+        "llm_auth": {
+            "rejected_events": auth_rejected,
+            "skipped_events": auth_skipped,
+            "last_rejected_at": last_rejection.isoformat() if last_rejection else None,
+            "last_success_at": last_success.isoformat() if last_success else None,
+            "success_after_rejection": (
+                bool(last_success and last_success > last_rejection)
+                if last_rejection
+                else None
+            ),
+        },
         "score_method_counts": method_counts,
         "event_type_counts": event_type_counts,
         "llm_ratio": round(llm_ratio, 4),
         "legacy_fallback_ratio": round(fallback_ratio, 4),
         "runbook": (
-            "差距报告 §2.1 c 验收：llm_ratio > 0.60（预期从 ~0.12 回升）。"
+            "公告 LLM 认证被拒（401），未见此后成功响应；先核对服务地址和凭证，不调预算。"
+            if last_rejection and (not last_success or last_success <= last_rejection)
+            else "差距报告 §2.1 c 验收：llm_ratio > 0.60（预期从 ~0.12 回升）。"
             "若 legacy_fallback_ratio 中 'llm_disabled_keyword' 占主导，请先确认 "
             ".env 的 LLM_PROVIDER_TYPE / LLM_API_KEY；若 'llm_budget_exceeded_keyword' "
             "占主导，考虑把 llm_call_budget_per_run 从 500 上调。"

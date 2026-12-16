@@ -288,6 +288,15 @@ def assess_tick_prefetch(
         load_status = "degraded"
         verdicts.append(f"must_handle: deadline_ratio={ratio:.3f} 超 overrun={overrun}")
     duration = number(manifest.get("cycle_duration_seconds"))
+    worker = manifest.get("worker_profile") or {}
+    occupied = number(worker.get("duration_seconds"))
+    if worker.get("busy_slots") or (occupied is not None and occupied > interval):
+        load_status = "degraded"
+        verdicts.append(
+            f"must_handle: 盘中线程占用 {occupied}s，业务计时 {duration}s，调度忙跳 {worker.get('busy_slots')}"
+        )
+    elif "worker_profile" in manifest and occupied is None:
+        verdicts.append("unknown: 未匹配同一轮提交后的线程耗时，不判没有漏调")
     if (
         duration is not None
         and duration > interval
@@ -347,6 +356,7 @@ def assess_tick_prefetch(
         "budget_seconds": budget,
         "fetch_elapsed_seconds": elapsed,
         "cycle_duration_seconds": duration,
+        "worker_profile": worker or None,
         "interval_seconds": interval,
         "deadline_ratio": ratio,
         "overrun_ratio_threshold": overrun,
@@ -370,6 +380,10 @@ def assess_tick_prefetch(
             k: stats.get(k)
             for k in (
                 "fetch_attempts",
+                "rr_advanced_on_shrink",
+                "rr_pass_id",
+                "rr_registered",
+                "rr_deferred",
                 "remote_fetches",
                 "remote_fetches_semantics",
                 "http_requests",
@@ -588,7 +602,7 @@ def assess_quote_price_fields(stats: dict, manifest: dict) -> dict:
     }
 
 
-def assess_completed_manifest(raw, session_id):
+def assess_completed_manifest(raw, session_id, worker_profile=None):
     """API 与数据库共用同一完成时点选择规则。旧版仅允许未被下一轮覆盖的快照。"""
     from datetime import datetime, timedelta, timezone
 
@@ -630,6 +644,16 @@ def assess_completed_manifest(raw, session_id):
         return {}
     if str(view.get("partial_evaluation_reason")).startswith("exception:"):
         return {}
+    if worker_profile is not None:
+        worker = (worker_profile.get("sessions") or {}).get(str(session_id)) or {}
+        if worker.get("cycle_id") == cycle and worker.get("completed_at") == end:
+            view = {
+                **view,
+                "worker_profile": worker,
+                "next_candidate_budget": worker.get("next_candidate_budget"),
+            }
+        else:
+            view = {**view, "worker_profile": None}
     return {
         **view,
         "last_intraday_tick_started_at": start,
@@ -1223,7 +1247,7 @@ bridge_agent_commands = {
     "running": bridge_fetch(bridge_base_url, "/agent/commands", bridge_token, {"status": "running", "limit": 20}, timeout=TIMEOUT),
     "failed": bridge_fetch(bridge_base_url, "/agent/commands", bridge_token, {"status": "failed", "limit": 20}, timeout=TIMEOUT),
 }
-stockdb_direct_health = bridge_fetch(bridge_base_url, "/stockdb/health", bridge_token, timeout=TIMEOUT)
+stockdb_direct_health = bridge_fetch(bridge_base_url, "/stockdb/health", bridge_token, timeout=max(30, TIMEOUT))
 stockdb_daily_bars = bridge_fetch(
     bridge_base_url,
     "/stockdb/daily-bars",
@@ -1281,7 +1305,13 @@ runtime_data = (intraday_runtime.get("data") or {}) if intraday_runtime.get("ok"
 config_data = (system_config.get("data") or {}) if system_config.get("ok") else {}
 session_data = (session_detail.get("data") or {}) if session_detail and session_detail.get("ok") else {}
 session_input_manifest = session_data.get("input_manifest") or {}
-completed_manifest = assess_completed_manifest(session_input_manifest, (selected_session or {}).get("id"))
+worker_profile = config_data.get("paper_trading_last_intraday_worker_profile") or {}
+completed_manifest = assess_completed_manifest(session_input_manifest, (selected_session or {}).get("id"), worker_profile)
+if completed_manifest and not completed_manifest.get("worker_profile"):
+    # 初次读取配置与会话间隔着外部探针；只重读一次，不把另一轮耗时拼到本轮。
+    current_config = fetch(f"{BASE}/system/config")
+    worker_profile = (current_config.get('data') or {}).get('paper_trading_last_intraday_worker_profile') or {} if current_config.get('ok') else {}
+    completed_manifest = assess_completed_manifest(session_input_manifest, (selected_session or {}).get("id"), worker_profile)
 group_snapshot = session_data.get("group_snapshot") or {}
 group_members = group_snapshot.get("members") or []
 enabled_member_codes = {
@@ -1470,6 +1500,10 @@ stockdb_probe_summary = {
         "trade_day_lag": stockdb_health_data.get("trade_day_lag"),
         "freshness_status": stockdb_health_data.get("freshness_status"),
         "probe_symbols": stockdb_health_data.get("probe_symbols"),
+        "probe_timeout_seconds": stockdb_health_data.get("probe_timeout_seconds"),
+        "data_probe_ok": stockdb_health_data.get("data_probe_ok"),
+        "data_probe_error_count": stockdb_health_data.get("data_probe_error_count"),
+        "probe_statuses": [item.get("status") for item in stockdb_health_data.get("probe_results") or [] if isinstance(item, dict)] or None,
         "checked_at": stockdb_health_data.get("checked_at"),
         "freshness_cache_hit": stockdb_health_data.get("freshness_cache_hit"),
     },
@@ -1509,9 +1543,16 @@ stockdb_probe_summary = {
         "error": stockdb_share_batch.get("error"),
     },
 }
-if not stockdb_direct_health.get("ok") or ((stockdb_direct_health.get("data") or {}).get("available") is not True):
+if not stockdb_direct_health.get("ok") or stockdb_health_data.get("available") is not True:
     risks.append("Windows bridge /stockdb/health 不可用")
 else:
+    if stockdb_health_data.get("data_probe_ok") is False:
+        risks.append(
+            f"StockDB 端口可达但近期日线未查全：异常 {stockdb_health_data.get('data_probe_error_count')}，"
+            f"状态 {stockdb_probe_summary['freshness']['probe_statuses']}；固定历史样本不可替代"
+        )
+    elif stockdb_health_data.get("data_probe_ok") is not True:
+        suggestions.append("StockDB 缺近期日线探针结果，查全状态未知")
     freshness_status = stockdb_health_data.get("freshness_status")
     trade_day_lag = stockdb_health_data.get("trade_day_lag")
     try:
@@ -1893,8 +1934,17 @@ if isinstance(rh_data, dict):
                 "dragon_tiger 最近 3 个交易日存在唯一触发数超过 15，"
                 "需复核 min_cross_section_pct 是否过松"
             )
-    # event 链路：LLM 启用但占比极低说明预算不够 or 命中 budget_exceeded 多
-    if ev_total >= 100 and ev_llm_ratio < 0.30 and ev_fallback_ratio > 0.40:
+    auth = ev_section.get("llm_auth") or {}
+    auth_pending = auth.get("last_rejected_at") and not auth.get("success_after_rejection")
+    if auth_pending:
+        risks.append(
+            f"公告 LLM 认证被拒（HTTP 401）：最近 {auth['last_rejected_at']}；"
+            f"样本内被拒事件 {auth.get('rejected_events')} 条，同批跳过 {auth.get('skipped_events')} 条。"
+            "未见此后评分成功，先核对服务地址和凭证，不调预算"
+        )
+    elif auth.get("success_after_rejection"):
+        suggestions.append(f"公告 LLM 曾有 401，此后样本已有成功评分 {auth.get('last_success_at')}，不代表全部恢复")
+    elif ev_total >= 100 and ev_llm_ratio < 0.30 and ev_fallback_ratio > 0.40:
         suggestions.append(
             f"event 评分链路 LLM 占比 {ev_llm_ratio:.2%}、legacy_fallback 占比 {ev_fallback_ratio:.2%}（样本 {ev_total}）；"
             " 检查 llm_call_budget_per_run 是否需要上调，或 .env 的 LLM_PROVIDER_TYPE 是否真实生效"
@@ -1902,21 +1952,21 @@ if isinstance(rh_data, dict):
     # budget_exceeded 占比过高单独提示
     method_counts = ev_section.get("score_method_counts") or {}
     budget_count = int(method_counts.get("llm_budget_exceeded_keyword") or 0)
-    if ev_total > 0 and budget_count / max(ev_total, 1) > 0.30:
+    if not auth_pending and ev_total > 0 and budget_count / max(ev_total, 1) > 0.30:
         suggestions.append(
             f"event 链路 llm_budget_exceeded_keyword 占比 {budget_count}/{ev_total}，"
             "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 500 上调"
         )
     # llm_call_failed_keyword 突增：先查 LLM 服务/API 配置，不直接调预算
     failed_count = int(method_counts.get("llm_call_failed_keyword") or 0)
-    if ev_total >= 100 and failed_count / max(ev_total, 1) > 0.10:
+    if not auth_pending and ev_total >= 100 and failed_count / max(ev_total, 1) > 0.10:
         risks.append(
             f"event 链路 llm_call_failed_keyword 占比 {failed_count}/{ev_total}（>10%）："
             "LLM 服务/API 配置或网络异常，先查 .env 的 LLM_PROVIDER_TYPE / LLM_API_KEY 与调用失败原因，"
             "不要直接调预算"
         )
     # 新增：LLM 恢复到高健康度 → 如果曾因噪声上调过 budget,可评估是否回调
-    if ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
+    if not auth_pending and ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
         suggestions.append(
             f"event 链路 LLM 占比 {ev_llm_ratio:.2%}（样本 {ev_total}），budget_exceeded=0 且 legacy_fallback<5%；"
             "若曾把 llm_call_budget_per_run 从 200 上调到 500，可考虑回调观察：若仍健康则长期保留 500，否则回 200 节省成本"

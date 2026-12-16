@@ -251,6 +251,49 @@ class TestEventScoreMethodAggregation:
         assert ev["legacy_fallback_ratio"] == pytest.approx(0.5, rel=1e-3)
         assert ev["event_type_counts"]["regulatory"] == 2
 
+    def test_401_recovery_uses_response_time_not_freeze_order(self, db, client):
+        now = _utcnow()
+
+        def store(index, method, offset=None, reason=None):
+            payload = {"score_method": method}
+            if offset is not None:
+                payload["llm_auth_observed_at"] = (
+                    now + timedelta(seconds=offset)
+                ).isoformat()
+            if reason:
+                payload["llm_failure_reason"] = reason
+            db.add(
+                EventScoreSnapshot(
+                    context_type="paper_trading",
+                    context_id=1,
+                    event_fingerprint=f"auth_{index}",
+                    symbol="600000",
+                    event_type="regulatory",
+                    raw_text="test",
+                    score=0.0,
+                    llm_model="test",
+                    llm_response=payload,
+                    scored_at=now,
+                    frozen=True,
+                )
+            )
+
+        def read_auth():
+            db.commit()
+            response = client.get("/api/system/runtime-health")
+            assert response.status_code == 200
+            return response.json()["event_score_method"]["llm_auth"]
+
+        store(0, "llm_call_failed_keyword", -2, "http_401")
+        store(1, "llm_call_failed_keyword", -2, "skipped_after_401")
+        store(2, "llm", -3)  # 提前请求成功，但后写入。
+        store(3, "llm")  # 历史行无响应时点。
+        auth = read_auth()
+        assert auth["rejected_events"] == auth["skipped_events"] == 1
+        assert auth["success_after_rejection"] is False
+        store(4, "llm", -1)
+        assert read_auth()["success_after_rejection"] is True
+
     def test_missing_score_method_counted_as_unknown(self, db, client):
         """历史 snapshot 如果没写 score_method，应归 unknown 而非抛错。"""
         db.add(
@@ -595,6 +638,21 @@ def test_ops_inflight_uses_completed_load_and_counts_skipped_inputs_once():
     inputs = mod.assess_cycle_inputs(view, probe)
     assert inputs["status"] == "observed"
     assert inputs["budget_at_start"] == 150 and inputs["next_candidate_budget"] == 200
+    worker = {
+        "cycle_id": cycle,
+        "completed_at": end,
+        "duration_seconds": 64.6,
+        "busy_slots": ["2026-12-16T10:31"],
+        "planned_next_candidate_budget": 200,
+        "next_candidate_budget": 150,
+    }
+    profile = {"sessions": {"5": worker}}
+    aligned = mod.assess_completed_manifest(raw, 5, profile)
+    assert mod.assess_cycle_inputs(aligned, probe)["next_candidate_budget"] == 150
+    assert mod.assess_tick_prefetch({}, aligned)["load_status"] == "degraded"
+    worker["completed_at"] = start
+    stale = mod.assess_completed_manifest(raw, 5, profile)
+    assert stale["worker_profile"] is None and stale["next_candidate_budget"] == 200
     assert inputs["evaluated_count"] == inputs["target_count"] == 2
     assert inputs["decision_rows"] == inputs["nonheld_decision_rows"] == 1
     assert inputs["missing_held_symbols"] == []

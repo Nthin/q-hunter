@@ -59,6 +59,9 @@ class PaperTradingScheduler:
         self._intraday_worker_started_at: datetime | None = None
         self._intraday_worker_completed_at: datetime | None = None
         self._intraday_worker_last_error: str | None = None
+        self._intraday_busy_slots: set[str] = set()
+        self._intraday_receipts: dict[int, dict[str, Any]] = {}
+        self._intraday_worker_last_profile: dict[str, Any] | None = None
 
         # daily execution worker（异步线程 + 超时检测）
         self._daily_lock = Lock()
@@ -511,8 +514,17 @@ class PaperTradingScheduler:
         with self._intraday_lock:
             future = self._intraday_future
             if future is not None and not future.done():
+                slot = now_cst.strftime("%Y-%m-%dT%H:%M")
+                if (
+                    self._intraday_worker_started_at
+                    and slot
+                    != self._intraday_worker_started_at.strftime("%Y-%m-%dT%H:%M")
+                ):
+                    self._intraday_busy_slots.add(slot)
                 return
 
+            self._intraday_busy_slots.clear()
+            self._intraday_receipts.clear()
             future = Future()
             self._intraday_future = future
             self._intraday_worker_started_at = now_cst
@@ -538,6 +550,8 @@ class PaperTradingScheduler:
         避免单会话超时吃掉整个 60s slot 导致后续会话错过 tick；
         单会话时保持当前线程直接执行（无额外线程开销）。
         """
+        started = time_module.monotonic()
+        started_at = datetime.now(_CST)
         try:
             db = SessionLocal()
             try:
@@ -585,6 +599,30 @@ class PaperTradingScheduler:
                 if self._intraday_future is future:
                     self._intraday_worker_completed_at = datetime.now(_CST)
                     self._intraday_future = None
+                    if self._intraday_receipts:
+                        from app.services.paper_trading_intraday import (
+                            _get_intraday_load_guard,
+                        )
+
+                        duration = time_module.monotonic() - started
+                        busy_slots = sorted(self._intraday_busy_slots)
+                        profiles = {
+                            str(sid): _get_intraday_load_guard(
+                                sid
+                            ).record_worker_completion(receipt, duration, busy_slots)
+                            for sid, receipt in self._intraday_receipts.items()
+                        }
+                        self._intraday_worker_last_profile = {
+                            "started_at": started_at.isoformat(),
+                            "finished_at": self._intraday_worker_completed_at.isoformat(),
+                            "sessions": profiles,
+                        }
+                        if busy_slots:
+                            logger.warning(
+                                "盘中调度忙跳 | duration=%.3f slots=%s",
+                                duration,
+                                busy_slots,
+                            )
             if not future.done():
                 future.set_result(None)
 
@@ -595,7 +633,11 @@ class PaperTradingScheduler:
         db = SessionLocal()
         try:
             svc = PaperTradingService(db)
-            svc.daily.execute_intraday(session_id, now_cst=now_cst)
+            result = svc.daily.execute_intraday(session_id, now_cst=now_cst)
+            receipt = (result or {}).get("worker_receipt")
+            if receipt:
+                with self._intraday_lock:
+                    self._intraday_receipts[session_id] = receipt
             with self._executed_lock:
                 self._intraday_executed.add((session_id, slot))
         except ValueError as exc:
@@ -1247,6 +1289,7 @@ class PaperTradingScheduler:
             "dragon_tiger_premarket_refresh": dict(
                 self._dragon_tiger_premarket_refresh
             ),
+            "last_intraday_worker_profile": self._intraday_worker_last_profile,
             "last_daily_worker_profile": self._daily_worker_last_profile,
             "daily_worker_running": daily_worker_running,
             "daily_worker_stuck": daily_worker_stuck,

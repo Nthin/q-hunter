@@ -2037,37 +2037,55 @@ def _stockdb_health_payload(
     if is_available:
         end_dt = _stockdb_cst_today()
         start_dt = end_dt - timedelta(days=14)
+        # 与真实日线同一单票超时；串行锁排队也占用探针预算，给客户端返回留余量。
+        probe_deadline = now_mono + 25.0
         asof_candidates: list[str] = []
         for probe in _STOCKDB_PROBE_SYMBOLS:
             symbol_6 = _normalize_stockdb_symbol(probe)
             item: dict[str, Any] = {"symbol": symbol_6, "status": "error"}
+            started = time.monotonic()
+            if started >= probe_deadline:
+                probe_results.append({"symbol": symbol_6, "status": "not_started"})
+                continue
             try:
                 rows = _stockdb_daily_rows(
                     symbol_6,
                     start_dt.strftime("%Y%m%d"),
                     end_dt.strftime("%Y%m%d"),
                     require_available=False,
-                    timeout_seconds=min(2.0, _STOCKDB_TIMEOUT_SECONDS),
+                    timeout_seconds=_STOCKDB_TIMEOUT_SECONDS,
+                    probe_deadline=probe_deadline,
                 )
                 if not rows:
                     item["status"] = "missing"
+                elif any(
+                    _normalize_stockdb_symbol(row[key]) != symbol_6
+                    for row in rows
+                    for key in ("code", "symbol")
+                    if key in row
+                ):
+                    item["status"] = "wrong_symbol"
                 else:
-                    latest = sorted(
-                        rows,
-                        key=lambda row: str(
-                            row.get("date") or row.get("trade_date") or ""
-                        ),
-                    )[-1]
-                    latest_date = str(
-                        latest.get("date") or latest.get("trade_date") or ""
-                    ).replace("-", "")[:8]
-                    item["status"] = "ok"
-                    item["data_asof_date"] = latest_date
-                    if latest_date:
+                    dates = [
+                        _parse_yyyymmdd(
+                            row.get("date") or row.get("trade_date"), name="date"
+                        ).date()
+                        for row in rows
+                    ]
+                    if min(dates) < start_dt or max(dates) > end_dt:
+                        item["status"] = "invalid_date"
+                    else:
+                        latest_date = max(dates).strftime("%Y%m%d")
+                        item.update(status="ok", data_asof_date=latest_date)
                         asof_candidates.append(latest_date)
             except Exception as exc:
-                item["status"] = "error"
+                cause = exc.__cause__ or exc
+                if isinstance(getattr(cause, "reason", cause), TimeoutError):
+                    item["status"] = "timeout"
+                elif isinstance(exc, HTTPException) and exc.status_code == 400:
+                    item["status"] = "invalid_date"
                 item["error"] = str(exc)
+            item["seconds"] = round(time.monotonic() - started, 3)
             probe_results.append(item)
         if asof_candidates:
             data_asof_date = max(asof_candidates)
@@ -2098,9 +2116,10 @@ def _stockdb_health_payload(
         "freshness_status": freshness_status,
         "data_probe_ok": data_probe_ok,
         "data_probe_error_count": data_probe_error_count,
+        "probe_timeout_seconds": _STOCKDB_TIMEOUT_SECONDS,
         "data_probe_note": (
-            "available 仅代表 127.0.0.1:7899 端口可达；data_probe_ok=false 表示"
-            "端口通但数据查询失败，此时所有 /stockdb/* 数据路由必然失败"
+            "available 仅表示端口可达；data_probe_ok 要求所有近期日线探针均返回有效日期。"
+            "部分失败时截至日仅代表成功样本，不能据此推断其他数据路由。"
         ),
         "probe_symbols": [item.get("symbol") for item in probe_results],
         "probe_results": probe_results,
@@ -2195,6 +2214,7 @@ def _stockdb_get_payload(
     *,
     require_available: bool = True,
     timeout_seconds: float | None = None,
+    probe_deadline: float | None = None,
 ) -> Any:
     """请求 StockDB 并返回已解析的结构化载荷。
 
@@ -2210,7 +2230,18 @@ def _stockdb_get_payload(
     url = f"http://{_STOCKDB_HOST}:{_STOCKDB_PORT}/?{query}"
     timeout = _STOCKDB_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        with _STOCKDB_REQUEST_LOCK:
+        wait_seconds = (
+            -1
+            if probe_deadline is None
+            else max(0.0, probe_deadline - time.monotonic())
+        )
+        if not _STOCKDB_REQUEST_LOCK.acquire(timeout=wait_seconds):
+            raise TimeoutError("stockdb probe lock timeout")
+        try:
+            if probe_deadline is not None:
+                timeout = min(timeout, probe_deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError("stockdb probe deadline")
             request = urllib.request.Request(
                 url,
                 headers={
@@ -2220,6 +2251,8 @@ def _stockdb_get_payload(
             with _stockdb_opener().open(request, timeout=timeout) as response:
                 raw = response.read()
                 content_type = str(response.headers.get("Content-Type") or "")
+        finally:
+            _STOCKDB_REQUEST_LOCK.release()
     except urllib.error.HTTPError as exc:
         raise HTTPException(
             status_code=502, detail=f"stockdb http error: {exc.code} (url={url})"
@@ -2231,18 +2264,25 @@ def _stockdb_get_payload(
     return _decode_stockdb_payload(raw, content_type=content_type)
 
 
-def _extract_stockdb_rows(payload: Any) -> list[dict[str, Any]]:
+def _extract_stockdb_rows(payload: Any, *, probe: bool = False) -> list[dict[str, Any]]:
     if isinstance(payload, list):
-        return [row for row in payload if isinstance(row, dict)]
+        rows = [row for row in payload if isinstance(row, dict)]
+        if probe and len(rows) != len(payload):
+            raise ValueError("invalid stockdb probe row")
+        return rows
     if isinstance(payload, dict):
+        if probe and (payload.get("error") or payload.get("ok") is False):
+            raise ValueError("stockdb probe returned an error")
         for key in ("items", "data", "rows", "values", "vals"):
             value = payload.get(key)
             if isinstance(value, list):
-                return [row for row in value if isinstance(row, dict)]
+                return _extract_stockdb_rows(value, probe=probe)
             if isinstance(value, dict):
-                nested = _extract_stockdb_rows(value)
-                if nested:
+                nested = _extract_stockdb_rows(value, probe=probe)
+                if nested or probe:
                     return nested
+    if probe:
+        raise ValueError("invalid stockdb probe payload")
     return []
 
 
@@ -2261,6 +2301,7 @@ def _stockdb_daily_rows(
     *,
     require_available: bool = True,
     timeout_seconds: float | None = None,
+    probe_deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     payload = _stockdb_get_payload(
         {
@@ -2271,8 +2312,9 @@ def _stockdb_daily_rows(
         },
         require_available=require_available,
         timeout_seconds=timeout_seconds,
+        probe_deadline=probe_deadline,
     )
-    return _extract_stockdb_rows(payload)
+    return _extract_stockdb_rows(payload, probe=probe_deadline is not None)
 
 
 def _stockdb_minute_rows(

@@ -42,8 +42,8 @@ import json
 import logging
 import math
 import time as _time_mod
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, time as time_type, timedelta
 from typing import TYPE_CHECKING, Any
@@ -288,6 +288,11 @@ def _get_intraday_load_guard(session_id: int) -> IntradayLoadGuard:
 
 
 _TICK_PREFETCH_RESERVE_SECONDS = 30.0
+_HISTORY_WORKERS = 4
+# 不能在每轮 with 退出时无限等慢源，也不能超时后再开一池叠加请求。
+_history_executor = ThreadPoolExecutor(
+    max_workers=_HISTORY_WORKERS, thread_name_prefix="intraday-history"
+)
 
 
 def _remaining_cycle_seconds(
@@ -697,12 +702,16 @@ def _run_intraday_cycle(state: _IntradayTickState) -> dict[str, Any]:
 
     # Step 4: 4 条 lane 预热（events / northbound / dragon_tiger / sector）+
     #        xueqiu_hot_stock + 盘中日线批量缓存
-    with _perf_probe.step("step4.warmup_lanes"):
-        _step_warmup_intraday_lanes(state)
+    try:
+        with _perf_probe.step("step4.warmup_lanes"):
+            _step_warmup_intraday_lanes(state)
 
-    # Step 5: 逐 symbol 评估，分类为 open / add / exit / reduce 四组
-    with _perf_probe.step("step5.evaluate"):
-        _step_evaluate_intraday_symbols(state)
+        # Step 5: 逐 symbol 评估，分类为 open / add / exit / reduce 四组
+        with _perf_probe.step("step5.evaluate"):
+            _step_evaluate_intraday_symbols(state)
+    finally:
+        if state.need_minute:
+            state.gateway.finish_minute_prefetch()
 
     # Step 6: time_stop_days 超时止损补丁
     with _perf_probe.step("step6.time_stop"):
@@ -1237,7 +1246,19 @@ def _step_warmup_intraday_lanes(state: _IntradayTickState) -> None:
         state.dragon_tiger_runtime["lane_source"] = dt_lane_result.source
         _apply_dragon_tiger_priority(state)
 
-    # 只有逐笔预取可移出主线程。报价、日线、公告评分和交易会话仍归原线程。
+    # 最终名单已确定。只有独立行情请求移出主线程，持仓优先；不传递交易会话。
+    if state.need_minute and load_guard.should_enable_lane(
+        "minute_bars",
+        load_decision,
+        _remaining_cycle_seconds(state.cycle_monotonic_start, interval_seconds),
+    ):
+        state.gateway.prefetch_minute_bars(
+            state.candidates,
+            trade_date,
+            deadline=state.cycle_monotonic_start
+            + interval_seconds
+            - settings.paper_trading_intraday_load_reserved_seconds,
+        )
     coordinator = state.tick_coordinator
     if coordinator is None or "tick_data" in load_decision.disabled_data_lanes:
         _warm_final_candidate_lanes(state)
@@ -1314,6 +1335,13 @@ def _warm_final_candidate_lanes(state: _IntradayTickState) -> None:
         stats=state.intraday_bars_stats,
         held_symbols=held_symbols,
         can_start_provider_fetch=_allow_intraday_bar_backfill,
+        # 与逐笔准备时间重叠，给事件、实评与委托留出后半轮。
+        history_deadline=state.cycle_monotonic_start
+        + interval_seconds
+        - max(
+            settings.paper_trading_intraday_load_reserved_seconds,
+            min(_TICK_PREFETCH_RESERVE_SECONDS, interval_seconds / 2),
+        ),
     )
     _perf_probe.observe_call("warmup.history", _time_mod.perf_counter() - prep_started)
     if (
@@ -1321,7 +1349,11 @@ def _warm_final_candidate_lanes(state: _IntradayTickState) -> None:
         and state.intraday_daily_bars_cache.deferred_symbols
     ):
         state.partial_evaluation = True
-        state.partial_evaluation_reason = "deadline_reserved_for_orders"
+        state.partial_evaluation_reason = (
+            "history_preparation_budget"
+            if state.intraday_bars_stats.get("history_window_exhausted")
+            else "deadline_reserved_for_orders"
+        )
         load_decision.partial_evaluation = True
         load_decision.partial_evaluation_reason = state.partial_evaluation_reason
     state.need_events = intraday_strategies_need_lane(
@@ -1695,8 +1727,12 @@ def _step_evaluate_intraday_symbols(state: _IntradayTickState) -> None:
                     day_xueqiu_hot_stock=state.day_xueqiu_hot_stock,
                 )
             )
-            if crowding_symbols and load_decision.state is IntradayLoadState.closed:
-                # 小批探测/仅评持仓的局部截面不得被后续正常轮整日复用。
+            if (
+                crowding_symbols
+                and load_decision.state is IntradayLoadState.closed
+                and not state.partial_evaluation
+            ):
+                # 小批探测、仅评持仓或日线未备齐的局部截面不得被后续正常轮整日复用。
                 _crowding_xs_cache["trade_date"] = trade_date
                 _crowding_xs_cache["value"] = dict(
                     state.cross_section_factors.get("crowding_score", {})
@@ -2744,6 +2780,15 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     synced_positions = (
         live_slot.get("positions") or [] if live_slot.get("query_ok") else []
     )
+    # 先刷入本轮决策和成交，再从同一事务刷新漏斗和风险；不能在慢查询前
+    # 就向负载守卫报完成。最终提交和退出另由调度器记录，保持单次提交。
+    with _perf_probe.step("finalize.observability"):
+        session.provider_manifest = {
+            **(session.provider_manifest or {}),
+            "itick": ITickProvider().backend_status(),
+        }
+        service.db.flush()
+        refresh_session_observability(service.db, session, trade_date)
     tick_at = _utc_now()
     session.last_intraday_tick_at = tick_at
     cycle_duration_seconds = _time_mod.monotonic() - state.cycle_monotonic_start
@@ -2905,17 +2950,19 @@ def _step_finalize_intraday_tick(state: _IntradayTickState) -> dict[str, Any]:
     )
     manifest["entry_slot"] = live_slot
     session.input_manifest = manifest
-    # 能力启用标签随正常周期刷新，避免已有会话永久保留旧 degraded 口径；
-    # 请求级数据质量仍保留在协调器与策略结果中，不修改冻结的策略配置。
-    session.provider_manifest = {
-        **(session.provider_manifest or {}),
-        "itick": ITickProvider().backend_status(),
-    }
-    service.db.flush()
-    refresh_session_observability(service.db, session, trade_date)
+    commit_started = _time_mod.monotonic()
     service.db.commit()
 
     return {
+        "worker_receipt": {
+            "cycle_id": manifest["completed_intraday_cycle"]["cycle_id"],
+            "completed_at": tick_at.isoformat(),
+            "commit_seconds": round(_time_mod.monotonic() - commit_started, 4),
+            "interval_seconds": interval_seconds,
+            "mode": load_decision.mode.value,
+            "candidate_budget": load_decision.candidate_budget,
+            "planned_next_candidate_budget": load_patch.get("next_candidate_budget"),
+        },
         "trade_date": trade_date,
         "tick_time": now_cst.isoformat(),
         "evaluated_count": state.evaluated_count,
@@ -3377,6 +3424,84 @@ def _resolve_fallback_mem_ttl(bars_provider: Any, daily_res: Any) -> float:
     return min(ttl_sec, 300.0)
 
 
+def _intraday_history_requests(
+    symbols: list[str],
+    held: frozenset[str],
+    fetch: Callable[..., Any],
+    start_date: str,
+    end_date: str,
+    allowed: Callable[[str, bool], bool] | None,
+    deadline: float | None,
+    stats: dict[str, Any] | None,
+) -> Iterator[tuple[str, Any]]:
+    """持仓同步优先；其余仅并发源请求。版本校验、缓存更新仍由调用线程串行完成。"""
+    for symbol in symbols:
+        if symbol in held:
+            if allowed and not allowed(symbol, True):
+                yield symbol, None
+            else:
+                yield symbol, fetch(symbol, start_date, end_date)
+    queue = iter(s for s in symbols if s not in held)
+    if deadline is None:
+        for symbol in queue:
+            if allowed and not allowed(symbol, False):
+                yield symbol, None
+            else:
+                yield symbol, fetch(symbol, start_date, end_date)
+        return
+
+    probe = _perf_probe.current()
+
+    def request(code: str):
+        # 线程池可能仍在处理上轮迟到的请求，排队时不能消耗本轮的交易预留。
+        if _time_mod.monotonic() >= deadline:
+            return None
+        with _perf_probe.bind_calls(probe, ""):
+            _perf_probe.incr("history_backfill_started")
+            result = fetch(code, start_date, end_date)
+            return result if _time_mod.monotonic() <= deadline else None
+
+    pending = {}
+    if stats is not None:
+        stats["history_workers"] = _HISTORY_WORKERS
+    try:
+        while True:
+            while len(pending) < _HISTORY_WORKERS:
+                code = next(queue, None)
+                if code is None:
+                    break
+                if allowed and not allowed(code, False):
+                    yield code, None
+                elif _time_mod.monotonic() >= deadline:
+                    if stats is not None:
+                        stats["history_window_exhausted"] = True
+                    yield code, None
+                else:
+                    pending[_history_executor.submit(request, code)] = code
+            if not pending:
+                break
+            done, _ = wait(
+                pending,
+                timeout=max(0.0, deadline - _time_mod.monotonic()),
+                return_when=FIRST_COMPLETED,
+            )
+            if not done:
+                if stats is not None:
+                    stats["history_window_exhausted"] = True
+                for code in [*pending.values(), *queue]:
+                    yield code, None
+                break
+            for future in done:
+                code = pending.pop(future)
+                result = future.result()
+                if result is None and stats is not None:
+                    stats["history_window_exhausted"] = True
+                yield code, result
+    finally:
+        for future in pending:
+            future.cancel()
+
+
 def _get_intraday_daily_bars_for_tick(
     service: "PaperTradingService",
     symbols: list[str],
@@ -3387,6 +3512,7 @@ def _get_intraday_daily_bars_for_tick(
     stats: dict[str, Any] | None = None,
     held_symbols: set[str] | frozenset[str] | None = None,
     can_start_provider_fetch: Callable[[str, bool], bool] | None = None,
+    history_deadline: float | None = None,
 ) -> dict[str, pd.DataFrame]:
     """P1：在每轮备池入口统一采样已发布日历与各股规范行情版本，补齐缺票/缺尾/重开缺日与只读备源后返回本轮冻结视图。
 
@@ -3690,18 +3816,19 @@ def _get_intraday_daily_bars_for_tick(
         if not need_provider:
             break
 
-        if held_set:
-            need_provider = [s for s in need_provider if s in held_set] + [
-                s for s in need_provider if s not in held_set
-            ]
-
         fetched_any = False
-        for s in need_provider:
-            is_held = s in held_set
-            if can_start_provider_fetch is not None and not can_start_provider_fetch(
-                s, is_held
-            ):
-                # 触发既有委托预留守卫：延后至下一充足轮，不缓存为空数据也不保留半截帧。
+        for s, daily_res in _intraday_history_requests(
+            need_provider,
+            held_set,
+            get_daily_bars_fn,
+            start_date,
+            end_date,
+            can_start_provider_fetch,
+            history_deadline,
+            stats,
+        ):
+            if daily_res is None:
+                # 未启动或超过准备窗口：不缓存为空、不用半截帧。迟到结果不能改本轮冻结视图。
                 frames.pop(s, None)
                 raw_frames.pop(s, None)
                 frame_bar_revs.pop(s, None)
@@ -3714,14 +3841,21 @@ def _get_intraday_daily_bars_for_tick(
             if s in stale_tail_symbols and stats is not None:
                 stats["stale_tail_refetch"] = stats.get("stale_tail_refetch", 0) + 1
             fetched_any = True
-            daily_res = get_daily_bars_fn(s, start_date, end_date)
             provider_verified.add(s)
             live_bar_rev = pool_bar_revs.get(s)
-            if (
+            usable = (
                 daily_res.available
                 and isinstance(daily_res.data, pd.DataFrame)
                 and not daily_res.data.empty
-            ):
+            )
+            if stats is not None:
+                key = (
+                    "history_backfill_used"
+                    if usable
+                    else "history_backfill_unavailable"
+                )
+                stats[key] = stats.get(key, 0) + 1
+            if usable:
                 if _is_canonical_sina_daily_result(bars_provider, daily_res):
                     canon_raw = daily_res.data.copy()
                     canon_dates = (
@@ -3836,6 +3970,8 @@ def _get_intraday_daily_bars_for_tick(
                 continue
         break
 
+    if stats is not None:
+        stats["history_deferred"] = len(budget_deferred)
     return _FrozenIntradayPool(
         {s: frames[s] for s in normalized if s in frames and s not in budget_deferred},
         prepared_symbols=frozenset(s for s in normalized if s not in budget_deferred),

@@ -381,7 +381,7 @@ def test_completed_tick_persists_itick_capability_for_existing_session(
 
 
 @pytest.mark.parametrize(
-    "source", ["fresh", "negative_cache", "rr_deferred", "disabled"]
+    "source", ["fresh", "negative_cache", "rr_deferred", "disabled", "cache"]
 )
 def test_real_strategy_evaluation_keeps_tick_outcome_and_original_failure(
     monkeypatch, source
@@ -413,7 +413,18 @@ def test_real_strategy_evaluation_keeps_tick_outcome_and_original_failure(
         max_fetches_per_cycle=300,
         cache_ttl_seconds=0 if source == "rr_deferred" else 90,
     )
+    if source == "cache":
+        # 上轮远程额度仅够首票，缓存已过期；旧名单最后一只恰好被降载裁掉。
+        coord.begin_cycle("large-cycle")
+        coord.max_fetches_per_cycle = 1
+        coord.cache_ttl_seconds = 0
+        assert coord.get("600000", day).source == "fresh"
+        assert coord.get("600001", day).source == "budget_exhausted"
+        assert coord.end_cycle()["rr_pass_id"] == 0
     coord.begin_cycle("audit-cycle")
+    if source == "cache":
+        coord.cache_ttl_seconds = 90
+        assert coord.prefetch(["600000"], day)["hits"] == 1
     if source in {"negative_cache", "rr_deferred"}:
         coord.get("600000", day)
     monkeypatch.setattr(mod, "get_tick_data_coordinator", lambda: coord)
@@ -459,7 +470,13 @@ def test_real_strategy_evaluation_keeps_tick_outcome_and_original_failure(
     )
     audit = result.aggregated.detail["tick_data_quality"]
     assert audit["outcome"] == source
-    assert audit["available"] is (source == "fresh")
+    assert audit["available"] is (source in {"fresh", "cache"})
+    if source == "cache":
+        stats = coord.end_cycle()
+        assert stats["rr_advanced_on_shrink"] and stats["rr_deferred"] == 0
+        assert stats["remote_fetches"] == 1 and len(provider.calls) == 2
+        assert audit["query_info"]["cycle_id"] == "audit-cycle"
+        assert audit["query_info"]["rr_pass_id"] == 1
     if source == "negative_cache":
         assert audit["query_info"]["negative_outcome"] == "stale_rejected"
         assert audit["query_info"]["negative_reason"] == "tick 滞后1800秒"
@@ -499,3 +516,38 @@ def test_tick_loader_records_exception_without_fabricating_http_count(monkeypatc
     assert audit["outcome"] == "error" and audit["available"] is False
     assert audit["reason"] == "RuntimeError: probe failure"
     assert "http_requests" not in audit["query_info"]
+
+
+@pytest.mark.parametrize("mode", ["still_pending", "shared", "day_limit", "no_window"])
+def test_tick_shrink_does_not_skip_pending_or_override_budgets(mode):
+    day = datetime.now(_CST).date().isoformat()
+    provider = _FakeTickProvider()
+    coord = TickDataCoordinator(
+        max_fetches_per_cycle=1,
+        max_fetches_per_day=1 if mode == "day_limit" else 10,
+        cache_ttl_seconds=0,
+        itick_provider=provider,
+    )
+    coord.begin_cycle("large")
+    coord.get("600000", day)
+    for code in ["600001", "600002"]:
+        assert coord.get(code, day).source == "budget_exhausted"
+    assert coord.end_cycle()["rr_registered"] == 3
+    coord.begin_cycle("small")
+    if mode == "shared":
+        coord.begin_cycle("other")
+    pool = ["600000", "600001"] if mode == "still_pending" else ["600000"]
+    coord.prefetch(pool, day, workers=1, max_seconds=0 if mode == "no_window" else 10)
+    if mode == "shared":
+        assert not coord.end_cycle()["rr_advanced_on_shrink"]
+        assert coord.get("600002", day).source == "fresh"
+    stats = coord.end_cycle()
+    if mode == "day_limit":
+        assert stats["outcome_counts"] == {"day_budget_exhausted": 1}
+    else:
+        assert not stats["rr_advanced_on_shrink"]
+    if mode in {"shared", "still_pending"}:
+        assert stats["rr_deferred"] == 1 and stats["remote_fetches"] == 1
+        assert provider.calls[-1][0] == ("600002" if mode == "shared" else "600001")
+    else:
+        assert len(provider.calls) == 1 and stats["remote_fetches"] == 0

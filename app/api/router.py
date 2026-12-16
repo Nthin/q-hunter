@@ -110,6 +110,9 @@ def get_system_config() -> dict:
         "paper_trading_last_intraday_worker_error": runtime_status[
             "last_intraday_worker_error"
         ],
+        "paper_trading_last_intraday_worker_profile": runtime_status.get(
+            "last_intraday_worker_profile"
+        ),
         "paper_trading_last_daily_worker_started_at": runtime_status[
             "last_daily_worker_started_at"
         ],

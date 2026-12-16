@@ -10,6 +10,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from app.core.config import settings
+from app.services.bridge_adapter import STOCKDB_HEALTH_TIMEOUT
 from app.services.data.provider_base import ProviderStatus
 from app.services.data.stockdb_provider import StockDBProvider
 
@@ -659,10 +660,8 @@ class StockDBShadowService:
         started = time.perf_counter()
         health = None
         try:
-            # 数据层假死时 /stockdb/health 会跑满 5 个探针超时（约 10s+），
-            # 用默认 10s 客户端超时会把“假死证据”自己超掉，故单独放宽。
             health = self._provider._get_bridge().get_stockdb_health(
-                timeout=max(settings.stockdb_bridge_timeout, 25)
+                timeout=max(settings.stockdb_bridge_timeout, STOCKDB_HEALTH_TIMEOUT)
             )
         except Exception as exc:
             health = {"error": str(exc)}
@@ -736,37 +735,37 @@ class StockDBShadowService:
         else:
             passes.append("StockDB 总开关已启用")
 
-        # 端口可达但所有探针查询超时 = 数据层假死（已于 2026-07-21 / 07-26 两次观察到），
-        # 与“进程未启动”不同，必须单独识别并提示重启 stockdb.exe。
-        probe_results = health.get("probe_results")
-        if health.get("available") is None and health.get("error"):
-            risks.append(f"StockDB 健康探针不可读：{health.get('error')}")
-        if isinstance(probe_results, list) and probe_results:
-            failed = [
-                item
-                for item in probe_results
-                if isinstance(item, dict) and item.get("status") != "ok"
-            ]
-            if len(failed) == len(probe_results):
-                risks.append(
-                    "StockDB 数据层假死：端口可达但 "
-                    f"{len(failed)}/{len(probe_results)} 探针全部超时，"
-                    "data_asof_date 为空；需在 Windows 重启 stockdb.exe（不影响交易链路）"
-                )
-
         if health.get("available") is True:
-            passes.append("StockDB 服务可达")
+            passes.append("StockDB 端口可达")
+            statuses = [
+                item.get("status") if isinstance(item, dict) else "unknown"
+                for item in health.get("probe_results") or []
+            ]
+            probe_failed = health.get("data_probe_ok") is False or any(
+                s != "ok" for s in statuses
+            )
+            if probe_failed:
+                if statuses and all(s == "timeout" for s in statuses):
+                    risks.append(
+                        f"StockDB 近期日线 {len(statuses)} 个探针全部超时，需核查 Windows 数据服务"
+                    )
+                else:
+                    risks.append(f"StockDB 近期日线未查全：{statuses or '缺少明细'}")
+            elif health.get("data_probe_ok") is not True:
+                incomplete.append("StockDB 近期日线查全状态未知")
             lag = health.get("trade_day_lag")
             if lag is not None:
                 try:
                     if int(lag) > 2:
                         risks.append(f"数据陈旧 trade_day_lag={lag}")
-                    else:
+                    elif not probe_failed and health.get("data_probe_ok") is True:
                         passes.append(f"新鲜度可接受 trade_day_lag={lag}")
                 except (TypeError, ValueError):
                     pass
-        elif health:
+        elif health.get("available") is False:
             risks.append("StockDB health 不可用")
+        else:
+            risks.append(f"StockDB 健康探针不可读：{health.get('error') or '无响应'}")
 
         if daily.get("ok") and str(daily.get("actual_adjust") or "").lower() in {
             "none",

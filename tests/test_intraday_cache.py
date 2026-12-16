@@ -3636,3 +3636,173 @@ def test_r7_alt_fallback_retraction_warm_pg_recovery_and_post_merge_metadata(
     assert r_m2.query_info.get("missing_trade_dates") is None
     assert r_m2.degrade_reason is None
     assert math.isclose(float(r_m2.data["close"].iloc[1]), 11.25)
+
+
+def test_intraday_history_deadline_freezes_ready_rows_and_retries_delayed(monkeypatch):
+    from threading import Event, get_ident
+    from time import monotonic
+    from types import SimpleNamespace as NS
+
+    import pandas as pd
+
+    from app.services import paper_trading_intraday as intraday
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+
+    main = get_ident()
+    release, returned = Event(), Event()
+    calls = []
+    held, delayed, ready = "600001", "600002", "600003"
+    frame = pd.DataFrame([{"date": "2026-12-15", "close": 12.0}])
+
+    def fetch(symbol, *_):
+        assert (symbol == held) == (get_ident() == main)
+        calls.append(symbol)
+        if symbol == delayed and not release.is_set():
+            release.wait(3)
+            returned.set()
+        return ProviderResult(ProviderStatus.OK, frame.copy(), {"source": "gm"})
+
+    monkeypatch.setattr(intraday, "_intraday_bars_day_cache", {"trade_date": None})
+    monkeypatch.setattr(intraday, "_get_intraday_pool_revisions", lambda *a: None)
+    monkeypatch.setattr(
+        intraday, "_load_intraday_daily_bars_cache", lambda *a, **kw: {}
+    )
+    intraday._reset_intraday_day_caches_if_needed("2026-12-16")
+    service = NS(provider=NS(bars=NS(get_daily_bars=fetch)))
+    stats = {}
+
+    def load():
+        return intraday._get_intraday_daily_bars_for_tick(
+            service,
+            [delayed, held, ready],
+            start_date="2026-10-17",
+            end_date="2026-12-15",
+            held_symbols={held},
+            history_deadline=monotonic() + 0.3,
+            stats=stats,
+        )
+
+    try:
+        pool = load()
+        assert calls[0] == held and not returned.is_set()
+        assert list(pool) == [held, ready] and pool.deferred_symbols == {delayed}
+        assert stats["history_window_exhausted"] and stats["history_deferred"] == 1
+        assert (
+            intraday._build_intraday_daily_bars(
+                service, delayed, "2026-10-17", "2026-12-16", None, pool
+            )
+            is None
+        )
+    finally:
+        release.set()
+    assert returned.wait(2)
+    assert delayed not in intraday._intraday_bars_day_cache["frames"]
+    assert delayed not in intraday._intraday_bars_day_cache["db_missing"]
+    assert list(load()) == [delayed, held, ready]
+    assert sorted(calls) == [held, delayed, delayed, ready] and delayed not in pool
+
+
+def test_minute_prefetch_consumption_fallback_and_bucket_rollover(monkeypatch):
+    from threading import Barrier, get_ident
+    from time import monotonic
+    from types import SimpleNamespace as NS
+
+    import pandas as pd
+
+    from app.services.data import realtime_market as rt
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+    from app.services.paper_trading_intraday import _patch_minute_bars
+
+    day = "2026-12-16"
+    store = rt._MinuteBarsBucketCache()
+    bucket = [100]
+    main = get_ident()
+    overlap = Barrier(2, timeout=3)
+    calls = []
+    monkeypatch.setattr(rt, "get_shared_minute_bars_cache", lambda: store)
+    monkeypatch.setattr(rt, "_minute_bars_bucket", lambda: bucket[0])
+
+    def fetch(code, date, freq):
+        current = bucket[0]
+        calls.append((code, current))
+        if current == 100:
+            assert get_ident() != main
+            overlap.wait()
+        if code == "600002":
+            return ProviderResult(ProviderStatus.MISSING_DATA)
+        return ProviderResult(
+            ProviderStatus.OK, pd.DataFrame([{"close": float(current)}])
+        )
+
+    def fallback(*args):
+        assert get_ident() == main
+        return ProviderResult(ProviderStatus.ERROR)
+
+    monkeypatch.setattr(rt, "_get_gm_provider", lambda: NS(get_minute_bars=fetch))
+    one, two = [
+        rt.RealtimeMarketDataProvider(
+            bridge=None, akshare_provider=None, baostock_factory=lambda: None
+        )
+        for _ in range(2)
+    ]
+    monkeypatch.setattr(one, "_fetch_pytdx_minute_bars", fallback)
+    one.prefetch_minute_bars(["600001", "600002"], day, deadline=monotonic() + 5)
+    bars = one.get_minute_bars("600001", day).data
+    snap = rt.RealtimeMarketSnapshot(symbol="600001", last_price=99.5)
+    assert _patch_minute_bars(bars, snap).iloc[-1].close == 99.5
+    assert not one.get_minute_bars("600002", day).available
+    one.finish_minute_prefetch()
+    assert one.minute_bars_cache_stats()["prefetch"]["gm_unavailable"] == 1
+    assert store.stats()["stores"] == 1
+    two.prefetch_minute_bars(["600001"], day, deadline=monotonic() + 5)
+    assert two.get_minute_bars("600001", day).data.iloc[0].close == 100
+    assert store.stats()["cross_instance_hits"] == 1 and len(calls) == 2
+    bucket[0] = 101
+    two.prefetch_minute_bars(["600001"], day, deadline=monotonic() + 5)
+    two._minute_jobs[("600001", day, "5")].result(timeout=3)
+    bucket[0] = 102
+    assert two.get_minute_bars("600001", day).data.iloc[0].close == 102
+    store.put(("600001", day, "5"), 101, bars)
+    assert one.get_minute_bars("600001", day).data.iloc[0].close == 102
+    assert two.minute_bars_cache_stats()["prefetch"]["expired"] == 1
+
+
+def test_worker_overrun_caps_one_expansion_without_losing_partial_budget(monkeypatch):
+    from datetime import datetime
+
+    from app.services.intraday_load_guard import IntradayLoadGuard, settings
+
+    monkeypatch.setattr(
+        settings, "paper_trading_intraday_load_min_candidate_budget", 100
+    )
+    monkeypatch.setattr(settings, "paper_trading_intraday_runtime_candidate_limit", 600)
+    now = datetime.fromisoformat("2026-12-16T13:39:00+08:00")
+    previous = {"cycle_id": "5:2026-12-16:1337", "completed_at": now.isoformat()}
+    manifest = {
+        "completed_intraday_cycle": previous,
+        "last_intraday_tick_completed_at": previous["completed_at"],
+        "next_candidate_budget": 300,
+    }
+    receipt = {
+        **previous,
+        "mode": "normal",
+        "candidate_budget": 250,
+        "planned_next_candidate_budget": 300,
+        "interval_seconds": 60,
+    }
+    guard = IntradayLoadGuard()
+    for seconds, busy in [(64.6, []), (58, ["2026-12-16T13:38"])]:
+        worker = guard.record_worker_completion(receipt, seconds, busy)
+        assert guard.begin_tick(5, 60, now, manifest).candidate_budget == 250
+        assert guard.to_manifest_patch()["previous_worker_feedback"] == worker
+        assert guard.begin_tick(5, 60, now, manifest).candidate_budget == 300
+    guard.record_worker_completion({**receipt, "completed_at": "old"}, 70, [])
+    assert guard.begin_tick(5, 60, now, manifest).candidate_budget == 300
+    truncated = {
+        "partial_evaluation": True,
+        "ewma_per_symbol_eval_ms": 10923.0,
+        "candidate_budget": 350,
+        "next_candidate_budget": 175,
+    }
+    decision = guard.begin_tick(5, 60, now, truncated)
+    assert decision.candidate_budget == 175 and decision.ewma_per_symbol_eval_ms == 0

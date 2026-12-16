@@ -2226,7 +2226,9 @@ class EventDataProvider:
         scoring_text_map: dict[str, str] = {}
         # Phase c（差距报告 §2.1 c）：追踪每条事件的 LLM 路径，写入 llm_response.score_method。
         truncated_indices: set[int] = set()
-        llm_attempted_indices: set[int] = set()
+        llm_selected_indices: set[int] = set()
+        auth_failures: dict[int, str] = {}
+        auth_observed_at: dict[int, str] = {}
 
         for event in events_to_score:
             if use_business_context:
@@ -2273,9 +2275,11 @@ class EventDataProvider:
                 manifest.llm_truncated_by_type = by_type
                 llm_candidates = llm_candidates[:effective_budget]
 
-            llm_attempted_indices = {idx for idx, _ in llm_candidates}
+            llm_selected_indices = {idx for idx, _ in llm_candidates}
 
             if llm_candidates:
+                from app.services.data.llm_scorer import AuthenticationRejectedBatch
+
                 llm_batch_size = max(1, settings.llm_batch_size)
                 llm_requests = [
                     {
@@ -2298,7 +2302,22 @@ class EventDataProvider:
                     batch = llm_requests[start : start + llm_batch_size]
                     try:
                         batch_results = scorer.score_batch(batch)
-                        llm_batch_results.update(batch_results)
+                        # 分片按风险排序，冻结却按原顺序写库，不能用入库时间判断认证先后。
+                        responded_at = datetime.now(timezone.utc).isoformat()
+                        if isinstance(batch_results, AuthenticationRejectedBatch):
+                            for i, request in enumerate(llm_requests[start:]):
+                                auth_observed_at[request["index"]] = responded_at
+                                auth_failures[request["index"]] = (
+                                    "http_401"
+                                    if i < len(batch)
+                                    else "skipped_after_401"
+                                )
+                            break
+                        for item in batch:
+                            idx = item["index"]
+                            if idx in batch_results:
+                                llm_batch_results[idx] = batch_results[idx]
+                                auth_observed_at[idx] = responded_at
                         if len(batch_results) < len(batch):
                             logger.warning(
                                 "LLM 批量评分分片结果不完整 | batch=%d/%d returned=%d requested=%d",
@@ -2340,7 +2359,7 @@ class EventDataProvider:
                 score_method = SCORE_METHOD_LLM_DISABLED_KEYWORD
             elif idx in truncated_indices:
                 score_method = SCORE_METHOD_LLM_BUDGET_EXCEEDED_KEYWORD
-            elif idx in llm_attempted_indices and idx not in llm_batch_results:
+            elif idx in llm_selected_indices and idx not in llm_batch_results:
                 score_method = SCORE_METHOD_LLM_CALL_FAILED_KEYWORD
             elif idx in llm_batch_results:
                 score_method = SCORE_METHOD_LLM
@@ -2369,6 +2388,10 @@ class EventDataProvider:
                     llm_response["llm_fallback"] = True
 
             llm_response["score_method"] = score_method
+            if idx in auth_observed_at:
+                llm_response["llm_auth_observed_at"] = auth_observed_at[idx]
+            if idx in auth_failures:
+                llm_response["llm_failure_reason"] = auth_failures[idx]
 
             manifest.newly_scored += 1
 

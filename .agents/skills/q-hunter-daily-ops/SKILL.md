@@ -89,7 +89,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 
 生产只检查 Windows bridge 本地 StockDB：
 
-- `/stockdb/health.available=true`。
+- `/stockdb/health.available=true` 只表示端口可达。`data_probe_ok=false` 必须处理，按 `probe_results` 分列超时、未启动、无行、日期无效、错票与其他失败；部分成功时截至日只代表成功样本。旧版无字段为未知。单票超时看 `probe_timeout_seconds`，客户端健康检查至少等 30 秒，交易取数超时不变。
 - `freshness_status=stale` 或 `trade_day_lag>2`：必须处理。
 - 固定历史日线只作连通、格式和复权标记检查；有数据且 `actual_adjust=none/raw` 不等于当前委托昨收正确，也不能证明策略使用了该源。
 - share-info 必须包含 total_share/float_share；batch 失败进入观察。
@@ -141,7 +141,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 必报字段（全部取自上一完成周期的 manifest 快照）：
 
 - 生效性：`prefetch_calls`、`prefetch_symbols`、`prefetch_hits`、`prefetch_elapsed_seconds`。
-- 护栏回显：`budget_seconds`、`fetch_elapsed_seconds`、`cycle_duration_seconds`、`deadline_ratio`、`ewma_duration_seconds`。
+- 护栏回显：`budget_seconds`、`fetch_elapsed_seconds`、`cycle_duration_seconds`、`deadline_ratio`、`ewma_duration_seconds`。按同一完成轮对照 `worker_profile` 的提交后线程耗时、忙跳分钟和预算修正；缺同轮证据不能判无漏调。`history_preparation_budget` 是历史补取到限，区别于委托预留。缩池时核对 `rr_advanced_on_shrink`、`rr_deferred` 和策略实际逐笔输入；分钟换桶看相邻轮计数差与本轮 `prefetch` 消费，不拿累计命中率当本轮收益。
 - 负载上下文：`candidate_count_before_budget`、`candidate_count_after_budget`、`candidate_budget`、`next_candidate_budget`、`intraday_load_state`、`intraday_load_reason`、`load_shed_applied`、`partial_evaluation`、`tick_lane_disabled`。
 - 预算消耗：`budget_exhausted`、`prefetch_skipped`、`day_remote_fetches` / `max_fetches_per_day`。
 
@@ -189,7 +189,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `env=prod` 且 `llm_enabled=false`：必须处理。
 - `total_events>=100`、`llm_ratio<30%` 且 `legacy_fallback_ratio>40%`：观察 LLM 配置、预算与失败原因。
 - `llm_budget_exceeded_keyword` 占比 >30%：观察是否需要调整预算。
-- `llm_call_failed_keyword` 在样本 ≥100 时占比 >10%：必须先查 LLM 服务、API 配置与网络，不直接调预算。
+- `llm_call_failed_keyword` 在样本 ≥100 时占比 >10%：必须先查 LLM 服务、API 配置与网络，不直接调预算。`llm_auth` 有 401 且未见之后成功时不等样本门槛；被拒与同批跳过的计数都是事件条数，不是请求次数。只看窗口内最近 5,000 条（`sample_truncated` 标记截断），旧记录缺原因不能推断认证正常。
 - 报告 total_events、llm_ratio、fallback ratio 和主要 score_method counts；字段缺失必须明确说明。
 
 ## 五、当前浮盈与资金

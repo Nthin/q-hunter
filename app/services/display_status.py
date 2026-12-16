@@ -281,10 +281,7 @@ def build_bridge_statuses(
         )
     else:
         available = stockdb.get("available") is True
-        # data_probe_ok 来自 bridge /stockdb/health：available 只代表
-        # 127.0.0.1:7899 端口可达；data_probe_ok=false 表示端口通但数据查询失败，
-        # 此时所有 /stockdb/* 数据路由必然失败（2026-09-16 事故形态——事故期间
-        # 横幅只显示 degraded，语义偏乐观，掩盖了数据面全挂）。
+        # 端口可达与近期日线查全分开判定，不能推断其他数据路由也必然失败。
         # 老版本 bridge 不返回该字段（None），按「未知」处理，不据此判 blocked。
         data_probe_failed = stockdb.get("data_probe_ok") is False
         freshness = str(stockdb.get("freshness_status") or "unknown")
@@ -307,8 +304,7 @@ def build_bridge_statuses(
             reason_code=stockdb_reason,
             error=stockdb.get("error")
             or (
-                "StockDB 端口可达但数据面探针失败（data_probe_ok=false），"
-                "/stockdb/* 数据路由必然失败"
+                "StockDB 端口可达但近期日线未查全（data_probe_ok=false）"
                 if data_probe_failed
                 else None
             ),

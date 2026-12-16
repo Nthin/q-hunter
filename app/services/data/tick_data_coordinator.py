@@ -93,6 +93,7 @@ class TickDataCoordinator:
         self._seen_this_cycle: set[str] = set()
         self._attempt_gen: dict[str, int] = {}
         self._pass_id: int = 0
+        self._rr_advanced_on_shrink = False
         # P2：长期复用 ITickProvider
         self._itick_provider: Any | None = itick_provider
         # 数据源级冷却（plan §13.3.3）：明确上游拒绝后不再换 symbol 放大
@@ -144,6 +145,7 @@ class TickDataCoordinator:
             self._cycle_provider_error_counts = {}
             self._cycle_timeouts = 0
             self._cycle_rr_deferred = 0
+            self._rr_advanced_on_shrink = False
             self._cycle_outcome_counts = {}
             self._cycle_started_at = now
             self._cycle_fetch_elapsed_seconds = 0.0
@@ -186,6 +188,7 @@ class TickDataCoordinator:
                 **self._transport_snapshot_unlocked(),
                 "timeouts": self._cycle_timeouts,
                 "rr_deferred": self._cycle_rr_deferred,
+                "rr_advanced_on_shrink": self._rr_advanced_on_shrink,
                 "rr_pass_id": self._pass_id,
                 "rr_registered": len(self._registered),
                 "rr_seen_this_cycle": len(self._seen_this_cycle),
@@ -548,6 +551,20 @@ class TickDataCoordinator:
         with self._lock:
             self._prefetch_calls += 1
             self._prefetch_symbols += len(unique_symbols)
+            # 首次预取拿到的是优先级重排后的完整名单。旧 pass 剩下的票
+            # 全部离池时，等到 end_cycle 再推进会让现池整轮只得到 rr_deferred。
+            # 不提前裁剪注册集；并发会话仍在最后一个 end_cycle 按并集裁剪。
+            if (
+                self._cycle_holders == 1
+                and self._prefetch_calls == 1
+                and not self._seen_this_cycle
+                and unique_symbols
+                and (max_seconds is None or max_seconds > 0)
+                and len(unique_symbols) < len(self._registered)
+                and all(not self._rr_admit_unlocked(code) for code in unique_symbols)
+            ):
+                self._pass_id += 1
+                self._rr_advanced_on_shrink = True
         if max_seconds is not None and float(max_seconds) <= 0:
             return {
                 "symbols": len(unique_symbols),
@@ -777,7 +794,7 @@ class TickDataCoordinator:
         return n
 
     def _maybe_advance_pass_unlocked(self) -> None:
-        """仅 end_cycle：本周期活跃注册集在本 pass 均已尝试后进入下一 pass。"""
+        """周期收尾：本周期活跃注册集在本 pass 均已尝试后进入下一 pass。"""
         if not self._registered:
             return
         if self._unattempted_count_unlocked() == 0:

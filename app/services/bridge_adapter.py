@@ -32,6 +32,9 @@ class OrderQueryResult:
 _REQUEST_TIMEOUT = 30  # seconds
 _QUOTE_TIMEOUT = 5  # seconds
 _STOCKDB_TIMEOUT = 10  # seconds
+STOCKDB_HEALTH_TIMEOUT = (
+    30  # 5 只近期日线串行探针，bridge 总预算 25s，单票数据请求不变。
+)
 # 全市场截面：bridge 进程内实测 31–55s；客户端超时必须大于 bridge 侧
 # STOCKDB_HEAVY_TIMEOUT_SECONDS（默认 150），否则客户端会先断开而拿不到错误体。
 _STOCKDB_HEAVY_TIMEOUT = 180  # seconds
@@ -717,7 +720,9 @@ class BridgeAdapter:
             log_name="get_market_history",
         )
 
-    def get_stockdb_health(self, *, timeout: int = _STOCKDB_TIMEOUT) -> Any | None:
+    def get_stockdb_health(
+        self, *, timeout: int = STOCKDB_HEALTH_TIMEOUT
+    ) -> Any | None:
         """GET /stockdb/health — 查询 Windows StockDB 可用性与数据新鲜度。"""
         return self._get_json(
             path="/stockdb/health",
