@@ -190,7 +190,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `total_events>=100`、`llm_ratio<30%` 且 `legacy_fallback_ratio>40%`：观察 LLM 配置、预算与失败原因。
 - `llm_budget_exceeded_keyword` 占比 >30%：观察是否需要调整预算。
 - `llm_call_failed_keyword` 在样本 ≥100 时占比 >10%：必须先查 LLM 服务、API 配置与网络，不直接调预算。`llm_auth` 有 401 且未见之后成功时不等样本门槛；被拒与同批跳过的计数都是事件条数，不是请求次数。只看窗口内最近 5,000 条（`sample_truncated` 标记截断），旧记录缺原因不能推断认证正常。
-- 报告 total_events、llm_ratio、fallback ratio 和主要 score_method counts；字段缺失必须明确说明。
+- 报告 total_events、llm_ratio、fallback ratio 和主要 score_method counts；字段缺失必须明确说明。累计失败超线时另报样本内最后一次失败回退的评分时点及其后有真实响应时间的成功事件数。冻结时点不是失败的 HTTP 时点，不能据此判定 401 或全部恢复；不因出现成功就取消累计告警。
 
 ## 五、当前浮盈与资金
 
@@ -237,7 +237,7 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `daily_bar_inputs` 对齐该会话最近完成的**日级**任务与 15:00 逐票决策，不是最近盘中周期。源末日与策略实际使用日分开；旧日冒充当天，或开盘/昨收重算跳空、换手与策略快照矛盾，列必须处理。正确隔离未到的当日价、相邻昨收或换手只报覆盖不足；没有同次任务或旧档缺见证报未知。显示交易日和实际评估分母，不以行情事后补齐证明当时已消费。
 - `worker_stuck=true`：必须处理；它不阻塞结算，但仍会挡提现申请闸门。
 - `completed_execution.slow=true`（同次完成耗时 >1800s）：必须处理，说明日期与决策延后；不等同于挂死、无法下单或结算阻断。列主步骤及其最慢子阶段，父子耗时不相加。
-- 日线慢先读 `completed_execution.daily_bars_fetch`：`wall_seconds` 是批次墙钟；`worker_observation` 非 complete 则上游分段不完整。`daily_bars_batch.*` 分开看队列、单票、缓存读写、限流、SDK 尝试/重试、落库；其他同名旧桶可能只有主线程补拉。`sina_sdk_attempts` 不是 HTTP 请求数，墙钟除以最终 `sina_fallback` 不能叫单笔延迟。StockDB 截面状态/行数、追加命中、腾讯快路径和最终策略用价是不同证据；不能用补源后的完整数推断取数前可跳过慢源。BaoStock 分开看登录、分页查询、连接失败和冷却计数，不能拿评估残差推算确定节省。
+- 日线慢先读 `completed_execution.daily_bars_fetch`：`wall_seconds` 是批次墙钟；`worker_observation` 非 complete 则上游分段不完整。`daily_bars_batch.*` 分开看队列、单票、缓存读写、限流、SDK 尝试/重试、落库；其他同名旧桶可能只有主线程补拉。`sina_sdk_attempts` 不是 HTTP 请求数，墙钟除以最终 `sina_fallback` 不能叫单笔延迟。StockDB 截面状态/行数、追加命中、取数前完整历史 `closing_prefix`、新浪补齐历史后免查整段 `closing_prefix_after_sina` 和最终策略用价是不同证据；不能用补源后的完整数推断取数前可跳过慢源。BaoStock 分开看登录、分页查询、连接失败和冷却计数，不能拿评估残差推算确定节省。
 - 仅当需要深挖重复慢任务时用已有归档按会话/交易日/完成时点去重，同口径比较候选量、批次墙钟和每请求标的吞吐；持续抬升可观察，不靠单个偏快日或固定比值认定根因。不同探针版本不得混算上游调用，归档不足就不报趋势。
 - `predownload_seconds>900`：必须处理；只影响次日盘中缓存，不解释为当日决策或结算延迟。
 - `sweep_settle_blocked_seconds>300`、`orders_forced>0`、`stale_reclaimed>0`：必须处理。

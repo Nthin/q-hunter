@@ -4447,6 +4447,19 @@ class BarsProvider(BaseAkshareProvider):
         except (ValueError, TypeError):
             return False
 
+    @classmethod
+    def _has_adjacent_daily_close(
+        cls, frame: pd.DataFrame, previous: str | None
+    ) -> bool:
+        if not previous or frame.empty:
+            return False
+        last = frame.iloc[-1]
+        return (
+            str(last.get("date"))[:10] == previous
+            and str(last.get("__bt_date_key"))[:10] == previous
+            and cls._positive_daily_close(last.get("close"))
+        )
+
     @staticmethod
     def _extend_hfq_with_stockdb_today(
         history_df: pd.DataFrame,
@@ -4582,6 +4595,7 @@ class BarsProvider(BaseAkshareProvider):
             "stockdb_section_status": "not_requested",
             "stockdb_append_hit": 0,
             "closing_prefix": 0,
+            "closing_prefix_after_sina": 0,
             "disk_hit": 0,
             "sina_fallback": 0,
             "gm_fallback": 0,
@@ -4890,9 +4904,9 @@ class BarsProvider(BaseAkshareProvider):
                     if (
                         missing == {trade_date}
                         and symbol_6 in close_bars
-                        and proven_prev_map.get(trade_date)
-                        == str(partial.iloc[-1]["__bt_date_key"])[:10]
-                        and self._positive_daily_close(partial.iloc[-1].get("close"))
+                        and self._has_adjacent_daily_close(
+                            partial, proven_prev_map.get(trade_date)
+                        )
                     ):
                         return (
                             symbol,
@@ -4921,6 +4935,7 @@ class BarsProvider(BaseAkshareProvider):
                     _precomputed_cal_rev=batch_cal_rev,
                     _precomputed_bar_token=batch_bar_tokens.get(symbol_6),
                     _precomputed_facts=batch_facts,
+                    _has_closing_quote=symbol_6 in close_bars,
                     _raw_out_sink=worker_raw_sink,
                 )
             else:
@@ -4973,6 +4988,8 @@ class BarsProvider(BaseAkshareProvider):
                         worker_raw_sink.get("had_unfiltered_raw", False)
                     ),
                 }
+                if worker_raw_sink.get("closing_prefix_after_sina"):
+                    return symbol, result.data, "closing_prefix_after_sina", meta
                 if source in ("gm_provider", "disk_cache+gm_incremental"):
                     return symbol, result.data, "gm_fallback", meta
                 if info.get("stockdb_price_fallback"):
@@ -5102,8 +5119,8 @@ class BarsProvider(BaseAkshareProvider):
                         "stockdb_price_fallback",
                     ):
                         stats[path] += 1
-                    elif path == "closing_prefix":
-                        stats["closing_prefix"] += 1  # 尚待向本轮策略交付，不是最终来源
+                    elif path in ("closing_prefix", "closing_prefix_after_sina"):
+                        stats[path] += 1  # 尚待向本轮策略交付，不是最终来源
                     elif path == "error":
                         stats["error"] += 1
                     else:
@@ -5533,7 +5550,12 @@ class BarsProvider(BaseAkshareProvider):
                     ),
                 )
 
-                if meta.get("worker_cal_rev") != batch_cal_rev or did_canonical_merge:
+                if (
+                    meta.get("worker_cal_rev") != batch_cal_rev or did_canonical_merge
+                ) and worker_path_map.get(sym) not in (
+                    "closing_prefix",
+                    "closing_prefix_after_sina",
+                ):
                     eff_bar_rev = (
                         committed_bar_rev
                         if isinstance(committed_bar_rev, str)
@@ -5706,11 +5728,7 @@ class BarsProvider(BaseAkshareProvider):
                         ]
                         out[sym] = copy
                         audit["turnover_source"] = "tencent_close"
-                elif (
-                    end == proven_prev_map.get(req_ed)
-                    and end == str(frame.iloc[-1].get("__bt_date_key"))[:10]
-                    and self._positive_daily_close(frame.iloc[-1].get("close"))
-                ):
+                elif self._has_adjacent_daily_close(frame, proven_prev_map.get(req_ed)):
                     extended = self._extend_hfq_with_stockdb_today(frame, req_ed, quote)
                     if extended is not None:
                         out[sym] = extended
@@ -5772,6 +5790,7 @@ class BarsProvider(BaseAkshareProvider):
         _precomputed_cal_rev: str | None = None,
         _precomputed_bar_token: str | None = None,
         _precomputed_facts: _IntervalCalendarFacts | None = None,
+        _has_closing_quote: bool = False,
         _raw_out_sink: dict[str, Any] | None = None,
     ) -> ProviderResult:
         started = time.perf_counter()
@@ -5787,6 +5806,7 @@ class BarsProvider(BaseAkshareProvider):
                 _precomputed_cal_rev=_precomputed_cal_rev,
                 _precomputed_bar_token=_precomputed_bar_token,
                 _precomputed_facts=_precomputed_facts,
+                _has_closing_quote=_has_closing_quote,
                 _raw_out_sink=_raw_out_sink,
             )
             return result
@@ -5809,6 +5829,7 @@ class BarsProvider(BaseAkshareProvider):
         _precomputed_cal_rev: str | None = None,
         _precomputed_bar_token: str | None = None,
         _precomputed_facts: _IntervalCalendarFacts | None = None,
+        _has_closing_quote: bool = False,
         _raw_out_sink: dict[str, Any] | None = None,
     ) -> ProviderResult:
         """获取历史日线 OHLCV + 换手率。
@@ -6222,6 +6243,26 @@ class BarsProvider(BaseAkshareProvider):
         if expected_trade_dates == []:
             return _holiday_result()
 
+        closing_prefix_after_sina = False
+
+        def can_finish_with_closing_quote(
+            gaps: list[tuple[str, str]], frames: list[pd.DataFrame]
+        ) -> bool:
+            # 只对已拿到有效收盘报价的盘后批次跳过整段备源；仍按原流程提交新浪新行。
+            if (
+                not _has_closing_quote
+                or adjust != "hfq"
+                or expected_trade_dates is None
+                or gaps != [(req_ed, req_ed)]
+            ):
+                return False
+            previous = proven_prev_map.get(req_ed)
+            # 各帧已按同一日历过滤排序，仅缺目标日。重叠日期与下方合并一样以后者为准。
+            for frame in reversed(frames):
+                if not frame.empty and frame["__bt_date_key"].iat[-1] == previous:
+                    return self._has_adjacent_daily_close(frame, previous)
+            return False
+
         def publish(
             result: ProviderResult,
             *,
@@ -6257,6 +6298,7 @@ class BarsProvider(BaseAkshareProvider):
             ) -> None:
                 if _raw_out_sink is None:
                     return
+                _raw_out_sink["closing_prefix_after_sina"] = closing_prefix_after_sina
                 _raw_out_sink["raw_df"] = base_raw_data
                 _raw_out_sink["raw_disk_df"] = base_raw_disk_df
                 _raw_out_sink["base_result"] = res
@@ -6542,14 +6584,16 @@ class BarsProvider(BaseAkshareProvider):
                     _record_raw_sink(final_result, bar_rev_val=committed_bar_rev)
                     return final_result
 
-                self._set_rev_tagged_cache(
-                    cache_key,
-                    ttl_seconds=self._resolve_daily_mem_ttl(final_result),
-                    result=final_result,
-                    cal_rev=self._compose_daily_cache_tag(
-                        store_cal_rev, committed_bar_rev
-                    ),
-                )
+                # 仅为本轮跳过了整段备源；普通单票查询不能命中这个未尝试补全的前缀。
+                if not closing_prefix_after_sina:
+                    self._set_rev_tagged_cache(
+                        cache_key,
+                        ttl_seconds=self._resolve_daily_mem_ttl(final_result),
+                        result=final_result,
+                        cal_rev=self._compose_daily_cache_tag(
+                            store_cal_rev, committed_bar_rev
+                        ),
+                    )
                 _record_raw_sink(final_result, bar_rev_val=committed_bar_rev)
                 return final_result
 
@@ -6769,7 +6813,10 @@ class BarsProvider(BaseAkshareProvider):
                 sina_gaps = self._build_missing_trade_ranges(
                     expected_trade_dates, canonical_dates
                 )
-            if sina_gaps:
+            closing_prefix_after_sina = can_finish_with_closing_quote(
+                sina_gaps, [partial_disk_df, *fetched_frames]
+            )
+            if sina_gaps and not closing_prefix_after_sina:
                 # 只拉一次整段备源，不用其单根补洞，也不因停牌丢弃已有历史。
                 fallback_seed = (
                     raw_upstream_errors[-1]
@@ -6923,7 +6970,10 @@ class BarsProvider(BaseAkshareProvider):
                     if expected_trade_dates is not None
                     else []
                 )
-                if cold_gaps:
+                closing_prefix_after_sina = can_finish_with_closing_quote(
+                    cold_gaps, [sina_df]
+                )
+                if cold_gaps and not closing_prefix_after_sina:
                     cold_whole_raw_sink: dict[str, pd.DataFrame] = {}
                     whole = self._fetch_daily_bars_after_sina(
                         symbol_6,

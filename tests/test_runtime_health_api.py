@@ -89,6 +89,10 @@ class TestDragonTigerAggregation:
         assert body["dragon_tiger"]["total_evaluations"] == 0
         assert body["dragon_tiger"]["triggered_ratio"] == 0.0
         assert body["dragon_tiger"]["score_method_counts"] == {}
+        assert body["event_score_method"]["llm_call_failures"] == {
+            "last_failed_scored_at": None,
+            "success_events_after": None,
+        }
 
     def test_aggregates_triggered_vs_not_triggered(self, db, client):
         snapshot_time = _last_daily_snapshot_time()
@@ -250,6 +254,8 @@ class TestEventScoreMethodAggregation:
         # legacy_fallback_ratio = 3/6 = 0.5（disabled + budget + failed）
         assert ev["legacy_fallback_ratio"] == pytest.approx(0.5, rel=1e-3)
         assert ev["event_type_counts"]["regulatory"] == 2
+        assert ev["llm_call_failures"]["success_events_after"] == 0
+        assert ev["llm_auth"]["last_rejected_at"] is None
 
     def test_401_recovery_uses_response_time_not_freeze_order(self, db, client):
         now = _utcnow()
@@ -293,6 +299,15 @@ class TestEventScoreMethodAggregation:
         assert auth["success_after_rejection"] is False
         store(4, "llm", -1)
         assert read_auth()["success_after_rejection"] is True
+        # 认证已恢复与最后一次回退冻结后的成功数是两种证据，严格按响应时间比较。
+        store(5, "llm", 0)
+        store(6, "llm", 1)
+        db.commit()
+        ev = client.get("/api/system/runtime-health").json()["event_score_method"]
+        assert ev["llm_call_failures"] == {
+            "last_failed_scored_at": now.isoformat(),
+            "success_events_after": 1,
+        }
 
     def test_missing_score_method_counted_as_unknown(self, db, client):
         """历史 snapshot 如果没写 score_method，应归 unknown 而非抛错。"""
@@ -984,6 +999,20 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
                 )
             if path == "/api/system/startup-config":
                 return self._send(200, {"env": "prod", "llm_enabled": True})
+            if path == "/api/system/runtime-health":
+                return self._send(
+                    200,
+                    {
+                        "event_score_method": {
+                            "total_events": 2269,
+                            "score_method_counts": {"llm_call_failed_keyword": 362},
+                            "llm_call_failures": {
+                                "last_failed_scored_at": "2026-11-26T07:37:03+00:00",
+                                "success_events_after": 40,
+                            },
+                        }
+                    },
+                )
             if path == "/api/bridge/health" or path in {
                 "/account",
                 "/terminal/health",
@@ -1105,6 +1134,12 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
         payload = json.loads(proc.stdout)
         assert payload["service_connectivity"]["app_health"]["status"] == 200
         assert payload["service_connectivity"]["account_api"]["ok"] is False
+        assert any(
+            "362/2269" in risk
+            and "2026-11-26T15:37:03+08:00" in risk
+            and "成功事件 40 条" in risk
+            for risk in payload["actions"]["must_handle"]
+        )
         assert any(
             "bridge" in r for r in payload["actions"]["must_handle"]
         ), payload["actions"]
@@ -1261,6 +1296,7 @@ def test_ops_daily_perf_uses_matched_persisted_completion():
     assert actual["slow"] is True
     assert actual["daily_bars_fetch"]["worker_observation"] == "unknown"
     assert actual["daily_bars_fetch"]["sina_sdk_attempts"] is None
+    assert actual["daily_bars_fetch"]["closing_prefix_after_sina"] is None
     assert assess(worker, 6, {})["slow"] is None
 
     worker["scheduler_profile"] = {
@@ -1271,7 +1307,10 @@ def test_ops_daily_perf_uses_matched_persisted_completion():
     profile["total_seconds"] = 1800
     assert assess(worker, 5, {})["slow"] is False
     profile["counters"].update(
-        daily_bars_fetch_workers=8, daily_bars_stockdb_today_rows=0
+        daily_bars_fetch_workers=8,
+        daily_bars_stockdb_today_rows=0,
+        daily_bars_closing_prefix=347,
+        daily_bars_closing_prefix_after_sina=801,
     )
     profile["calls"].update(
         {
@@ -1289,6 +1328,8 @@ def test_ops_daily_perf_uses_matched_persisted_completion():
     current = assess(worker, 5, same_runtime)["daily_bars_fetch"]
     assert current["worker_observation"] == "complete"
     assert current["sina_sdk_attempts"] == 0
+    assert current["closing_prefix"] == 347
+    assert current["closing_prefix_after_sina"] == 801
     assert current["stockdb_section_status"] == "missing_data"
     same_runtime["run_started_at"] = "2026-12-08T07:37:00+00:00"
     assert (

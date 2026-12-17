@@ -101,6 +101,9 @@ def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -
         else None,
         "stockdb_today_rows": counters.get("daily_bars_stockdb_today_rows"),
         "closing_prefix": counters.get("daily_bars_closing_prefix"),
+        "closing_prefix_after_sina": counters.get(
+            "daily_bars_closing_prefix_after_sina"
+        ),
         "calls_prefix": prefix,
     }
     return result
@@ -1934,11 +1937,24 @@ if isinstance(rh_data, dict):
                 "dragon_tiger 最近 3 个交易日存在唯一触发数超过 15，"
                 "需复核 min_cross_section_pct 是否过松"
             )
+    method_counts = ev_section.get("score_method_counts") or {}
+    failed_count = int(method_counts.get("llm_call_failed_keyword") or 0)
+    failure_summary = ""
+    if ev_total >= 100 and failed_count / ev_total > 0.10:
+        failures = ev_section.get("llm_call_failures") or {}
+        last_failed = parse_iso(failures.get("last_failed_scored_at"))
+        later_success = failures.get("success_events_after")
+        failure_summary = f"event 链路 llm_call_failed_keyword 样本累计 {failed_count}/{ev_total}（>10%）。"
+        if last_failed and last_failed.tzinfo and type(later_success) is int:
+            local_time = last_failed.astimezone(now_cst.tzinfo).isoformat(timespec="seconds")
+            failure_summary += f"最近一次回退评分 {local_time}，此后有响应时间的成功事件 {later_success} 条。"
+        else:
+            failure_summary += "缺少最近失败及后续响应时序，不能判断当前状态。"
     auth = ev_section.get("llm_auth") or {}
     auth_pending = auth.get("last_rejected_at") and not auth.get("success_after_rejection")
     if auth_pending:
         risks.append(
-            f"公告 LLM 认证被拒（HTTP 401）：最近 {auth['last_rejected_at']}；"
+            f"{failure_summary}公告 LLM 认证被拒（HTTP 401）：最近 {auth['last_rejected_at']}；"
             f"样本内被拒事件 {auth.get('rejected_events')} 条，同批跳过 {auth.get('skipped_events')} 条。"
             "未见此后评分成功，先核对服务地址和凭证，不调预算"
         )
@@ -1950,21 +1966,14 @@ if isinstance(rh_data, dict):
             " 检查 llm_call_budget_per_run 是否需要上调，或 .env 的 LLM_PROVIDER_TYPE 是否真实生效"
         )
     # budget_exceeded 占比过高单独提示
-    method_counts = ev_section.get("score_method_counts") or {}
     budget_count = int(method_counts.get("llm_budget_exceeded_keyword") or 0)
     if not auth_pending and ev_total > 0 and budget_count / max(ev_total, 1) > 0.30:
         suggestions.append(
             f"event 链路 llm_budget_exceeded_keyword 占比 {budget_count}/{ev_total}，"
             "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 500 上调"
         )
-    # llm_call_failed_keyword 突增：先查 LLM 服务/API 配置，不直接调预算
-    failed_count = int(method_counts.get("llm_call_failed_keyword") or 0)
-    if not auth_pending and ev_total >= 100 and failed_count / max(ev_total, 1) > 0.10:
-        risks.append(
-            f"event 链路 llm_call_failed_keyword 占比 {failed_count}/{ev_total}（>10%）："
-            "LLM 服务/API 配置或网络异常，先查 .env 的 LLM_PROVIDER_TYPE / LLM_API_KEY 与调用失败原因，"
-            "不要直接调预算"
-        )
+    if failure_summary and not auth_pending:
+        risks.append(failure_summary + "按失败时段核对 LLM 服务、凭证与网络，勿直接调预算")
     # 新增：LLM 恢复到高健康度 → 如果曾因噪声上调过 budget,可评估是否回调
     if not auth_pending and ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
         suggestions.append(

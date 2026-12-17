@@ -3806,3 +3806,135 @@ def test_worker_overrun_caps_one_expansion_without_losing_partial_budget(monkeyp
     }
     decision = guard.begin_tick(5, 60, now, truncated)
     assert decision.candidate_budget == 175 and decision.ewma_per_symbol_eval_ms == 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cold",
+        "incremental",
+        "current",
+        "gap",
+        "invalid_prev",
+        "wrong_date",
+        "no_quote",
+        "quote_error",
+        "closed",
+    ],
+)
+def test_daily_closing_prefix_after_sina(monkeypatch, case):
+    """新浪补齐历史后仅当日可用收盘截面替代；保留非盘后查询的完整补源能力。"""
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as module
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.provider_base import ProviderResult, ProviderStatus
+    from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
+
+    sym = "000002"
+    start, prev, end = days = ["2026-12-14", "2026-12-15", "2026-12-16"]
+    cache = _ProviderCache()
+    disk = cache._disk = Mock()
+    seed = pd.DataFrame({"date": [start], "close": [18.0]})
+    disk.get_daily_bars_partial.return_value = None if case in ("cold", "gap") else seed
+    bars = module.BarsProvider(cache)
+    calendar = days
+    monkeypatch.setattr(bars, "_get_expected_trade_dates", lambda *_: calendar)
+    monkeypatch.setattr(bars, "_get_calendar_revision", lambda *_: calendar[-1])
+    stockdb = Mock()
+    stockdb.get_daily_ohlcv_cross_section.return_value = ProviderResult(
+        ProviderStatus.MISSING_DATA
+    )
+    monkeypatch.setattr(module, "_get_stockdb_provider", lambda: stockdb)
+    quote = dict(
+        date=end,
+        open=11.0,
+        high=12.0,
+        low=10.0,
+        close=11.5,
+        pre_close=10.0,
+        turnover_rate=0.03,
+    )
+
+    def closing_bars(*_):
+        if case == "quote_error":
+            raise TimeoutError
+        return ({} if case == "no_quote" else {sym: quote}, {})
+
+    monkeypatch.setattr(TencentRealtimeProvider, "closing_bars", closing_bars)
+    monkeypatch.setattr(bars, "_query_existing_db_rows", lambda *_: {})
+    persist = Mock(return_value=True)
+    monkeypatch.setattr(bars, "_persist_daily_bars_to_db", persist)
+    gm = Mock(
+        return_value=ProviderResult(
+            ProviderStatus.DEGRADED,
+            pd.DataFrame({"date": days, "close": [7, 8, 9]}),
+            {"source": "gm_provider"},
+        )
+    )
+    monkeypatch.setattr(bars, "_fetch_daily_bars_gm", gm)
+
+    def sina(*_):
+        nonlocal calendar
+        if case == "closed":
+            calendar = days[:-1]  # 慢请求期间目标日改为休市
+        frame = pd.DataFrame(
+            {"date": [prev], "close": [0 if case == "invalid_prev" else 20.0]}
+        )
+        if case == "cold":
+            frame = pd.concat([seed, frame], ignore_index=True)
+        if case == "current":
+            frame.loc[1] = [end, 21.0]
+        if case == "wrong_date":
+            frame = frame.assign(date=start, __bt_date_key=prev)
+        return ProviderResult(ProviderStatus.OK, frame, {"source": "sina"})
+
+    monkeypatch.setattr(bars, "_fetch_daily_bars_sina_impl", sina)
+    out, stats = bars.preload_runtime_daily_bars(
+        [sym], start, end, use_closing_quotes=True
+    )
+    assert stats["ok"] == 1 and stats["error"] == stats["closing_prefix"] == 0
+    audit = stats["delivery_by_symbol"][sym]
+    assert stats["closing_prefix_after_sina"] == int(case in ("cold", "incremental"))
+    if case in ("gap", "invalid_prev", "wrong_date", "no_quote", "quote_error"):
+        gm.assert_called_once()
+        if case == "quote_error":
+            assert audit["tencent"]["status"] == "error"
+        assert audit["price_source"] == "gm_provider"
+        assert list(out[sym].close) == [7, 8, 9]
+        persist.assert_not_called()
+        return
+    gm.assert_not_called()
+    if case == "closed":
+        assert stats["target_closed"] and audit["price_source"] is None
+        assert list(out[sym].date) == days[:-1]
+        return
+    if case == "current":
+        assert audit["price_source"] == "disk_cache+akshare_incremental"
+        assert list(out[sym].close) == [18, 20, 21]
+        return
+    assert (
+        audit["path"] == "closing_prefix_after_sina"
+        and audit["price_source"] == "tencent_close"
+    )
+    assert (
+        stats["coverage_verified_complete"] == 1
+        and not stats["known_missing_dates_symbols"]
+    )
+    assert list(out[sym].close) == pytest.approx([18, 20, 23])
+    assert out[sym].iloc[-1].open == pytest.approx(22)
+    # 首次直写仅限新浪新增行，空库随后还会同步已有历史；均不得写入腾讯派生行。
+    new_dates = [prev] if case == "incremental" else [start, prev]
+    assert list(persist.call_args_list[0].args[-1].date) == new_dates
+    assert all(end not in set(call.args[-1].date) for call in persist.call_args_list)
+    assert list(disk.put_daily_bars.call_args.args[-1].date) == new_dates
+    # 普通单票请求不能把前次仅为盘后临时跳过整段备源的结果当成已补完。
+    plain = bars.get_daily_bars(sym, start, end)
+    gm.assert_called_once()
+    assert plain.query_info["source"] == "gm_provider" and list(plain.data.close) == [
+        7,
+        8,
+        9,
+    ]

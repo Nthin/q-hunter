@@ -324,7 +324,8 @@ def _aggregate_event_score_method(
     total = 0
     # 限量时取最近样本。计数是受影响的事件数，不是收到 401 的 HTTP 请求数。
     auth_rejected = auth_skipped = 0
-    last_rejection = last_success = None
+    last_rejection = last_failed_score = None
+    success_times: list[datetime] = []
     for llm_response, event_type, scored_at in rows[:5000]:
         total += 1
         payload = llm_response
@@ -347,9 +348,13 @@ def _aggregate_event_score_method(
                 except ValueError:
                     pass
             if method == "llm" and observed_at is not None:
-                if last_success is None or observed_at > last_success:
-                    last_success = observed_at
+                success_times.append(observed_at)
             if method == "llm_call_failed_keyword":
+                # 查询按评分时间倒序。旧快照没有 HTTP 失败时点，不据此推断 401。
+                if scored_at.tzinfo is None:
+                    scored_at = scored_at.replace(tzinfo=timezone.utc)
+                if last_failed_score is None:
+                    last_failed_score = scored_at
                 reason = payload.get("llm_failure_reason")
                 if reason == "http_401":
                     auth_rejected += 1
@@ -357,8 +362,6 @@ def _aggregate_event_score_method(
                     auth_skipped += 1
                 if reason in ("http_401", "skipped_after_401"):
                     rejected_at = observed_at or scored_at
-                    if rejected_at.tzinfo is None:
-                        rejected_at = rejected_at.replace(tzinfo=timezone.utc)
                     if last_rejection is None or rejected_at > last_rejection:
                         last_rejection = rejected_at
         method_str = method if isinstance(method, str) else "unknown"
@@ -366,6 +369,7 @@ def _aggregate_event_score_method(
         if event_type:
             event_type_counts[event_type] = event_type_counts.get(event_type, 0) + 1
 
+    last_success = max(success_times, default=None)
     llm_count = method_counts.get("llm", 0)
     llm_ratio = llm_count / total if total else 0.0
 
@@ -382,6 +386,16 @@ def _aggregate_event_score_method(
         "since_utc": since_utc.isoformat(timespec="seconds"),
         "total_events": total,
         "sample_truncated": len(rows) > total,
+        "llm_call_failures": {
+            "last_failed_scored_at": last_failed_score.isoformat()
+            if last_failed_score
+            else None,
+            "success_events_after": (
+                sum(stamp > last_failed_score for stamp in success_times)
+                if last_failed_score
+                else None
+            ),
+        },
         "llm_auth": {
             "rejected_events": auth_rejected,
             "skipped_events": auth_skipped,
