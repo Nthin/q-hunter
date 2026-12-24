@@ -7,7 +7,9 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import date, datetime
+from itertools import batched
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1088,8 +1090,85 @@ class StockDBProvider:
                 error_message=f"stockdb get_daily_cross_section 异常: {exc}",
             )
 
+    def _check_closing_dates(
+        self, target: date, symbols: list[str], check: dict[str, Any]
+    ) -> str:
+        """只核对本批日 K 最新日期。不能走会自动改用全市场截面的 batch_get_share_info。"""
+        if not symbols or any(not re.fullmatch(r"[0-9]{6}", s) for s in symbols):
+            return "invalid_symbols"
+        bridge = self._get_bridge()
+        compact = target.strftime("%Y%m%d")
+        # bridge 每批上限 200，只在目标日无行时回看 31 天。任一批不确定即停止预查。
+        for group in batched(symbols, 200):
+            allowed, half_open, _ = _begin_stockdb_request()
+            if not allowed:
+                return "circuit_open"
+            status = None
+            try:
+                check["batches"] += 1
+                payload = bridge.batch_get_stockdb_share_info(
+                    symbols=list(group),
+                    trade_date=compact,
+                    timeout=max(
+                        settings.stockdb_batch_timeout, settings.stockdb_bridge_timeout
+                    ),
+                )
+                status = bridge.last_error_status_code
+            finally:
+                _finish_stockdb_request(half_open_probe=half_open, status_code=status)
+            if status or not isinstance(payload, dict):
+                return "unavailable"
+            if payload.get("timed_out") is True:
+                return "timed_out"
+            items = payload.get("items")
+            counts = {
+                "requested": len(group),
+                "hit": len(group),
+                "missing": 0,
+                "error": 0,
+            }
+            if (
+                payload.get("source") != "stockdb"
+                or payload.get("trade_date") != compact
+                or payload.get("timed_out") is not False
+                or any(
+                    type(payload.get(k)) is not int or payload[k] != v
+                    for k, v in counts.items()
+                )
+                or not isinstance(items, dict)
+                or items.keys() != set(group)
+            ):
+                return "incomplete"
+            for symbol in group:
+                row = items[symbol]
+                if (
+                    not isinstance(row, dict)
+                    or row.get("symbol") != symbol
+                    or row.get("status") != "ok"
+                ):
+                    return "incomplete"
+                stamp = row.get("trade_date")
+                try:
+                    day = date.fromisoformat(stamp)
+                except (TypeError, ValueError):
+                    return "invalid_date"
+                if (
+                    stamp not in (day.isoformat(), day.strftime("%Y%m%d"))
+                    or not 0 <= (target - day).days <= 31
+                ):
+                    return "invalid_date"
+                check["checked"] += 1
+                check["latest_date"] = max(check["latest_date"] or "", day.isoformat())
+                if day == target:
+                    return "current_found"
+        return "all_older"
+
     def get_daily_ohlcv_cross_section(
-        self, trade_date: str, *, allow_trading_hours: bool = False
+        self,
+        trade_date: str,
+        *,
+        allow_trading_hours: bool = False,
+        closing_symbols: list[str] | None = None,
     ) -> ProviderResult:
         """全市场单日 OHLCV 截面；返回 {symbol: daily bar dict}。
 
@@ -1097,7 +1176,7 @@ class StockDBProvider:
         等行情字段，供日级 daily_bars_loop 批量补当日。actual_adjust=none（raw）。
         plan: docs/harness/daily-bars-loop-stockdb-batch-plan-20260812.md
         """
-        query = {
+        query: dict[str, Any] = {
             "provider": self.provider_name,
             "operation": "get_daily_ohlcv_cross_section",
             "trade_date": trade_date,
@@ -1109,11 +1188,54 @@ class StockDBProvider:
         compact = _compact_date(trade_date)
         cache_key = compact
         ttl = max(1, int(settings.stockdb_cross_section_cache_ttl or 1800))
+        symbols = list(dict.fromkeys(closing_symbols or []))
+        check: dict[str, Any] = {
+            "state": "not_applicable",
+            "requested": len(symbols),
+            "batches": 0,
+            "checked": 0,
+            "latest_date": None,
+            "seconds": 0.0,
+            "full_requested": False,
+            "full_seconds": None,
+        }
+        query["section_check"] = check
         now = time.monotonic()
         with _OHLCV_CROSS_SECTION_LOCK:
             cached = _OHLCV_CROSS_SECTION_CACHE.get(cache_key)
             if cached is not None and now - cached[0] <= ttl:
-                return cached[1]
+                # 复用行情，不复用第一次调用的候选范围、耗时或请求次数。
+                check["state"] = "cache_hit"
+                return replace(
+                    cached[1],
+                    query_info={**cached[1].query_info, "section_check": check},
+                )
+
+        current = datetime.now(_CST)
+        if (
+            symbols
+            and settings.stockdb_share_info_enabled
+            and trade_date in (current.date().isoformat(), current.strftime("%Y%m%d"))
+            and current.hour >= 15
+        ):
+            started = time.monotonic()
+            try:
+                check["state"] = self._check_closing_dates(
+                    current.date(), symbols, check
+                )
+            except Exception:
+                check["state"] = "error"
+                logger.warning(
+                    "StockDB 本批日 K 日期核对失败，保留原截面查询", exc_info=True
+                )
+            check["seconds"] = round(time.monotonic() - started, 3)
+            if check["state"] == "all_older":
+                # 仅适用于当前名单，不写全市场缓存，也不影响后续整段补源。
+                return ProviderResult(
+                    status=ProviderStatus.MISSING_DATA,
+                    query_info=query,
+                    degrade_reason="stockdb 本批日 K 均未更新至目标日，未请求全市场截面",
+                )
 
         allowed, half_open_probe, retry_after = _begin_stockdb_request()
         if not allowed:
@@ -1122,12 +1244,16 @@ class StockDBProvider:
         started = time.monotonic()
         try:
             bridge = self._get_bridge()
-            payload = bridge.get_stockdb_daily_cross_section(
-                trade_date=compact,
-                fields=_OHLCV_CROSS_SECTION_FIELDS,
-                allow_trading_hours=allow_trading_hours,
-                timeout=settings.stockdb_cross_section_timeout,
-            )
+            check["full_requested"] = True
+            try:
+                payload = bridge.get_stockdb_daily_cross_section(
+                    trade_date=compact,
+                    fields=_OHLCV_CROSS_SECTION_FIELDS,
+                    allow_trading_hours=allow_trading_hours,
+                    timeout=settings.stockdb_cross_section_timeout,
+                )
+            finally:
+                check["full_seconds"] = round(time.monotonic() - started, 3)
             status = bridge.last_error_status_code
             _finish_stockdb_request(half_open_probe=half_open_probe, status_code=status)
             if payload is None:
@@ -1154,6 +1280,25 @@ class StockDBProvider:
                 }
             rows = _extract_rows(payload)
             if not rows:
+                # 只有明确的空列表才是零行。错误体、解析失败不能污染后续请求的截面缓存。
+                empty = payload == [] or (
+                    isinstance(payload, dict)
+                    and not payload.get("error")
+                    and not payload.get("timed_out")
+                    and not payload.get("mismatched_date_rows")
+                    and not payload.get("raw_rows")
+                    and payload.get("rows", 0) in (0, [])
+                    and any(
+                        payload.get(k) == []
+                        for k in ("items", "data", "rows", "values", "vals")
+                    )
+                )
+                if not empty:
+                    return ProviderResult(
+                        status=ProviderStatus.ERROR,
+                        query_info={**query, **meta},
+                        error_message="stockdb OHLCV 截面：响应未包含有效行列表",
+                    )
                 result = ProviderResult(
                     status=ProviderStatus.MISSING_DATA,
                     query_info={**query, **meta},
@@ -1174,23 +1319,22 @@ class StockDBProvider:
                 items[symbol_6] = bar_df.iloc[0].to_dict()
 
             if not items:
-                result = ProviderResult(
-                    status=ProviderStatus.MISSING_DATA,
+                return ProviderResult(
+                    status=ProviderStatus.ERROR,
                     query_info={**query, **meta},
-                    degrade_reason="stockdb OHLCV 截面：未提取到有效标的",
+                    error_message="stockdb OHLCV 截面：未提取到有效标的",
                 )
-            else:
-                result = ProviderResult(
-                    status=ProviderStatus.OK,
-                    data=items,
-                    query_info={
-                        **query,
-                        **meta,
-                        "source": self.provider_name,
-                        "symbols": len(items),
-                        "client_seconds": round(time.monotonic() - started, 3),
-                    },
-                )
+            result = ProviderResult(
+                status=ProviderStatus.OK,
+                data=items,
+                query_info={
+                    **query,
+                    **meta,
+                    "source": self.provider_name,
+                    "symbols": len(items),
+                    "client_seconds": round(time.monotonic() - started, 3),
+                },
+            )
             with _OHLCV_CROSS_SECTION_LOCK:
                 _OHLCV_CROSS_SECTION_CACHE[cache_key] = (time.monotonic(), result)
             return result

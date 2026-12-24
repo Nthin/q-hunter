@@ -996,6 +996,7 @@ class DailyRunService(BasePaperSubService):
             "closing_prefix": preload_stats.get("closing_prefix"),
             "closing_prefix_after_sina": preload_stats.get("closing_prefix_after_sina"),
             "stockdb_section_status": preload_stats.get("stockdb_section_status"),
+            "stockdb_section_check": preload_stats.get("stockdb_section_check"),
             "stockdb_today_rows": preload_stats.get("stockdb_today_rows"),
             "stockdb_append_hit": int(preload_stats.get("stockdb_append_hit") or 0),
             "sina_fallback": int(preload_stats.get("sina_fallback") or 0),

@@ -43,6 +43,7 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
         set(),
     )
     total = incomplete_history = missing_turnover = 0
+    paths_seen = after_sina = after_sina_used = 0
 
     def number(v):
         try:
@@ -149,6 +150,10 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
             issues.append("无相邻交易日却有昨收")
 
         delivery = bar.get("delivery") or {}
+        rechecked = same_run and delivery.get("path") == "closing_prefix_after_sina"
+        if same_run and delivery.get("path"):
+            paths_seen += 1
+            after_sina += int(rechecked)
         if current and same_run:
             sources[delivery.get("price_source") or "unknown"] += 1
         if (
@@ -259,6 +264,8 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
             counts["unknown"] += 1
         elif current:
             counts["current"] += 1
+            if rechecked and delivery.get("price_source") == "tencent_close":
+                after_sina_used += 1
             incomplete_history += int(prev is None)
             missing_turnover += int(bar.get("turnover_rate") is None)
         else:
@@ -283,8 +290,27 @@ def assess_daily_bars(day, sid, profile, runtime, rows):
         verdict = "PARTIAL"
     else:
         verdict = "PASS"
+    # 命中是取数阶段的决定，采用须在同一批逐票决策中核实；旧版无计数不是零次。
+    expected = counters.get("daily_bars_closing_prefix_after_sina")
+    paths_complete = bool(denominator_ok and total and paths_seen == total)
+    if not paths_complete or type(expected) is not int or counts["unknown"]:
+        recheck_status = "unknown"
+    elif expected != after_sina:
+        recheck_status = "mismatch"
+    elif not after_sina:
+        recheck_status = "not_hit"
+    elif after_sina_used != after_sina:
+        recheck_status = "partial"
+    else:
+        recheck_status = "verified"
     return {
         "status": verdict,
+        "closing_recheck": {
+            "status": recheck_status,
+            "reported": expected,
+            "decision_paths": after_sina if paths_complete else None,
+            "verified_tencent_prices": after_sina_used if paths_complete else None,
+        },
         "trade_date": day,
         "session_id": sid,
         "matched_run": matched,

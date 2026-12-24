@@ -20,10 +20,24 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def parse_iso(value):
+    from datetime import datetime
+
+    if not isinstance(value, str) or not value:
+        return None
+    # qh 宿主的 Python 3.8 不直接接受 ISO 时间的 Z 后缀。
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
 def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -> dict:
     """只使用选定会话的持久完成任务；调度器最后一次可能属于另一会话。"""
     import math
-    from datetime import date, datetime
+    from datetime import date
 
     profile = worker.get("execute_daily") or {}
     trade_date = profile.get("trade_date")
@@ -34,19 +48,12 @@ def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -
     if session_id is None or profile.get("session_id") != session_id:
         return result
 
-    def parse_timestamp(value):
-        # qh 宿主的 Python 3.8 不直接接受 ISO 时间的 Z 后缀。
-        return datetime.fromisoformat(
-            value[:-1] + "+00:00" if value.endswith("Z") else value
-        )
-
     try:
         date.fromisoformat(trade_date)
-        start = parse_timestamp(started_at)
-        finish = parse_timestamp(finished_at)
-        if start.utcoffset() is None or finish.utcoffset() is None or finish < start:
-            return result
-    except (AttributeError, TypeError, ValueError):
+    except (TypeError, ValueError):
+        return result
+    start, finish = parse_iso(started_at), parse_iso(finished_at)
+    if not (start and finish and start.tzinfo and finish.tzinfo and start <= finish):
         return result
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
         return result
@@ -88,14 +95,32 @@ def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -
         bar_runtime.get("trade_date") == trade_date
         and bar_runtime.get("run_started_at") == started_at
     )
-    attempt = calls.get(prefix + "akshare_attempt.stock_zh_a_daily") or {}
+
+    def call_count(name):
+        return (calls.get(prefix + name) or {}).get(
+            "count", 0 if status == "complete" else None
+        )
+
     result["daily_bars_fetch"] = {
         "wall_seconds": wall,
         "worker_observation": status,
         "requested": requested,
         "workers": workers,
         "observed_symbols": observed,
-        "sina_sdk_attempts": attempt.get("count", 0 if status == "complete" else None),
+        "sina_sdk_attempts": call_count("akshare_attempt.stock_zh_a_daily"),
+        "gm_range_calls": call_count("daily_bars_gm"),
+        "stockdb_range_calls": call_count("daily_bars_stockdb_range"),
+        "stockdb_section_seconds": next(
+            (
+                step.get("seconds")
+                for step in (profile.get("steps_desc") or [])
+                if step.get("name") == "preload.daily_bars_stockdb_today"
+            ),
+            None,
+        ),
+        "stockdb_section_check": bar_runtime.get("stockdb_section_check")
+        if matched_runtime
+        else None,
         "stockdb_section_status": bar_runtime.get("stockdb_section_status")
         if matched_runtime
         else None,
@@ -107,6 +132,114 @@ def assess_daily_worker_execution(worker: dict, session_id, bar_runtime: dict) -
         "calls_prefix": prefix,
     }
     return result
+
+
+def assess_today_execution(worker, session, now_cst, phase, candidate_date):
+    """完成归属看会话落库；调度线程会反复空转，不能覆盖已经完成的任务。"""
+    day = now_cst.date().isoformat()
+    completed = worker.get("completed_execution") or {}
+    scheduler = worker.get("scheduler_profile") or {}
+    sid = session.get("id")
+    active = sid is not None and session.get("status") == "active"
+    known_trade_day = candidate_date == day or phase in (
+        "intraday_active",
+        "daily_execute_window",
+        "standby_market_closed",
+    )
+    if not active:
+        state = "not_applicable"
+    elif (
+        completed.get("status") == "completed"
+        and completed.get("session_id") == sid
+        and completed.get("trade_date") == day
+    ):
+        state = "completed"
+    elif phase == "standby_non_trading_day" and candidate_date != day:
+        state = "not_applicable"
+    elif scheduler.get("session_id") == sid and scheduler.get("trade_date") == day:
+        state = "returned_unverified"
+    elif worker.get("worker_running") is True:
+        started = parse_iso(worker.get("last_started_at"))
+        today = (
+            started
+            and started.tzinfo
+            and started.astimezone(now_cst.tzinfo).date() == now_cst.date()
+        )
+        state = "running" if today else "unknown"
+    elif not known_trade_day or worker.get("worker_running") is not False:
+        state = "unknown"
+    elif now_cst.hour * 60 + now_cst.minute >= 15 * 60 + 45:
+        state = "overdue"
+    else:
+        state = "not_started"
+    return {
+        "trade_date": day,
+        "session_id": sid,
+        "state": state,
+        "report_ready": state == "completed",
+        "slow": completed.get("slow") if state == "completed" else None,
+    }
+
+
+def assess_llm_call_failures(events, enabled, tz):
+    """累计超线与未恢复的认证失败分开判断，不拿评分冻结时间冒充 HTTP 响应。"""
+
+    def timestamp(value):
+        stamp = parse_iso(value)
+        return stamp.astimezone(tz) if stamp and stamp.tzinfo else None
+
+    total = events.get("total_events")
+    methods = events.get("score_method_counts")
+    failed = (
+        methods.get("llm_call_failed_keyword", 0) if isinstance(methods, dict) else None
+    )
+    sample = type(total) is int and type(failed) is int and 0 <= failed <= total
+    exceeded = total >= 100 and failed * 10 > total if sample else None
+    failures = events.get("llm_call_failures") or {}
+    last_failed = timestamp(failures.get("last_failed_scored_at"))
+    later = failures.get("success_events_after")
+    auth = events.get("llm_auth") or {}
+    rejected = timestamp(auth.get("last_rejected_at"))
+    success = timestamp(auth.get("last_success_at"))
+    has_401 = bool(
+        auth.get("last_rejected_at")
+        or auth.get("rejected_events")
+        or auth.get("skipped_events")
+    )
+    auth_pending = has_401 and not (
+        rejected
+        and success
+        and success > rejected
+        and auth.get("success_after_rejection") is True
+    )
+    if auth_pending:
+        state = "auth_pending"
+    elif exceeded:
+        recovered = (
+            enabled is True
+            and last_failed
+            and success
+            and success > last_failed
+            and type(later) is int
+            and 0 < later <= total - failed
+        )
+        state = "recovered" if recovered else "unresolved"
+    elif not sample:
+        state = "unknown"
+    elif not total:
+        state = "no_sample"
+    else:
+        state = "within_threshold"
+    return {
+        "state": state,
+        "threshold_exceeded": exceeded,
+        "failed_events": failed,
+        "total_events": total,
+        "last_failed_scored_at": last_failed.isoformat() if last_failed else None,
+        "success_events_after": later,
+        "last_success_at": success.isoformat() if success else None,
+        "last_rejected_at": rejected.isoformat() if rejected else None,
+    }
 
 
 def assess_minute_bars_cache(stats: dict, perf: dict, *, active: bool) -> dict:
@@ -928,17 +1061,6 @@ def bridge_fetch(base_url, path, token, params=None, timeout=TIMEOUT, method="GE
             elapsed = round(time.time() - started, 3)
             return {"ok": False, "seconds": elapsed, "error": f"{type(exc).__name__}: {exc}"}
     return fetch(url, timeout=timeout, headers={"Authorization": f"Bearer {token}"})
-
-
-def parse_iso(value):
-    if not value:
-        return None
-    if isinstance(value, str) and value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    try:
-        return dt.datetime.fromisoformat(value)
-    except Exception:
-        return None
 
 
 def to_cst_now(system_config):
@@ -1882,6 +2004,7 @@ else:
 
 # 当前策略健康：dragon_tiger 运行质量 + event 评分方法分布
 rh_data = runtime_health.get("data") if runtime_health.get("ok") else None
+llm_assessment = {"state": "unknown"}
 if isinstance(rh_data, dict):
     dt_section = rh_data.get("dragon_tiger") or {}
     ev_section = rh_data.get("event_score_method") or {}
@@ -1938,50 +2061,53 @@ if isinstance(rh_data, dict):
                 "需复核 min_cross_section_pct 是否过松"
             )
     method_counts = ev_section.get("score_method_counts") or {}
-    failed_count = int(method_counts.get("llm_call_failed_keyword") or 0)
+    llm_assessment = assess_llm_call_failures(ev_section, startup_config_data.get("llm_enabled"), now_cst.tzinfo)
+    llm_state = llm_assessment["state"]
     failure_summary = ""
-    if ev_total >= 100 and failed_count / ev_total > 0.10:
-        failures = ev_section.get("llm_call_failures") or {}
-        last_failed = parse_iso(failures.get("last_failed_scored_at"))
-        later_success = failures.get("success_events_after")
-        failure_summary = f"event 链路 llm_call_failed_keyword 样本累计 {failed_count}/{ev_total}（>10%）。"
-        if last_failed and last_failed.tzinfo and type(later_success) is int:
-            local_time = last_failed.astimezone(now_cst.tzinfo).isoformat(timespec="seconds")
-            failure_summary += f"最近一次回退评分 {local_time}，此后有响应时间的成功事件 {later_success} 条。"
+    if llm_assessment["threshold_exceeded"]:
+        last_failed = parse_iso(llm_assessment["last_failed_scored_at"])
+        later_success = llm_assessment["success_events_after"]
+        failure_summary = f"event 链路 llm_call_failed_keyword 样本累计 {llm_assessment['failed_events']}/{ev_total}（>10%）。"
+        if last_failed and type(later_success) is int:
+            failure_summary += f"最近一次回退评分 {last_failed.isoformat(timespec='seconds')}，此后有响应时间的成功事件 {later_success} 条。"
         else:
-            failure_summary += "缺少最近失败及后续响应时序，不能判断当前状态。"
+            failure_summary += "缺少最近失败及后续响应时序。"
     auth = ev_section.get("llm_auth") or {}
-    auth_pending = auth.get("last_rejected_at") and not auth.get("success_after_rejection")
-    if auth_pending:
+    if llm_state == "auth_pending":
         risks.append(
-            f"{failure_summary}公告 LLM 认证被拒（HTTP 401）：最近 {auth['last_rejected_at']}；"
+            f"{failure_summary}公告 LLM 认证被拒（HTTP 401）：最近 {llm_assessment['last_rejected_at'] or '时间未知'}；"
             f"样本内被拒事件 {auth.get('rejected_events')} 条，同批跳过 {auth.get('skipped_events')} 条。"
-            "未见此后评分成功，先核对服务地址和凭证，不调预算"
+            "未核实此后评分成功，先核对服务地址和凭证，不调预算"
         )
-    elif auth.get("success_after_rejection"):
-        suggestions.append(f"公告 LLM 曾有 401，此后样本已有成功评分 {auth.get('last_success_at')}，不代表全部恢复")
-    elif ev_total >= 100 and ev_llm_ratio < 0.30 and ev_fallback_ratio > 0.40:
+    elif llm_state == "unresolved":
+        risks.append(failure_summary + "未确认恢复，核对 LLM 服务、凭证与网络，勿直接调预算")
+    elif llm_state == "recovered":
+        auth_note = "曾有 401；" if llm_assessment["last_rejected_at"] else ""
+        suggestions.append(f"{failure_summary}{auth_note}最近成功响应 {llm_assessment['last_success_at']}，历史累计超线，观察有无新增失败")
+    elif llm_state == "unknown":
+        suggestions.append("事件评分样本或评分方式计数缺失，无法判断 LLM 失败比例")
+    elif llm_assessment["last_rejected_at"]:
+        suggestions.append(f"公告 LLM 曾有 401，此后样本已有成功评分 {llm_assessment['last_success_at']}，不代表全部恢复")
+    if llm_state in ("within_threshold", "recovered") and ev_total >= 100 and ev_llm_ratio < 0.30 and ev_fallback_ratio > 0.40:
         suggestions.append(
             f"event 评分链路 LLM 占比 {ev_llm_ratio:.2%}、legacy_fallback 占比 {ev_fallback_ratio:.2%}（样本 {ev_total}）；"
-            " 检查 llm_call_budget_per_run 是否需要上调，或 .env 的 LLM_PROVIDER_TYPE 是否真实生效"
+            " 核对配置、预算与回退原因，不直接调整预算"
         )
     # budget_exceeded 占比过高单独提示
     budget_count = int(method_counts.get("llm_budget_exceeded_keyword") or 0)
-    if not auth_pending and ev_total > 0 and budget_count / max(ev_total, 1) > 0.30:
+    if llm_state in ("within_threshold", "recovered") and ev_total > 0 and budget_count / ev_total > 0.30:
         suggestions.append(
             f"event 链路 llm_budget_exceeded_keyword 占比 {budget_count}/{ev_total}，"
-            "LLM 预算明显不够，建议把 llm_call_budget_per_run 从 500 上调"
+            "核对实际预算与截断分布，再评估是否需要调整"
         )
-    if failure_summary and not auth_pending:
-        risks.append(failure_summary + "按失败时段核对 LLM 服务、凭证与网络，勿直接调预算")
     # 新增：LLM 恢复到高健康度 → 如果曾因噪声上调过 budget,可评估是否回调
-    if not auth_pending and ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
+    if llm_state == "within_threshold" and ev_total >= 200 and ev_llm_ratio > 0.70 and budget_count == 0 and ev_fallback_ratio < 0.05:
         suggestions.append(
             f"event 链路 LLM 占比 {ev_llm_ratio:.2%}（样本 {ev_total}），budget_exceeded=0 且 legacy_fallback<5%；"
             "若曾把 llm_call_budget_per_run 从 200 上调到 500，可考虑回调观察：若仍健康则长期保留 500，否则回 200 节省成本"
         )
-elif not runtime_health.get("ok"):
-    risks.append("runtime-health API 不可用：" + (runtime_health.get("error") or ""))
+else:
+    risks.append("runtime-health API 不可用：" + (runtime_health.get("error") or "响应格式异常"))
 
 # ---------------------------------------------------------------------------
 # 当日龙虎榜 T-1 拉取失败告警：直接读取近 24h 日志，避免只看聚合结果。
@@ -2349,27 +2475,21 @@ else:
         )
 
 # —— 日级 worker 耗时与结算阻塞判定 ——
-_dw_scheduler_profile = daily_worker_perf.get("scheduler_profile") or {}
 _dw_completed = daily_worker_perf["completed_execution"]
+_dw_today = assess_today_execution(
+    daily_worker_perf, selected_session or {}, now_cst, runtime_phase, (group_summary_item or {}).get("trade_date")
+)
+daily_worker_perf["today_execution"] = _dw_today
 _dw_predownload_thread = daily_worker_perf.get("predownload_thread") or {}
 _dw_predownload_seconds = (_dw_predownload_thread.get("last_profile") or {}).get("predownload_seconds")
 _dw_order_gate = daily_worker_perf.get("order_gate") or {}
 _dw_blocked_seconds = daily_worker_perf.get("sweep_settle_blocked_seconds")
-_dw_profile_trade_date = _dw_completed.get("trade_date")
-_dw_scheduler_trade_date = (
-    _dw_scheduler_profile.get("trade_date")
-    if selected_session and _dw_scheduler_profile.get("session_id") == selected_session.get("id")
-    else None
-)
-_dw_today = now_cst.date().isoformat()
-_dw_is_trade_day = (group_summary_item or {}).get("trade_date") == _dw_today
-_after_daily_window = (now_cst.hour * 60 + now_cst.minute) >= 15 * 60 + 45
 
 if daily_inputs.get('zero_current_coverage'):
     risks.append(f"{daily_inputs['trade_date']} 盘后实评 {daily_inputs['daily_rows']} 只，目标日价格交付为零（旧价已隔离）；核查同时点主备源")
 if daily_inputs['status'] == 'FAIL':
     risks.append(f"{daily_inputs['trade_date']} 盘后策略行情日期或因子矛盾，{daily_inputs['violations']} 只证券；见 daily_bar_inputs")
-elif daily_perf.get('finished_at') and daily_inputs['status'] in ('PARTIAL', 'UNKNOWN'):
+elif _dw_today['report_ready'] and daily_inputs['status'] in ('PARTIAL', 'UNKNOWN'):
     suggestions.append(f"{daily_perf.get('trade_date')} 盘后行情：" + ('当日价柱、相邻昨收或换手未齐，依赖它的判断不能算已评估' if daily_inputs['status']=='PARTIAL' else '缺少同次任务完整逐票证据，不能验证日期'))
 if daily_worker_perf.get("worker_stuck") is True:
     risks.append(
@@ -2383,7 +2503,7 @@ if (_dw_predownload_thread.get("last_error")):
     suggestions.append(
         "分钟线预热最近错误：" + str(_dw_predownload_thread.get("last_error"))
     )
-if _dw_completed["slow"] is True:
+if _dw_today["slow"] is True:
     risks.append(
         f"会话 {_dw_completed['session_id']} {_dw_completed['trade_date']} 日级决策耗时 "
         f"{_dw_completed['seconds'] / 60:.1f} 分钟（>30 分）；"
@@ -2413,20 +2533,19 @@ if isinstance(_dw_order_gate.get("stale_reclaimed"), int) and _dw_order_gate["st
         + str(_dw_order_gate["stale_reclaimed"])
         + "：下单段挂死过（>600s），查 bridge 下单是否卡死"
     )
-if (
-    _after_daily_window
-    and _dw_is_trade_day
-    and selected_session_is_active
-    and not daily_worker_perf.get("worker_running")
-    and _dw_profile_trade_date != _dw_today
-):
-    if _dw_scheduler_trade_date == _dw_today:
-        suggestions.append("当日日级任务已返回，但缺同会话的持久完成明细；耗时与来源未知")
-    else:
-        risks.append(
-            f"当日日级任务未见完成证据：当前交易日={_dw_today}，"
-            f"最近持久完成 trade_date={_dw_profile_trade_date}；核对当日任务日志和日级快照"
-        )
+if _dw_today["state"] == "returned_unverified":
+    suggestions.append("当日日级任务已返回，但缺同会话的持久完成明细；耗时与来源未知")
+elif _dw_today["state"] == "overdue":
+    risks.append(
+        f"当日日级任务未见完成证据：当前交易日={_dw_today['trade_date']}，"
+        f"最近持久完成 trade_date={_dw_completed.get('trade_date')}；核对当日任务日志和日级快照"
+    )
+elif _dw_today["state"] == "unknown" and (now_cst.hour, now_cst.minute) >= (15, 45):
+    suggestions.append("当日日级任务状态未知，核对交易日、调度线程与同会话完成记录")
+if _dw_today["report_ready"]:
+    recheck = daily_inputs.get("closing_recheck") or {}
+    if recheck.get("status") in ("mismatch", "partial"):
+        suggestions.append("日线补后免查与逐票用价未完全对齐，核对同次日历、来源和缺价记录；见 closing_recheck")
 
 bridge_health_account = (
     bridge_health_data.get("account")
@@ -2544,6 +2663,7 @@ result = {
         "session_members": data_source_strategy_summary.get("session_members"),
         "latest_strategy_status": strategy_status_summary,
         "runtime_health": runtime_health,
+        "llm_failure_assessment": llm_assessment,
     },
     "profit_and_capital": {
         "account": current_account_summary,
@@ -2581,8 +2701,14 @@ print(json.dumps(result, ensure_ascii=False, indent=2))
         .replace("__COMPLETED_MANIFEST__", inspect.getsource(assess_completed_manifest))
         .replace(
             "__ASSESSMENTS__",
-            inspect.getsource(assess_daily_worker_execution)
-            + "\n"
+            inspect.getsource(parse_iso)
+            + "\n\n"
+            + inspect.getsource(assess_daily_worker_execution)
+            + "\n\n"
+            + inspect.getsource(assess_today_execution)
+            + "\n\n"
+            + inspect.getsource(assess_llm_call_failures)
+            + "\n\n"
             + inspect.getsource(assess_minute_bars_cache)
             + "\n"
             + inspect.getsource(assess_tick_prefetch)

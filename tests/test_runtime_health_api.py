@@ -994,6 +994,7 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
                     {
                         "paper_trading_runtime_now": runtime_now,
                         "paper_trading_runtime_phase": runtime_phase,
+                        "paper_trading_daily_worker_running": False,
                         "paper_trading_intraday_interval_seconds": 60,
                     },
                 )
@@ -1005,7 +1006,13 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
                     {
                         "event_score_method": {
                             "total_events": 2269,
-                            "score_method_counts": {"llm_call_failed_keyword": 362},
+                            "score_method_counts": {
+                                "llm_call_failed_keyword": 362,
+                                "llm": 40,
+                            },
+                            "llm_auth": {
+                                "last_success_at": "2026-11-27T02:09:10+00:00"
+                            },
                             "llm_call_failures": {
                                 "last_failed_scored_at": "2026-11-26T07:37:03+00:00",
                                 "success_events_after": 40,
@@ -1049,7 +1056,15 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
                         "group_id": 1,
                         "status": "active",
                         "last_intraday_tick_at": "2026-11-27T14:59:00+08:00",
-                        "input_manifest": {},
+                        "input_manifest": {
+                            "daily_perf": {
+                                "trade_date": "2026-11-26",
+                                "session_id": 5,
+                                "started_at": "2026-11-26T07:36:00Z",
+                                "finished_at": "2026-11-26T08:58:39Z",
+                                "total_seconds": 4959.2,
+                            }
+                        },
                         "group_snapshot": {"members": []},
                         "provider_manifest": {},
                     },
@@ -1138,6 +1153,16 @@ def test_ops_script_full_entry_handles_missing_summary_and_non_trading_days(
             "362/2269" in risk
             and "2026-11-26T15:37:03+08:00" in risk
             and "成功事件 40 条" in risk
+            for risk in payload["actions"]["observe"]
+        )
+        assert (
+            payload["strategy_health"]["llm_failure_assessment"]["state"] == "recovered"
+        )
+        worker = payload["operational_health"]["daily_worker"]
+        assert worker["completed_execution"]["slow"] is True
+        assert worker["today_execution"]["report_ready"] is False
+        assert not any(
+            "362/2269" in risk or "日级决策耗时" in risk
             for risk in payload["actions"]["must_handle"]
         )
         assert any(
@@ -1269,17 +1294,18 @@ def test_ops_daily_perf_uses_matched_persisted_completion():
 
     mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
     tree = ast.parse(mod.build_remote_script(12, 5), feature_version=(3, 8))
-    node = next(
+    nodes = [
         n
         for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "assess_daily_worker_execution"
-    )
+        if isinstance(n, ast.FunctionDef)
+        and n.name in ("parse_iso", "assess_daily_worker_execution")
+    ]
     scope = {}
     exec(  # noqa: S102 — 仅执行仓库中生成的巡检判断函数
-        compile(ast.Module(body=[node], type_ignores=[]), "remote_assessment", "exec"),
+        compile(ast.Module(body=nodes, type_ignores=[]), "remote_assessment", "exec"),
         scope,
     )
-    assess = scope[node.name]
+    assess = scope["assess_daily_worker_execution"]
     profile = {
         "session_id": 5,
         "trade_date": "2026-12-08",
@@ -1331,8 +1357,180 @@ def test_ops_daily_perf_uses_matched_persisted_completion():
     assert current["closing_prefix"] == 347
     assert current["closing_prefix_after_sina"] == 801
     assert current["stockdb_section_status"] == "missing_data"
+    assert current["gm_range_calls"] == current["stockdb_range_calls"] == 0
+    assert current["stockdb_today_rows"] == 0
+    del profile["counters"]["daily_bars_stockdb_today_rows"]
+    same_runtime.update(
+        stockdb_section_status="batch_not_updated",
+        stockdb_section_check={
+            "checked": 1394,
+            "seconds": 30.94,
+            "full_requested": False,
+            "full_seconds": None,
+        },
+    )
+    profile["steps_desc"].append(
+        {"name": "preload.daily_bars_stockdb_today", "seconds": 31.0}
+    )
+    fetch = assess(worker, 5, same_runtime)["daily_bars_fetch"]
+    assert fetch["stockdb_section_check"] == same_runtime["stockdb_section_check"]
+    assert (
+        fetch["stockdb_section_seconds"] == 31.0 and fetch["stockdb_today_rows"] is None
+    )
     same_runtime["run_started_at"] = "2026-12-08T07:37:00+00:00"
+    assert (
+        assess(worker, 5, same_runtime)["daily_bars_fetch"]["stockdb_section_check"]
+        is None
+    )
     assert (
         assess(worker, 5, same_runtime)["daily_bars_fetch"]["stockdb_section_status"]
         is None
     )
+
+
+def test_ops_llm_recovery_needs_later_response_and_no_new_401():
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    events = {
+        "total_events": 100,
+        "score_method_counts": {"llm_call_failed_keyword": 11, "llm": 4},
+        "llm_call_failures": {
+            "last_failed_scored_at": "2026-12-16T07:37:03Z",
+            "success_events_after": 4,
+        },
+        "llm_auth": {"last_success_at": "2026-12-17T07:36:36Z"},
+    }
+
+    def state(enabled=True):
+        return mod.assess_llm_call_failures(events, enabled, _CST)["state"]
+
+    assert state() == "recovered"
+    assert state(False) == state(None) == "unresolved"
+    auth = events["llm_auth"]
+    failures = events["llm_call_failures"]
+    for stamp in (None, "bad", "2026-12-17T07:30:00", "2026-12-16T15:37:03+08:00"):
+        auth["last_success_at"] = stamp
+        assert state() == "unresolved"
+    auth["last_success_at"] = "2026-12-17T07:36:36Z"
+    failures["success_events_after"] = 0
+    assert state() == "unresolved"
+    failures["success_events_after"] = 4
+    failures["last_failed_scored_at"] = "2026-12-17T15:36:37+08:00"
+    assert state() == "unresolved"
+    del events["llm_call_failures"]
+    assert state() == "unresolved"
+    events["score_method_counts"]["llm_call_failed_keyword"] = 10
+    assert state() == "within_threshold"
+    events["total_events"] = 99
+    assert state() == "within_threshold"
+    auth.update(last_rejected_at="2026-12-17T07:36:37Z", success_after_rejection=True)
+    assert state() == "auth_pending"
+    auth["last_success_at"] = "2026-12-17T07:36:38Z"
+    assert state() == "within_threshold"
+    auth["success_after_rejection"] = False
+    assert state() == "auth_pending"
+    events.clear()
+    assert state() == "unknown"
+    events.update(total_events=0, score_method_counts={})
+    assert state() == "no_sample"
+
+
+def test_ops_today_execution_separates_history_inflight_and_committed():
+    mod = _load_review_tool("q-hunter-daily-ops", "check_qh_daily_ops")
+    session = {"id": 5, "status": "active"}
+    day = "2026-12-17"
+    prior = {
+        "trade_date": "2026-12-16",
+        "session_id": 5,
+        "status": "completed",
+        "slow": True,
+    }
+    worker = {"completed_execution": prior, "worker_running": False}
+
+    def check(clock, phase="daily_execute_window"):
+        now = datetime.fromisoformat(day + "T" + clock + "+08:00")
+        return mod.assess_today_execution(worker, session, now, phase, day)
+
+    earlier = check("15:30", "standby_market_closed")
+    assert earlier["state"] == "not_started" and earlier["slow"] is None
+    assert check("15:45")["state"] == "overdue"
+    worker.update(worker_running=True, last_started_at="2026-12-17T07:36:00Z")
+    assert check("15:46")["state"] == "running" and not check("15:46")["report_ready"]
+    worker["last_started_at"] = "2026-12-16T07:36:00Z"
+    assert check("15:46")["state"] == "unknown"
+    worker.update(
+        worker_running=False, scheduler_profile={"trade_date": day, "session_id": 6}
+    )
+    assert check("15:47")["state"] == "overdue"
+    worker["scheduler_profile"]["session_id"] = 5
+    assert check("15:48")["state"] == "returned_unverified"
+    worker.update(
+        completed_execution={**prior, "trade_date": day}, scheduler_profile=None
+    )
+    assert check("16:30")["report_ready"] and check("16:30")["slow"] is True
+    worker["worker_running"] = True  # 完成后调度空转不覆盖同一会话的持久记录。
+    assert check("16:31")["state"] == "completed"
+    session["status"] = "closed"
+    assert check("16:31")["state"] == "not_applicable"
+
+
+def test_ops_closing_recheck_matches_decisions_and_actual_prices():
+    mod = _load_review_tool("q-hunter-postmarket-review", "daily_bar_audit")
+    day, prev, started = "2026-12-17", "2026-12-16", "2026-12-17T07:36:00Z"
+    counters = {"runtime_candidates": 1, "evaluated_symbols": 1}
+    profile = {
+        "session_id": 5,
+        "trade_date": day,
+        "started_at": started,
+        "finished_at": "2026-12-17T07:51:00Z",
+        "counters": counters,
+    }
+    runtime = {"trade_date": day, "run_started_at": started, "expected_prev_date": prev}
+    delivery = {
+        "path": "closing_prefix",
+        "primary_last_date": prev,
+        "price_source": "tencent_close",
+        "tencent": {
+            "status": "valid_close",
+            "exchange_time": day + "T15:30:00",
+            "raw_prev_close": 10,
+            "raw_open": 11,
+            "raw_close": 12,
+        },
+    }
+    bar = {
+        "status": "current",
+        "target_date": day,
+        "run_started_at": started,
+        "delivery": delivery,
+        "used_date": day,
+        "source_last_date": day,
+        "expected_prev_date": prev,
+        "used_prev_date": prev,
+        "open": 22,
+        "close": 24,
+        "prev_close": 20,
+        "turnover_rate": 0.1,
+        "factor_status": {},
+    }
+
+    def check():
+        return mod.assess_daily_bars(
+            day, 5, profile, runtime, [{"symbol": "600000", "bar": bar}]
+        )["closing_recheck"]
+
+    assert check()["status"] == "unknown"
+    counters["daily_bars_closing_prefix_after_sina"] = 0
+    assert check()["status"] == "not_hit"
+    counters["daily_bars_closing_prefix_after_sina"] = 1
+    assert check()["status"] == "mismatch"
+    delivery["path"] = "closing_prefix_after_sina"
+    assert check() == {
+        "status": "verified",
+        "reported": 1,
+        "decision_paths": 1,
+        "verified_tencent_prices": 1,
+    }
+    bar["close"] = 23
+    assert check()["status"] == "partial" and check()["verified_tencent_prices"] == 0
+    bar["run_started_at"] = "older"
+    assert check()["status"] == "unknown" and check()["decision_paths"] is None

@@ -4591,7 +4591,7 @@ class BarsProvider(BaseAkshareProvider):
         req_ed = self._normalize_date_str(end_date)
         stats: dict[str, Any] = {
             "requested": len(symbols),
-            "stockdb_today_rows": 0,
+            "stockdb_today_rows": None,  # 未查询或请求失败，不是已知空截面。
             "stockdb_section_status": "not_requested",
             "stockdb_append_hit": 0,
             "closing_prefix": 0,
@@ -4639,16 +4639,28 @@ class BarsProvider(BaseAkshareProvider):
         close_bars, close_evidence = {}, {}
         delivery = {s: {} for s in symbols} if use_closing_quotes else {}
         if adjust == "hfq" and expected_set is not None and trade_date in expected_set:
+            closing_symbols = (
+                list(dict.fromkeys(self._to_symbol_6(s) for s in symbols))
+                if use_closing_quotes
+                else []
+            )
             with perf.step("preload.daily_bars_stockdb_today"):
                 try:
                     stockdb_result = (
                         _get_stockdb_provider().get_daily_ohlcv_cross_section(
                             trade_date,
                             allow_trading_hours=True,
+                            closing_symbols=closing_symbols,
                         )
                     )
+                    check = stockdb_result.query_info.get("section_check")
+                    stats["stockdb_section_check"] = check
                     stats["stockdb_section_status"] = stockdb_result.status.value
-                    if (
+                    if check and check.get("state") == "all_older":
+                        stats["stockdb_section_status"] = "batch_not_updated"
+                    elif stockdb_result.status == ProviderStatus.MISSING_DATA:
+                        stats["stockdb_today_rows"] = 0
+                    elif (
                         stockdb_result.available
                         and isinstance(stockdb_result.data, dict)
                         and stockdb_result.data
@@ -4672,10 +4684,7 @@ class BarsProvider(BaseAkshareProvider):
                     try:
                         close_bars, close_evidence = (
                             TencentRealtimeProvider().closing_bars(
-                                list(
-                                    dict.fromkeys(self._to_symbol_6(s) for s in symbols)
-                                ),
-                                trade_date,
+                                closing_symbols, trade_date
                             )
                         )
                     except Exception:

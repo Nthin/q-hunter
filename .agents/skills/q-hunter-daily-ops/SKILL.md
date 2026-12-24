@@ -189,8 +189,8 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - `env=prod` 且 `llm_enabled=false`：必须处理。
 - `total_events>=100`、`llm_ratio<30%` 且 `legacy_fallback_ratio>40%`：观察 LLM 配置、预算与失败原因。
 - `llm_budget_exceeded_keyword` 占比 >30%：观察是否需要调整预算。
-- `llm_call_failed_keyword` 在样本 ≥100 时占比 >10%：必须先查 LLM 服务、API 配置与网络，不直接调预算。`llm_auth` 有 401 且未见之后成功时不等样本门槛；被拒与同批跳过的计数都是事件条数，不是请求次数。只看窗口内最近 5,000 条（`sample_truncated` 标记截断），旧记录缺原因不能推断认证正常。
-- 报告 total_events、llm_ratio、fallback ratio 和主要 score_method counts；字段缺失必须明确说明。累计失败超线时另报样本内最后一次失败回退的评分时点及其后有真实响应时间的成功事件数。冻结时点不是失败的 HTTP 时点，不能据此判定 401 或全部恢复；不因出现成功就取消累计告警。
+- `llm_call_failed_keyword` 仍以样本 ≥100 且占比 >10% 判累计超线。模型已启用、最后一次回退评分之后有带真实响应时间的成功事件、最近成功严格晚于最后回退及最近 401，且无待核实的认证拒绝，才把历史超线降为观察。缺时序、同一时点或后面又失败，不得用之前的成功证明恢复。未恢复的 401 不等样本门槛，优先列必须处理；同一故障只报一次，先核查服务、凭证和网络，不调预算。
+- 报告 `strategy_health.llm_failure_assessment`、总样本、各评分方式占比与计数、最后回退评分时点、后续真实成功数与最近响应时间。只看窗口内最近 5,000 条（`sample_truncated` 标记截断）；统计的是事件数，不是 HTTP 次数。旧记录缺原因不能倒推 401，评分时点不是失败的 HTTP 时点；确认后续已有成功不等于所有请求均成功。
 
 ## 五、当前浮盈与资金
 
@@ -236,12 +236,13 @@ python3 .agents/skills/q-hunter-daily-ops/scripts/check_qh_daily_ops.py --timeou
 - 报告 `completed_execution` 的会话、交易日、开始/结束与 `seconds`；运行中/卡住/错误及独立 `predownload_seconds` 另报。完成耗时以同会话持久 `daily_perf` 为准；调度器内存 profile 重启会丢失，也可能属于另一会话，不能拿它的耗时去解释所选会话的分步。
 - `daily_bar_inputs` 对齐该会话最近完成的**日级**任务与 15:00 逐票决策，不是最近盘中周期。源末日与策略实际使用日分开；旧日冒充当天，或开盘/昨收重算跳空、换手与策略快照矛盾，列必须处理。正确隔离未到的当日价、相邻昨收或换手只报覆盖不足；没有同次任务或旧档缺见证报未知。显示交易日和实际评估分母，不以行情事后补齐证明当时已消费。
 - `worker_stuck=true`：必须处理；它不阻塞结算，但仍会挡提现申请闸门。
-- `completed_execution.slow=true`（同次完成耗时 >1800s）：必须处理，说明日期与决策延后；不等同于挂死、无法下单或结算阻断。列主步骤及其最慢子阶段，父子耗时不相加。
+- 先看 `today_execution`，区分未开始、执行中、缺完成证据和已完成。盘后 `report_ready` 非 true 只报阶段状态和已有异常，不出当日完成结论；完成后重新采集再出日级终报。只有当前活动会话今日持久完成且 `completed_execution.slow=true`（>1800s）才列慢任务为必须处理。历史耗时保留日期供对照；不等同于挂死、无法下单或结算阻断。列主步骤及其最慢子阶段，父子耗时不相加。
 - 日线慢先读 `completed_execution.daily_bars_fetch`：`wall_seconds` 是批次墙钟；`worker_observation` 非 complete 则上游分段不完整。`daily_bars_batch.*` 分开看队列、单票、缓存读写、限流、SDK 尝试/重试、落库；其他同名旧桶可能只有主线程补拉。`sina_sdk_attempts` 不是 HTTP 请求数，墙钟除以最终 `sina_fallback` 不能叫单笔延迟。StockDB 截面状态/行数、追加命中、取数前完整历史 `closing_prefix`、新浪补齐历史后免查整段 `closing_prefix_after_sina` 和最终策略用价是不同证据；不能用补源后的完整数推断取数前可跳过慢源。BaoStock 分开看登录、分页查询、连接失败和冷却计数，不能拿评估残差推算确定节省。
+- 读 `daily_bar_inputs.closing_recheck`，按同次逐票路径对账补后免查与实际腾讯用价；零命中不能宣称分支已验证，缺字段不是零。结合 `daily_bars_fetch` 的 GM/StockDB 整段调用次数、截面总耗时和 `stockdb_section_check` 的已核对数量、最新日、核对耗时、全市场请求标记及请求耗时；本批全部滞后不等于全市场无数据，核对失败不是空截面。
 - 仅当需要深挖重复慢任务时用已有归档按会话/交易日/完成时点去重，同口径比较候选量、批次墙钟和每请求标的吞吐；持续抬升可观察，不靠单个偏快日或固定比值认定根因。不同探针版本不得混算上游调用，归档不足就不报趋势。
 - `predownload_seconds>900`：必须处理；只影响次日盘中缓存，不解释为当日决策或结算延迟。
 - `sweep_settle_blocked_seconds>300`、`orders_forced>0`、`stale_reclaimed>0`：必须处理。
-- 当前交易日已过执行窗口、worker 未运行且最近完成 trade_date 不是今日：必须处理。
+- 当前交易日 15:45 起未见今日任务运行或返回、也无持久完成证据：必须处理。执行中不据此报漏跑；结算单独按到期状态判断。
 - 同会话调度器显示当日已返回、但缺持久完成明细时进入观察，耗时判未知；任务无完成证据时核对任务日志和日级快照。worker/predownload 的最近错误必须明确报告。
 - 不再对照任何历史部署基线或旧验收日期。
 

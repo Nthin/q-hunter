@@ -3938,3 +3938,294 @@ def test_daily_closing_prefix_after_sina(monkeypatch, case):
         8,
         9,
     ]
+
+
+@pytest.fixture()
+def closing_stockdb(monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from app.services.data import stockdb_provider as stock
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 17, 15, 36, tzinfo=tz)
+
+    monkeypatch.setattr(stock, "datetime", Clock)
+    monkeypatch.setattr(stock, "_OHLCV_CROSS_SECTION_CACHE", {})
+    monkeypatch.setattr(stock, "_STOCKDB_CIRCUIT_OPEN_UNTIL", 0.0)
+    monkeypatch.setattr(stock, "_STOCKDB_CIRCUIT_HALF_OPEN_IN_FLIGHT", False)
+    for key in (
+        "stockdb_enabled",
+        "stockdb_cross_section_enabled",
+        "stockdb_share_info_enabled",
+    ):
+        monkeypatch.setattr(stock.settings, key, True)
+    provider = stock.StockDBProvider()
+    bridge = provider._bridge = Mock(last_error_status_code=None)
+    bridge.get_stockdb_daily_cross_section.return_value = {
+        "items": [
+            {
+                "code": "000002",
+                "date": "20261217",
+                "open": 11,
+                "high": 13,
+                "low": 10,
+                "close": 12,
+                "pre_close": 10,
+                "turnover": 3,
+            }
+        ]
+    }
+    return provider, bridge
+
+
+def _stockdb_dates(symbols, day="20261216"):
+    return {
+        "source": "stockdb",
+        "trade_date": "20261217",
+        "timed_out": False,
+        "requested": len(symbols),
+        "hit": len(symbols),
+        "missing": 0,
+        "error": 0,
+        "items": {s: {"symbol": s, "status": "ok", "trade_date": day} for s in symbols},
+    }
+
+
+def test_stockdb_closing_check_requires_whole_batch_and_never_caches_local_miss(
+    closing_stockdb,
+):
+    from app.services.data.provider_base import ProviderStatus
+
+    provider, bridge = closing_stockdb
+    fetch = provider.get_daily_ohlcv_cross_section
+    symbols = [f"{n:06}" for n in range(1, 202)]
+    probe = bridge.batch_get_stockdb_share_info
+    probe.side_effect = [
+        _stockdb_dates(symbols[:200]),
+        _stockdb_dates(symbols[200:], "20261203"),
+    ]
+    result = fetch("2026-12-17", closing_symbols=symbols + [symbols[0]])
+    check = result.query_info["section_check"]
+    assert (
+        result.status == ProviderStatus.MISSING_DATA and check["state"] == "all_older"
+    )
+    assert check["checked"] == check["requested"] == 201 and check["batches"] == 2
+    assert check["latest_date"] == "2026-12-16" and not check["full_requested"]
+    assert check["seconds"] >= 0 and check["full_seconds"] is None
+    assert [c.kwargs["symbols"] for c in probe.call_args_list] == [
+        symbols[:200],
+        symbols[200:],
+    ]
+    bridge.get_stockdb_daily_cross_section.assert_not_called()
+    # 同日第二次核对：最后一只已更新，不能被上次过期判断挡掉。
+    probe.side_effect = [
+        _stockdb_dates(symbols[:200]),
+        _stockdb_dates(symbols[200:], "20261217"),
+    ]
+    result = fetch("2026-12-17", closing_symbols=symbols)
+    assert result.query_info["section_check"]["state"] == "current_found"
+    assert result.query_info["section_check"]["full_requested"]
+    assert result.query_info["section_check"]["full_seconds"] >= 0
+    assert result.data["000002"]["close"] == 12
+    cached = fetch("2026-12-17", closing_symbols=["000002"])
+    check = cached.query_info["section_check"]
+    assert check["state"] == "cache_hit" and not check["full_requested"]
+    assert check["full_seconds"] is None
+    assert check["checked"] == check["batches"] == 0 and check["requested"] == 1
+    assert (
+        cached.data == result.data
+        and result.query_info["section_check"]["batches"] == 2
+    )
+    assert probe.call_count == 4
+    bridge.get_stockdb_daily_cross_section.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_day",
+        "missing",
+        "extra",
+        "wrong_symbol",
+        "count",
+        "bad_date",
+        "future",
+        "too_old",
+        "row_error",
+        "timeout",
+        "exception",
+        "unsupported",
+        "503",
+        "historical",
+        "ordinary",
+        "disabled",
+    ],
+)
+def test_stockdb_inconclusive_probe_keeps_original_section_and_circuit(
+    closing_stockdb, monkeypatch, case
+):
+    from app.services.data import stockdb_provider as stock
+
+    provider, bridge = closing_stockdb
+    symbols = [f"{n:06}" for n in range(1, 202)]
+    payload = _stockdb_dates(symbols[:200])
+    probe = bridge.batch_get_stockdb_share_info
+    probe.return_value = payload
+    row = payload["items"][symbols[0]]
+    if case == "wrong_day":
+        payload["trade_date"] = "20261216"
+    elif case == "missing":
+        del payload["items"][symbols[0]]
+    elif case == "extra":
+        payload["items"][symbols[-1]] = row
+    elif case == "wrong_symbol":
+        row["symbol"] = symbols[-1]
+    elif case == "count":
+        payload["hit"] -= 1
+    elif case in ("bad_date", "future", "too_old"):
+        row["trade_date"] = {
+            "bad_date": "20261131",
+            "future": "20261218",
+            "too_old": "20261115",
+        }[case]
+    elif case == "row_error":
+        row["status"] = "error"
+    elif case == "timeout":
+        payload["timed_out"] = True
+    elif case == "exception":
+        probe.side_effect = TimeoutError
+    elif case in ("unsupported", "503"):
+        probe.return_value = None
+        bridge.last_error_status_code = 503 if case == "503" else None
+    elif case == "disabled":
+        monkeypatch.setattr(stock.settings, "stockdb_share_info_enabled", False)
+    day = "2026-12-16" if case == "historical" else "2026-12-17"
+    result = provider.get_daily_ohlcv_cross_section(
+        day, closing_symbols=None if case == "ordinary" else symbols
+    )
+    check = result.query_info["section_check"]
+    assert check["state"] != "all_older"
+    assert probe.call_count == (
+        0 if case in ("historical", "ordinary", "disabled") else 1
+    )
+    if case == "503":
+        assert (
+            result.status == stock.ProviderStatus.UNAVAILABLE
+            and result.query_info["circuit_open"]
+        )
+        assert not check["full_requested"]
+        bridge.get_stockdb_daily_cross_section.assert_not_called()
+    else:
+        assert (
+            check["full_requested"] and result.data["000002"]["turnover_rate"] == 0.03
+        )
+        bridge.get_stockdb_daily_cross_section.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "all_older",
+        "partial",
+        "empty",
+        "failed",
+        "malformed",
+        "timeout_empty",
+        "filtered_empty",
+        "invalid_rows",
+    ],
+)
+def test_daily_preload_consumes_closing_date_check(closing_stockdb, monkeypatch, case):
+    from unittest.mock import Mock
+
+    import pandas as pd
+
+    from app.services.data import akshare_bars_provider as bars
+    from app.services.data.akshare_provider_base import _ProviderCache
+    from app.services.data.tencent_realtime_provider import TencentRealtimeProvider
+    from app.services.paper_trading_daily import _daily_strategy_frame
+
+    stockdb, bridge = closing_stockdb
+    monkeypatch.setattr(bars, "_get_stockdb_provider", lambda: stockdb)
+    cache = _ProviderCache()
+    disk = cache._disk = Mock()
+    provider = bars.BarsProvider(cache)
+    days = ["2026-12-15", "2026-12-16", "2026-12-17"]
+    disk.get_daily_bars_partial.return_value = pd.DataFrame(
+        {"date": days[:2], "close": [18.0, 20.0]}
+    )
+    monkeypatch.setattr(provider, "_get_expected_trade_dates", lambda *_: days)
+    monkeypatch.setattr(provider, "_get_calendar_revision", lambda *_: days[-1])
+    monkeypatch.setattr(provider, "_query_existing_db_rows", lambda *_: {})
+    monkeypatch.setattr(provider, "_persist_daily_bars_to_db", Mock(return_value=True))
+    symbols = ["000001", "000002"]
+    payload = _stockdb_dates(symbols)
+    if case != "all_older":
+        payload["items"]["000002"]["trade_date"] = "20261217"
+    bridge.batch_get_stockdb_share_info.return_value = payload
+    if case not in ("all_older", "partial"):
+        bridge.get_stockdb_daily_cross_section.return_value = {
+            "empty": {"items": [], "rows": 0},
+            "failed": None,
+            "malformed": {"error": "upstream failure"},
+            "timeout_empty": {"timed_out": True, "items": []},
+            "filtered_empty": {
+                "items": [],
+                "rows": 0,
+                "raw_rows": 1,
+                "mismatched_date_rows": 1,
+            },
+            "invalid_rows": {"items": [{"code": ""}]},
+        }[case]
+    quote = {
+        "date": days[-1],
+        "open": 10,
+        "high": 12,
+        "low": 9,
+        "close": 11,
+        "pre_close": 10,
+        "turnover_rate": 0.02,
+    }
+    monkeypatch.setattr(
+        TencentRealtimeProvider,
+        "closing_bars",
+        lambda *_: ({s: quote for s in symbols}, {}),
+    )
+    out, stats = provider.preload_runtime_daily_bars(
+        symbols, days[0], days[-1], use_closing_quotes=True
+    )
+    check = stats["stockdb_section_check"]
+    assert check["checked"] == 2 and check["full_requested"] == (case != "all_older")
+    assert (check["full_seconds"] is not None) == check["full_requested"]
+    assert stats["stockdb_section_status"] == {
+        "all_older": "batch_not_updated",
+        "partial": "ok",
+        "empty": "missing_data",
+    }.get(case, "error")
+    assert stats["stockdb_today_rows"] == {"empty": 0, "partial": 1}.get(case)
+    assert stats["stockdb_append_hit"] == int(case == "partial")
+    assert list(out["000001"].close) == pytest.approx([18, 20, 22])
+    assert list(out["000002"].close) == pytest.approx(
+        [18, 20, 24 if case == "partial" else 22]
+    )
+    assert stats["delivery_by_symbol"]["000002"]["price_source"] == (
+        "disk_cache+stockdb_today_append" if case == "partial" else "tencent_close"
+    )
+    for symbol in symbols:
+        _, bar = _daily_strategy_frame(
+            out[symbol], days[-1], stats["proven_prev_dates"]
+        )
+        from_section = case == "partial" and symbol == "000002"
+        assert bar["status"] == "current" and bar["used_date"] == days[-1]
+        assert bar["prev_close"] == 20
+        assert bar["close"] == pytest.approx(24 if from_section else 22)
+        assert bar["turnover_rate"] == (0.03 if from_section else 0.02)
+    disk.put_daily_bars.assert_not_called()
+    # 真实的完整空响应能复用，批次判定和错误均不能挡住新的全市场查询。
+    again = stockdb.get_daily_ohlcv_cross_section(days[-1])
+    assert (again.query_info["section_check"]["state"] == "cache_hit") == (
+        case in ("partial", "empty")
+    )
