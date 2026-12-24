@@ -35,6 +35,9 @@ DEFAULT_NEGATIVE_CACHE_TTL_SECONDS = 180.0
 DEFAULT_FETCH_TIMEOUT_SECONDS = 4.0
 DEFAULT_TICK_COUNT = 40
 _MAX_INTRADAY_TICK_LAG_SECONDS = 15 * 60
+_DATA_NONE_NEGATIVE_CACHE_TTL_SECONDS = 1800.0
+_DATA_NONE_SURGE_UNIQUE_SYMBOLS = 20
+_DATA_NONE_SURGE_COOLDOWN_SECONDS = 180.0
 
 
 @dataclass
@@ -43,6 +46,7 @@ class _CacheEntry:
     fetched_at: float
     query_info: dict[str, Any] = field(default_factory=dict)
     is_negative: bool = False
+    ttl_seconds: float | None = None
 
 
 @dataclass
@@ -102,6 +106,7 @@ class TickDataCoordinator:
         self._last_upstream_error_type: str | None = None
         self._last_upstream_error_message: str | None = None
         self._last_upstream_failure_at: float | None = None  # wall clock epoch
+        self._consecutive_data_none_symbols: set[str] = set()
         self._cycle_outcome_counts: dict[str, int] = {}
         self.cycle_fetch_budget_seconds = 0.0
         self.prefetch_workers = 1
@@ -249,9 +254,13 @@ class TickDataCoordinator:
             cached = self._cache.get(key)
             if cached is not None:
                 ttl = (
-                    self.negative_cache_ttl_seconds
-                    if cached.is_negative
-                    else self.cache_ttl_seconds
+                    cached.ttl_seconds
+                    if cached.ttl_seconds is not None
+                    else (
+                        self.negative_cache_ttl_seconds
+                        if cached.is_negative
+                        else self.cache_ttl_seconds
+                    )
                 )
                 if (now - cached.fetched_at) < ttl:
                     if cached.is_negative:
@@ -479,9 +488,21 @@ class TickDataCoordinator:
             )
             if is_stale:
                 source = "stale_rejected"
-            self._store_negative(
-                key, info, reason=reason or "tick 不可用", source=source
+            is_data_none = info.get("upstream_error_type") == "data_none"
+            negative_ttl = (
+                max(self.negative_cache_ttl_seconds, _DATA_NONE_NEGATIVE_CACHE_TTL_SECONDS)
+                if is_data_none
+                else None
             )
+            self._store_negative(
+                key,
+                info,
+                reason=reason or "tick 不可用",
+                source=source,
+                ttl_seconds=negative_ttl,
+            )
+            if is_data_none:
+                self._record_data_none_and_maybe_cooldown(str(symbol), info)
             outcome = TickFetchOutcome(
                 data=None,
                 source=source,
@@ -512,6 +533,7 @@ class TickDataCoordinator:
             return outcome
 
         with self._lock:
+            self._consecutive_data_none_symbols.clear()
             self._cache[key] = _CacheEntry(
                 data=result.data,
                 fetched_at=time.monotonic(),
@@ -626,6 +648,7 @@ class TickDataCoordinator:
             self._last_upstream_error_type = None
             self._last_upstream_error_message = None
             self._last_upstream_failure_at = None
+            self._consecutive_data_none_symbols.clear()
             self._cycle_outcome_counts = {}
 
     def runtime_snapshot(self) -> dict[str, Any]:
@@ -817,8 +840,38 @@ class TickDataCoordinator:
             request_timeout_seconds=float(self.fetch_timeout_seconds),
         )
 
+    def _record_data_none_and_maybe_cooldown(
+        self, symbol: str, info: dict[str, Any]
+    ) -> None:
+        """大面积连续不同标的返回 data=None 时触发短源冷却，防止上游异常引发日志与请求风暴。"""
+        trigger = False
+        with self._lock:
+            self._consecutive_data_none_symbols.add(symbol)
+            if len(self._consecutive_data_none_symbols) >= _DATA_NONE_SURGE_UNIQUE_SYMBOLS:
+                self._consecutive_data_none_symbols.clear()
+                trigger = True
+        if trigger:
+            logger.warning(
+                "tick 上游连续 %d 个不同标的返回 data=None，触发 %.0fs 源级短冷却",
+                _DATA_NONE_SURGE_UNIQUE_SYMBOLS,
+                _DATA_NONE_SURGE_COOLDOWN_SECONDS,
+            )
+            self._apply_source_cooldown(
+                {
+                    **info,
+                    "retry_after_seconds": _DATA_NONE_SURGE_COOLDOWN_SECONDS,
+                },
+                reason="data_none_surge",
+            )
+
     def _store_negative(
-        self, key: tuple[str, str], info: dict[str, Any], *, reason: str, source: str
+        self,
+        key: tuple[str, str],
+        info: dict[str, Any],
+        *,
+        reason: str,
+        source: str,
+        ttl_seconds: float | None = None,
     ) -> None:
         with self._lock:
             self._cache[key] = _CacheEntry(
@@ -831,6 +884,7 @@ class TickDataCoordinator:
                     "negative_cached_at": datetime.now(_CST).isoformat(),
                 },
                 is_negative=True,
+                ttl_seconds=ttl_seconds,
             )
 
     def _mark_timeout(self) -> None:
@@ -986,9 +1040,13 @@ class TickDataCoordinator:
         expired = []
         for k, v in self._cache.items():
             ttl = (
-                self.negative_cache_ttl_seconds
-                if v.is_negative
-                else self.cache_ttl_seconds
+                v.ttl_seconds
+                if v.ttl_seconds is not None
+                else (
+                    self.negative_cache_ttl_seconds
+                    if v.is_negative
+                    else self.cache_ttl_seconds
+                )
             )
             if (now - v.fetched_at) >= ttl:
                 expired.append(k)

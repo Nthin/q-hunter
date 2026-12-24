@@ -997,7 +997,7 @@ def _step_load_intraday_candidates(state: _IntradayTickState) -> None:
         trade_date=trade_date,
         prefer_snapshot=True,
         snapshot_only=True,
-        snapshot_fallback_trade_days=0,
+        snapshot_fallback_trade_days=3,
         universe_scope=group.universe_scope,
     )
     state.execution_candidates = list(dict.fromkeys(execution_candidates))

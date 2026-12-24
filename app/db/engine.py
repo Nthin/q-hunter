@@ -1,7 +1,9 @@
 import logging
+import time
 from collections.abc import Generator
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.core.config import settings
@@ -43,8 +45,34 @@ def get_db_session() -> Generator[Session, None, None]:
         db.close()
 
 
+def _wait_for_db_ready(
+    *, max_attempts: int = 15, delay_seconds: float = 2.0
+) -> None:
+    """容器同启时等待 PostgreSQL 就绪，避免瞬时 Connection refused 直接崩溃退出。"""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(1, attempts + 1):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            if attempt > 1:
+                logger.info("数据库连接在第 %d/%d 次重试后就绪", attempt, attempts)
+            return
+        except OperationalError as exc:
+            if attempt >= attempts:
+                raise
+            logger.warning(
+                "数据库尚未就绪，%.1fs 后重试 (%d/%d): %s",
+                delay_seconds,
+                attempt,
+                attempts,
+                exc,
+            )
+            time.sleep(delay_seconds)
+
+
 def init_db() -> None:
     """初始化默认 TimescaleDB 表结构。"""
+    _wait_for_db_ready()
     # 导入模型以触发 mapper 注册
     import app.db.models  # noqa: F401
 

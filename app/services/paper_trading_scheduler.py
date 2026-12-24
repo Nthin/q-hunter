@@ -50,6 +50,7 @@ class PaperTradingScheduler:
         self._last_dragon_tiger_refresh_date: str = ""
         self._dragon_tiger_premarket_refresh: dict[str, Any] = {}
         self._candidate_snapshot_warmup_thread: Thread | None = None
+        self._last_late_warmup_attempt_at: float = 0.0
         self._last_decision_snapshot_retention_date: str = ""
         self._tick_in_progress = False
         self._tick_started_at: datetime | None = None
@@ -197,6 +198,10 @@ class PaperTradingScheduler:
                             logger.warning(
                                 "策略组候选快照盘前预热超时（120s），保留原线程，不重复启动"
                             )
+                elif current_minutes < 15 * 60 + 35:
+                    # 错过 09:20 盘前窗口（例如盘中才重启恢复）时检查当日快照是否缺失；
+                    # 若已齐全只补记状态，若缺失则后台异步补建，避免盘中整日空转。
+                    self._maybe_recover_missing_candidate_snapshots(trade_date)
 
             # 每个交易日盘前一次性 retention（与 candidate warmup 同窗口，避免占用盘中 IO）
             if self._last_decision_snapshot_retention_date != trade_date:
@@ -899,6 +904,75 @@ class PaperTradingScheduler:
         if isinstance(last_seconds, (int, float)) and last_seconds > 0:
             adaptive = max(baseline, int(last_seconds * safety))
         return min(adaptive, cap)
+
+    def _has_missing_enabled_group_snapshots(self, trade_date: str) -> bool:
+        """检查是否仍有启用策略组缺少目标交易日且匹配当前筛选指纹的候选快照。"""
+        from app.db.models import StrategyGroup, StrategyGroupCandidateSnapshot
+        from app.services.paper_trading_candidates import build_selection_filter_hash
+
+        db = SessionLocal()
+        try:
+            groups = (
+                db.query(StrategyGroup)
+                .filter(StrategyGroup.enabled.is_(True))
+                .all()
+            )
+            if not groups:
+                return False
+            existing = {
+                (int(row.group_id), str(row.selection_filter_hash or ""))
+                for row in db.query(
+                    StrategyGroupCandidateSnapshot.group_id,
+                    StrategyGroupCandidateSnapshot.selection_filter_hash,
+                )
+                .filter(StrategyGroupCandidateSnapshot.trade_date == trade_date)
+                .all()
+            }
+            for group in groups:
+                expected_hash = build_selection_filter_hash(
+                    group.selection_filters,
+                    universe_scope=group.universe_scope,
+                )
+                if (int(group.id), expected_hash) not in existing:
+                    return True
+            return False
+        except Exception:
+            logger.warning(
+                "检查当日候选快照覆盖失败 | trade_date=%s",
+                trade_date,
+                exc_info=True,
+            )
+            return False
+        finally:
+            db.close()
+
+    def _maybe_recover_missing_candidate_snapshots(self, trade_date: str) -> None:
+        """盘中启动错过 09:20 窗口时，后台补建缺失的当日候选快照（不阻塞盘中 tick）。"""
+        warmup_thread = self._candidate_snapshot_warmup_thread
+        if warmup_thread is not None and warmup_thread.is_alive():
+            return
+        if not self._has_missing_enabled_group_snapshots(trade_date):
+            self._last_candidate_snapshot_warmup_date = trade_date
+            return
+        now_mono = time_module.monotonic()
+        if (
+            self._last_late_warmup_attempt_at > 0
+            and (now_mono - self._last_late_warmup_attempt_at) < 300.0
+        ):
+            return
+        self._last_late_warmup_attempt_at = now_mono
+        logger.warning(
+            "交易日盘中检测到缺失当日候选快照，启动后台补建 | trade_date=%s",
+            trade_date,
+        )
+        warmup_thread = Thread(
+            target=self._run_premarket_warmup,
+            args=(trade_date,),
+            name="scheduler-warmup-late",
+            daemon=True,
+        )
+        self._candidate_snapshot_warmup_thread = warmup_thread
+        warmup_thread.start()
 
     def _run_premarket_warmup(self, trade_date: str) -> None:
         if self._warmup_group_candidate_snapshots(trade_date):

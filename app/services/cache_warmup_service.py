@@ -157,13 +157,48 @@ class CacheWarmupService:
     # 单日增量缓存（调度器用）
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _get_daily_bars_covered_symbols(
+        trade_date: str, symbols: list[str]
+    ) -> set[str]:
+        """查询 daily_bars 表在目标交易日已落库的标的集合。"""
+        if not symbols:
+            return set()
+        try:
+            from sqlalchemy import text
+
+            from app.db.engine import SessionLocal
+
+            db = SessionLocal()
+            try:
+                rows = db.execute(
+                    text("SELECT symbol FROM daily_bars WHERE trade_date = :td"),
+                    {"td": trade_date},
+                ).fetchall()
+                symbol_set = set(symbols)
+                return {
+                    str(row[0]).strip().zfill(6)
+                    for row in rows
+                    if row and row[0] is not None and str(row[0]).strip().zfill(6) in symbol_set
+                }
+            finally:
+                db.close()
+        except Exception:
+            logger.warning(
+                "查询 daily_bars 目标日覆盖失败 | trade_date=%s",
+                trade_date,
+                exc_info=True,
+            )
+            return set()
+
     def run_daily_incremental(
         self,
         trade_date: str,
         *,
         retry_dragon_tiger_only: bool = False,
+        retry_missing_daily_only: bool = False,
     ) -> dict[str, Any]:
-        """缓存单个交易日的增量数据；关键榜单失败时仅重试该轻量步骤。"""
+        """缓存单个交易日的增量数据；关键步骤失败或目标日日线未齐时可轻量重试。"""
         summary: dict[str, Any] = {
             "trade_date": trade_date, "errors": [], "retryable_errors": []
         }
@@ -208,6 +243,69 @@ class CacheWarmupService:
                 summary["errors"].append(message)
                 summary["retryable_errors"].append(message)
 
+        def refresh_candidate_snapshots() -> None:
+            try:
+                from app.db.engine import SessionLocal
+                from app.services.paper_trading_service import PaperTradingService
+
+                db = SessionLocal()
+                try:
+                    summary["strategy_group_candidate_snapshots"] = PaperTradingService(
+                        db
+                    ).candidates.warmup_enabled_group_candidate_snapshots(trade_date)
+                    snapshot_errors = summary["strategy_group_candidate_snapshots"].get(
+                        "errors", []
+                    )
+                    summary["errors"].extend(
+                        f"strategy_group_candidate_snapshots: {error}"
+                        for error in snapshot_errors
+                    )
+                finally:
+                    db.close()
+            except Exception as e:
+                summary["strategy_group_candidate_snapshots"] = "failed"
+                summary["errors"].append(f"strategy_group_candidate_snapshots: {e}")
+
+        def fetch_and_verify_daily_bars(target_symbols: list[str], all_symbols: list[str]) -> bool:
+            start_dt = date_type.fromisoformat(trade_date)
+            lookback_start = (start_dt - timedelta(days=60)).isoformat()
+            done = 0
+            lock = threading.Lock()
+
+            def _fetch_daily(sym: str) -> None:
+                nonlocal done
+                try:
+                    self._akshare.bars.get_daily_bars(sym, lookback_start, trade_date)
+                except Exception:
+                    pass
+                with lock:
+                    done += 1
+
+            if target_symbols:
+                with ThreadPoolExecutor(max_workers=min(8, len(target_symbols))) as executor:
+                    futures = [executor.submit(_fetch_daily, sym) for sym in target_symbols]
+                    for f in as_completed(futures):
+                        f.result()
+            summary["daily_bars"] = done
+            covered = self._get_daily_bars_covered_symbols(trade_date, all_symbols)
+            total_n = len(all_symbols)
+            ratio = (len(covered) / total_n) if total_n > 0 else 0.0
+            summary["daily_bars_coverage"] = {
+                "present": len(covered),
+                "total": total_n,
+                "ratio": round(ratio, 4),
+            }
+            if total_n > 0 and ratio < _DAILY_BARS_MIN_COVERAGE_RATIO:
+                message = (
+                    f"daily_bars_incomplete: trade_date={trade_date} "
+                    f"present={len(covered)}/{total_n} ({ratio:.1%})"
+                )
+                summary["errors"].append(message)
+                summary["retryable_errors"].append(message)
+                logger.warning("日线增量缓存目标日覆盖不足，将保留重试 | %s", message)
+                return False
+            return True
+
         if retry_dragon_tiger_only:
             record_dragon_tiger()
             summary["retry_mode"] = "dragon_tiger_only"
@@ -219,26 +317,20 @@ class CacheWarmupService:
             return summary
         summary["symbol_count"] = len(symbols)
 
-        # 日线：拉取当日（provider 内部会与已缓存数据合并）
-        start_dt = date_type.fromisoformat(trade_date)
-        lookback_start = (start_dt - timedelta(days=60)).isoformat()
-        done = 0
+        if retry_missing_daily_only:
+            summary["retry_mode"] = "missing_daily_only"
+            already_covered = self._get_daily_bars_covered_symbols(trade_date, symbols)
+            missing_symbols = [sym for sym in symbols if sym not in already_covered]
+            summary["daily_bars_missing_before_retry"] = len(missing_symbols)
+            daily_ok = fetch_and_verify_daily_bars(missing_symbols, symbols)
+            record_dragon_tiger()
+            if daily_ok:
+                refresh_candidate_snapshots()
+            return summary
+
+        # 日线：拉取当日（provider 内部会与已缓存数据合并）并校验目标日实际落库覆盖率
+        fetch_and_verify_daily_bars(symbols, symbols)
         lock = threading.Lock()
-
-        def _fetch_daily(sym: str) -> None:
-            nonlocal done
-            try:
-                self._akshare.bars.get_daily_bars(sym, lookback_start, trade_date)
-            except Exception:
-                pass
-            with lock:
-                done += 1
-
-        with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as executor:
-            futures = [executor.submit(_fetch_daily, sym) for sym in symbols]
-            for f in as_completed(futures):
-                f.result()
-        summary["daily_bars"] = done
 
         # 北向预热已移除（2026-07-26 退役）：雪球 hsgt/top_list 端点下线（403）、
         # EM RPT_MUTUAL_STOCK_NORTHSTA 报表移除，双源均不可恢复；运行时链路保留
@@ -301,27 +393,7 @@ class CacheWarmupService:
             summary["errors"].append(f"shares_backfill: {e}")
 
         # 策略组 execution candidates 快照：收盘后预热，供盘前/盘中只读使用。
-        try:
-            from app.db.engine import SessionLocal
-            from app.services.paper_trading_service import PaperTradingService
-
-            db = SessionLocal()
-            try:
-                summary["strategy_group_candidate_snapshots"] = PaperTradingService(
-                    db
-                ).candidates.warmup_enabled_group_candidate_snapshots(trade_date)
-                snapshot_errors = summary["strategy_group_candidate_snapshots"].get(
-                    "errors", []
-                )
-                summary["errors"].extend(
-                    f"strategy_group_candidate_snapshots: {error}"
-                    for error in snapshot_errors
-                )
-            finally:
-                db.close()
-        except Exception as e:
-            summary["strategy_group_candidate_snapshots"] = "failed"
-            summary["errors"].append(f"strategy_group_candidate_snapshots: {e}")
+        refresh_candidate_snapshots()
 
         return summary
 
@@ -491,6 +563,9 @@ def start_warmup(start_date: str, end_date: str) -> dict[str, Any]:
 
 _POLL_INTERVAL_SECONDS = 60
 _DAILY_SHARES_BACKFILL_LIMIT = 100
+_DAILY_BARS_MIN_COVERAGE_RATIO = 0.85
+_RETRY_COOLDOWN_SECONDS = 1800.0
+_MAX_DAILY_RETRIES = 4
 
 
 class CacheScheduler:
@@ -503,6 +578,10 @@ class CacheScheduler:
         self._daily_worker_wait_logged_date: str = ""
         self._calendar_fail_logged_date: str = ""
         self._daily_incremental_started_date: str = ""
+        self._last_retry_date: str = ""
+        self._last_retry_at: float = 0.0
+        self._retry_count: int = 0
+        self._pending_retry_missing_daily: bool = False
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -541,6 +620,17 @@ class CacheScheduler:
 
         # 当日已执行过则跳过
         if self._today_done == today_str:
+            return
+        if self._last_retry_date != today_str:
+            self._last_retry_date = today_str
+            self._last_retry_at = 0.0
+            self._retry_count = 0
+            self._pending_retry_missing_daily = False
+        elif (
+            self._daily_incremental_started_date == today_str
+            and self._last_retry_at > 0
+            and (time.monotonic() - self._last_retry_at) < _RETRY_COOLDOWN_SECONDS
+        ):
             return
 
         # 判断是否到达执行时间。历史版本限定 [target, target+30min) 窗口，
@@ -592,22 +682,47 @@ class CacheScheduler:
 
         logger.info("缓存增量调度器开始执行 | trade_date=%s", today_str)
         svc = CacheWarmupService()
-        retry_dragon_tiger_only = self._daily_incremental_started_date == today_str
+        already_started_today = self._daily_incremental_started_date == today_str
+        retry_missing_daily_only = (
+            already_started_today and self._pending_retry_missing_daily
+        )
+        retry_dragon_tiger_only = (
+            already_started_today and not retry_missing_daily_only
+        )
         summary = svc.run_daily_incremental(
             today_str,
             retry_dragon_tiger_only=retry_dragon_tiger_only,
+            retry_missing_daily_only=retry_missing_daily_only,
         )
         self._daily_incremental_started_date = today_str
         summary["finished_at"] = datetime.now(_CST).isoformat(timespec="seconds")
         retryable_errors = summary.get("retryable_errors") or []
         if not retryable_errors:
             self._today_done = today_str
+            self._pending_retry_missing_daily = False
         else:
-            logger.warning(
-                "缓存增量调度器存在可重试关键失败，保留当日重试 | trade_date=%s errors=%s",
-                today_str,
-                retryable_errors,
+            self._retry_count += 1
+            self._last_retry_at = time.monotonic()
+            self._pending_retry_missing_daily = any(
+                "daily_bars_incomplete" in str(err) for err in retryable_errors
             )
+            if self._retry_count >= _MAX_DAILY_RETRIES:
+                self._today_done = today_str
+                logger.warning(
+                    "缓存增量调度器达到当日最大重试次数(%d)，停止当日重试 | trade_date=%s errors=%s",
+                    _MAX_DAILY_RETRIES,
+                    today_str,
+                    retryable_errors,
+                )
+            else:
+                logger.warning(
+                    "缓存增量调度器存在可重试关键失败，%.0fs 后重试 (%d/%d) | trade_date=%s errors=%s",
+                    _RETRY_COOLDOWN_SECONDS,
+                    self._retry_count,
+                    _MAX_DAILY_RETRIES,
+                    today_str,
+                    retryable_errors,
+                )
         # 持久化执行摘要到 Redis（容器重建后可追溯）+ 内存状态（API 可见）
         try:
             from app.services.data.cache import get_market_cache
@@ -619,9 +734,10 @@ class CacheScheduler:
             logger.debug("warmup 日级摘要持久化失败", exc_info=True)
         _update_state(daily_incremental=summary)
         logger.info(
-            "缓存增量调度器执行完成 | trade_date=%s symbols=%s errors=%d",
+            "缓存增量调度器执行完成 | trade_date=%s symbols=%s daily_coverage=%s errors=%d",
             today_str,
             summary.get("symbol_count", 0),
+            summary.get("daily_bars_coverage"),
             len(summary.get("errors", [])),
         )
 

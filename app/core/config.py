@@ -245,8 +245,10 @@ class Settings(BaseSettings):
 
     # ---------- 缓存增量调度器 ----------
     cache_scheduler_enabled: bool = True
-    cache_scheduler_hour: int = 16
-    cache_scheduler_minute: int = 0
+    # 新浪日线在 16:00 时常未产出当日收盘 K 线，过早运行会导致 daily_bars 永远滞后 1 天；
+    # 调整至 18:30 并配合覆盖率校验重试，兼顾收盘后补齐与避开 19:00 其他后台任务。
+    cache_scheduler_hour: int = 18
+    cache_scheduler_minute: int = 30
 
     # ---------- 订单委托消息推送（Bark；面向跟单订阅者，纯旁路） ----------
     # 委托落库后向 iOS Bark 通道推送通知；发送在守护线程中 fire-and-forget，

@@ -37,7 +37,7 @@ def _configure_logging() -> None:
         )
         root.addHandler(handler)
     # 应用模块日志级别
-    for name in ("app", "paper_trading"):
+    for name in ("app", "paper_trading", "cache"):
         lg = logging.getLogger(name)
         lg.setLevel(logging.INFO)
 

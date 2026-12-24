@@ -41,40 +41,96 @@ class MarketDataRedisCache:
             password: str | None,
             ttl_daily_bars: int,
             ttl_static: int,
+            reconnect_cooldown_seconds: float = 30.0,
     ) -> None:
         self._ttl_daily_bars = ttl_daily_bars
         self._ttl_static = ttl_static
         self._client: Any | None = None
         self._op_local = threading.local()
+        self._connect_params: dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "db": db,
+            "password": password,
+        }
+        self._reconnect_lock = threading.Lock()
+        self._reconnect_cooldown_seconds = max(1.0, float(reconnect_cooldown_seconds))
+        self._last_connect_attempt: float = 0.0
 
         if Redis is None:
             logger.warning("redis-py 未安装，Redis 缓存自动禁用")
             return
 
+        self._connect_client(is_retry=False)
+
+    def _connect_client(self, *, is_retry: bool) -> Any | None:
+        params = getattr(self, "_connect_params", None)
+        if Redis is None or not isinstance(params, dict):
+            return None
+        self._last_connect_attempt = time.monotonic()
         try:
-            self._client = Redis(
-                host=host,
-                port=port,
-                db=db,
-                password=password,
+            client = Redis(
+                host=params["host"],
+                port=params["port"],
+                db=params["db"],
+                password=params["password"],
                 decode_responses=False,
                 socket_connect_timeout=2,
                 socket_timeout=2,
             )
-            self._client.ping()
+            client.ping()
+            self._client = client
+            if is_retry:
+                logger.info(
+                    "Redis 连接已恢复 | host=%s port=%s db=%s",
+                    params["host"],
+                    params["port"],
+                    params["db"],
+                )
+            return client
         except Exception:
             self._client = None
-            logger.warning(
-                "Redis 不可用，自动降级到磁盘缓存 | host=%s port=%s db=%s",
-                host,
-                port,
-                db,
-                exc_info=True,
-            )
+            if not is_retry:
+                logger.warning(
+                    "Redis 不可用，自动降级到磁盘缓存 | host=%s port=%s db=%s",
+                    params["host"],
+                    params["port"],
+                    params["db"],
+                    exc_info=True,
+                )
+            else:
+                logger.debug(
+                    "Redis 重连失败，继续降级 | host=%s port=%s db=%s",
+                    params["host"],
+                    params["port"],
+                    params["db"],
+                )
+            return None
+
+    def _ensure_client(self) -> Any | None:
+        if self._client is not None:
+            return self._client
+        params = getattr(self, "_connect_params", None)
+        if Redis is None or not isinstance(params, dict):
+            return None
+        cooldown = float(getattr(self, "_reconnect_cooldown_seconds", 30.0))
+        last_attempt = float(getattr(self, "_last_connect_attempt", 0.0))
+        if last_attempt > 0.0 and (time.monotonic() - last_attempt) < cooldown:
+            return None
+        lock = getattr(self, "_reconnect_lock", None)
+        if lock is None:
+            return self._connect_client(is_retry=True)
+        with lock:
+            if self._client is not None:
+                return self._client
+            last_attempt = float(getattr(self, "_last_connect_attempt", 0.0))
+            if last_attempt > 0.0 and (time.monotonic() - last_attempt) < cooldown:
+                return None
+            return self._connect_client(is_retry=True)
 
     @property
     def available(self) -> bool:
-        return self._client is not None
+        return self._ensure_client() is not None
 
     def _daily_key(self, symbol: str, adjust: str) -> str:
         norm = str(adjust or "").strip().lower()
@@ -278,7 +334,7 @@ class MarketDataRedisCache:
         adjust: str = "hfq",
     ) -> str | None:
         """返回指定标的与复权模式日线共享缓存的轻量版本令牌（rev:exists:data_len）。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
 
         key = self._daily_key(symbol, adjust)
@@ -315,7 +371,7 @@ class MarketDataRedisCache:
     ) -> dict[str, str | None]:
         """单次流水线批量获取多个标的的日线共享缓存版本令牌。"""
         unique = list(dict.fromkeys(symbols))
-        if self._client is None or not unique:
+        if self._ensure_client() is None or not unique:
             return dict.fromkeys(unique, None)
         if not callable(getattr(self._client, "pipeline", None)):
             return {sym: self.get_daily_bars_token(sym, adjust) for sym in unique}
@@ -350,7 +406,7 @@ class MarketDataRedisCache:
     ) -> tuple[str | None, str | None, dict[str, str | None]]:
         """单次非事务管道同时读取共享交易日历版本令牌与整池标的规范日线版本令牌。"""
         unique = list(dict.fromkeys(symbols))
-        if self._client is None:
+        if self._ensure_client() is None:
             return None, None, dict.fromkeys(unique, None)
         ex = str(exchange or "SSE").strip().upper() or "SSE"
         static_key = self._static_key(f"trade_calendar_{ex}")
@@ -410,7 +466,7 @@ class MarketDataRedisCache:
         adjust: str = "hfq",
     ) -> tuple[pd.DataFrame | None, str | None]:
         """原子读取请求区间内的共享日线缓存及其同一时刻的版本令牌。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None, None
 
         key = self._daily_key(symbol, adjust)
@@ -486,7 +542,7 @@ class MarketDataRedisCache:
             end_date: str,
             adjust: str = "hfq",
     ) -> pd.DataFrame | None:
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
 
         key = self._daily_key(symbol, adjust)
@@ -518,7 +574,7 @@ class MarketDataRedisCache:
             symbol: str,
             adjust: str = "hfq",
     ) -> tuple[str, str] | None:
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
 
         key = self._daily_key(symbol, adjust)
@@ -543,7 +599,7 @@ class MarketDataRedisCache:
             calendar_exchange: str = "SSE",
             preserve_existing_dates: bool = False,
     ) -> None:
-        if self._client is None or df is None or df.empty:
+        if self._ensure_client() is None or df is None or df.empty:
             return
 
         key = self._daily_key(symbol, adjust)
@@ -683,7 +739,7 @@ class MarketDataRedisCache:
         self, key: str, ttl_seconds: int
     ) -> tuple[Any | None, str | None]:
         """原子读取静态缓存及其同一时刻的发布版本令牌。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None, None
 
         redis_key = self._static_key(key)
@@ -728,7 +784,7 @@ class MarketDataRedisCache:
 
     def get_static_token(self, key: str) -> str | None:
         """返回静态缓存的轻量发布版本令牌（rev:exists:strlen），供跨进程检测修订。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
 
         redis_key = self._static_key(key)
@@ -756,7 +812,7 @@ class MarketDataRedisCache:
 
     def put_static(self, key: str, data: Any, ttl_seconds: int | None = None) -> None:
         """写入静态数据缓存并递增发布版本号；ttl_seconds 为空时使用全局默认 TTL。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return
 
         redis_key = self._static_key(key)
@@ -795,7 +851,7 @@ class MarketDataRedisCache:
         ``merge_fn`` 接收当前已提交的最新未过期静态值（不存在或过期为 None），
         返回 ``(result_data, should_write)``；并发冲突时重读最新值重试。
         """
-        if self._client is None:
+        if self._ensure_client() is None:
             return merge_fn(None)
 
         redis_key = self._static_key(key)
@@ -909,7 +965,7 @@ class MarketDataRedisCache:
 
     def get_verified_prev_trade_dates_token(self, exchange: str = "SSE") -> str | None:
         """返回按交易所共享的 GM 已证前一交易日映射轻量版本令牌（rev:exists:strlen）。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
 
         redis_key = self._verified_prev_key(exchange)
@@ -945,7 +1001,7 @@ class MarketDataRedisCache:
         ttl_seconds: int = 7 * 24 * 60 * 60,
     ) -> tuple[dict[str, str], list[str], str | None]:
         """原子读取按交易所共享的 GM 已证相邻映射、已证开市日期及对应版本令牌。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return {}, [], None
 
         redis_key = self._verified_prev_key(exchange)
@@ -1006,7 +1062,7 @@ class MarketDataRedisCache:
 
     def allocate_verified_prev_obs_seq(self, exchange: str = "SSE") -> int | None:
         """在发起 GM 日历慢请求前分配跨进程单调递增的观察序号，用于提交时判定冲突回包新旧。"""
-        if self._client is None:
+        if self._ensure_client() is None:
             return None
         obs_key = self._verified_prev_obs_seq_key(exchange)
         ttl = 30 * 24 * 60 * 60
@@ -1062,7 +1118,7 @@ class MarketDataRedisCache:
         )
         if not incoming_dates:
             return {}, False
-        if self._client is None:
+        if self._ensure_client() is None:
             return incoming_clean, False
 
         covered_set = set(covered_clean)
@@ -1498,7 +1554,7 @@ class MarketDataRedisCache:
         return incoming_clean, False
 
     def clear_all(self) -> None:
-        if self._client is None:
+        if self._ensure_client() is None:
             return
         try:
             keys = (
@@ -1512,7 +1568,7 @@ class MarketDataRedisCache:
             logger.debug("Redis 缓存清理失败", exc_info=True)
 
     def get_cache_stats(self) -> dict[str, Any]:
-        if self._client is None:
+        if self._ensure_client() is None:
             return {
                 "enabled": False,
                 "daily_keys": 0,
