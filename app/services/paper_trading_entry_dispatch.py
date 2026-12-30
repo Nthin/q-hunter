@@ -2243,6 +2243,43 @@ def record_entry_slot_counters(incr: Any, slot: dict[str, Any] | None) -> None:
     incr("entry_slot.max_positions", int(payload.get("max_positions") or 0))
 
 
+def _decision_row_promoted_to_exit(
+    service: Any, session_id: int, decision: Any
+) -> bool:
+    """同一 (symbol, decision_time) 行是否已被退出派单改写为 exit/reduce。
+
+    盘中 tick 的退出派单先于 ``close_add_signals_for_time_stop`` 执行：真实卖单会把
+    同一 decision_time 的 ADD 行按 R9/X1 契约改写为 exit/reduce 并写入
+    ``linked_trade_id``。此时不能再覆盖该行，否则卖单会被改回 add 行（2026-12-30
+    卖单 16374 被链接到同日 ADD 决策行的反例）。
+    """
+    try:
+        from app.db.models import DecisionSnapshot
+
+        existing = (
+            service.db.query(DecisionSnapshot)
+            .filter(
+                DecisionSnapshot.context_type == "paper_trading",
+                DecisionSnapshot.context_id == session_id,
+                DecisionSnapshot.symbol == decision.symbol,
+                DecisionSnapshot.decision_time == decision.decision_time,
+            )
+            .order_by(DecisionSnapshot.id.desc())
+            .first()
+        )
+    except Exception:  # noqa: BLE001 — 查询失败保持原写入路径，不吞掉压制记录
+        logger.error(
+            "time_stop 压制 ADD 查询既有决策行失败 | session=%s symbol=%s",
+            session_id,
+            decision.symbol,
+            exc_info=True,
+        )
+        return False
+    if existing is None:
+        return False
+    return str(existing.final_action or "") in {"exit", "reduce"}
+
+
 def close_add_signals_for_time_stop(
     service: Any,
     session: PaperTradingSession,
@@ -2250,7 +2287,10 @@ def close_add_signals_for_time_stop(
     add_signals: list[EntryDecision],
     time_stop_symbols: set[str],
 ) -> tuple[list[EntryDecision], int]:
-    """同周期 time-stop 退出压制 ADD，并收口 dispatch.outcome=time_stop_exit。"""
+    """同周期 time-stop 退出压制 ADD，并收口 dispatch.outcome=time_stop_exit。
+
+    已被退出派单改写为 exit/reduce 的行不再覆写 final_action 与 dispatch。
+    """
     remaining: list[EntryDecision] = []
     closed = 0
     for decision in add_signals:
@@ -2258,6 +2298,14 @@ def close_add_signals_for_time_stop(
             remaining.append(decision)
             continue
         closed += 1
+        if _decision_row_promoted_to_exit(service, session.id, decision):
+            logger.info(
+                "time_stop 压制 ADD 跳过覆写已退出行 | session=%s symbol=%s decision_time=%s",
+                session.id,
+                decision.symbol,
+                decision.decision_time,
+            )
+            continue
         payload = build_dispatch_payload(
             outcome=DISPATCH_OUTCOME_TIME_STOP_EXIT,
             action=decision.action,
